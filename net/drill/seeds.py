@@ -297,6 +297,46 @@ def _s1():
     return out
 
 
+def _tl1():
+    """Drill TL-1's ranges (the lord's group row through the common pointer: net/tactic/scenes_lord.py,
+    levels/tactic_group.py; config stage0.json drills.lord.sets): its own generator tactic.lord (key None: every kind of
+    a set's seeds), the T0-1 base each spec is built on (tactic.make on the same numbers + t x 100003, t < redraw), the
+    sets' general battles (random.general: SP.seeded(seed)) and chunk torch seeds - each split its own block of 10^7
+    from 10^8. The training round's T0-1 scenes and general battles are T0-1's own training ranges (the parent's)."""
+    from net.stage0 import cfg as scfg
+    d = scfg()["drills"]["lord"]
+    S = d["sets"]
+    reach = RETRY_STEP * int(d["redraw"]) + 1
+    rounds = 4                                  # (net/config/drill.json schedule n_max)
+    W = "net/tactic/scenes_lord.set_specs: seeds seed + 10000 x part + i (parts LB, F, LN = LB's seeds, L2 / L3)"
+    out = []
+
+    def scenes(nm, split, lo, hi):
+        out.append(E(f"TL-1 {nm}", "tl_1", split, "tactic.lord", lo, hi, why=W))
+        out.append(E(f"TL-1 {nm} T0-1 bases", "tl_1", split, "tactic.make", lo, hi + reach,
+                     why="scenes_lord._base: scenes._make(recipe, seed + t x 100003), t < drills.lord.redraw"))
+    t = S["train"]
+    scenes("train", "train", int(t["seed"]), int(t["seed"]) + int(t["round_step"]) * rounds)
+    out.append(E("TL-1 train torch chunks", "tl_1", "train", "torch.chunk", int(t["tseed"]),
+                 int(t["tseed"]) + 100 * rounds + 100, why="levels/tactic_group.collect_round: tseed + 100 r + offsets"))
+    for nm, split in (("V", "V"), ("probe_train", "probe_train"), ("probe_held", "probe_held"), ("S", "exam:S"),
+                      ("H", "exam:H"), ("traps", "exam:traps")):
+        x = S[nm]
+        scenes(nm, split, int(x["seed"]), int(x["seed"]) + 1_000_000)
+        out.append(E(f"TL-1 {nm} torch chunks", "tl_1", split, "torch.chunk", int(x["tseed"]), int(x["tseed"]) + 1000,
+                     why="the set's chunk seeds"))
+        if "general_seed" in x:
+            out.append(E(f"TL-1 {nm} general", "tl_1", split, "random.general", int(x["general_seed"]),
+                         int(x["general_seed"]) + 2, why="SP.seeded(general_seed)"))
+    g = S["G"]
+    out.append(E("TL-1 G", "tl_1", "exam:G", "random.general", int(g["seed"]), int(g["seed"]) + 2, why="SP.seeded(seed)"))
+    out.append(E("TL-1 G held sizes", "tl_1", "exam:G", "random.general", int(g["held_seed"]), int(g["held_seed"]) + 2,
+                 why="SP.seeded(held_seed)"))
+    out.append(E("TL-1 G torch chunks", "tl_1", "exam:G", "torch.chunk", int(g["tseed"]), int(g["tseed"]) + 1000,
+                 why="the set's chunk seeds"))
+    return out
+
+
 def registry():
     """(module doc); DRILL_MAKE_CACHE=<file> keeps the realised twins between runs (a check's iteration only)."""
     import os
@@ -306,7 +346,7 @@ def registry():
         _MEMO.update(pickle.loads(Path(f).read_bytes()))
     try:
         from net.drill import reexam as RX
-        return _t0() + _o1() + _s1() + RX.registry_entries()
+        return _t0() + _o1() + _s1() + RX.registry_entries() + _tl1()
     finally:
         if f:
             Path(f).write_bytes(pickle.dumps(dict(_MEMO)))
@@ -401,6 +441,8 @@ def _gen_of(sp):
         return "o1.scene"
     if sp.get("recipe") in ("S2", "S2N"):
         return "tactic.side"
+    if str(sp.get("recipe", "")).startswith("TL."):   # (drill TL-1: net/tactic/scenes_lord)
+        return "tactic.lord"
     if sp.get("kind") == "general" or "recipe" not in sp:
         return "random.general"
     return "tactic.make"
@@ -422,6 +464,8 @@ def identity(sp):
 def family(sp):
     g = _gen_of(sp)
     if g in ("s1.scene", "s1.general"):                # (= s1_scenes.family: a twin and its cause scene)
+        return (g, int(sp["seed"]))
+    if g == "tactic.lord":                             # (a TL-1 pair: its seed; the base it was built on is inside)
         return (g, int(sp["seed"]))
     if g in ("o1.scene", "tactic.side"):
         return (g, int(sp.get("seed_used", sp["seed"])) if g == "o1.scene" else int(sp["seed"]))

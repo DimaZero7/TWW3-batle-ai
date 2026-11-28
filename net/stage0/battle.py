@@ -657,6 +657,7 @@ def play_tactic(specs, player, P, device, hygiene=True, chunk=512, compile=None,
     assert all(s["enemy"] != "chain" for s in specs), "the unit level's general battles: script enemies only"
     assert all(len(s["mine"]) <= PER_SIDE - 1 and len(s["theirs"]) <= PER_SIDE - 1 for s in specs), "<= 8 units a side"
     parts, total = {}, {"battles": 0, "wall_s": 0.0}
+    counted = set()
     order = list(range(len(specs)))
     if by_limit:
         order.sort(key=lambda i: int(specs[i]["limit"]))
@@ -691,6 +692,7 @@ def play_tactic(specs, player, P, device, hygiene=True, chunk=512, compile=None,
         m = watch.measures(limit, rd["winner"])
         for name, v in mine.tac.counts().items():
             m[name] = v
+            counted.add(name)
         for name, v in mine.acc.items():
             m[name] = v
         m["zone_worst_m"] = torch.tensor(mine.worst, device=m["trade"].device)
@@ -706,7 +708,13 @@ def play_tactic(specs, player, P, device, hygiene=True, chunk=512, compile=None,
             on_chunk(ii, watch, mine)
     m = {}
     for k, v in parts.items():
-        vals = [v[i] for i in range(len(specs))]
+        # (the level's counts are made at their first event - lower.Tacticians._count / _lcount, the anchored rows' grp_
+        # only in a chunk with a lord: a count a chunk never made is 0 there; any other measure must be in every chunk)
+        miss = [i for i in range(len(specs)) if i not in v]
+        if miss and k not in counted:
+            raise KeyError(f"play_tactic: measure {k!r} missing for {len(miss)} of {len(specs)} battles (first {miss[0]})"
+                           " - a measure must be made in every chunk")
+        vals = [v.get(i, 0.0) for i in range(len(specs))]
         if vals and isinstance(vals[0], list):           # (series of batches of other limits: the last value kept)
             T = max(len(x) for x in vals)
             vals = [x + x[-1:] * (T - len(x)) for x in vals]

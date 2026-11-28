@@ -116,7 +116,8 @@ AUX_KEYS = ("ap", "x_k", "dc_thr", "drop", "kinds", "trivial", "near2") + ("drop
 # our lord's rows (additive; net/tactic/imitate.py LORD_KEYS): his raw row, slot, issued order, eligible, engaged, legal /
 # bound / dist over the rows, the label (-1 KEEP or none), its weight, the infantry's own selection inf_sel - in aux
 LORD_KEYS = ("lord_raw", "lord_slot", "lord_skill", "lord_tgt", "lord_age", "lord_eligible", "lord_engaged",
-             "lord_legal", "lord_bound", "lord_dist", "lord_label", "lord_w", "inf_sel")
+             "lord_legal", "lord_bound", "lord_dist", "lord_label", "lord_w", "inf_sel", "grp")
+# (grp: group mode's row group - tactic/side.Side, imitate.NetBuffer: 0 the infantry, 1 the lord's group)
 
 
 def from_netbuffer(d, idx=None):

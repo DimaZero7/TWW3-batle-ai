@@ -55,7 +55,7 @@ log, registry, out) - the run fills it, the level reads what it needs):
 """
 import importlib
 
-NAMES = ("tactic", "operative", "strategist")
+NAMES = ("tactic", "operative", "strategist", "tactic_group")
 
 
 def get(name):

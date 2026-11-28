@@ -1,7 +1,7 @@
 # net/drill — движок учений v1
 
 Один вход для любого уровня: `python -m net.drill.run train --card ID --out DIR [--init PARENT.pt]`. Уровень даёт
-модуль `levels/<уровень>.py`, учение — карточку `cards/<id>.py`; интерфейсы — в docstring `levels/__init__.py` и
+модуль `levels/<уровень>.py` (`tactic_group` — тактик в режиме группы: строка лорда той же сетью, TL-1 `cards/tl_1.py`), учение — карточку `cards/<id>.py`; интерфейсы — в docstring `levels/__init__.py` и
 `cards/__init__.py`. `run`, `collect`, `fit`, `census`, `validate` не знают ни уровня, ни карточки.
 
 - `record.py` — запись решения `Batch` (вход, приказ в силе, legal / dont_care, решено или передано, ход учителя,
