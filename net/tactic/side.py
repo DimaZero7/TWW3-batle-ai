@@ -141,11 +141,8 @@ def group_copy(p):
 class Side:
     """(module doc)"""
 
-    def __init__(self, player, hygiene=True, device="cpu", lord_player=None, lord_labeller=None, group=False,
-                 group_player=None):
-        assert not (group and lord_player is not None), "group mode: the lord is a row of the level, no lord player"
+    def __init__(self, player, hygiene=True, device="cpu", group=False, group_player=None):
         self.player, self.hygiene, self.device = player, hygiene, device
-        self.lord_player, self.lord_labeller = lord_player, lord_labeller
         self.group = bool(group)
         # (group mode: the lord's group's own player - its own driver state and recorder, the same network weights;
         # None: group_copy(player). Its sampling draws from its own random stream: _own_rng)
@@ -155,9 +152,11 @@ class Side:
             self.gplayer = group_copy(player) if group_player is None else group_player
             _refuse_side_channel(self.gplayer)
             self.g_rng = None
-        # (group mode: the enemy lord inside his group's mask - config stage0.json lord_group.enemy_lord; off as before)
+        # (group mode: the enemy lord inside his group's mask and the post leash - config stage0.json lord_group)
         from net.stage0 import cfg as scfg
-        self.enemy_lord = bool((scfg().get("lord_group") or {}).get("enemy_lord", False))
+        lg = scfg().get("lord_group") or {}
+        self.enemy_lord = bool(lg.get("enemy_lord", False))
+        self.post_leash_m = float(lg.get("post_leash_m", 0.0))
         self.tac = None
 
     def start(self, x, z, b, mine, hide, zones=None):
@@ -169,14 +168,10 @@ class Side:
         self.mine, self.hide = mine.to(dev), hide.to(dev)
         g = GR.stage0(self.mine, self.hide if self.group else None, DC.VERBS.index("hold"))
         G = g.G
-        self.tac = LW.Tacticians(B, N, G, dev, player=self.player, hygiene=self.hygiene, lord_player=self.lord_player,
-                                 lord_labeller=self.lord_labeller)
+        self.tac = LW.Tacticians(B, N, G, dev, player=self.player, hygiene=self.hygiene)
         # (group mode: the players' View.idx is the battle - the infantry's memories keyed as with one group; View.row
         # the level's row, View.grp the group)
         self.tac.by_battle = self.group
-        if self.lord_player is not None:
-            self.tac.lord_start(torch.where(self.hide.any(1), self.hide.float().argmax(1).long(),
-                                            torch.full((B,), -1, dtype=torch.long, device=dev)))
         rows, cols = [], []
         self.worst = []
         x, z, b = x.cpu(), z.cpu(), b.cpu()
@@ -282,6 +277,18 @@ class Side:
             from bridge.companion import lord_script as LS
             hp_ok = (ls >= 0) & (c("hp")[k, ls.clamp(min=0)] >= float(LS.STEP_OUT_HP))
             mask = mask | (elord & (near <= float(SC.CHARGE_M)) & hp_ok[:, None])
+        if self.post_leash_m > 0:
+            # (post leash: target must be within post_leash_m of his current post - or his own place before a post -
+            # prevents running 180+ m after a strayed infantry unit across the map)
+            rx = c("x")[k, ls.clamp(min=0)]
+            rz = c("z")[k, ls.clamp(min=0)]
+            if self.post is not None:
+                px, pz, _, ok = self.post
+                ok_d = ok.to(dev)
+                rx = torch.where(ok_d, px.to(dev).float(), rx)
+                rz = torch.where(ok_d, pz.to(dev).float(), rz)
+            d_post = torch.sqrt((c("x") - rx[:, None]) ** 2 + (c("z") - rz[:, None]) ** 2)
+            mask = mask & (d_post <= self.post_leash_m)
         # (the anchor dead or routing to the last unit: no other line group at stage 0 - he holds his place: an empty
         # mask, his zone kept; the executor's 'alone' branch holds him)
         self.anchor_ok = (anchor & stand).any(1)
@@ -330,14 +337,13 @@ class Side:
     def tick(self, raw, card, bounds=None, now=None, sim=None):
         if self.group:
             return self._tick_group(raw, card, bounds, now, sim)
-        full = raw if self.lord_player is not None else None
         raw = self.hidden(raw)
         if not self.applied:
             self.applied = True
             on = self.groups0.on
             self.tac.apply(self.groups0, on, torch.zeros_like(on), raw)
             self.tac.shape(*self.shape0)
-        self.tac.tick(raw, card, bounds, now=now, sim=sim, lord_raw=full)
+        self.tac.tick(raw, card, bounds, now=now, sim=sim)
         return self.tac
 
     def _tick_group(self, raw, card, bounds, now, sim):

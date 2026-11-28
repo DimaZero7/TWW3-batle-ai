@@ -63,7 +63,7 @@ READY, PENDING, COOL, UNKNOWN, WALL = range(5)
 NONE = -1                                    # (kind: no order given yet - the bridge script's None)
 PHASES = ("down", "out", "stepping", "step_out", "melee", "fight", "alone", "place")
 F64 = torch.float64
-MODES = ("post", "t2", "tactic", "group")
+MODES = ("post", "t2", "group")
 DROP_NONE, DROP_GONE, DROP_STEP = range(3)       # (mode tactic: why the command was dropped - unseen / down, step-out)
 DROP_NAMES = ("none", "gone", "step_out")
 
@@ -251,7 +251,7 @@ class T2:
             inf = inf & members.to(dev)                              # (mode group: the anchor group's members)
         foe = (side != self.own) & (side > 0) & vis & standing
         lord_m = g(m)
-        tac = self.mode in ("tactic", "group")
+        tac = self.mode == "group"
         if tac:
             # (mode tactic: 'in melee' by the contact gap - module doc)
             lord_m = engaged_of(raw, li, self.own) & up
@@ -529,7 +529,7 @@ class T2:
         if self.mode == "t2":
             has = self._keep_target(on, held, foe, lord_m, lt, tgt, t)
             pick = on & self.contact & ~has & (held & foe).any(1)
-        elif self.mode in ("tactic", "group"):
+        elif self.mode == "group":
             has = self._take_cmd(on, foe, cmd)
             pick = torch.zeros_like(on)
         else:                                       # (post: he never fights)

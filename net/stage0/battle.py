@@ -386,7 +386,7 @@ class UnitSide(DU.Chain):
         self.hide = u["lord"] & own
         self.stats = {"parcels": 0, "parcel_errors": 0, "errors": [], "groups": 0.0, "decisions": 0}
         if self.lord_script:
-            if self.lord_mode in ("tactic", "group") and not isinstance(self, TacticSide):
+            if self.lord_mode == "group" and not isinstance(self, TacticSide):
                 raise ValueError(f"lord mode {self.lord_mode!r}: the tactic level commands the lord - TacticSide only")
             self._lord_start(st, device)
 
@@ -429,10 +429,6 @@ class UnitSide(DU.Chain):
         from net.unit import lord as LD
         raw, tgt, a_on, a_cd = LD.lord_inputs_sim(st, self.setup.P, self.units.ubuf[-1])
         cmd = members = None
-        tac = self.tac if (self.lord_mode == "tactic" and getattr(self.tac, "lord_player", None) is not None) else None
-        if self.lord_mode == "tactic":
-            assert tac is not None, "lord mode 'tactic' without the level's lord player"
-            cmd = tac.l_tgt
         grp = self.wrap if self.lord_mode == "group" else None
         live = ~st.done
         if grp is not None:
@@ -449,11 +445,6 @@ class UnitSide(DU.Chain):
                 grp.lord_drop(self.lexe.drop == code, LD.DROP_NAMES[code])
             grp.busy = self.lexe.busy.clone()
             grp.posts(self.lexe.lpx, self.lexe.lpz, self.lexe.h, self.lexe.has_lpost & self.lexe.has_h)
-        if tac is not None:
-            # (the executor's drops into the level's store on the same second: BUILD_NOTES 8)
-            for code in (LD.DROP_GONE, LD.DROP_STEP):
-                tac.lord_drop(self.lexe.drop == code, code)
-            tac.l_busy = self.lexe.busy.clone()
         lm, f = self.hide, self.l_force
         new = lm & (d["kind"] != O.KEEP)[:, None]
         col = lambda v: v[:, None].expand_as(lm)                                         # noqa: E731
@@ -501,20 +492,10 @@ class TacticSide(UnitSide):
     each battle, both sides with lords, at most config step.men_max (the 100 ms step)."""
 
     def __init__(self, player, hygiene=True, unit_level=None, zones=None, seed=None, worn=None, fearless=None,
-                 lord_script=None, lord_player=None, lord_labeller=None, lord_buttons=None, group_player=None):
+                 lord_script=None, lord_buttons=None, group_player=None):
         from net.unit import scripts as SC
         super().__init__(SC.Unit() if unit_level is None else unit_level, gate=True, unit_greedy=False,
                          lord_script=lord_script, lord_buttons=lord_buttons)
-        # our lord in the tactic level (tactic/lordtac.py): a lord player (or its PLAYERS name) - the level carries his
-        # row and his order store; lord mode 'tactic' without one takes config lord_player
-        from net.tactic import lordtac as LT
-        if isinstance(lord_player, str):
-            lord_player = LT.player(lord_player)
-        if self.lord_mode == "group":
-            assert lord_player is None, "lord mode 'group': his row is the level's own - no lord player"
-        if lord_player is None and self.lord_mode == "tactic":
-            lord_player = LT.player(cfg().get("lord_player") or "LT")
-        self.lord_player, self.lord_labeller = lord_player, lord_labeller
         # (lord mode 'group': his group's own player - tactic/side.Side group_player; None: a copy of player's state)
         self.group_player = group_player
         self.player, self.hygiene = player, hygiene
@@ -542,8 +523,7 @@ class TacticSide(UnitSide):
                             u["morale"][b, base + j] += 1e4
         self.mine = (u["side"] == 1) & ~u["lord"] & (u["men"] > 0)
         # the level through the one side wrapper (tactic/side.py), shared with the bridge's companion
-        self.wrap = TS.Side(self.player, self.hygiene, device, lord_player=self.lord_player,
-                            lord_labeller=self.lord_labeller, group=self.lord_mode == "group",
+        self.wrap = TS.Side(self.player, self.hygiene, device, group=self.lord_mode == "group",
                             group_player=self.group_player).start(u["x"], u["z"], u["b"], self.mine, self.hide,
                                                                     self.zones)
         self.tac, self.worst = self.wrap.tac, self.wrap.worst
@@ -637,7 +617,7 @@ class TacticSide(UnitSide):
 
 def play_tactic(specs, player, P, device, hygiene=True, chunk=512, compile=None, watch_cls=None, seeds=None,
                 full=False, by_limit=False, on_chunk=None, chunk_args=False, battles=None, enemy=None,
-                lord_player=None, group_player=None):
+                group_player=None):
     """(measures {name: [B]}, stats) of stage 0's general battles of the unit level (play_units' battles and enemies)
     with my side through the tactic level (TacticSide) under player() - a factory of a fresh player of tactic/pin.py
     each batch (its memory starts anew); watch_cls - a watch.Watch subclass (watch.PinWatch for the drill's events).
@@ -676,8 +656,6 @@ def play_tactic(specs, player, P, device, hygiene=True, chunk=512, compile=None,
                           zones=zones if any(z is not None for z in zones) else None, seed=seed,
                           worn=worn if any(w is not None for w in worn) else None,
                           fearless=fear if any(f is not None for f in fear) else None,
-                          lord_player=lord_player if lord_player is None or isinstance(lord_player, str)
-                          else lord_player(),
                           group_player=None if group_player is None else
                           (group_player(ii) if chunk_args else group_player()))
         foe = Scripts([s["enemy"] for s in batch], device) if enemy is None else enemy(batch, device)

@@ -95,7 +95,7 @@ from net.cards import passport
 from sim import abilities as sim_abilities
 
 ARMS = ("T",)
-MODES = ("post", "t2", "tactic", "group")
+MODES = ("post", "t2", "group")
 POST_BACK_M, POST_MIN_M = 20.0, 10.0
 REORDER_M = 5.0
 # mode group: the post MOVE is re-sent only past the threshold every other order of ours is re-given at
@@ -501,7 +501,7 @@ class LordScript:
         foes = [u for u in doc["units"] if int(u.get("side", 0)) != self.own and u.get("v") is True and standing(u)]
         hp = float(lord["hp"]) if fin(lord.get("hp")) else None
         melee = lord.get("m")
-        if self.mode in ("tactic", "group") and engaged:
+        if self.mode == "group" and engaged:
             melee = True                                 # (the contact gap, module doc 'modes')
         if self.contact_t is None and any(u.get("m") is True for u in inf):
             self.contact_t = t
@@ -527,11 +527,11 @@ class LordScript:
             note["ph"] = "melee" if melee is True else "melee_unread"      # hygiene: no new order in melee
             if self.mode == "t2":
                 self._keep_target(lord, rows, inf, t, note)
-            elif self.mode in ("tactic", "group"):
+            elif self.mode == "group":
                 self._take_cmd(rows, cmd, note)
         else:
             order = self._move_or_fight(lord, rows, inf, foes, post, t, note, cmd)
-        if self.mode in ("tactic", "group") and (self.step is not None or self.out):
+        if self.mode == "group" and (self.step is not None or self.out):
             if cmd is not None:
                 self.drop = "step_out"
             self.target = None
@@ -632,7 +632,7 @@ class LordScript:
 
     def _move_or_fight(self, lord, rows, inf, foes, post, t, note, cmd=None):
         keep = {"unit": self.lord, "kind": "keep"}
-        if self.mode in ("tactic", "group"):
+        if self.mode == "group":
             has = self._take_cmd(rows, cmd, note)
         elif self.mode == "post":
             has = False

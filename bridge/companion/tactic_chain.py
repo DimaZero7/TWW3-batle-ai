@@ -145,7 +145,6 @@ class TacticChain:
             raise ValueError(f"BAI_LORD_MODE={self.lord_mode!r}: one of {LS.MODES} or unset")
         if self.lord_mode != "t2" and arm is None:
             raise ValueError("BAI_LORD_MODE without BAI_LORD_SCRIPT=T")
-        self.lord_player_name = os.environ.get("BAI_LORD_PLAYER") or "LT"
         self.batch, self.parked = None, False
         self.times, self.extra = {}, None
 
@@ -163,13 +162,9 @@ class TacticChain:
         by_name = torch.tensor([[n.endswith("_lord") for n in self.names]], device=r.device) & side
         hide = hide | by_name
         mine = mine & ~hide
-        lp = None
-        if self.lord_arm is not None and self.lord_mode == "tactic":
-            from net.tactic import lordtac as LT
-            lp = LT.player(self.lord_player_name)
         grp = self.lord_arm is not None and self.lord_mode == "group"
         self.side = TS.Side(PN.NetPlayer(self.net, greedy=self.greedy), self.hygiene, dev,
-                            lord_player=lp, group=grp).start(x, z, b, mine, hide)
+                            group=grp).start(x, z, b, mine, hide)
         self.members = [n for i, n in enumerate(self.names) if bool(mine[0, i])]
         N = r.shape[1]
         self.units = GameUnits(r[..., :TR.BASE], self.keys, self.card, self.P, SC.Unit(), targets=False, still=True,
@@ -304,33 +299,20 @@ class TacticChain:
         return out, (time.perf_counter() - t0) * 1000, uses
 
     def _lord_command(self, r):
-        """Mode tactic: (the level's lord target by name or None, net/unit/lord.engaged_of on this raw) - else (None,
+        """Mode group: (the level's lord target by name or None, net/unit/lord.engaged_of on this raw) - else (None,
         None)."""
-        tac = self.side.tac
-        grp = self.lord_mode == "group"
-        if not grp and (self.lord_mode != "tactic" or getattr(tac, "lord_player", None) is None):
+        if self.lord_mode != "group":
             return None, None
         from net.unit import lord as LD
         li = torch.tensor([self.names.index(self.lord_script.lord)], device=r.device)
         eng = bool(LD.engaged_of(r[..., :TR.BASE], li, self.own)[0])
-        t = int(self.side.lord_cmd()[0]) if grp else int(tac.l_tgt[0])
+        t = int(self.side.lord_cmd()[0])
         return (self.names[t] if 0 <= t < len(self.names) else None), eng
 
     def _lord_mirror(self):
-        """Mode tactic: the script's drop of the command into the level's store on the same second (BUILD_NOTES 8),
-        and his step-out (not the level's while he steps out)."""
-        tac = self.side.tac
-        ls = self.lord_script
+        """Mode group: mirror the script's drop, busy flag and post into Side."""
         if self.lord_mode == "group":
-            group_mirror(self.side, ls)
-            return
-        if self.lord_mode != "tactic" or getattr(tac, "lord_player", None) is None:
-            return
-        from net.unit import lord as LD
-        dev = tac.l_tgt.device
-        if ls.drop is not None:
-            tac.lord_drop(torch.ones(1, dtype=torch.bool, device=dev), LD.DROP_NAMES.index(ls.drop))
-        tac.l_busy = torch.tensor([ls.step is not None or bool(ls.out)], device=dev)
+            group_mirror(self.side, self.lord_script)
 
     # -- the log
     def _name(self, i):
