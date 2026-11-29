@@ -94,7 +94,9 @@ class Tacticians:
         self.lcnt = {}
         self.anchor = torch.full((R,), -1, dtype=torch.long, device=device)
         self.view_lord = None
+        self.view_ranged = None
         self.lord_ok = torch.zeros(R, dtype=torch.bool, device=device)   # (an anchored row may target the enemy lord)
+        self.ranged_row = torch.zeros(R, dtype=torch.bool, device=device)
         self.by_battle = False                 # (View.idx by battle: tactic/side.Side group mode sets it)
 
     def _lcount(self, name, bi, v):
@@ -192,11 +194,12 @@ class Tacticians:
         self.tmask[idx] = tiles.mask
         return tiles
 
-    def tick(self, raw, card, bounds=None, now=None, sim=None, rows=None):
+    def tick(self, raw, card, bounds=None, now=None, sim=None, rows=None, unit_legal=None):
         """The tacticians' decision (every 5 s): the frames of the active rows (per slot); with a player also the orders
         (now: the battle's second; None - this level's own clock, decide_s a tick). raw, card and bounds go on the
         player's View; for a player with needs_input also inputs.build with them and the areas of the frames in force.
-        rows [R] bool: only these rows tick (module doc; None - all)."""
+        rows [R] bool: only these rows tick (module doc; None - all). unit_legal [B|r, N, N] bool: per-slot legality
+        for ranged rows."""
         now = self.clock if now is None else float(now)
         self.clock = now + float(tcfg()["decide_s"])
         on = self.active & self.mine.any(1)
@@ -206,7 +209,7 @@ class Tacticians:
         if idx.numel() == 0:
             return
         if self.player is not None:
-            return self._tick_player(raw, card, idx, now, bounds, sim)
+            return self._tick_player(raw, card, idx, now, bounds, sim, unit_legal=unit_legal)
         tiles = self._keep(raw, idx)
         p = self.parcel(idx)
         my = DC.my_slots(p)                                                   # [r, Gm]
@@ -252,7 +255,7 @@ class Tacticians:
         v = v.float()
         self.cnt[name][idx] += v.sum(1) if v.dim() > 1 else v
 
-    def _tick_player(self, raw, card, idx, now, bounds=None, sim=None):
+    def _tick_player(self, raw, card, idx, now, bounds=None, sim=None, unit_legal=None):
         """A tick with a player (module doc of tactic/orders.py): the causes and the exempt, the player's output, the
         code's masks, then the frames and the orders written back per slot. The View carries the rows' raw, card and
         bounds as given (a recorder's; None where the caller has none)."""
@@ -309,7 +312,21 @@ class Tacticians:
         else:
             bind = None
         lord_ok = None if bind is None else (bind & self.lord_ok[idx])
-        fx = OR.Facts(rr, ctx, order, bind=bind, lord_ok=lord_ok)
+        ranged = self.ranged_row[idx]
+        has_ranged = bool(ranged.any())
+        ul_rgk = None
+        if unit_legal is not None and has_ranged:
+            ul = unit_legal.to(self.dev)
+            ul_r = ul[self.bi[idx]] if ul.shape[0] == self.B else ul              # [r, N, N]
+            tc = order["tgt"].clamp(min=0)
+            bad_ul = on_my & ranged[:, None] & (order["tgt"] >= 0) & ~ul_r[k, s0, tc]
+            order["tgt"] = torch.where(bad_ul, torch.full_like(order["tgt"], -1), order["tgt"])
+            self._count("ended_unit_illegal", idx, bad_ul)
+            rr_sl = rr["slot"].clamp(min=0)
+            ul_rgk = (ul_r[k[:, :, None], s0[:, :, None], rr_sl[:, None, :]]
+                      & (rr["slot"][:, None, :] >= 0) & on_my[:, :, None])
+        fx = OR.Facts(rr, ctx, order, bind=bind, lord_ok=lord_ok,
+                      ranged=ranged if has_ranged else None, unit_legal=ul_rgk)
         # ticks in melee (self.mt): this tick counts; the rows read it as fx.mt [r, K]
         seen_m = torch.zeros((r, self.N + 1), dtype=torch.bool, device=self.dev)     # (column N: the empty rows)
         on_m = rr["mask"] & (rr["rows"][..., RW.RI["m"]] > 0.5)
@@ -379,7 +396,9 @@ class Tacticians:
             getattr(self, name)[idx] = cur
         rec = {"view": view, "skill": skill, "tgt": tgt, "side": side, "change": change, "new_attack": new_att, "bi": bi,
                "my": my, "approach": approach}
-        if bind is not None and bool(bind.all()):
+        if bool(ranged.all()):
+            self.view_ranged = rec            # (a tick of ranged rows only: infantry and lord views stay untouched)
+        elif bind is not None and bool(bind.all()):
             self.view_lord = rec              # (a tick of anchored rows only: the infantry's view stays the last one)
         else:
             self.view = rec

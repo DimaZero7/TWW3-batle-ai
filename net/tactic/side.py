@@ -66,6 +66,13 @@ def of_raw(raw, card, own=1):
     return raw[..., I["x"]], raw[..., I["z"]], raw[..., I["b"]], ours & alive & ~lord, ours & lord
 
 
+def split_ranged(mine, card):
+    """(infantry [B, N], ranged [B, N]) splitting mine by missile_infantry passport caste (p39)."""
+    from net.tactic import shootgrp as SG
+    ranged = mine & SG.is_missile_infantry(card)
+    return mine & ~ranged, ranged
+
+
 def zone_of(places, course, spec_zone=None):
     """{cx, cz, heading, line, rows, cols, worst} of one battle's group (module doc: start)."""
     from net.tactic import zfit
@@ -141,17 +148,29 @@ def group_copy(p):
 class Side:
     """(module doc)"""
 
-    def __init__(self, player, hygiene=True, device="cpu", group=False, group_player=None):
+    def __init__(self, player, hygiene=True, device="cpu", group=False, group_player=None, ranged_group=False):
         self.player, self.hygiene, self.device = player, hygiene, device
         self.group = bool(group)
+        self.ranged_group = bool(ranged_group)
         # (group mode: the lord's group's own player - its own driver state and recorder, the same network weights;
-        # None: group_copy(player). Its sampling draws from its own random stream: _own_rng)
+        # None: group_copy(player). With ranged_group, group_player may be a 2-tuple (lord_player, ranged_player).
+        # Its sampling draws from its own random stream: _own_rng / _own_rng_ranged)
+        if isinstance(group_player, tuple) and len(group_player) == 2:
+            lord_p, ranged_p = group_player
+        else:
+            lord_p, ranged_p = group_player, None
         self.gplayer = None
-        if group:
+        self.rplayer = None
+        self.g_rng = None
+        self.r_rng = None
+        if self.group:
             _refuse_side_channel(player)
-            self.gplayer = group_copy(player) if group_player is None else group_player
+            self.gplayer = group_copy(player) if lord_p is None else lord_p
             _refuse_side_channel(self.gplayer)
-            self.g_rng = None
+        if self.ranged_group:
+            _refuse_side_channel(player)
+            self.rplayer = group_copy(player) if ranged_p is None else ranged_p
+            _refuse_side_channel(self.rplayer)
         # (group mode: the enemy lord inside his group's mask and the post leash - config stage0.json lord_group)
         from net.stage0 import cfg as scfg
         lg = scfg().get("lord_group") or {}
@@ -159,19 +178,26 @@ class Side:
         self.post_leash_m = float(lg.get("post_leash_m", 0.0))
         self.tac = None
 
-    def start(self, x, z, b, mine, hide, zones=None):
+    def start(self, x, z, b, mine, hide, zones=None, ranged=None):
         from net.operative import groups as GR
         from net.operative import lower as LW
         from net.tactic import decide as DC
         B, N = mine.shape
         dev = self.device
-        self.mine, self.hide = mine.to(dev), hide.to(dev)
-        g = GR.stage0(self.mine, self.hide if self.group else None, DC.VERBS.index("hold"))
+        if self.ranged_group and ranged is not None:
+            self.ranged = ranged.to(dev)
+            self.mine = (mine & ~ranged).to(dev)
+        else:
+            self.ranged = None
+            self.mine = mine.to(dev)
+        self.hide = hide.to(dev)
+        g = GR.stage0(self.mine, self.hide if self.group else None, DC.VERBS.index("hold"),
+                      ranged=self.ranged if self.ranged_group else None)
         G = g.G
         self.tac = LW.Tacticians(B, N, G, dev, player=self.player, hygiene=self.hygiene)
         # (group mode: the players' View.idx is the battle - the infantry's memories keyed as with one group; View.row
         # the level's row, View.grp the group)
-        self.tac.by_battle = self.group
+        self.tac.by_battle = self.group or self.ranged_group
         rows, cols = [], []
         self.worst = []
         x, z, b = x.cpu(), z.cpu(), b.cpu()
@@ -194,14 +220,35 @@ class Side:
             g.cz[:, 1] = torch.where(has, z.to(dev)[k, ls.clamp(min=0)], g.cz[:, 0])
             g.heading[:, 1] = g.heading[:, 0]
             g.line[:, 1] = True
-            rows = torch.stack([rows, torch.ones_like(rows)], 1).reshape(-1)
-            cols = torch.stack([cols, torch.ones_like(cols)], 1).reshape(-1)
             self.contact = torch.zeros(B, dtype=torch.bool, device=dev)
             self.busy = torch.zeros(B, dtype=torch.bool, device=dev)
             self.post = None
             # (every chunk carries every drop count: the aggregation over chunks reads each name in each)
             for n in DROPS:
                 self.tac.lcnt["lord_drop_" + n] = torch.zeros(B, device=dev)
+        if self.ranged_group and G == 3:
+            r_rows, r_cols = [], []
+            for k in range(B):
+                r_sl = self.ranged[k].nonzero()[:, 0].tolist() if self.ranged is not None else []
+                if r_sl:
+                    r_pl = [(float(x[k, i]), float(z[k, i])) for i in r_sl]
+                    r_course = float(b[k, r_sl[0]])
+                    r_zn = zone_of(r_pl, r_course, None)
+                    g.cx[k, 2], g.cz[k, 2], g.heading[k, 2], g.line[k, 2] = (
+                        r_zn["cx"], r_zn["cz"], r_zn["heading"], bool(r_zn["line"]))
+                    r_rows.append(r_zn["rows"])
+                    r_cols.append(r_zn["cols"])
+                else:
+                    g.cx[k, 2], g.cz[k, 2], g.heading[k, 2], g.line[k, 2] = g.cx[k, 0], g.cz[k, 0], g.heading[k, 0], True
+                    r_rows.append(1)
+                    r_cols.append(1)
+            ones = torch.ones_like(rows)
+            rows = torch.stack([rows, ones, torch.tensor(r_rows)], 1).reshape(-1)
+            cols = torch.stack([cols, ones, torch.tensor(r_cols)], 1).reshape(-1)
+            self.tac.ranged_row = self._rows(2)
+        elif self.group:
+            rows = torch.stack([rows, torch.ones_like(rows)], 1).reshape(-1)
+            cols = torch.stack([cols, torch.ones_like(cols)], 1).reshape(-1)
         self.groups0 = g
         self.shape0 = (rows, cols)
         self.applied = False
@@ -335,7 +382,7 @@ class Side:
         return r
 
     def tick(self, raw, card, bounds=None, now=None, sim=None):
-        if self.group:
+        if self.group or self.ranged_group:
             return self._tick_group(raw, card, bounds, now, sim)
         raw = self.hidden(raw)
         if not self.applied:
@@ -347,29 +394,55 @@ class Side:
         return self.tac
 
     def _tick_group(self, raw, card, bounds, now, sim):
-        """Group mode's tick (module doc): the lord's parcel, the infantry's rows on the hidden raw, his on the full."""
+        """Group mode's tick (module doc): infantry (grp 0) on hidden raw, lord (grp 1) on full raw, shooters (grp 2)
+        with per-shooter legality mask under self.rplayer."""
         hid = self.hidden(raw)
+        full_raw = raw if self.group else hid
         if not self.applied:
             self.applied = True
             on = self.groups0.on
-            self.tac.apply(self.groups0, on, torch.zeros_like(on), raw)      # (the full raw: he is his group's member)
+            self.tac.apply(self.groups0, on, torch.zeros_like(on), full_raw)
             self.tac.shape(*self.shape0)
-            self.tac.lord_ok = self._rows(1) & self.enemy_lord
-        g = self.parcel(raw, card)
-        task = torch.zeros_like(g.on)
-        task[:, 1] = True
-        self.tac.apply(g, task, task.clone(), raw)                            # (moved: his tiles and order stay)
-        now = self.tac.clock if now is None else float(now)                  # (one second for both passes)
+            if self.group:
+                self.tac.lord_ok = self._rows(1) & self.enemy_lord
+            if self.ranged_group:
+                self.tac.ranged_row = self._rows(2)
+        g = None
+        if self.group:
+            g = self.parcel(raw, card)
+            task = torch.zeros_like(g.on)
+            task[:, 1] = True
+            self.tac.apply(g, task, task.clone(), raw)                            # (moved: his tiles and order stay)
+        now = self.tac.clock if now is None else float(now)                  # (one second for all passes)
         self.tac.tick(hid, card, bounds, now=now, sim=sim, rows=self._rows(0))
-        # his row: his group's own player (self.gplayer: its own driver state and recorder, the same network) - the
-        # infantry's player, its records, labels, memories and random stream never see his row
-        self.tac.view_lord = None
-        self.tac.player = self.gplayer
-        try:
-            with self._own_rng():
-                self.tac.tick(raw, card, bounds, now=now, sim=sim, rows=self._rows(1))
-        finally:
-            self.tac.player = self.player
+        if self.group:
+            # his row: his group's own player (self.gplayer: its own driver state and recorder, the same network) - the
+            # infantry's player, its records, labels, memories and random stream never see his row
+            self.tac.view_lord = None
+            self.tac.player = self.gplayer
+            try:
+                with self._own_rng():
+                    self.tac.tick(raw, card, bounds, now=now, sim=sim, rows=self._rows(1))
+            finally:
+                self.tac.player = self.player
+        if self.ranged_group and self.ranged is not None and bool(self.ranged.any()):
+            from net.tactic import shootgrp as SG
+            own_all = self.mine | self.ranged | (self.hide if self.group else torch.zeros_like(self.hide))
+            u_leg, g_mask = SG.legal_ranged(full_raw, card, self.ranged, own_all)
+            g2 = g.clone() if g is not None else self.groups0.clone()
+            alive = full_raw[..., TR.I["alive"]] > 0
+            g2.target[:, 2] = g_mask
+            g2.on[:, 2] = g2.on[:, 2] & (self.ranged & alive).any(1)
+            task2 = torch.zeros_like(g2.on)
+            task2[:, 2] = True
+            self.tac.apply(g2, task2, task2.clone(), full_raw)
+            self.tac.view_ranged = None
+            self.tac.player = self.rplayer
+            try:
+                with self._own_rng_ranged():
+                    self.tac.tick(full_raw, card, bounds, now=now, sim=sim, rows=self._rows(2), unit_legal=u_leg)
+            finally:
+                self.tac.player = self.player
         return self.tac
 
     @contextlib.contextmanager
@@ -389,3 +462,20 @@ class Side:
                     torch.cuda.set_rng_state(self.g_rng[1], dev)
             yield
             self.g_rng = (torch.get_rng_state(), torch.cuda.get_rng_state(dev) if devs else None)
+
+    @contextlib.contextmanager
+    def _own_rng_ranged(self):
+        """The shooters' group's pass draws from its own torch random stream (GROUP_SEED + 2)."""
+        dev = torch.device(self.device)
+        devs = [dev] if dev.type == "cuda" else []
+        with torch.random.fork_rng(devices=devs):
+            if self.r_rng is None:
+                torch.default_generator.manual_seed(GROUP_SEED + 2)
+                if devs:
+                    torch.cuda.manual_seed(GROUP_SEED + 2)
+            else:
+                torch.set_rng_state(self.r_rng[0])
+                if devs:
+                    torch.cuda.set_rng_state(self.r_rng[1], dev)
+            yield
+            self.r_rng = (torch.get_rng_state(), torch.cuda.get_rng_state(dev) if devs else None)

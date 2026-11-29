@@ -163,9 +163,16 @@ class TacticChain:
         hide = hide | by_name
         mine = mine & ~hide
         grp = self.lord_arm is not None and self.lord_mode == "group"
+        from net.stage0 import cfg as scfg
+        from net.tactic import shootgrp as SG
+        ranged = mine & SG.is_missile_infantry(self.card)
+        env_rg = os.environ.get("BAI_RANGED_GROUP")
+        rg_on = bool(scfg().get("ranged_group", False)) if env_rg in (None, "") else (env_rg != "0")
+        rg = bool(ranged.any()) and rg_on
         self.side = TS.Side(PN.NetPlayer(self.net, greedy=self.greedy), self.hygiene, dev,
-                            group=grp).start(x, z, b, mine, hide)
-        self.members = [n for i, n in enumerate(self.names) if bool(mine[0, i])]
+                            group=grp, ranged_group=rg).start(x, z, b, mine, hide, ranged=ranged if rg else None)
+        inf_m = (mine & ~ranged) if rg else mine
+        self.members = [n for i, n in enumerate(self.names) if bool(inf_m[0, i])]
         N = r.shape[1]
         self.units = GameUnits(r[..., :TR.BASE], self.keys, self.card, self.P, SC.Unit(), targets=False, still=True,
                                aim=True, lords=hide)

@@ -88,11 +88,16 @@ def shattered(v):
 
 def bound(v):
     from net.tactic import orders as OR
+    from net.tactic import shootgrp as SG
     fx = v.fx
     touch = float(_o()["teach"]["touch_m"])
     reach = float(_o()["reach_m"])
     sh = shattered(v)
     wit = fx.ours & ~fx.mine & ~fx.r & ~sh & fx.m                      # (standing anchor infantry in melee)
+    if v.card is not None:
+        mi = SG.is_missile_infantry(v.card)
+        mi_row = torch.where(fx.slot >= 0, mi.gather(1, fx.slot.clamp(min=0)), torch.zeros_like(fx.mask))
+        wit = wit & ~mi_row
     tch = (wit[:, :, None] & (fx.gap <= touch)).any(1)
     slow = fx.speed < SC.APPROACH_MS
     dist = fx.g_dist[:, 0]

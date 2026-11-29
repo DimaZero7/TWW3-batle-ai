@@ -492,7 +492,8 @@ class TacticSide(UnitSide):
     each battle, both sides with lords, at most config step.men_max (the 100 ms step)."""
 
     def __init__(self, player, hygiene=True, unit_level=None, zones=None, seed=None, worn=None, fearless=None,
-                 lord_script=None, lord_buttons=None, group_player=None):
+                 lord_script=None, lord_buttons=None, group_player=None, waver=None, steady_boost=None,
+                 ranged_group=None):
         from net.unit import scripts as SC
         super().__init__(SC.Unit() if unit_level is None else unit_level, gate=True, unit_greedy=False,
                          lord_script=lord_script, lord_buttons=lord_buttons)
@@ -501,6 +502,8 @@ class TacticSide(UnitSide):
         self.player, self.hygiene = player, hygiene
         self.zones, self.seed, self.worn = zones, seed, worn
         self.fearless = fearless
+        self.waver, self.steady_boost = waver, steady_boost
+        self.ranged_group = bool(cfg().get("ranged_group", False)) if ranged_group is None else bool(ranged_group)
 
     def start(self, st, P, device, card, unit_net):
         from net.tactic import side as TS
@@ -521,11 +524,42 @@ class TacticSide(UnitSide):
                         if on:
                             u["leadership"][b, base + j] += 1e4
                             u["morale"][b, base + j] += 1e4
+        if self.waver is not None:
+            for b, wv in enumerate(self.waver):
+                for side, base in (("mine", 1), ("theirs", PER_SIDE + 1)):
+                    for j, on in enumerate((wv or {}).get(side) or []):
+                        if on:
+                            i = base + j
+                            # Keep base leadership untouched (identical to steady twin); drive wavering via morale_bonus
+                            u["morale_bonus"][b, i] = 24.0 - u["leadership"][b, i]
+                            u["morale"][b, i] = 9.0
+                            u["w"][b, i] = True
+                            u["mp"][b, i] = 9.0 / u["leadership"][b, i].clamp(min=1.0)
+                            u["ms"][b, i] = 5.0
+        if self.steady_boost is not None:
+            for b, sb in enumerate(self.steady_boost):
+                for side, base in (("mine", 1), ("theirs", PER_SIDE + 1)):
+                    for j, on in enumerate((sb or {}).get(side) or []):
+                        if on:
+                            i = base + j
+                            # Keep base leadership untouched; offset worn casualty penalty via morale_bonus only
+                            ld = u["leadership"][b, i]
+                            u["morale_bonus"][b, i] = (55.0 - ld).clamp(min=0.0) + 16.0
+                            u["morale"][b, i] = ld.clamp(min=55.0)
+                            u["w"][b, i] = False
+                            u["mp"][b, i] = u["morale"][b, i] / ld.clamp(min=1.0)
+                            u["ms"][b, i] = 3.0
         self.mine = (u["side"] == 1) & ~u["lord"] & (u["men"] > 0)
+        ranged = None
+        if self.ranged_group:
+            from net.tactic import shootgrp as SG
+            ranged = self.mine & SG.is_missile_infantry(card)
         # the level through the one side wrapper (tactic/side.py), shared with the bridge's companion
         self.wrap = TS.Side(self.player, self.hygiene, device, group=self.lord_mode == "group",
-                            group_player=self.group_player).start(u["x"], u["z"], u["b"], self.mine, self.hide,
-                                                                    self.zones)
+                            group_player=self.group_player, ranged_group=self.ranged_group).start(
+                                u["x"], u["z"], u["b"], self.mine, self.hide, self.zones, ranged=ranged)
+        if self.ranged_group and ranged is not None:
+            self.mine = self.mine & ~ranged
         self.tac, self.worst = self.wrap.tac, self.wrap.worst
         self.acc = {k: torch.zeros(B, device=device) for k in ("unpinned_attacks", "two_on_side")}
 
@@ -652,10 +686,14 @@ def play_tactic(specs, player, P, device, hygiene=True, chunk=512, compile=None,
         zones = [s.get("zone") for s in batch]
         worn = [s.get("worn") for s in batch]
         fear = [s.get("fearless") for s in batch]
+        waver = [s.get("waver") for s in batch]
+        steady = [s.get("steady_boost") for s in batch]
         mine = TacticSide(player(ii) if chunk_args else player(), hygiene=hygiene,
                           zones=zones if any(z is not None for z in zones) else None, seed=seed,
                           worn=worn if any(w is not None for w in worn) else None,
                           fearless=fear if any(f is not None for f in fear) else None,
+                          waver=waver if any(w is not None for w in waver) else None,
+                          steady_boost=steady if any(x is not None for x in steady) else None,
                           group_player=None if group_player is None else
                           (group_player(ii) if chunk_args else group_player()))
         foe = Scripts([s["enemy"] for s in batch], device) if enemy is None else enemy(batch, device)

@@ -142,16 +142,30 @@ class Groups:
                 "on": self.on}
 
 
-def stage0(mine, lord=None, hold=0):
-    """(module doc) Groups [B, N, G] of stage 0: G 1 without lord, 2 with it; mine [B, N] my units but the lord, lord
-    [B, N] (each battle's lord, at most one) - group 1, anchored to group 0. Zones are the caller's (side.Side: the
-    infantry's by formation, the lord's from his anchor every tick). hold: the verb's index (decide.VERBS 'hold')."""
+def stage0(mine, lord=None, hold=0, ranged=None):
+    """(module doc) Groups [B, N, G] of stage 0: G 1 without lord/ranged, 2 with lord, 3 with ranged (grp 0 infantry,
+    grp 1 lord anchored to 0, grp 2 ranged anchored to 0); mine [B, N] my units but the lord, lord [B, N] (at most
+    one a battle), ranged [B, N] own missile_infantry. hold: the verb's index (decide.VERBS 'hold')."""
     B, N = mine.shape
-    G = 1 if lord is None else 2
-    g = Groups.empty(B, N, G, mine.device)
-    g.member = torch.where(mine, torch.zeros_like(g.member), g.member)
-    g.on[:, 0] = mine.any(1)
-    g.n0[:, 0] = mine.sum(1)
+    if ranged is None:
+        G = 1 if lord is None else 2
+        g = Groups.empty(B, N, G, mine.device)
+        g.member = torch.where(mine, torch.zeros_like(g.member), g.member)
+        g.on[:, 0] = mine.any(1)
+        g.n0[:, 0] = mine.sum(1)
+        g.verb[:] = int(hold)
+        if lord is not None:
+            assert bool((lord.sum(1) <= 1).all()), "stage0 groups: one lord a battle"
+            g.member = torch.where(lord, torch.ones_like(g.member), g.member)
+            g.on[:, 1] = lord.any(1)
+            g.n0[:, 1] = lord.sum(1)
+            g.anchor[:, 1] = torch.where(lord.any(1), torch.zeros_like(g.anchor[:, 1]), g.anchor[:, 1])
+        return g
+    inf = mine & ~ranged
+    g = Groups.empty(B, N, 3, mine.device)
+    g.member = torch.where(inf, torch.zeros_like(g.member), g.member)
+    g.on[:, 0] = inf.any(1)
+    g.n0[:, 0] = inf.sum(1)
     g.verb[:] = int(hold)
     if lord is not None:
         assert bool((lord.sum(1) <= 1).all()), "stage0 groups: one lord a battle"
@@ -159,6 +173,10 @@ def stage0(mine, lord=None, hold=0):
         g.on[:, 1] = lord.any(1)
         g.n0[:, 1] = lord.sum(1)
         g.anchor[:, 1] = torch.where(lord.any(1), torch.zeros_like(g.anchor[:, 1]), g.anchor[:, 1])
+    g.member = torch.where(ranged, torch.full_like(g.member, 2), g.member)
+    g.on[:, 2] = ranged.any(1)
+    g.n0[:, 2] = ranged.sum(1)
+    g.anchor[:, 2] = torch.where(ranged.any(1), torch.zeros_like(g.anchor[:, 2]), g.anchor[:, 2])
     return g
 
 

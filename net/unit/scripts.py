@@ -274,8 +274,11 @@ class Unit:
         # counter (module doc): out of melee - the attack in force kept on its target while that one stands, is seen and
         # is within KEEP_M; else the main target within its reach, else the nearest enemy coming at the unit within its
         # reach (CHARGE_M + its run x LEAD_S); none, out of the frame and its fight over - stand where it is
+        rng_val = _c(raw, "range")
+        is_rng = rng_val > 0
+        ammo_ok = _c(raw, "ammo") > 0
         main_ok = f.valid(tgt)
-        cnt = own & (skill == COUNTER) & ~f.melee
+        cnt = own & (skill == COUNTER) & ~f.melee & ~is_rng
         pool = f.foe & f.comes() & (f.gap <= CHARGE_M + _c(raw, "run")[:, None, :] * LEAD_S)
         c_t = torch.where(main_ok & (f.gap_to(tgt) <= f.reach(tgt)), tgt, f.nearest(pool))
         if last is not None:
@@ -286,9 +289,18 @@ class Unit:
         charge = cnt & (c_t >= 0)
         o = _set(o, charge, O.ATTACK, target=c_t, run=True, face=-1.0)
         # attack: the main target while it stands and is seen; else stand where it is
+        # ranged units: empty ammo out of melee -> HOLD (never charge into melee); beyond range -> stay in frame
         att = own & (skill == ATTACK)
-        o = _set(o, att & main_ok, O.ATTACK, target=tgt, run=pace != Nt.PACE_SLOW, face=-1.0)
-        o = _set(o, att & ~main_ok, O.HOLD, x=x, z=z, run=False, face=-1.0)
+        att_go = att & main_ok & (~is_rng | ammo_ok | f.melee)
+        att_run = (pace != Nt.PACE_SLOW) & (~is_rng | f.melee)
+        o = _set(o, att_go, O.ATTACK, target=tgt, run=att_run, face=-1.0)
+        o = _set(o, att & ~att_go, O.HOLD, x=x, z=z, run=False, face=-1.0)
+        if bool((att_go & is_rng & ammo_ok & ~f.melee).any()):
+            tc = tgt.clamp(min=0)
+            d_tgt = torch.sqrt((x.gather(1, tc) - x) ** 2 + (z.gather(1, tc) - z) ** 2)
+            too_far = att_go & is_rng & ammo_ok & ~f.melee & (d_tgt > rng_val)
+            o = _set(o, too_far & in_frame, O.HOLD, x=x, z=z, run=False, face=f.bearing(tgt))
+            o = _set(o, too_far & ~in_frame, O.MOVE, x=ar["x"], z=ar["z"], run=run_to, face=course)
         # attack round the target's flank (drill T0-2; module doc 'attack'): WALK to P, then the attack above
         ap = order.get("approach")
         self.trace = None
@@ -310,8 +322,18 @@ class Unit:
             standing_in = base & (skill != COUNTER) & in_frame & ~f.melee & (n >= 0)
             side_on = standing_in & f.coming(n) & (f.gap_to(n) <= f.reach(n, TURN_S)) & (f.off_front(n) > FRONT_DEG)
             o = _set(o, side_on, O.HOLD, x=x, z=z, run=False, face=f.bearing(n))
-        busy = (att & main_ok) | wd
-        hit = own & (j >= 0) & ~busy
+        # retreat reflex ('Укрыться') for loaded shooters out of melee when an enemy approaches within 45 m
+        if bool((own & is_rng & ammo_ok & ~f.melee).any()):
+            n_r = f.nearest(f.foe)
+            threat = (own & is_rng & ammo_ok & ~f.melee & (n_r >= 0)
+                      & f.coming(n_r) & (f.gap_to(n_r) > TOUCH_M) & (f.gap_to(n_r) <= 45.0))
+            if bool(threat.any()):
+                nc = n_r.clamp(min=0)
+                wx, wz = x - x.gather(1, nc), z - z.gather(1, nc)
+                wn = torch.sqrt(wx * wx + wz * wz).clamp(min=1e-6)
+                o = _set(o, threat, O.WITHDRAW, x=x + wx / wn * 35.0, z=z + wz / wn * 35.0, run=True, face=-1.0)
+        busy = (att & main_ok & ~is_rng) | wd
+        hit = own & (j >= 0) & ~busy & (~is_rng | f.melee)
         o = _set(o, hit, O.ATTACK, target=j, run=True, face=-1.0)
         return o
 

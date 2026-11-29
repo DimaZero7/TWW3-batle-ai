@@ -94,6 +94,11 @@ local function empty_shooter(u)
         and (read(function() return u:missile_range() end) or 0) > 0
 end
 
+local function in_melee(u, row)
+    if read(function() return u:is_in_melee() end) == true then return true end
+    return row ~= nil and row.m == true
+end
+
 -- opts: army (our engine army), own / enemies = {{name, unit}}, vector(x, z) -> engine
 -- vector, rows() -> every unit's row, meta (put into every state: batch...), emit(event,
 -- fields), now_ms() (battle time since the start), model_ms() (engine time); optional
@@ -198,7 +203,7 @@ function M.start(opts)
         end
         duty[it.name].engine = nil
         local range = read(function() return it.unit:missile_range() end)
-        if services.fire_freely(seen[it.name], seen[target], range) then
+        if not handle.chain and services.fire_freely(seen[it.name], seen[target], range) then
             local d = duty[it.name]
             if not d.free and services.firing(seen[it.name], recent(it.name)) then
                 -- shooting standing already: fire at will is what it does (a halt would restart its aim)
@@ -300,12 +305,17 @@ function M.start(opts)
                 return aim(it, order.target, order.run)
             else
                 duty[it.name] = nil
-                -- at a run or a walk as the order says (the simulator's attack keeps its run flag; before, always
-                -- at a run - unseen while neither the network nor ai_like gave a walking attack, sim/evidence/audit_orders)
-                orders.attack_melee(uc, enemy.unit, order.run ~= true)
-                if empty_shooter(it.unit) then
-                    handle.empty_melees = handle.empty_melees + 1
-                    opts.emit('nn_empty_melee', {t = opts.now_ms(), u = it.name, tg = order.target})
+                if handle.chain and empty_shooter(it.unit) and not in_melee(it.unit, seen[it.name]) then
+                    orders.halt(uc)
+                    orders.set_fire_at_will(uc, true)
+                else
+                    -- at a run or a walk as the order says (the simulator's attack keeps its run flag; before, always
+                    -- at a run - unseen while neither the network nor ai_like gave a walking attack, sim/evidence/audit_orders)
+                    orders.attack_melee(uc, enemy.unit, order.run ~= true)
+                    if empty_shooter(it.unit) then
+                        handle.empty_melees = handle.empty_melees + 1
+                        opts.emit('nn_empty_melee', {t = opts.now_ms(), u = it.name, tg = order.target})
+                    end
                 end
             end
         end
@@ -445,7 +455,11 @@ function M.start(opts)
         for _, it in ipairs(opts.own) do
             local order, d, g = current[it.name], duty[it.name], guard[it.name]
             if d and order and order.kind == 'attack' and empty_shooter(it.unit) and standing(it.unit) then
-                give(it, order)
+                if handle.chain and not in_melee(it.unit, seen[it.name]) then
+                    stand_free(it)
+                else
+                    give(it, order)
+                end
             elseif recover_target(it, order, rows) then
                 -- Recovery takes precedence over free-fire duty and the held walk cooldown.
             elseif d and order and order.kind == 'attack' and drifted(it, d, order.target) then
@@ -464,7 +478,9 @@ function M.start(opts)
             end
             -- An attack (not a shooter's: its duty above) or a move the engine dropped: given again
             -- (services.order_stalled, event nn_stall).
-            if order and (order.kind == 'move' or order.kind == 'withdraw' or (order.kind == 'attack' and not d)) then
+            local skip_stall = handle.chain and order and order.kind == 'attack'
+                and empty_shooter(it.unit) and not in_melee(it.unit, seen[it.name])
+            if not skip_stall and order and (order.kind == 'move' or order.kind == 'withdraw' or (order.kind == 'attack' and not d)) then
                 stall[it.name] = stall[it.name] or {}
                 local tg = order.kind == 'attack' and seen[order.target] or nil
                 if services.order_stalled(stall[it.name], seen[it.name], order, tg) == 'regive' then
@@ -562,6 +578,14 @@ function M.start(opts)
         -- the chain's answer (mode chain): its rules from now on (services.missile_duty: no release)
         if doc.mode == 'chain' and not handle.chain then
             handle.chain = true
+            for _, it in ipairs(opts.own) do
+                if shooter(it.unit) then
+                    local ok, err = pcall(orders.set_guard, it.uc, it.unit, true)
+                    if not ok then
+                        opts.emit('nn_guard_err', {t = opts.now_ms(), u = it.name, err = tostring(err)})
+                    end
+                end
+            end
             opts.emit('nn_mode', {t = opts.now_ms(), mode = 'chain'})
         end
         local sent = times[doc.move] or {}

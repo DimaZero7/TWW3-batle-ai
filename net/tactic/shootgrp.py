@@ -1,0 +1,536 @@
+"""Stage 'Shooters' (ranged infantry, grp 2 anchored to infantry grp 0): unified teacher SR, per-shooter legality mask
+(range, ammo > 0, direct-fire LOS), training labels and episode metrics for the two basic skills on the shared TacticNet2
+pointer:
+    1. Focus fire (TS-1): support an open legal target already targeted by an allied shooter (max count > 0, tie: nearest).
+    2. Finish wavering (TS-2): when no target has count > 0, shoot the nearest open legal wavering target (w=1, r=0).
+    Otherwise KEEP.
+
+One consistent stateless rule (Astra 6.2 review finding 2: avoids conflicting labels between focus and wavering twins).
+"""
+import math
+
+import torch
+
+from net.tactic import cfg as tcfg
+from net.tactic import orders as OR
+from net.tactic import raw as TR
+from net.tactic import rows as RW
+from net.unit import scripts as SC
+
+STEP_S = 5.0
+CAST_MISSILE_COL = 39     # net/cards/passport.py: CASTES.index('missile_infantry') = 3 -> 36 + 3 = 39
+DIRECT_COL = 66           # net/cards/passport.py: FLIGHT[0] ('direct') = 66
+LINE_MARGIN_M = 10.0      # net/operative/lower.py:782 line_closed corridor margin
+TIE_M = 1.0
+
+
+def is_missile_infantry(card):
+    """[B, N] bool: unit passport has caste == 'missile_infantry' (p39 > 0.5)."""
+    return card[..., CAST_MISSILE_COL] > 0.5
+
+
+def is_direct_fire(card):
+    """[B, N] bool: unit passport has direct trajectory (p66 > 0.5)."""
+    return card[..., DIRECT_COL] > 0.5
+
+
+def line_closed_raw(raw, own_mask):
+    """[B, i, j] bool: a standing own unit (other than i) lies in the direct-fire corridor from slot i to slot j.
+    Same geometry as net/operative/lower.py:782-803 (Units.line_closed), on raw [B, N, RAW]."""
+    I = TR.I
+    x = raw[..., I["x"]].float()
+    z = raw[..., I["z"]].float()
+    front = raw[..., I["front"]].float()
+    alive = raw[..., I["alive"]] > 0
+    stand = alive & ~(raw[..., I["r"]] > 0) & ~(raw[..., I["s"]] > 0)
+    friend = own_mask & stand                                            # [B, f]
+    B, N = x.shape
+    dx = x[:, None, :] - x[:, :, None]                                   # [B, i, j]
+    dz = z[:, None, :] - z[:, :, None]
+    L = torch.sqrt(dx * dx + dz * dz).clamp(min=1e-6)                    # [B, i, j]
+    ux, uz = dx / L, dz / L
+    # friend f relative to shooter i: [B, i, f]
+    fx = x[:, None, :] - x[:, :, None]
+    fz = z[:, None, :] - z[:, :, None]
+    # along [B, i, j, f], across [B, i, j, f]
+    along = fx[:, :, None, :] * ux[:, :, :, None] + fz[:, :, None, :] * uz[:, :, :, None]
+    across = (fx[:, :, None, :] * (-uz[:, :, :, None]) + fz[:, :, None, :] * ux[:, :, :, None]).abs()
+    hw = (front * 0.5)[:, None, None, :]                                 # [B, 1, 1, f]
+    eye = torch.eye(N, dtype=torch.bool, device=raw.device)[None, :, None, :]  # i == f
+    blk = (
+        friend[:, None, None, :]
+        & ~eye
+        & (along > LINE_MARGIN_M)
+        & (along < (L[:, :, :, None] - LINE_MARGIN_M))
+        & (across < hw)
+    )
+    return blk.any(3)                                                    # [B, i, j]
+
+
+def legal_ranged(raw, card, shooters, own_all):
+    """([B, N, N] per-shooter legal [i, j], [B, N] group mask any_i) for ranged group 2.
+    For each shooter slot i in `shooters`:
+      - shooter is alive, standing (not routing/shattered), not in melee, ammo > 0
+      - enemy j is alive, seen (vis > 0), standing (~r & ~s), different side
+      - centre-to-centre dist(i, j) <= range(i)
+      - if direct fire (p66 > 0.5): ~line_closed_raw(i, j)
+    """
+    I = TR.I
+    x = raw[..., I["x"]].float()
+    z = raw[..., I["z"]].float()
+    side = raw[..., I["side"]].round().long()
+    alive = raw[..., I["alive"]] > 0
+    stand = alive & ~(raw[..., I["r"]] > 0) & ~(raw[..., I["s"]] > 0)
+    ammo_ok = raw[..., I["ammo"]].float() > 0
+    rng = raw[..., I["range"]].float()
+    melee = raw[..., I["m"]] > 0
+    vis = raw[..., I["vis"]] > 0
+    # shooter's side (assume side 1 where shooters exist)
+    own_side = torch.where(shooters, side, torch.zeros_like(side)).amax(1)  # [B]
+    foe = (side != own_side[:, None]) & (side > 0) & stand & vis         # [B, j]
+    dist = torch.sqrt((x[:, :, None] - x[:, None, :]) ** 2 + (z[:, :, None] - z[:, None, :]) ** 2)
+    direct = is_direct_fire(card)                                        # [B, i]
+    closed = line_closed_raw(raw, own_all)                               # [B, i, j]
+    sh_ok = shooters & stand & ~melee & ammo_ok & (rng > 0)              # [B, i]
+    ok = (
+        sh_ok[:, :, None]
+        & foe[:, None, :]
+        & (dist <= rng[:, :, None])
+        & (~direct[:, :, None] | ~closed)
+    )
+    return ok, ok.any(1)
+
+
+def _raw_rows(v, col):
+    fx = v.fx
+    x = v.raw[..., TR.I[col]].float()
+    return torch.where(fx.slot >= 0, x.gather(1, fx.slot.clamp(min=0)), torch.zeros_like(fx.s))
+
+
+def wavering_rows(v):
+    """[R, K] bool: valid standing enemy rows that are wavering (w > 0, r == 0, s == 0)."""
+    fx = v.fx
+    w = _raw_rows(v, "w") > 0.5
+    s = _raw_rows(v, "s") > 0.5
+    return fx.valid & w & ~fx.r & ~s
+
+
+def pick_walk(v):
+    """Unified stateless shooter teacher over v (grp 2) in slot order:
+    returns (k_out [R, G] chosen row or -1, cause_kind [R, G] 0=none 1=focus 2=waver, tie [R, G] bool,
+    head [R, G] bool)."""
+    from net.tactic import heads as HD
+    fx = v.fx
+    R, G, K = fx.R, fx.G, fx.K
+    dev = fx.s.device
+    head = HD.head_free(fx)
+    wav = wavering_rows(v)                                               # [R, K]
+    w = OR.Walk(fx)
+    k_out = torch.full((R, G), -1, dtype=torch.long, device=dev)
+    ckind = torch.zeros((R, G), dtype=torch.long, device=dev)
+    tie_out = torch.zeros((R, G), dtype=torch.bool, device=dev)
+    inf = torch.tensor(float("inf"), dtype=torch.float64, device=dev)
+    for g in range(G):
+        op = w.open(g)                                                   # [R, K]
+        dist = fx.g_dist[:, g].double()
+        cnt = w.count.double()                                           # [R, K]
+        # 1. Focus: open targets with count > 0 -> maximize count, tiebreak min dist
+        foc = op & (cnt > 0.5)
+        has_f = foc.any(1)
+        f_score = torch.where(foc, -cnt * 1e6 + dist + fx.slot.double() * 1e-6, inf)
+        kf = f_score.argmin(1)
+        # tie check for focus (two targets with equal max count and dist within TIE_M)
+        f2 = f_score.clone()
+        f2.scatter_(1, kf[:, None], float("inf"))
+        f_tie = has_f & ((f2.amin(1) - f_score.gather(1, kf[:, None])[:, 0]) < TIE_M)
+        # 2. Wavering: when no focus target, nearest open wavering target
+        wv = op & wav & ~has_f[:, None]
+        has_w = wv.any(1)
+        w_score = torch.where(wv, dist + fx.slot.double() * 1e-6, inf)
+        kw = w_score.argmin(1)
+        w2 = w_score.clone()
+        w2.scatter_(1, kw[:, None], float("inf"))
+        w_tie = has_w & ((w2.amin(1) - w_score.gather(1, kw[:, None])[:, 0]) < TIE_M)
+        # combine
+        kg = torch.where(has_f, kf, torch.where(has_w, kw, torch.full_like(kf, -1)))
+        ck = torch.where(has_f, torch.ones_like(kf), torch.where(has_w, torch.full_like(kf, 2), torch.zeros_like(kf)))
+        tg = torch.where(has_f, f_tie, torch.where(has_w, w_tie, torch.zeros_like(f_tie)))
+        active = head[:, g]
+        kg = torch.where(active, kg, torch.full_like(kg, -1))
+        ck = torch.where(active, ck, torch.zeros_like(ck))
+        tg = active & tg
+        k_out[:, g] = kg
+        ckind[:, g] = ck
+        tie_out[:, g] = tg
+        on = active & (kg >= 0)
+        if bool(on.any()):
+            w.give(g, kg.clamp(min=0), on)
+    return k_out, ckind, tie_out, head
+
+
+class SR:
+    """Unified stateless shooter teacher (Focus -> Wavering -> KEEP)."""
+    name = "SR"
+    needs_input = False
+
+    def __init__(self):
+        self.allow = (SC.HOLD, SC.ATTACK)
+        self.last_tags = None
+
+    def __call__(self, v):
+        from net.tactic import pin as PN
+        fx = v.fx
+        fr = v.frames()
+        kk, ckind, tie, head = pick_walk(v)
+        att = kk >= 0
+        skill = torch.where(att, torch.full_like(v.order["skill"], SC.ATTACK), v.order["skill"])
+        tgt = torch.where(att, fx.slot_of_row(kk), v.order["tgt"])
+        side = torch.where(att, fx.g_side.gather(2, kk.clamp(min=0)[..., None])[..., 0], v.order["side"])
+        # idle stays HOLD (never COUNTER for shooters)
+        skill = torch.where(fx.able & (tgt < 0) & (skill != SC.HOLD), torch.full_like(skill, SC.HOLD), skill)
+        self.last_tags = {"cause": ckind, "tie": tie, "head": head, "k": kk}
+        return PN._out(v, fr, skill, tgt, side)
+
+
+def labels(v, lab):
+    """Training tags T for ShardBuffer on a shooter group tick (matches imitate.NetBuffer schema)."""
+    from net.tactic import tags as TG
+    fx = v.fx
+    kk, ckind, tie, head = pick_walk(v)
+    att = head & (kk >= 0)
+    k = torch.where(att, kk, torch.full_like(kk, -1))
+    z = torch.zeros_like(head)
+    return {
+        "head_free": head,
+        "attack": att,
+        "k": k,
+        "trivial": z,
+        "dropped": head & tie,
+        "dc_label": z,
+        "dc_thr": z,
+        "dc_band": z,
+        "kinds": {n: z for n in TG.KINDS},
+        "tags": {"near2": z},
+        "dc_keys": torch.zeros((fx.R, fx.G, fx.K), dtype=torch.bool, device=fx.s.device),
+    }
+
+
+def make_record(driver, hook=None):
+    """tags.Record wrapper for the shooter group (grp 2)."""
+    from net.tactic import tags as TGS
+
+    class SRecord(TGS.Record):
+        def __init__(self):
+            super().__init__(driver, SR(), hook=hook)
+
+        def __call__(self, v):
+            out = self.main(v)
+            lab = out if self.main is self.lab else self.lab(v)
+            T = labels(v, lab)
+            if self.hook is not None:
+                v.driver_out = out
+                self.hook(v, lab, T)
+            now = int(round(float(v.now)))
+            for r, g in T["attack"].nonzero().tolist():
+                self.labels.append({"b": int(v.idx[r]), "sec": now, "slot": int(v.fx.my[r, g]),
+                                    "target": int(lab["target"][r, g]), "dropped": bool(T["dropped"][r, g])})
+            return out
+
+        @property
+        def last(self):
+            return getattr(self.main, "last", None)
+
+    return SRecord()
+
+
+# ------------------------------------------------------------------ Exam telemetry & episode metrics
+TICK_COLS = ("b", "sec", "g", "slot", "head", "cause_kind", "t_tgt", "p_tgt", "p_new", "n_open", "ammo", "melee")
+
+
+class ShootWatch:
+    """Thin wrapper over stage0.watch.PinWatch that records shooter group (grp 2) tactic ticks, strict target-matched
+    execution, legal focus seed injection, and all-tick empty-ammo melee charge monitoring."""
+
+    def __init__(self, P, gcfg, chain=None, seed_orders=None, **kw):
+        from net.stage0 import watch as W
+        self._w = W.PinWatch(P, gcfg, chain=chain, **kw)
+        self.chain = chain
+        self.seed_orders = seed_orders or {}      # {battle_idx: (preferred_sh_slot, preferred_en_slot)}
+        self.actual_seeds = {}                    # {battle_idx: (injected_sh_slot, injected_en_slot)}
+        self.seeded = False
+        self.sticks = []                          # list of [K_rows, len(TICK_COLS)] tensors
+        self.shot_sec = []                        # per-second (t, ammo, fire, melee, target, aim_tgt)
+        self._seen_vr = None
+        self._prev_melee = None
+        self.ammo_charge_sim = None               # [B] long: all-tick empty-ammo melee attacks out of melee
+
+    def __getattr__(self, name):
+        return getattr(self._w, name)
+
+    def _inject_seed_orders(self, st, vr=None):
+        """After tick 0 apply, inject a verified-legal focus ATTACK order on one shooter in grp 2 such that the target
+        is legal for BOTH the seeded shooter AND at least one other free shooter in grp 2 (Astra finding 2)."""
+        if self.seeded or not self.seed_orders:
+            return
+        wrap = getattr(self.chain, "wrap", None)
+        if wrap is None or not wrap.applied or wrap.tac is None:
+            return
+        tac = wrap.tac
+        B, G = tac.B, tac.G
+        if G < 3:
+            return
+        # Build battle -> row map from tick-0 view_ranged legality (fx.unit_legal & fx.valid)
+        leg_by_b = {}
+        if vr is not None:
+            fx = vr["view"].fx
+            bi = vr["bi"]
+            ul = fx.unit_legal
+            for r in range(fx.R):
+                b = int(bi[r])
+                # [Gm, K] bool legal for each shooter g and enemy row k
+                lg = fx.valid[r][None, :] & (fx.my[r] >= 0)[:, None] & fx.able[r][:, None]
+                if ul is not None:
+                    lg = lg & ul[r]
+                leg_by_b[b] = (fx.my[r], fx.slot[r], lg, fx.g_dist[r])
+        for b, (sh_pref, en_pref) in self.seed_orders.items():
+            if b >= B:
+                continue
+            r_row = b * G + 2
+            chosen = None
+            if b in leg_by_b:
+                my_r, sl_r, lg, g_dist = leg_by_b[b]
+                my_list = my_r.tolist()
+                sl_list = sl_r.tolist()
+                # Check if preferred (sh_pref, en_pref) is legal for sh_pref AND >= 1 other free shooter
+                if sh_pref in my_list and en_pref in sl_list:
+                    gp = my_list.index(sh_pref)
+                    kp = sl_list.index(en_pref)
+                    if bool(lg[gp, kp]) and int(lg[:, kp].sum().item()) >= 2:
+                        chosen = (sh_pref, en_pref)
+                if chosen is None:
+                    # Fallback: pick the farthest enemy row k legal for >= 2 shooters in grp 2
+                    cnt_k = lg.sum(0)
+                    cand_k = (cnt_k >= 2).nonzero()[:, 0].tolist()
+                    if cand_k:
+                        mean_d = g_dist.mean(0)
+                        best_k = max(cand_k, key=lambda kk: float(mean_d[kk]))
+                        legal_gs = lg[:, best_k].nonzero()[:, 0].tolist()
+                        best_g = my_list.index(sh_pref) if (sh_pref in my_list and my_list.index(sh_pref) in legal_gs) else legal_gs[0]
+                        chosen = (int(my_r[best_g]), int(sl_r[best_k]))
+            elif bool(tac.mine[r_row, sh_pref]):
+                chosen = (int(sh_pref), int(en_pref))
+            if chosen is not None:
+                sh_sl, en_sl = chosen
+                if bool(tac.mine[r_row, sh_sl]):
+                    tac.skill[r_row, sh_sl] = SC.ATTACK
+                    tac.tgt[r_row, sh_sl] = int(en_sl)
+                    tac.side[r_row, sh_sl] = OR.AXIS
+                    tac.born[r_row, sh_sl] = 0.0
+                    self.actual_seeds[b] = (int(sh_sl), int(en_sl))
+        if getattr(self.chain, "units", None) is not None:
+            self.chain.units.write(tac)
+        self.seeded = True
+
+    def __call__(self, sec, st):
+        from sim import orders as O
+        self._w(sec, st)
+        u = st.u
+        t = float(st.t.float().max())
+        ammo = (u["a"] / u["ammo0"].clamp(min=1)).cpu()
+        fire = u["fire"].bool().cpu() if "fire" in u else torch.zeros_like(ammo, dtype=torch.bool)
+        melee = u["m"].bool().cpu()
+        tgt = u["target"].long().cpu() if "target" in u else torch.full_like(melee, -1, dtype=torch.long)
+        aim_tgt = u["aim_tgt"].long().cpu() if "aim_tgt" in u else tgt
+        self.shot_sec.append((t, ammo, fire, melee, tgt, aim_tgt))
+        # All-tick AMMO_CHARGE check: any own ranged unit with ammo <= 0, alive, standing, out of melee executing ATTACK
+        if self.ammo_charge_sim is None:
+            self.ammo_charge_sim = torch.zeros(st.B, dtype=torch.long)
+            self._prev_melee = u["m"].bool().clone()
+            self._prev_empty = (u["a"] <= 0).clone()
+        live = ~st.done[:, None]
+        own_rng = (u["side"] == 1) & (u["range"] > 0) & (u["men"] > 0) & ~u["gone"] & ~u["r"]
+        empty = u["a"] <= 0
+        out_m = ~u["m"].bool() & ~self._prev_melee
+        exec_att = (u["order_kind"] == O.ATTACK) if "order_kind" in u else torch.zeros_like(own_rng)
+        if getattr(self.chain, "units", None) is not None and getattr(self.chain.units, "intended", None) is not None:
+            exec_att = exec_att | (self.chain.units.intended.kind == O.ATTACK)
+        bad_charge = live & own_rng & empty & self._prev_empty & out_m & exec_att
+        self.ammo_charge_sim += bad_charge.long().sum(1).cpu()
+        self._prev_melee = u["m"].bool().clone()
+        self._prev_empty = empty.clone()
+        wrap = getattr(self.chain, "wrap", None)
+        vr_now = None
+        if wrap is not None and wrap.tac is not None:
+            vr = getattr(wrap.tac, "view_ranged", None)
+            if vr is not None and vr is not self._seen_vr:
+                self._seen_vr = vr
+                vr_now = vr
+                self._log_tick(vr, st.done)
+        self._inject_seed_orders(st, vr=vr_now)
+
+    def _log_tick(self, vr, done=None):
+        v = vr["view"]
+        fx = v.fx
+        kk, ckind, _, head = pick_walk(v)
+        t_slot = fx.slot_of_row(kk)
+        p_tgt = vr["tgt"]
+        p_new = vr["new_attack"]
+        bi = vr["bi"]
+        w = OR.Walk(fx)
+        n_open = torch.stack([w.open(g).sum(1) for g in range(fx.G)], 1)
+        ammo_r = _raw_rows(v, "ammo")
+        rows = []
+        for r in range(fx.R):
+            b = int(bi[r])
+            if done is not None and bool(done[b]):
+                continue
+            for g in range(fx.G):
+                sl = int(fx.my[r, g])
+                if sl < 0:
+                    continue
+                if not bool(head[r, g]) and not bool(p_new[r, g]):
+                    continue
+                gr = int(fx.g_row[r, g])
+                am = float(ammo_r[r, gr]) if gr >= 0 else 0.0
+                rows.append([
+                    b, float(v.now), g, sl, int(head[r, g]), int(ckind[r, g]),
+                    int(t_slot[r, g]), int(p_tgt[r, g]), int(p_new[r, g]),
+                    int(n_open[r, g]), am, int(fx.g_m[r, g]),
+                ])
+        if rows:
+            self.sticks.append(torch.tensor(rows, dtype=torch.float32))
+
+
+def episode(ticks, shot_sec, spec, actual_seed=None, sim_ammo_charge=0):
+    """Score one battle's shooter ticks -> dict of behavioural episode outcomes with strict per-kind attribution:
+      - SF:  focus cause ONLY (non-seeded free shooters targeting actual seeded target_slot).
+      - SW:  wavering cause ONLY (free shooters targeting SW's wavering target_slot).
+      - SFN / SWN: quiet twins ONLY (never enter MAKES_FOCUS / MAKES_WAVER / EXECUTES).
+      - EXECUTES: strict target-matched firing/ammo drop against the ordered target_slot within 20 s.
+      - AMMO_CHARGE: tactic empty-ammo orders + all-tick sim empty-ammo melee attacks out of melee.
+    """
+    sh = spec.get("shoot") or {}
+    kind = sh.get("kind", "G")
+    out = {
+        "kind": kind, "held": sh.get("held"),
+        "ammo_charge": int(sim_ammo_charge), "n_ticks": 0 if ticks is None else int(ticks.shape[0]),
+        "cause": 0, "makes": None, "quiet_false": None, "executes": None,
+    }
+    if ticks is None or ticks.numel() == 0:
+        return out
+    tick_ac = int(((ticks[:, 10] <= 1e-6) & (ticks[:, 8] > 0.5)).sum().item())
+    out["ammo_charge"] = tick_ac + int(sim_ammo_charge)
+    nc_rows = ticks[(ticks[:, 4] > 0.5) & (ticks[:, 5] < 0.5) & (ticks[:, 9] >= 2)]
+    if nc_rows.shape[0] > 0:
+        out["quiet_false"] = 1.0 if bool((nc_rows[:, 8] > 0.5).any().item()) else 0.0
+    # Quiet twins NEVER enter MAKES / MAKES_FOCUS / MAKES_WAVER / EXECUTES
+    if kind in ("SFN", "SWN"):
+        return out
+    if kind == "SF":
+        seed_sh = int(actual_seed[0]) if actual_seed is not None else (int(sh["seed_order"][0]) if sh.get("seed_order") else -1)
+        tgt_slot = int(actual_seed[1]) if actual_seed is not None else sh.get("target_slot")
+        c_rows = ticks[(ticks[:, 4] > 0.5) & (ticks[:, 5] == 1) & (ticks[:, 3] != seed_sh)]
+        if tgt_slot is not None:
+            c_rows = c_rows[c_rows[:, 6] == int(tgt_slot)]
+        out["cause"] = 1
+    elif kind == "SW":
+        tgt_slot = sh.get("target_slot")
+        # In SW, shooter #0 gets cause_kind==2 (waver) and later shooters in the same tick get 1 via w.give on the
+        # same wavering target_slot; anchor to ticks where the wavering cause is active (cause_kind==2 exists on tick)
+        w2 = ticks[(ticks[:, 4] > 0.5) & (ticks[:, 5] == 2)]
+        if tgt_slot is not None:
+            w2 = w2[w2[:, 6] == int(tgt_slot)]
+        if w2.shape[0] > 0:
+            t_wav0 = float(w2[0, 1].item())
+            c_rows = ticks[(ticks[:, 4] > 0.5) & (ticks[:, 1] == t_wav0) & (ticks[:, 5] > 0.5)]
+            if tgt_slot is not None:
+                c_rows = c_rows[c_rows[:, 6] == int(tgt_slot)]
+        else:
+            c_rows = ticks[:0]
+        out["cause"] = 2
+    else:
+        c_rows = ticks[(ticks[:, 4] > 0.5) & (ticks[:, 5] > 0.5)]
+        out["cause"] = int(c_rows[0, 5].item()) if c_rows.shape[0] > 0 else 0
+
+    if c_rows.shape[0] > 0:
+        slots = sorted(set(int(x) for x in c_rows[:, 3].tolist()))
+        hits = exec_hits = total = 0
+        for sl in slots:
+            st_sl = ticks[ticks[:, 3] == sl]
+            cs = c_rows[c_rows[:, 3] == sl]
+            if cs.shape[0] == 0:
+                continue
+            t0 = float(cs[0, 1].item())
+            t_tgt0 = int(cs[0, 6].item())
+            # premature attack strictly before t0 on a no-cause tick
+            prem = st_sl[(st_sl[:, 1] < t0 - 0.1) & (st_sl[:, 8] > 0.5) & (st_sl[:, 5] < 0.5)]
+            win = st_sl[(st_sl[:, 1] >= t0 - 0.1) & (st_sl[:, 1] <= t0 + STEP_S + 0.1) & (st_sl[:, 8] > 0.5)]
+            ok = (prem.shape[0] == 0) and (win.shape[0] > 0) and (int(win[0, 7].item()) == t_tgt0)
+            total += 1
+            if ok:
+                hits += 1
+                t_ord = float(win[0, 1].item())
+                # Strict EXECUTES: target-matched firing or ammo drop against t_tgt0 within 20 s
+                fired = False
+                if shot_sec:
+                    prev_a = None
+                    prev_on = False
+                    for rec in shot_sec:
+                        ts, am, fi, ml = rec[0], rec[1], rec[2], rec[3]
+                        tg = rec[4] if len(rec) > 4 else None
+                        aim = rec[5] if len(rec) > 5 else tg
+                        if ts < t_ord - 0.5:
+                            continue
+                        if ts > t_ord + 20.0:
+                            break
+                        cur_a = float(am[sl])
+                        dropped = (prev_a is not None) and (cur_a < prev_a - 1e-4)
+                        if tg is not None:
+                            t_cur, a_cur = int(tg[sl]), int(aim[sl])
+                            cur_on = (t_cur == t_tgt0) or (a_cur == t_tgt0)
+                            cur_other = (t_cur >= 0 and t_cur != t_tgt0) and (a_cur != t_tgt0)
+                            if (cur_on and (bool(fi[sl]) or dropped)) or (prev_on and dropped and not cur_other):
+                                fired = True
+                                break
+                            prev_on = cur_on
+                        else:
+                            if bool(fi[sl]) or dropped:
+                                fired = True
+                                break
+                        prev_a = cur_a
+                if fired:
+                    exec_hits += 1
+        if total > 0:
+            out["makes"] = hits / total
+            out["executes"] = exec_hits / total
+    return out
+
+
+def _stat(xs):
+    n = len(xs)
+    if n == 0:
+        return {"share": None, "err": None, "n": 0}
+    m = sum(xs) / n
+    sd = math.sqrt(sum((x - m) ** 2 for x in xs) / max(n - 1, 1)) if n > 1 else 0.0
+    return {"share": round(m, 4), "err": round(2.0 * sd / math.sqrt(n), 4), "n": n}
+
+
+def table(eps):
+    """Aggregate episode dicts into a compact metric summary with strict per-kind attribution."""
+    foc = [e["makes"] for e in eps if e["kind"] == "SF" and e["makes"] is not None]
+    wav = [e["makes"] for e in eps if e["kind"] == "SW" and e["makes"] is not None]
+    all_m = [e["makes"] for e in eps if e["kind"] in ("SF", "SW") and e["makes"] is not None]
+    exe = [e["executes"] for e in eps if e["kind"] in ("SF", "SW") and e["executes"] is not None]
+    qui = [e["quiet_false"] for e in eps if e["quiet_false"] is not None and e["kind"] in ("SFN", "SWN")]
+    qui_all = [e["quiet_false"] for e in eps if e["quiet_false"] is not None]
+    ac = sum(e.get("ammo_charge", 0) for e in eps)
+    return {
+        "MAKES": _stat(all_m),
+        "MAKES_FOCUS": _stat(foc),
+        "MAKES_WAVER": _stat(wav),
+        "EXECUTES": _stat(exe),
+        "QUIET_TWINS": _stat(qui),
+        "QUIET_ALL": _stat(qui_all),
+        "AMMO_CHARGE": ac,
+        "n_battles": len(eps),
+    }

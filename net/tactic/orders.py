@@ -62,6 +62,8 @@ def fill_default(fx, skill, tgt, idle, back=False):
     if idle is None:
         return skill
     on = fx.able & (tgt < 0) & ((skill == SC.HOLD) | ((skill == SC.ATTACK) & back))
+    if getattr(fx, "ranged", None) is not None:
+        on = on & ~fx.ranged[:, None]
     return torch.where(on, torch.full_like(skill, idle), skill)
 
 
@@ -86,13 +88,15 @@ class Facts:
     """The level's facts at a tick (module doc). Rows k of rr [R, K]; my units g in slot order [R, G] (ctx.rows: their
     row). order {skill, tgt, side} [R, G] the orders in force (tgt: the battle's slot)."""
 
-    def __init__(self, rr, ctx, order, bind=None, lord_ok=None):
+    def __init__(self, rr, ctx, order, bind=None, lord_ok=None, ranged=None, unit_legal=None):
         from sim import geometry
         c = cfg()
         x = rr["rows"]
         RI = RW.RI
         pos, size, spd = float(c["pos_m"]), float(c["size_m"]), float(c["speed_ms"])
         self.rr, self.ctx, self.order = rr, ctx, order
+        self.ranged = ranged
+        self.unit_legal = unit_legal
         self.mask = rr["mask"]
         self.slot = rr["slot"]
         # mt [R, K]: each row's ticks in melee (lower.Tacticians keeps it in the level's seat and sets it here; a tick
@@ -119,6 +123,8 @@ class Facts:
             self.ours = torch.where(bind[:, None], (who == RW.OWN_OTHER) & self.mask, self.mine)
             if lord_ok is not None:     # (an anchored row whose parcel admits the enemy lord: its mask decides)
                 self.valid = self.valid | (self.enemy & ~self.r & self.lord & lord_ok[:, None])
+            if ranged is not None:       # (ranged rows may target enemy lords when legal in the parcel target mask)
+                self.valid = self.valid | (self.enemy & ~self.r & self.lord & ranged[:, None])
             self.valid = self.valid & (~bind[:, None] | (who == RW.ENEMY_TARGET))
         self.gap = geometry.rect_gap(self.s, self.f, self.b, self.front, self.depth)       # [R, K, K]
         self.dist = torch.sqrt((self.s[:, :, None] - self.s[:, None, :]) ** 2 + (self.f[:, :, None] - self.f[:, None, :]) ** 2)
@@ -135,6 +141,9 @@ class Facts:
         hit = (self.slot[:, None, :] == tgt[:, :, None]) & self.mask[:, None, :] & (tgt[:, :, None] >= 0)    # [R, G, K]
         self.t_row = torch.where(hit.any(2), hit.float().argmax(2), torch.full_like(tgt, -1))
         self.t_valid = (self.t_row >= 0) & self.valid.gather(1, self.t_row.clamp(min=0))
+        if ranged is not None and unit_legal is not None:
+            ul_t = unit_legal.gather(2, self.t_row.clamp(min=0)[..., None])[..., 0]
+            self.t_valid = self.t_valid & (~ranged[:, None] | ul_t)
         self.attack = order["skill"] == SC.ATTACK
         self.striking = self.able & self.attack & self.t_valid                   # its attack has a valid target
         # my units against the rows: gap, distance, side
@@ -205,10 +214,17 @@ class Walk:
         self.held[self.k[hs], k[hs], sd[hs]] = sign > 0
 
     def open(self, g):
-        """[R, K] the enemies open for my unit g now: valid, under the cap, its side free (or the axis)."""
+        """[R, K] the enemies open for my unit g now: valid, under the cap, its side free (or the axis).
+        For ranged rows (fx.ranged): strikers cap lifted (99), flank lock lifted, intersected with fx.unit_legal."""
         sd = self.fx.g_side[:, g]                                                  # [R, K]
         held = self.held.gather(2, sd.clamp(min=0)[..., None])[..., 0]
-        return self.fx.valid & (self.count < self.cap) & ((sd == AXIS) | ~held)
+        base = self.fx.valid & (self.count < self.cap) & ((sd == AXIS) | ~held)
+        if self.fx.ranged is None:
+            return base
+        rng_ok = self.fx.valid & (self.count < 99)
+        if self.fx.unit_legal is not None:
+            rng_ok = rng_ok & self.fx.unit_legal[:, g]
+        return torch.where(self.fx.ranged[:, None], rng_ok, base)
 
     def release(self, g, on):
         """My unit g's attack order ends where on [R] (its count and side freed)."""
