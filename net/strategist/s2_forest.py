@@ -264,24 +264,31 @@ def find_s2(G, zone, n, geom=None):
 # ------------------------------------------------------------------ map resolution (S0-1 + S0-2 maps)
 
 def ground_of_name(mp):
-    """Resolve crest.py ground dict for flat, captured, S0-1 synth:*, or S0-2 s2for:* maps."""
+    """Resolve crest.py ground dict for flat, captured, S0-1 synth:*, S0-2 s2for:*, or S0-3 s3cov:* maps."""
     if isinstance(mp, str) and mp.startswith("s2for:"):
         from net.strategist import s2_scenes as S2S
         return S2S.ground(mp)
+    if isinstance(mp, str) and mp.startswith("s3cov:"):
+        from net.strategist import s3_scenes as S3S
+        return S3S.ground(mp)
     from net.strategist import s1_ground as SG
     return SG.ground(mp)
 
 
 def register_maps(names):
-    """Register both S0-1 synth:* and S0-2 s2for:* maps in net/matchup/duel._MAPS."""
+    """Register S0-1 synth:*, S0-2 s2for:*, and S0-3 s3cov:* maps in net/matchup/duel._MAPS."""
     from net.strategist import s1_ground as SG
     s1_names = [n for n in names if isinstance(n, str) and n.startswith("synth:")]
     s2_names = [n for n in names if isinstance(n, str) and n.startswith("s2for:")]
+    s3_names = [n for n in names if isinstance(n, str) and n.startswith("s3cov:")]
     if s1_names:
         SG.register(s1_names)
     if s2_names:
         from net.strategist import s2_scenes as S2S
         S2S.register(s2_names)
+    if s3_names:
+        from net.strategist import s3_scenes as S3S
+        S3S.register(s3_names)
 
 
 def _zkey_s2(z):

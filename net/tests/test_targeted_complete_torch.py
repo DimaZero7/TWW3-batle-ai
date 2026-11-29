@@ -265,10 +265,19 @@ def test_item4_combined_arms_sim_and_companion_parity():
     assert f3["own_ranged_share"] > 0.0, "Combined-arms enrich_facts_o3 missed side.ranged shooters!"
     assert f3["own_max_range"] >= 119.5, f"Unexpected own_eff_range: {f3['own_max_range']}"
 
-    # Apply LR -> grp 0 verb stays 'hold' (1), grp 2 shifts rigidly with verb='hold' (1)
+    # Apply LR -> grp 0 verb stays 'hold' (1), grp 2 shifts rigidly with verb='hold' (1) AND does NOT snap back on next tick!
+    cx2_before = float(s1.wrap.tac.cx.view(1, 3)[0, 2].item())
+    cz2_before = float(s1.wrap.tac.cz.view(1, 3)[0, 2].item())
     s1.level.apply(s1.wrap, raw, 0, "LR", f3, s1.units, 45)
+    cx2_lr = float(s1.wrap.tac.cx.view(1, 3)[0, 2].item())
+    cz2_lr = float(s1.wrap.tac.cz.view(1, 3)[0, 2].item())
+    assert math.hypot(cx2_lr - cx2_before, cz2_lr - cz2_before) > 10.0, "LR must shift grp 2 shooters forward!"
     assert float(s1.wrap.tac.order[0, DC.VERBS.index("hold")].item()) == 1.0
     assert float(s1.wrap.tac.order[2, DC.VERBS.index("hold")].item()) == 1.0
+    # Next tactic tick MUST preserve grp 2's moved LR zone (no snap-back to t=0 deploy!)
+    s1.wrap.tick(raw, card, bounds=P.map_half, now=50.0)
+    assert abs(float(s1.wrap.tac.cx.view(1, 3)[0, 2].item()) - cx2_lr) < 1e-4, "grp 2 cx snapped back on tick!"
+    assert abs(float(s1.wrap.tac.cz.view(1, 3)[0, 2].item()) - cz2_lr) < 1e-4, "grp 2 cz snapped back on tick!"
 
     # Apply LM -> grp 0 verb becomes 'destroy' (0), grp 2 stays 'hold' (1)!
     s1.level.apply(s1.wrap, raw, 0, "LM", f3, s1.units, 60)

@@ -152,7 +152,7 @@ if torch is not None:
                 dn = max(math.hypot(dx, dz), 1e-6)
                 ux, uz = dx / dn, dz / dn
 
-                if sf["e_close_max"] >= 1.0:
+                if sf["e_close_max"] >= 1.0 or sf["e_close_max"] < -0.05:
                     v_cl = float(sf["e_close_max"])
                     raw[b, E, I["vx"]] = -v_cl * ux
                     raw[b, E, I["vz"]] = -v_cl * uz
@@ -174,8 +174,10 @@ if torch is not None:
                     order = {**so, "zone": tuple(float(v) for v in ls_zone),
                              "goal": (float(ls_zone[0]), float(ls_zone[1]))}
                 else:
-                    order = {**so, "zone": (float(wrap.tac.cx[b]), float(wrap.tac.cz[b]), float(wrap.tac.heading[b])),
-                             "goal": (float(fc["C"][0]), float(fc["C"][1]))}
+                    dx_d, dz_d = so.get("zone_drift", (0.0, 0.0))
+                    order = {**so, "zone": (float(wrap.tac.cx[b]) + float(dx_d), float(wrap.tac.cz[b]) + float(dz_d),
+                                            float(wrap.tac.heading[b])),
+                             "goal": (float(fc["C"][0]) + float(dx_d), float(fc["C"][1]) + float(dz_d))}
 
                 f2 = dict(sf)
                 f2["fc"] = fc

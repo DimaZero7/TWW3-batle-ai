@@ -144,19 +144,25 @@ def cmd_retention(a):
         raise SystemExit("O0-3 retention on O0-2 FAILED!")
 
 
-def _run_o3_battles(specs, side_fn, tac_ckpt, device, P, chunk=8):
+def _run_o3_battles(specs, side_fn, tac_ckpt, device, P, chunk=32):
     """Run paired combined-arms battles (infantry + shooters + lord, ranged_group=True, lord_script='group')
     collecting shooters_with_target, first_volley_s, hp_trade, contact, timeout, and LR/LS/LM counts."""
+    from sim import battle as SB
+    from sim import orders as O
     from net.matchup import duel as DU
-    from net.operative import enemy as OE
+    from net.operative import sally as SA
     from net.stage0 import battle as BA
+    from net.stage0 import cfg as scfg
     from net.stage0 import watch as W
+    from net.tactic import ckpt as TCK
     from net.tactic import pin as PN
     from net.tactic import raw as TR
     from net.tactic import shootgrp as SG
-    from net.tactic import side as TS
 
-    tac_net, _ = PN.restore(tac_ckpt, device=device) if tac_ckpt else (None, None)
+    tac_net = TCK.restore(tac_ckpt, device=device)[0].eval() if tac_ckpt else None
+    sim_step = SB.stepper(device, compile=None)
+    steps = round(1.0 / P.dt)
+    gen = scfg()["general"]
     rows = []
     for a in range(0, len(specs), chunk):
         part = specs[a:a + chunk]
@@ -164,13 +170,13 @@ def _run_o3_battles(specs, side_fn, tac_ckpt, device, P, chunk=8):
         B = len(part)
         tac_p = PN.NetPlayer(tac_net, greedy=True) if tac_net is not None else PN.Keep()
         s1 = side_fn(tac_p, part)
-        s2 = OE.O1Enemy(part)
-        w = W.Watch()
+        s2 = SA.Enemy(part, device, ps)
+        w = W.Watch(P, gen, chain=s1)
         maps = [s["map"] for s in part]
         st, card = DU.build(BA.NAME, BA.scene_battles(part), device, P, ps, maps=maps)
         u0 = st.u
-        hp1_0 = (u0["hp"] * (u0["side"] == 1)).sum(1).clamp(min=1.0).clone()
-        hp2_0 = (u0["hp"] * (u0["side"] == 2)).sum(1).clamp(min=1.0).clone()
+        hp1_0 = (u0["hp_abs"] * (u0["side"] == 1)).sum(1).clamp(min=1.0).clone()
+        hp2_0 = (u0["hp_abs"] * (u0["side"] == 2)).sum(1).clamp(min=1.0).clone()
         am0 = u0["a"].clone()
         rng_m1 = (u0["side"] == 1) & ~u0["lord"] & SG.is_missile_infantry(card)
 
@@ -185,7 +191,6 @@ def _run_o3_battles(specs, side_fn, tac_ckpt, device, P, chunk=8):
 
         s1.start(st, P, device, card, None)
         s2.start(st, P, device, card, None)
-        w.start(st, card)
         seer = TR.Seer(P)
         first_volley = [None] * B
         swt_sum = [0.0] * B
@@ -197,7 +202,7 @@ def _run_o3_battles(specs, side_fn, tac_ckpt, device, P, chunk=8):
                 break
             raw = seer.raw(st)
             s1.tick(st, raw)
-            s2.tick(st, raw)
+            s1.second(st)
             if sec >= 30 and sec % 5 == 0:
                 u = st.u
                 for b in range(B):
@@ -216,15 +221,16 @@ def _run_o3_battles(specs, side_fn, tac_ckpt, device, P, chunk=8):
                             swt_n[b] += 1
                     if first_volley[b] is None and bool((rng_m1[b] & (u["a"][b] < am0[b] - 1e-3)).any()):
                         first_volley[b] = sec
-            for j in range(10):
+            for j in range(steps):
                 o1 = s1.orders(st, j)
                 o2 = s2.orders(st, j)
-                st.step(o1.merge(o2, st.u["side"] == 2))
-            w.tick(st)
+                sim_step(st, O.merge(o1, o2, st.u["side"] == 2), P)
+            s1.end_second()
+            w(sec, st)
 
         u = st.u
-        hp1 = (u["hp"] * (u["side"] == 1)).sum(1) / hp1_0
-        hp2 = (u["hp"] * (u["side"] == 2)).sum(1) / hp2_0
+        hp1 = (u["hp_abs"] * (u["side"] == 1)).sum(1) / hp1_0
+        hp2 = (u["hp_abs"] * (u["side"] == 2)).sum(1) / hp2_0
         trades = (hp1 - hp2).detach().cpu().tolist()
         tc = w.t_contact.detach().cpu().tolist()
         for b, sp in enumerate(part):
@@ -256,8 +262,14 @@ def cmd_battle(a):
     o3_net, _ = O3.restore_o3(a.ckpt, device=a.device) if a.ckpt and Path(a.ckpt).exists() else (None, None)
     o3_player = O3.NetPlayerO3(o3_net) if o3_net is not None else O3.TeachO3Player()
 
-    o2_net, _ = O2.restore_o2(a.o2_ckpt, device=a.device) if a.o2_ckpt and Path(a.o2_ckpt).exists() else (None, None)
-    o2_player = O2.NetPlayerO2(o2_net) if o2_net is not None else O2.TeachO2Player()
+    o2_player = O2.TeachO2Player()
+    if a.o2_ckpt and Path(a.o2_ckpt).exists():
+        ck_p = torch.load(a.o2_ckpt, map_location="cpu", weights_only=False)
+        if ck_p.get("kind") == O2.KIND_O2:
+            o2_net, _ = O2.restore_o2(a.o2_ckpt, device=a.device)
+        else:
+            o2_net, _ = O2.OpNet2.from_o1_ckpt(a.o2_ckpt, device=a.device)
+        o2_player = O2.NetPlayerO2(o2_net)
 
     r_o3 = _run_o3_battles(
         specs,
@@ -340,7 +352,7 @@ def main():
     p3.add_argument("--o2-ckpt", default="weights/operative/o0_2/final.pt")
     p3.add_argument("--tactic-ckpt", default="weights/tactic/s3a/final.pt")
     p3.add_argument("--n", type=int, default=16)
-    p3.add_argument("--chunk", type=int, default=8)
+    p3.add_argument("--chunk", type=int, default=32)
     p3.add_argument("--seed", type=int, default=7703)
     p3.add_argument("--device", default=dev_def)
     p3.add_argument("--out", required=True)

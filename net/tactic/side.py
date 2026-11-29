@@ -432,6 +432,10 @@ class Side:
             u_leg, g_mask = SG.legal_ranged(full_raw, card, self.ranged, own_all)
             g2 = g.clone() if g is not None else self.groups0.clone()
             alive = full_raw[..., TR.I["alive"]] > 0
+            B, G = self.tac.B, self.tac.G
+            g2.cx[:, 2] = self.tac.cx.view(B, G)[:, 2]
+            g2.cz[:, 2] = self.tac.cz.view(B, G)[:, 2]
+            g2.heading[:, 2] = self.tac.heading.view(B, G)[:, 2]
             g2.target[:, 2] = g_mask
             g2.on[:, 2] = g2.on[:, 2] & (self.ranged & alive).any(1)
             task2 = torch.zeros_like(g2.on)

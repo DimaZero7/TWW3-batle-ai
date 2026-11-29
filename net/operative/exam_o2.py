@@ -98,7 +98,7 @@ def cmd_eval(a):
         raise SystemExit(f"O0-2 eval FAILED on set {a.set}!")
 
 
-def run_g_hold_battles(specs, op_player_factory, device="cpu", tactic="TEACH", chunk=32, seed0=729000, compile=False,
+def run_g_hold_battles(specs, op_player_factory, device="cpu", tactic="TEACH", chunk=32, seed0=729000, compile=None,
                        side_cls=None):
     """Run live simulated G_hold battles using O2Side (or O1Side for paired O0-1 baseline)."""
     import copy

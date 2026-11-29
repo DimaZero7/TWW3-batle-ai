@@ -17,6 +17,7 @@ Scene kinds (balanced causes & paired quiet twins):
     O2N_COME    : enemy advancing (e_close_max >= 1.0 m/s, enemy='walkin') -> KEEP.
     O2N_OUR_RNG : we have ranged superiority (own_ranged_share > enemy_ranged_share), gap in 65..96 m, ptr='deploy' -> KEEP.
     O2N_MELEE   : already in melee (melee == True) -> KEEP.
+    O2N_DEPLOY  : pure-melee deploy state (ptr='deploy', gap 30..99 m, order_age 30..615 s, e_close_max <= 0) -> KEEP.
 
 Torch-free: runs on host CPU for preflight/balance checks as well as in the training container.
 """
@@ -74,7 +75,7 @@ RANGED_HELD = {
 }
 
 CAUSE_KINDS = ("O2_HOLD", "O2_RNG")
-TWIN_KINDS = ("O2N_DEF", "O2N_COME", "O2N_OUR_RNG", "O2N_MELEE")
+TWIN_KINDS = ("O2N_DEF", "O2N_COME", "O2N_OUR_RNG", "O2N_MELEE", "O2N_DEPLOY")
 HELD_AXES = ("unit", "map", "size", "gap_m")
 TRAIN_MAPS = ("flat", "ksl_plains_01")
 HELD_MAP = "ksl_river_01"
@@ -184,6 +185,7 @@ def scene(seed, split, cause_kind="O2_HOLD", held=None, twin=None):
     ls_same = (ptr == "LS")
     lm_same = False
 
+    zone_drift = (0.0, 0.0)
     if twin == "O2N_DEF":
         att = 0
     elif twin == "O2N_COME":
@@ -209,6 +211,34 @@ def scene(seed, split, cause_kind="O2_HOLD", held=None, twin=None):
         }
     elif twin == "O2N_MELEE":
         melee = True
+    elif twin == "O2N_DEPLOY":
+        # Pure-melee deploy state at close/mid gap (30..99 m), order_age 30..615 s, enemy not advancing -> KEEP!
+        # Minimal contrast pair vs O2_HOLD (which requires ptr='LS'), blocking late-battle LM false triggers on O0-1 quiet_come.
+        mine = _draw_mixed(rnd, f1, n, 0, held=held)
+        theirs = _draw_mixed(rnd, f2, n, 0, held=held)
+        ptr = "deploy"
+        born = 0.0
+        sec = float(rnd.choice((30, 45, 60, 90, 120, 180, 240, 300, 360, 420, 450, 480, 510, 540, 570, 600, 615)))
+        ls_same = False
+        lm_same = False
+        e_close_max = round(rnd.uniform(-0.8, 0.0), 2) if rnd.random() < 0.5 else 0.0
+        moving = rnd.random() < 0.35
+        own_v = round(rnd.uniform(1.0, 2.8), 2) if moving else 0.0
+        gap = rnd.uniform(30.0, 99.0)
+        c_gap = gap + 2.0 * half_d
+        mx, mz_c = mid_x - 0.5 * c_gap * fwd[0], mid_z - 0.5 * c_gap * fwd[1]
+        ex, ez_c = mid_x + 0.5 * c_gap * fwd[0], mid_z + 0.5 * c_gap * fwd[1]
+        places_mine = _line_places(mx, mz_c, h, n)
+        places_theirs = _line_places(ex, ez_c, hb, n)
+        lords = {
+            1: (mx - 60.0 * fwd[0], mz_c - 60.0 * fwd[1], h),
+            2: (ex + 60.0 * fwd[0], ez_c + 60.0 * fwd[1], hb),
+        }
+        en_mode = "hold"
+        if rnd.random() < 0.5:
+            drift_r = rnd.uniform(10.0, 80.0)
+            drift_a = rnd.uniform(0.0, 2.0 * math.pi)
+            zone_drift = (round(drift_r * math.cos(drift_a), 2), round(drift_r * math.sin(drift_a), 2))
 
     own_rs = O2.ranged_share_keys(mine)
     en_rs = O2.ranged_share_keys(theirs)
@@ -218,6 +248,7 @@ def scene(seed, split, cause_kind="O2_HOLD", held=None, twin=None):
         "zone": (float(mx), float(mz_c), float(h)),
         "goal": (float(mx), float(mz_c)),
         "born": float(born),
+        "zone_drift": zone_drift,
     }
     snap_facts = {
         "att": att, "sec": sec, "melee": melee, "comer": comer,

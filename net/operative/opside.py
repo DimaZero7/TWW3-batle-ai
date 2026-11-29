@@ -303,6 +303,9 @@ class OpScript:
             g.heading[b, 2] = float(zone[2])
             g.verb[b, 2] = DC.VERBS.index("hold")
             task[b, 2] = True
+            side.groups0.cx[b, 2] = g.cx[b, 2]
+            side.groups0.cz[b, 2] = g.cz[b, 2]
+            side.groups0.heading[b, 2] = g.heading[b, 2]
         task = task & g.on
         tac.apply(g, task, task.clone(), side.hidden(raw))
         r0 = b * tac.G
