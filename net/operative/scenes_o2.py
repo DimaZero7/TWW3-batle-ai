@@ -186,10 +186,14 @@ def scene(seed, split, cause_kind="O2_HOLD", held=None, twin=None):
     lm_same = False
 
     zone_drift = (0.0, 0.0)
+    single_comer = False
     if twin == "O2N_DEF":
         att = 0
     elif twin == "O2N_COME":
-        e_close_max = round(rnd.uniform(1.8, 3.6), 2)
+        e_close_max = round(rnd.uniform(1.5, 5.2), 2)
+        single_comer = rnd.random() < 0.45
+        if rnd.random() < 0.35:
+            sec = float(rnd.choice((300, 360, 420, 480, 540, 600)))
         en_mode = "walkin"
     elif twin == "O2N_OUR_RNG":
         # Own ranged superiority (e.g. 50%+ shooters vs pure melee enemy) -> stay KEEP (never LM!)
@@ -212,24 +216,32 @@ def scene(seed, split, cause_kind="O2_HOLD", held=None, twin=None):
     elif twin == "O2N_MELEE":
         melee = True
     elif twin == "O2N_DEPLOY":
-        # Pure-melee deploy state at close/mid gap (30..99 m), order_age 30..615 s, enemy not advancing -> KEEP!
-        # Minimal contrast pair vs O2_HOLD (which requires ptr='LS'), blocking late-battle LM false triggers on O0-1 quiet_come.
-        mine = _draw_mixed(rnd, f1, n, 0, held=held)
-        theirs = _draw_mixed(rnd, f2, n, 0, held=held)
+        # Pure-melee deploy state at close/mid gap (30..99 m), order_age 30..615 s -> KEEP!
+        # Covers both stationary/retreating (e_close <= 0) AND late-battle single-unit comer (e_close 1.5..5.2).
+        n_dep = n if held == "size" else rnd.choice((2, 3, 4, 5, 6))
+        mine = _draw_mixed(rnd, f1, n_dep, 0, held=held)
+        theirs = _draw_mixed(rnd, f2, n_dep, 0, held=held)
         ptr = "deploy"
         born = 0.0
         sec = float(rnd.choice((30, 45, 60, 90, 120, 180, 240, 300, 360, 420, 450, 480, 510, 540, 570, 600, 615)))
         ls_same = False
         lm_same = False
-        e_close_max = round(rnd.uniform(-0.8, 0.0), 2) if rnd.random() < 0.5 else 0.0
+        r_ec = rnd.random()
+        if r_ec < 0.35:
+            e_close_max = 0.0
+        elif r_ec < 0.65:
+            e_close_max = round(rnd.uniform(-0.8, 0.4), 2)
+        else:
+            e_close_max = round(rnd.uniform(1.5, 5.2), 2)
+            single_comer = rnd.random() < 0.65
         moving = rnd.random() < 0.35
         own_v = round(rnd.uniform(1.0, 2.8), 2) if moving else 0.0
         gap = rnd.uniform(30.0, 99.0)
         c_gap = gap + 2.0 * half_d
         mx, mz_c = mid_x - 0.5 * c_gap * fwd[0], mid_z - 0.5 * c_gap * fwd[1]
         ex, ez_c = mid_x + 0.5 * c_gap * fwd[0], mid_z + 0.5 * c_gap * fwd[1]
-        places_mine = _line_places(mx, mz_c, h, n)
-        places_theirs = _line_places(ex, ez_c, hb, n)
+        places_mine = _line_places(mx, mz_c, h, n_dep)
+        places_theirs = _line_places(ex, ez_c, hb, n_dep)
         lords = {
             1: (mx - 60.0 * fwd[0], mz_c - 60.0 * fwd[1], h),
             2: (ex + 60.0 * fwd[0], ez_c + 60.0 * fwd[1], hb),
@@ -260,6 +272,7 @@ def scene(seed, split, cause_kind="O2_HOLD", held=None, twin=None):
         "ptr": ptr,
         "moving": bool(moving and not melee),
         "own_v": float(own_v if (moving and not melee) else 0.0),
+        "single_comer": bool(single_comer),
     }
     teacher_ptr, teacher_why = O2.teach_o2(snap_facts, snap_order)
     if twin is not None:
@@ -282,7 +295,7 @@ def scene(seed, split, cause_kind="O2_HOLD", held=None, twin=None):
         "places_mine": places_mine,
         "places_theirs": places_theirs,
         "lords": lords,
-        "worn": {"mine": [None] * n, "theirs": [None] * n},
+        "worn": {"mine": [None] * len(mine), "theirs": [None] * len(theirs)},
         "reserve": [],
         "enemy": "o1",
         "limit": 630,

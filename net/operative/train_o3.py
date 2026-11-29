@@ -159,9 +159,15 @@ if torch is not None:
 
                 if sf["e_close_max"] >= 1.0 or sf["e_close_max"] < -0.05:
                     v_cl = float(sf["e_close_max"])
-                    raw[b, E, I["vx"]] = -v_cl * ux
-                    raw[b, E, I["vz"]] = -v_cl * uz
-                    raw[b, E, I["mv"]] = 1.0
+                    if sf.get("single_comer", False) and int(E.sum().item()) > 1:
+                        e_idx = E.nonzero()[:, 0][0]
+                        raw[b, e_idx, I["vx"]] = -v_cl * ux
+                        raw[b, e_idx, I["vz"]] = -v_cl * uz
+                        raw[b, e_idx, I["mv"]] = 1.0
+                    else:
+                        raw[b, E, I["vx"]] = -v_cl * ux
+                        raw[b, E, I["vz"]] = -v_cl * uz
+                        raw[b, E, I["mv"]] = 1.0
                 if sf.get("moving", False) and float(sf.get("own_v", 0.0)) > 0.0:
                     v_own = float(sf["own_v"])
                     raw[b, mem, I["vx"]] = v_own * ux
