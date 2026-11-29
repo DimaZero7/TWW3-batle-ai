@@ -219,6 +219,74 @@ def cmd_retention(a):
         raise SystemExit("S0-3 retention FAILED!")
 
 
+def make_search_when_hidden_enemy(batch, device):
+    """Build SearchWhenHiddenScripts enemy wrapper for S0-3 forest-cover battles (exported for unit tests)."""
+    from sim import orders as O
+    from net.stage0 import battle as BA
+    from net.stage0 import specs as SP
+
+    class SearchWhenHiddenScripts(BA.Scripts):
+        """Wraps Side 2 human/nearest scripts: whenever all standing Side 1 units are hidden
+        (e.g. hide_forest infantry in forest cover), Side 2 executes a realistic search-advance
+        toward mine_zone centre (and sweeps mine_zone flanks if still unspotted) until it spots
+        any standing Side 1 unit, then hands off seamlessly to human / nearest."""
+
+        def __init__(self, batch_, dev_):
+            super().__init__([s["enemy"] for s in batch_], dev_, side=2)
+            B = len(batch_)
+            local_wps = ((0.0, 0.0), (85.0, 25.0), (-85.0, 25.0), (85.0, -45.0), (-85.0, -45.0))
+            wx = torch.zeros((B, len(local_wps)), device=dev_)
+            wz = torch.zeros((B, len(local_wps)), device=dev_)
+            wb = torch.zeros((B,), device=dev_)
+            for b, sp in enumerate(batch_):
+                mz = sp["mine_zone"]
+                wb[b] = (float(mz["b"]) + 180.0) % 360.0
+                for wi, (ls, lf) in enumerate(local_wps):
+                    x, z = SP.world(mz, ls, lf)
+                    wx[b, wi], wz[b, wi] = float(x), float(z)
+            self.wx = wx
+            self.wz = wz
+            self.wb = wb
+            self.wp_idx = torch.zeros((B,), dtype=torch.long, device=dev_)
+            self.n_wp = len(local_wps)
+            self.arrived_m = 35.0
+
+        def orders(self, st, j):
+            base = super().orders(st, j)
+            u = st.u
+            side = u["side"]
+            standing = (u["men"] > 0) & ~u["gone"] & ~u["r"]
+            seen_s1 = (side == 1) & standing & (~u["hid"] if "hid" in u else torch.ones_like(standing))
+            no_seen = ~seen_s1.any(1)  # [B]
+            if not bool(no_seen.any()):
+                return base
+            s2_units = (side == 2) & standing & ~u["lord"]
+            ar = torch.arange(st.B, device=st.device)
+            tx = self.wx[ar, self.wp_idx]
+            tz = self.wz[ar, self.wp_idx]
+            cnt = s2_units.float().sum(1).clamp(min=1.0)
+            cx = (u["x"] * s2_units.float()).sum(1) / cnt
+            cz = (u["z"] * s2_units.float()).sum(1) / cnt
+            dist_wp = torch.sqrt((cx - tx) ** 2 + (cz - tz) ** 2)
+            step_wp = no_seen & s2_units.any(1) & (dist_wp <= self.arrived_m)
+            if bool(step_wp.any()):
+                self.wp_idx = torch.where(step_wp, (self.wp_idx + 1) % self.n_wp, self.wp_idx)
+                tx = self.wx[ar, self.wp_idx]
+                tz = self.wz[ar, self.wp_idx]
+            mv = O.hold(st.B, st.N, st.device)
+            mv.kind[:] = O.MOVE
+            dx_lat = (u["x"] - cx[:, None]).clamp(-90.0, 90.0) * 0.5
+            dz_lat = (u["z"] - cz[:, None]).clamp(-90.0, 90.0) * 0.5
+            mv.x = tx[:, None] + dx_lat
+            mv.z = tz[:, None] + dz_lat
+            mv.face = self.wb[:, None].expand(st.B, st.N)
+            mv.run = torch.ones((st.B, st.N), dtype=torch.bool, device=st.device)
+            mask = no_seen[:, None] & s2_units
+            return O.merge(base, mv, mask)
+
+    return SearchWhenHiddenScripts(batch, device)
+
+
 def cmd_battle(a):
     assert torch is not None, "battle requires PyTorch"
     from net.stage0 import battle as BA
@@ -266,8 +334,15 @@ def cmd_battle(a):
         def keep(ii, watch, side):
             u = watch.st.u
             hp_tr = W.hp_trade(u, watch.lord).detach().cpu()
+            tc = watch.t_contact.detach().cpu()
             for j, i in enumerate(ii):
-                res[i] = {"hp_trade": float(hp_tr[j].item()), "k_choice": int(ks[i])}
+                t_c = float(tc[j].item())
+                res[i] = {
+                    "hp_trade": float(hp_tr[j].item()),
+                    "k_choice": int(ks[i]),
+                    "contact": bool(math.isfinite(t_c)),
+                    "t_contact": round(t_c, 1) if math.isfinite(t_c) else None,
+                }
 
         pl = [None]
 
@@ -281,20 +356,30 @@ def cmd_battle(a):
                 "N", b_specs, seeds, a.chunk, SimpleNamespace(device=a.device, sim=""), P,
                 make=make, on_chunk=keep, watch_cls=W.PinWatch, full=True, by_limit=False,
                 group_player=lambda: (pl[0][1], pl[0][2]), battles=BA.scene_battles,
+                enemy=make_search_when_hidden_enemy,
             )
         return [res[i] for i in range(len(b_specs))]
 
     rn = _run_arm(k_net)
     rk = _run_arm(k_keep)
     d_trade = [x["hp_trade"] - y["hp_trade"] for x, y in zip(rn, rk)]
+    d_both = [x["hp_trade"] - y["hp_trade"] for x, y in zip(rn, rk) if x["contact"] and y["contact"]]
+    net_contact = sum(1 for r in rn if r["contact"]) / max(len(rn), 1)
+    keep_contact = sum(1 for r in rk if r["contact"]) / max(len(rk), 1)
     out = {
         "n": len(specs), "s3_ckpt": str(a.s3_ckpt), "s3_sha256": TR3.sha256_file(a.s3_ckpt),
         "tactic_ckpt": str(a.tactic),
         "moved_to_cover": {"count": sum(1 for k in k_net if k > 0), "share": round(sum(1 for k in k_net if k > 0) / max(len(specs), 1), 4)},
+        "contact_share": {
+            "NET": round(net_contact, 4),
+            "KEEP": round(keep_contact, 4),
+            "both_fought_n": len(d_both),
+        },
         "hp_trade": {
             "NET": _paired_stat([r["hp_trade"] for r in rn]),
             "KEEP": _paired_stat([r["hp_trade"] for r in rk]),
             "paired_diff": _paired_stat(d_trade),
+            "both_fought_paired_diff": _paired_stat(d_both),
         },
         "wall_s": round(time.time() - t0, 1),
     }

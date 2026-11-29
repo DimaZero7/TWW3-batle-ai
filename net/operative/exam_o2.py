@@ -98,6 +98,82 @@ def cmd_eval(a):
         raise SystemExit(f"O0-2 eval FAILED on set {a.set}!")
 
 
+def run_g_hold_battles(specs, op_player_factory, device="cpu", tactic="TEACH", chunk=32, seed0=729000, compile=False):
+    """Run live simulated G_hold battles using O2Side (returns per-battle contact & hp_trade summary)."""
+    import copy
+    import math
+    from net.matchup import duel as DU
+    from net.operative import exam_o1 as EX1
+    from net.operative import sally as SA
+    from net.stage0 import battle as BA
+    from net.stage0 import cfg as scfg
+    from net.tactic import exam_pin as EP
+    from sim.params import load
+
+    P = load()
+    gen = scfg()["general"]
+    per_b = []
+    for ci, a0 in enumerate(range(0, len(specs), chunk)):
+        batch = [copy.deepcopy(s) for s in specs[a0:a0 + chunk]]
+        seed = int(seed0) + ci
+        torch.manual_seed(seed)
+        ps = EX1._per_side(batch)
+        zones = [s.get("zone") for s in batch]
+        mine = O2.O2Side(EP.build_under(tactic), op_player_factory(), batch, seed=seed, zones=zones, visible=True)
+        foe = SA.Enemy(batch, device, ps)
+        watch = EX1.O1Watch(P, gen, chain=mine, specs=batch, per_side=ps)
+        limit = max(int(s["limit"]) for s in batch)
+        scene = batch[0].get("kind") in ("o1", "o2", "o3")
+        battles = BA.scene_battles(batch) if scene else BA.unit_battles(batch)
+        rd, _ = DU.play([BA.NAME] * len(batch), battles, {1: mine, 2: foe}, None, P, device,
+                        limit_s=limit, per_side=ps, watch=watch, maps=[s["map"] for s in batch],
+                        compile=compile)
+        m = watch.measures(limit, rd["winner"])
+        tc = m["t_contact"].detach().cpu().tolist()
+        tr = m["ser_l"][:, -1].detach().cpu().tolist()
+        lm_issued = [0] * len(batch)
+        for row in mine.ticks:
+            if int(row[3]) == 3:  # LM index in POINTERS
+                lm_issued[int(row[0])] += 1
+        for j in range(len(batch)):
+            per_b.append({
+                "contact": bool(math.isfinite(tc[j]) and tc[j] < limit),
+                "t_contact": round(tc[j], 1) if (math.isfinite(tc[j]) and tc[j] < limit) else None,
+                "trade": round(float(tr[j]), 4),
+                "lm_orders": int(lm_issued[j]),
+            })
+    n = max(len(per_b), 1)
+    return {
+        "n": len(per_b),
+        "contact_share": round(sum(1 for r in per_b if r["contact"]) / n, 4),
+        "lm_share": round(sum(1 for r in per_b if r["lm_orders"] > 0) / n, 4),
+        "trade_mean": round(sum(r["trade"] for r in per_b) / n, 4),
+        "per_battle": per_b,
+    }
+
+
+def cmd_battle(a):
+    assert torch is not None, "battle requires PyTorch"
+    from net.operative import advance as AD
+    from net.operative import scenes_o1 as SO1
+    t0 = time.time()
+    specs = SO1.general_set(n=int(a.n or 32), hold=True)
+    net, _ = O2.restore_o2(a.ckpt, device=a.device)
+    net.eval()
+    r_net = run_g_hold_battles(specs, lambda: O2.NetPlayerO2(net), device=a.device, tactic=a.tactic, chunk=a.chunk)
+    r_teach = run_g_hold_battles(specs, lambda: O2.TeachO2Player(), device=a.device, tactic=a.tactic, chunk=a.chunk)
+    r_def = run_g_hold_battles(specs, lambda: AD.Default(), device=a.device, tactic=a.tactic, chunk=a.chunk)
+    out = {
+        "set": "G_hold", "n": len(specs), "ckpt": str(a.ckpt), "tactic": a.tactic,
+        "NET_O2": {k: v for k, v in r_net.items() if k != "per_battle"},
+        "TEACH_O2": {k: v for k, v in r_teach.items() if k != "per_battle"},
+        "DEFAULT": {k: v for k, v in r_def.items() if k != "per_battle"},
+        "wall_s": round(time.time() - t0, 1),
+    }
+    _save_json(a.out, out)
+    print(json.dumps(out, ensure_ascii=False), flush=True)
+
+
 def main():
     ap = argparse.ArgumentParser()
     sub = ap.add_subparsers(dest="cmd", required=True)
@@ -118,6 +194,15 @@ def main():
     p1.add_argument("--device", default=dev_def)
     p1.add_argument("--out", required=True)
     p1.set_defaults(fn=cmd_eval)
+
+    p2 = sub.add_parser("battle")
+    p2.add_argument("--ckpt", default="weights/operative/o0_2/final.pt")
+    p2.add_argument("--tactic", default="TEACH")
+    p2.add_argument("--n", type=int, default=32)
+    p2.add_argument("--chunk", type=int, default=32)
+    p2.add_argument("--device", default=dev_def)
+    p2.add_argument("--out", required=True)
+    p2.set_defaults(fn=cmd_battle)
 
     a = ap.parse_args()
     a.fn(a)

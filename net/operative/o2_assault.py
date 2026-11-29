@@ -146,8 +146,10 @@ def cand_feats_o2(order, C, ls_zone, lm_zone):
 
 
 def legal_o2(f):
-    """[3] bool: KEEP always legal; LS unless ls_same; LM unless lm_same."""
-    return [True, not bool(f.get("ls_same", False)), not bool(f.get("lm_same", False))]
+    """[3] bool: KEEP always legal; once ptr == 'LM' (or lm_same), mask out BOTH LS and LM so Operative never
+    regresses from assault back to standoff; otherwise LS unless ls_same and LM always legal."""
+    on_lm = bool(f.get("lm_same", False)) or (str(f.get("ptr", "")) == "LM")
+    return [True, (not bool(f.get("ls_same", False))) and (not on_lm), not on_lm]
 
 
 def mission_feats_o2(f, sec):
@@ -355,7 +357,9 @@ if torch is not None:
             g = F.relu(self.group(torch.cat([mean(x["members"]), x["tokens"]], -1)))
             e = F.relu(self.enemy(mean(x["targets"])))
             o = F.relu(self.order(x["order"]))
-            s = self.mission(x["mission"])
+            s = F.linear(x["mission"][:, :MISSION_O1].contiguous(), self.mission.weight[:, :MISSION_O1].contiguous(), self.mission.bias) + F.linear(
+                x["mission"][:, MISSION_O1:].contiguous(), self.mission.weight[:, MISSION_O1:].contiguous()
+            )
             M = mask.shape[0]
             seq = torch.cat([rec, g[:, None], e[:, None], o[:, None]], 1)
             mm = torch.cat([mask, torch.ones((M, 3), dtype=torch.bool, device=mask.device)], 1)
@@ -365,11 +369,19 @@ if torch is not None:
             Cn = cand.shape[1]
             sm_e = sm[:, None].expand(M, Cn, sm.shape[-1])
             oa_e = oa[:, None].expand(M, Cn, oa.shape[-1])
-            z = torch.cat([sm_e, oa_e, cand], -1)
-            logit = self.s2(F.relu(self.s1(z)))[..., 0]
+            z_old = torch.cat([sm_e, oa_e, cand[..., :CAND_O1]], -1)
+            old_in = 2 * self.W + CAND_O1
+            h_s1 = F.linear(z_old, self.s1.weight[:, :old_in].contiguous(), self.s1.bias) + F.linear(
+                cand[..., CAND_O1:].contiguous(), self.s1.weight[:, old_in:].contiguous()
+            )
+            logit = self.s2(F.relu(h_s1))[..., 0]
             # Per-candidate-type linear readout: types (KEEP=col0, LS=col1, LM=col4)
             type_oh = torch.stack([cand[..., 0], cand[..., 1], cand[..., 4]], -1)
-            logit = logit + (self.pick(torch.cat([sm, oa], -1))[:, None, :] * type_oh).sum(-1)
+            sm_oa = torch.cat([sm, oa], -1)
+            pk_o1 = F.linear(sm_oa, self.pick.weight[:2].contiguous(), self.pick.bias[:2].contiguous())
+            pk_lm = F.linear(sm_oa, self.pick.weight[2:3].contiguous(), self.pick.bias[2:3].contiguous())
+            pk = torch.cat([pk_o1, pk_lm], -1)
+            logit = logit + (pk[:, None, :] * type_oh).sum(-1)
             # Dedicated LM residual gated by is_LM (col 4 -> exact 0 on KEEP and LS!)
             lm_in = torch.cat([
                 sm_e, oa_e,
@@ -404,6 +416,54 @@ if torch is not None:
 
         def __call__(self, f, order, c=None):
             return teach_o2(f, order, c)[0]
+
+
+    from net.operative import exam_o1 as _EX1
+
+    class O2Side(_EX1.O1Side):
+        """Live operative side for O0-2 (extends O1Side with enrich_facts_o2, observe_o2, teach_o2, and LM -> verb='destroy')."""
+
+        def tick(self, st, raw):
+            from net.operative import heads as HD
+            from net.operative import lines as LN
+            super(_EX1.O1Side, self).tick(st, raw)
+            live = ~st.done
+            if not bool(live.any()):
+                return
+            sec = int(round(float(st.t.float()[live].max())))
+            c = self.c
+            if sec < int(c["start_s"]) or (sec - int(c["start_s"])) % int(c["decide_s"]) or sec >= int(c["limit_s"]):
+                return
+            card = self.setup.card
+            for b in range(st.B):
+                if bool(st.done[b]):
+                    continue
+                f = self.level.facts(self.wrap, raw, card, b, sec)
+                if f is None:
+                    continue
+                f2 = enrich_facts_o2(self.level, self.wrap, raw, card, b, f)
+                order = self.level.order[b]
+                lab, why = teach_o2(f2, order, c)
+                obs = None
+                if self.view:
+                    if b not in self.axes_b:
+                        self.axes_b[b] = HD.axes_of(raw[b:b + 1], self.bounds)
+                    obs = observe_o2(raw[b:b + 1], card[b:b + 1], f2, order, sec, self.axes_b[b])
+                ptr = self.op(f2, order, c, obs=obs, b=b) if getattr(self.op, "wants_view", False) else self.op(f2, order, c)
+                masked = ptr is not None and f2["melee"]
+                if masked:
+                    ptr = None
+                    self.n_masked[b] += 1
+                if ptr is not None:
+                    self.level.apply(self.wrap, raw, b, ptr, f2, self.units, sec)
+                    self.n_change[b] += 1
+                    self.moved_t[b] = True
+                lp = self.level.lord(self.wrap, raw, b, f2)
+                if lp is not None:
+                    self.lord_new[b] = lp
+                self.ticks.append([b, sec, int(lab is not None), -1 if ptr is None else LN.POINTERS.index(ptr),
+                                   REASONS_O2.index(why), int(masked), round(f2["gap"], 2), round(f2["e_close_max"], 3)]
+                                  + [round(float(x), 4) for x in f["row"]])
 
 
     def save_o2(path, net, extra=None):

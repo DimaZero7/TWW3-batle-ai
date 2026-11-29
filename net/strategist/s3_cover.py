@@ -494,17 +494,19 @@ def teach_s3(fd, spec, P=None, G=None):
       1. S0-1 crest: att == 0, crest.teach(fd) > 0, rfs_cand <= 0.10, enemy pure small melee -> pick crest.
          (Also preserves crest if enemy has ranged/large only when no legal S0-3 forest cover exists.)
       2. S0-2 shooters avoid forest: has_non_ign_ranged > 0.5 & rfs_keep >= 0.40 & legal open cand (rfs <= 0.05) -> best open.
-      3. S0-3 small melee forest cover: has_non_ign_ranged < 0.5 & enemy_ranged_or_large > 0.5 & own small melee exists
-         & KEEP open (forest < 0.20) & legal forest site (forest >= 0.70, blocked <= 0.05, water <= 0.05) -> best forest site.
+      3. S0-3 small melee forest cover (defender only, att == 0): att == 0 & has_non_ign_ranged < 0.5
+         & enemy_ranged_or_large > 0.5 & own small melee exists & KEEP open (forest < 0.20)
+         & legal forest site (forest >= 0.70, blocked <= 0.05, water <= 0.05) -> best forest site.
       4. Else 0 (KEEP).
     """
     G = G if G is not None else ground_of_name(spec["map"])
     rfs_keep, rfs_cands, has_nir = candidate_rfs(G, fd, spec["mine"], P)
     e_rl = enemy_ranged_or_large(spec.get("theirs") or ())
     sm_sh = small_melee_share(spec["mine"])
+    att = int(spec.get("att", 0))
 
     # Rule 1: S0-1 crest (pure small-melee enemy -> always preserve S0-1 bit-for-bit)
-    k_crest = CR.teach(fd, attack=bool(spec.get("att", 0)))
+    k_crest = CR.teach(fd, attack=bool(att))
     if k_crest > 0 and rfs_cands[k_crest - 1] <= CREST_MAX_RFS and e_rl < 0.5:
         return int(k_crest)
 
@@ -528,8 +530,14 @@ def teach_s3(fd, spec, P=None, G=None):
             )
             return int(best_j + 1)
 
-    # Rule 3: S0-3 small melee takes forest cover vs enemy ranged or large
-    if has_nir < 0.5 and e_rl > 0.5 and sm_sh > 0.0 and float(fd["centre"]["forest"]) < KEEP_OPEN_MAX_FOREST:
+    # Rule 3: S0-3 small melee takes forest cover vs enemy ranged or large (defender only: att == 0)
+    if (
+        att == 0
+        and has_nir < 0.5
+        and e_rl > 0.5
+        and sm_sh > 0.0
+        and float(fd["centre"]["forest"]) < KEEP_OPEN_MAX_FOREST
+    ):
         cov_c = [
             j for j, t in enumerate(fd["cands"])
             if bool(t["valid"])
@@ -739,10 +747,16 @@ if torch is not None:
             z = torch.cat([sm[:, None].expand(M, Cn, sm.shape[-1]), ga[:, None].expand(M, Cn, ga.shape[-1]), cand], -1)
             has_nir = cand[..., FEATS_S2 - 1]
             e_rl = cand[..., FEATS_S3 - 1]
+            is_def = (1.0 - x["seat"][:, 0:1]).clamp(0.0, 1.0)
             f_res = self.f2(F.relu(self.f1b(F.relu(self.f1(cand[..., F_RES_IDX])))))[..., 0] * has_nir
-            c_gate = (1.0 - has_nir) * e_rl
+            c_gate = is_def * (1.0 - has_nir) * e_rl
             c_res = self.c2(F.relu(self.c1b(F.relu(self.c1(cand[..., C_RES_IDX])))))[..., 0] * c_gate
-            logit = self.s2(F.relu(self.s1(z)))[..., 0] + f_res + c_res
+            old_in = 2 * self.W + FEATS_S2
+            z_old = torch.cat([sm[:, None].expand(M, Cn, sm.shape[-1]), ga[:, None].expand(M, Cn, ga.shape[-1]), cand[..., :FEATS_S2]], -1)
+            h_s1 = F.linear(z_old, self.s1.weight[:, :old_in].contiguous(), self.s1.bias) + F.linear(
+                cand[..., FEATS_S2:].contiguous(), self.s1.weight[:, old_in:].contiguous()
+            )
+            logit = self.s2(F.relu(h_s1))[..., 0] + f_res + c_res
             logit = logit + (self.pick(torch.cat([sm, ga], -1))[:, None, :] * cand[..., :2]).sum(-1)
             logit = logit + F.one_hot(torch.zeros((), dtype=torch.long, device=mask.device), Cn).float() * self.keep_bias
             return torch.where(x["legal"], logit, torch.full_like(logit, NEG))

@@ -105,13 +105,20 @@ if torch is not None:
 
     @torch.no_grad()
     def observe_o2_specs(specs, device="cpu", P=None, chunk=64):
-        """Build snapshot OpNet2 observations directly from O0-2 specs (setting twin velocity/melee flags cleanly)."""
+        """Build snapshot OpNet2 observations directly from O0-2 specs using exact OpScript._facts +
+        OpScript._line geometry (real L_bound = 37m / standoff_m = 45m), injecting twin velocity/melee
+        and moving-arrival snapshots cleanly."""
         from net.matchup import duel as DU
         from net.operative import heads as HD
+        from net.operative import lines as LN
+        from net.operative import opside as OPS
         from net.stage0 import battle as BA
+        from net.tactic import pin as PN
         from net.tactic import raw as TR
+        from net.tactic import side as TS
         from sim.params import load
         P = P or load()
+        standoff_m = float(LN.conf()["standoff_m"])
         out = []
         for a in range(0, len(specs), chunk):
             part = specs[a:a + chunk]
@@ -124,12 +131,19 @@ if torch is not None:
             I = TR.I
             raw[..., I["vis"]] = torch.where(side == 2, torch.ones_like(raw[..., I["vis"]]), raw[..., I["vis"]])
 
+            # Build real tactic frames so g._line computes exact L_bound / standoff_m zone geometry
+            wrap = TS.Side(PN.Keep(), device=device)
+            x0, z0, b0, mine0, hide0 = TS.of_raw(raw, card, own=1)
+            wrap.start(x0, z0, b0, mine0, hide0, zones=[s.get("zone") for s in part])
+            wrap.tick(raw, card, bounds=P.map_half, now=0.0)
+            geo = OPS.OpScript("D", B=len(part))
+            geo.c = LN.geo_conf()
+
             for b, s in enumerate(part):
                 sf = s["o2"]["snap_facts"]
                 so = s["o2"]["snap_order"]
                 mem = (side[b] == 1) & ~u["lord"][b] & (u["men"][b] > 0)
                 E = (side[b] == 2) & ~u["lord"][b] & (u["men"][b] > 0)
-                # Inject twin motion / melee state faithfully into raw[b] so the network sees the exact physics
                 mx = float(raw[b, mem, I["x"]].mean().item())
                 mz = float(raw[b, mem, I["z"]].mean().item())
                 ex = float(raw[b, E, I["x"]].mean().item())
@@ -137,33 +151,38 @@ if torch is not None:
                 dx, dz = ex - mx, ez - mz
                 dn = max(math.hypot(dx, dz), 1e-6)
                 ux, uz = dx / dn, dz / dn
-                h_deg = math.degrees(math.atan2(ux, uz)) % 360.0
 
                 if sf["e_close_max"] >= 1.0:
                     v_cl = float(sf["e_close_max"])
                     raw[b, E, I["vx"]] = -v_cl * ux
                     raw[b, E, I["vz"]] = -v_cl * uz
                     raw[b, E, I["mv"]] = 1.0
+                if sf.get("moving", False) and float(sf.get("own_v", 0.0)) > 0.0:
+                    v_own = float(sf["own_v"])
+                    raw[b, mem, I["vx"]] = v_own * ux
+                    raw[b, mem, I["vz"]] = v_own * uz
+                    raw[b, mem, I["mv"]] = 1.0
                 if sf["melee"]:
                     raw[b, mem, I["m"]] = 1.0
                     raw[b, E, I["m"]] = 1.0
 
-                # Approximate LS (45 m short of E front) and LM (onto E front) zones along u
-                ls_dist = max(dn - 65.0, 0.0)
-                lm_dist = max(dn - 20.0, 0.0)
-                ls_zone = (mx + ls_dist * ux, mz + ls_dist * uz, h_deg)
-                lm_zone = (mx + lm_dist * ux, mz + lm_dist * uz, h_deg)
+                geo.E[b], geo.resel[b] = None, False
+                fc = geo._facts(wrap, raw, card, b, visible=False)
+                ls_zone = geo._line(wrap, fc, b, standoff_m)
+                lm_zone = geo._line(wrap, fc, b, 0.0)
                 if so["ptr"] == "LS":
-                    order = {**so, "zone": ls_zone, "goal": (ls_zone[0], ls_zone[1])}
+                    order = {**so, "zone": tuple(float(v) for v in ls_zone),
+                             "goal": (float(ls_zone[0]), float(ls_zone[1]))}
                 else:
-                    order = {**so, "zone": (mx, mz, h_deg), "goal": (mx, mz)}
+                    order = {**so, "zone": (float(wrap.tac.cx[b]), float(wrap.tac.cz[b]), float(wrap.tac.heading[b])),
+                             "goal": (float(fc["C"][0]), float(fc["C"][1]))}
 
                 f2 = dict(sf)
-                f2["fc"] = {"C": (mx, mz), "mem": mem, "E": E}
+                f2["fc"] = fc
                 f2["ls"] = ls_zone
                 f2["lm"] = lm_zone
-                f2["own_ranged_share"] = O2.ranged_share_card(card[b:b + 1], mem)
-                f2["enemy_ranged_share"] = O2.ranged_share_card(card[b:b + 1], E)
+                f2["own_ranged_share"] = O2.ranged_share_card(card[b:b + 1], fc["mem"])
+                f2["enemy_ranged_share"] = O2.ranged_share_card(card[b:b + 1], fc["E"])
 
                 axes = HD.axes_of(raw[b:b + 1], P.map_half)
                 ob = O2.observe_o2(raw[b:b + 1], card[b:b + 1], f2, order, sf["sec"], axes)

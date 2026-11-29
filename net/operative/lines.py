@@ -112,7 +112,8 @@ class Level:
         sk = [0.0] * 4
         sk[o["skill"]] = 1.0
         pt = [0.0] * 4
-        pt[POINTERS.index(o["ptr"])] = 1.0
+        if o["ptr"] in POINTERS:
+            pt[POINTERS.index(o["ptr"])] = 1.0
         d_go = math.hypot(float(C[0]) - o["goal"][0], float(C[1]) - o["goal"][1])
         d_ls = math.hypot(float(C[0]) - gls[0], float(C[1]) - gls[1])
         k = PLACE_M
@@ -127,23 +128,36 @@ class Level:
         return f
 
     def apply(self, side, raw, b, ptr, f, units, sec):
-        """The pointer's zone (module doc) through opside's _apply; the order in force set (born = sec)."""
+        """The pointer's zone (module doc) through opside's _apply; the order in force set (born = sec).
+        LM sets verb='destroy' (decide.VERBS index 0) and skill=1 ('attack') so melee infantry close in and engage;
+        LS / LR / L0 keep verb='hold' (decide.VERBS index 1) and skill=0 ('hold') for exact O0-1 parity."""
+        from net.tactic import decide as DC
         g = self.geo
         g.blocked = self.blocked[b]
         fc = f["fc"]
         frames = None
         if ptr == "LS":
             zone = f["ls"]
+            verb = DC.VERBS.index("hold")
+            skill = SKILLS.index("hold")
+        elif ptr == "LR":
+            zone = f["lr"] if "lr" in f else g._line(side, fc, b, float(f.get("lr_gap", self.c["standoff_m"])))
+            verb = DC.VERBS.index("hold")
+            skill = SKILLS.index("hold")
         elif ptr == "LM":
             zone = g._line(side, fc, b, 0.0)
+            verb = DC.VERBS.index("destroy")
+            skill = SKILLS.index("attack")
         elif ptr == "L0":
             zone, frames = g._stop(side, fc, b)
+            verb = DC.VERBS.index("hold")
+            skill = SKILLS.index("hold")
         else:
             raise ValueError(ptr)
-        g._apply(side, raw, b, zone, units, frames)
+        g._apply(side, raw, b, zone, units, frames, verb=verb)
         goal = g.goal[b]
         gl = (float(goal[0]), float(goal[1])) if goal is not None else (float(fc["C"][0]), float(fc["C"][1]))
-        self.order[b] = {"skill": 0, "ptr": ptr, "zone": tuple(float(v) for v in zone), "goal": gl, "born": float(sec)}
+        self.order[b] = {"skill": int(skill), "ptr": ptr, "zone": tuple(float(v) for v in zone), "goal": gl, "born": float(sec)}
         self.moved[b] = True
 
     def lord(self, side, raw, b, f):

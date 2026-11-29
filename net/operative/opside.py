@@ -269,9 +269,10 @@ class OpScript:
                 break
         return best[0], best[1]
 
-    def _apply(self, side, raw, b, zone, units, frames=None):
+    def _apply(self, side, raw, b, zone, units, frames=None, verb=None):
         """The zone of battle b through lower.Tacticians.apply(moved=True); frames {slot: (s, f)} (a HALT) written in
-        the zone's axes; the members' 'last' order KEEP (a move) or HOLD (a HALT); the arrival's point."""
+        the zone's axes; the members' 'last' order KEEP (a move) or HOLD (a HALT); the arrival's point.
+        verb: optional decide.VERBS index written to g.verb[b, 0] (None preserves side.groups0.verb bit-for-bit)."""
         from net.tactic import cfg as tcfg
         from sim import orders as O
         tac = side.tac
@@ -281,6 +282,8 @@ class OpScript:
                                torch.full_like(g.member, -1))
         g.cx, g.cz, g.heading = (tac.cx.view(B, tac.G).clone(), tac.cz.view(B, tac.G).clone(),
                                  tac.heading.view(B, tac.G).clone())
+        if verb is not None:
+            g.verb[b, 0] = int(verb)
         task = torch.zeros((B, tac.G), dtype=torch.bool, device=tac.dev)
         g.cx[b, 0], g.cz[b, 0], g.heading[b, 0] = zone
         task[b, 0] = True

@@ -125,13 +125,23 @@ def scene(seed, split, cause_kind="O2_HOLD", held=None, twin=None):
     hb = (h + 180.0) % 360.0
     fwd = (math.sin(math.radians(h)), math.cos(math.radians(h)))
 
+    moving = False
+    own_v = 0.0
     if cause_kind == "O2_HOLD":
         n_own_rng = 0 if rnd.random() < 0.7 else 1
         n_en_rng = n_own_rng
-        gap = rnd.uniform(48.0, 65.0) if held == "gap_m" else rnd.uniform(45.0, 92.0)
+        moving = rnd.random() < 0.50
+        if held == "gap_m":
+            gap = rnd.uniform(52.0, 95.0) if moving else rnd.uniform(45.0, 68.0)
+        else:
+            gap = rnd.uniform(52.0, 96.0) if moving else rnd.uniform(45.0, 92.0)
+        own_v = round(rnd.uniform(1.6, 3.0), 2) if moving else 0.0
         ptr = "LS"
-        sec = float(rnd.choice((60, 75, 90, 105)))
-        born = sec - float(rnd.choice((25, 30, 45, 60)))
+        born = float(rnd.choice((30, 45, 60)))
+        age = float(rnd.choice((20, 25, 30, 45, 60, 75, 90, 105, 120, 135, 150, 165, 180)))
+        sec = min(240.0, born + age)
+        if sec - born < 20.0:
+            born = max(30.0, sec - 20.0)
         en_mode = "hold"
     elif cause_kind == "O2_RNG":
         n_own_rng = 0 if rnd.random() < 0.65 else 1
@@ -217,6 +227,8 @@ def scene(seed, split, cause_kind="O2_HOLD", held=None, twin=None):
         "enemy_ranged_share": round(en_rs, 4),
         "order_age": round(sec - born, 3),
         "ptr": ptr,
+        "moving": bool(moving and not melee),
+        "own_v": float(own_v if (moving and not melee) else 0.0),
     }
     teacher_ptr, teacher_why = O2.teach_o2(snap_facts, snap_order)
     if twin is not None:

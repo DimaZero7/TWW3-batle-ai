@@ -117,7 +117,7 @@ OWN_SHOOTERS_TWIN = {
     "skv": ["wh2_dlc12_skv_inf_warplock_jezzails_0", "wh2_main_skv_inf_skavenslave_slingers_0"],
 }
 
-TWIN_KINDS = ("SFM_NO_THREAT", "SFM_HAS_RNG", "SFM_ALREADY", "SFM_NO_FOREST")
+TWIN_KINDS = ("SFM_NO_THREAT", "SFM_HAS_RNG", "SFM_ALREADY", "SFM_NO_FOREST", "SFM_ATT")
 HELD_AXES = ("unit", "captured", "forest_geom")
 CAPTURED_MAPS = ("ksl_plains_01", "ksl_river_01")
 
@@ -417,7 +417,7 @@ def scene(seed, split, held=None, twin=None):
     f1, f2, mine, theirs = _draw_armies(rnd, held=held, n_override=n_ov)
     enemy = rnd.choice(("human", "nearest"))
     dz = rnd.uniform(-40.0, 40.0)
-    att = 1 if rnd.random() < 0.25 else 0
+    att = 0
 
     if held == "captured":
         mp_choice = "ksl_river_01" if (int(seed) % 5 in (1, 3)) else "ksl_plains_01"
@@ -495,6 +495,9 @@ def scene(seed, split, held=None, twin=None):
     elif twin == "SFM_NO_FOREST":
         sp["map"] = "flat"
         assert S3C.label_s3(sp) == 0, f"seed {seed}: SFM_NO_FOREST fired!"
+    elif twin == "SFM_ATT":
+        sp["att"] = 1
+        assert S3C.label_s3(sp) == 0, f"seed {seed}: SFM_ATT fired!"
 
     return sp
 
