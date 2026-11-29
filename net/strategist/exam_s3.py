@@ -275,10 +275,20 @@ def make_search_when_hidden_enemy(batch, device):
                 tz = self.wz[ar, self.wp_idx]
             mv = O.hold(st.B, st.N, st.device)
             mv.kind[:] = O.MOVE
-            dx_lat = (u["x"] - cx[:, None]).clamp(-90.0, 90.0) * 0.5
-            dz_lat = (u["z"] - cz[:, None]).clamp(-90.0, 90.0) * 0.5
-            mv.x = tx[:, None] + dx_lat
-            mv.z = tz[:, None] + dz_lat
+            # Spread units laterally by slot index AND keep ranged units -35 m behind melee line
+            # so shooters never clump onto identical infantry waypoints.
+            b_rad = self.wb * (math.pi / 180.0)
+            fwd_x = torch.sin(b_rad)[:, None]
+            fwd_z = torch.cos(b_rad)[:, None]
+            right_x = torch.cos(b_rad)[:, None]
+            right_z = -torch.sin(b_rad)[:, None]
+            slot_idx = torch.arange(st.N, device=st.device, dtype=torch.float32)[None, :]
+            mid_idx = (slot_idx * s2_units.float()).sum(1, keepdim=True) / cnt[:, None]
+            lat_off = ((slot_idx - mid_idx) * 28.0).clamp(-110.0, 110.0)
+            is_rng = u["range"] > 0
+            depth_off = torch.where(is_rng, torch.full_like(lat_off, -35.0), torch.zeros_like(lat_off))
+            mv.x = tx[:, None] + lat_off * right_x + depth_off * fwd_x
+            mv.z = tz[:, None] + lat_off * right_z + depth_off * fwd_z
             mv.face = self.wb[:, None].expand(st.B, st.N)
             mv.run = torch.ones((st.B, st.N), dtype=torch.bool, device=st.device)
             mask = no_seen[:, None] & s2_units
@@ -292,6 +302,7 @@ def cmd_battle(a):
     from net.stage0 import battle as BA
     from net.stage0 import watch as W
     from net.strategist import s1_net as SN
+    from net.strategist import s2_forest as S2F
     from net.tactic import ckpt as TK
     from net.tactic import exam_pin as EP
     from net.tactic import learn as LN
@@ -302,15 +313,37 @@ def cmd_battle(a):
 
     P = load()
     t0 = time.time()
-    specs = S3S.battle_eval_specs(n=int(a.n or 64), seed0=625_000_000)
+    specs = S3S.battle_eval_specs(n=int(a.n or 64), seed0=625_000_000, include_att1=True)
     s3_net, _ = S3C.restore_s3(a.s3_ckpt, device=a.device)
     s3_net.eval()
-    obs = S3C.observe_s3(specs, device=a.device, P=P, chunk=64)
-    k_net = SN.choose(s3_net, obs, device=a.device)
-    k_keep = [0] * len(specs)
+    obs3 = S3C.observe_s3(specs, device=a.device, P=P, chunk=64)
+    k_net = SN.choose(s3_net, obs3, device=a.device)
+
+    # Parent comparison: weights/strategist/s0_2/final.pt (falls back to KEEP if parent_ckpt == 'KEEP')
+    if a.parent_ckpt and str(a.parent_ckpt).upper() != "KEEP":
+        s2_net, _ = S2F.restore_s2(a.parent_ckpt, device=a.device)
+        s2_net.eval()
+        obs2 = S2F.observe_s2(specs, device=a.device, P=P, chunk=64)
+        k_parent = SN.choose(s2_net, obs2, device=a.device)
+        parent_label = str(a.parent_ckpt)
+    else:
+        k_parent = [0] * len(specs)
+        parent_label = "KEEP"
     tactic_net = TK.restore(a.tactic, a.device)[0].eval()
 
-    def _run_arm(ks):
+    class _S3BattleWatch(W.PinWatch):
+        def _init(self, st):
+            super()._init(st)
+            self.first_dmg = torch.full((self.B,), float("nan"), device=self.dev)
+            self.hp_init_tot = st.u["hp_abs"].sum(1).clone()
+
+        def __call__(self, sec, st):
+            super().__call__(sec, st)
+            lost = st.u["hp_abs"].sum(1) < (self.hp_init_tot - 1e-3)
+            newly = lost & ~torch.isfinite(self.first_dmg)
+            self.first_dmg = torch.where(newly, torch.full_like(self.first_dmg, float(sec + 1)), self.first_dmg)
+
+    def _run_arm(ks, use_search_ai):
         b_specs = []
         for sp, k in zip(specs, ks):
             s = copy.deepcopy(sp)
@@ -335,13 +368,19 @@ def cmd_battle(a):
             u = watch.st.u
             hp_tr = W.hp_trade(u, watch.lord).detach().cpu()
             tc = watch.t_contact.detach().cpu()
+            fdmg = watch.first_dmg.detach().cpu()
+            done_t = watch.t_end.detach().cpu()
             for j, i in enumerate(ii):
                 t_c = float(tc[j].item())
+                t_d = float(fdmg[j].item())
                 res[i] = {
                     "hp_trade": float(hp_tr[j].item()),
                     "k_choice": int(ks[i]),
+                    "att": int(specs[i]["att"]),
                     "contact": bool(math.isfinite(t_c)),
-                    "t_contact": round(t_c, 1) if math.isfinite(t_c) else None,
+                    "first_melee": round(t_c, 1) if math.isfinite(t_c) else None,
+                    "first_damage": round(t_d, 1) if math.isfinite(t_d) else None,
+                    "timeout": bool(float(done_t[j].item()) < 0.0 or float(done_t[j].item()) >= float(a.limit)),
                 }
 
         pl = [None]
@@ -354,33 +393,64 @@ def cmd_battle(a):
         with SHS.ctx():
             EP.run_player(
                 "N", b_specs, seeds, a.chunk, SimpleNamespace(device=a.device, sim=""), P,
-                make=make, on_chunk=keep, watch_cls=W.PinWatch, full=True, by_limit=False,
+                make=make, on_chunk=keep, watch_cls=_S3BattleWatch, full=True, by_limit=False,
                 group_player=lambda: (pl[0][1], pl[0][2]), battles=BA.scene_battles,
-                enemy=make_search_when_hidden_enemy,
+                enemy=make_search_when_hidden_enemy if use_search_ai else None,
             )
         return [res[i] for i in range(len(b_specs))]
 
-    rn = _run_arm(k_net)
-    rk = _run_arm(k_keep)
-    d_trade = [x["hp_trade"] - y["hp_trade"] for x, y in zip(rn, rk)]
-    d_both = [x["hp_trade"] - y["hp_trade"] for x, y in zip(rn, rk) if x["contact"] and y["contact"]]
-    net_contact = sum(1 for r in rn if r["contact"]) / max(len(rn), 1)
-    keep_contact = sum(1 for r in rk if r["contact"]) / max(len(rk), 1)
+    def _summarize_mode(rn, rp):
+        d_all = [x["hp_trade"] - y["hp_trade"] for x, y in zip(rn, rp)]
+        d_both = [x["hp_trade"] - y["hp_trade"] for x, y in zip(rn, rp) if x["contact"] and y["contact"]]
+        n = max(len(rn), 1)
+        c_both = sum(1 for x, y in zip(rn, rp) if x["contact"] and y["contact"])
+        c_net_only = sum(1 for x, y in zip(rn, rp) if x["contact"] and not y["contact"])
+        c_par_only = sum(1 for x, y in zip(rn, rp) if (not x["contact"]) and y["contact"])
+        c_neither = sum(1 for x, y in zip(rn, rp) if (not x["contact"]) and (not y["contact"]))
+        return {
+            "contact_share": {"NET": round(sum(1 for r in rn if r["contact"]) / n, 4),
+                              "PARENT": round(sum(1 for r in rp if r["contact"]) / n, 4)},
+            "contact_matrix": {"both": c_both, "net_only": c_net_only, "parent_only": c_par_only, "neither": c_neither},
+            "timeout_share": {"NET": round(sum(1 for r in rn if r["timeout"]) / n, 4),
+                              "PARENT": round(sum(1 for r in rp if r["timeout"]) / n, 4)},
+            "first_damage_mean": {
+                "NET": _paired_stat([r["first_damage"] for r in rn if r["first_damage"] is not None])["mean"],
+                "PARENT": _paired_stat([r["first_damage"] for r in rp if r["first_damage"] is not None])["mean"],
+            },
+            "first_melee_mean": {
+                "NET": _paired_stat([r["first_melee"] for r in rn if r["first_melee"] is not None])["mean"],
+                "PARENT": _paired_stat([r["first_melee"] for r in rp if r["first_melee"] is not None])["mean"],
+            },
+            "hp_trade": {
+                "NET": _paired_stat([r["hp_trade"] for r in rn]),
+                "PARENT": _paired_stat([r["hp_trade"] for r in rp]),
+                "all_starts_paired_diff": _paired_stat(d_all),
+                "both_fought_paired_diff": _paired_stat(d_both),
+            },
+        }
+
+    # Run BOTH original AI and search-when-hidden AI separately!
+    rn_search = _run_arm(k_net, use_search_ai=True)
+    rp_search = _run_arm(k_parent, use_search_ai=True)
+    rn_orig = _run_arm(k_net, use_search_ai=False)
+    rp_orig = _run_arm(k_parent, use_search_ai=False)
+
+    def_idx = [i for i, sp in enumerate(specs) if int(sp["att"]) == 0]
+    att_idx = [i for i, sp in enumerate(specs) if int(sp["att"]) == 1]
     out = {
-        "n": len(specs), "s3_ckpt": str(a.s3_ckpt), "s3_sha256": TR3.sha256_file(a.s3_ckpt),
-        "tactic_ckpt": str(a.tactic),
-        "moved_to_cover": {"count": sum(1 for k in k_net if k > 0), "share": round(sum(1 for k in k_net if k > 0) / max(len(specs), 1), 4)},
-        "contact_share": {
-            "NET": round(net_contact, 4),
-            "KEEP": round(keep_contact, 4),
-            "both_fought_n": len(d_both),
+        "n": len(specs), "n_def": len(def_idx), "n_att": len(att_idx),
+        "s3_ckpt": str(a.s3_ckpt), "s3_sha256": TR3.sha256_file(a.s3_ckpt),
+        "parent_ckpt": parent_label, "tactic_ckpt": str(a.tactic),
+        "moved_to_cover_def": {
+            "count": sum(1 for i in def_idx if k_net[i] > 0),
+            "share": round(sum(1 for i in def_idx if k_net[i] > 0) / max(len(def_idx), 1), 4),
         },
-        "hp_trade": {
-            "NET": _paired_stat([r["hp_trade"] for r in rn]),
-            "KEEP": _paired_stat([r["hp_trade"] for r in rk]),
-            "paired_diff": _paired_stat(d_trade),
-            "both_fought_paired_diff": _paired_stat(d_both),
+        "moved_to_cover_att": {
+            "count": sum(1 for i in att_idx if k_net[i] > 0),
+            "share": round(sum(1 for i in att_idx if k_net[i] > 0) / max(len(att_idx), 1), 4),
         },
+        "search_ai": _summarize_mode(rn_search, rp_search),
+        "original_ai": _summarize_mode(rn_orig, rp_orig),
         "wall_s": round(time.time() - t0, 1),
     }
     _save_json(a.out, out)
@@ -418,6 +488,7 @@ def main():
 
     p3 = sub.add_parser("battle")
     p3.add_argument("--s3-ckpt", default="weights/strategist/s0_3/final.pt")
+    p3.add_argument("--parent-ckpt", default="weights/strategist/s0_2/final.pt")
     p3.add_argument("--tactic", default="weights/tactic/s3a/final.pt")
     p3.add_argument("--n", type=int, default=64)
     p3.add_argument("--chunk", type=int, default=64)

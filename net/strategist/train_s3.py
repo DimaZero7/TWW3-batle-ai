@@ -287,7 +287,7 @@ def main():
     ap.add_argument("--epochs", type=int, default=80)
     ap.add_argument("--batch", type=int, default=128)
     ap.add_argument("--lr", type=float, default=3e-3)
-    ap.add_argument("--lr-backbone", type=float, default=2e-4)
+    ap.add_argument("--lr-backbone", type=float, default=0.0)
     ap.add_argument("--seed", type=int, default=43)
     a = ap.parse_args()
 
@@ -318,15 +318,27 @@ def main():
     print(json.dumps({"data_s": round(time.time() - t0, 1), "buckets": bucket_counts}), flush=True)
 
     net, _ = S3C.StratNet3.from_s2_ckpt(a.init, device=a.device)
-    head_mods = (net.s1, net.s2, net.pick, net.f1, net.f1b, net.f2, net.c1, net.c1b, net.c2)
-    head_ids = {id(p) for m in head_mods for p in m.parameters()} | {id(net.keep_bias)}
-    head_params = [p for p in net.parameters() if p.requires_grad and id(p) in head_ids]
-    back_params = [p for p in net.parameters() if p.requires_grad and id(p) not in head_ids]
-    params = head_params + back_params
-    opt = torch.optim.AdamW([
-        {"params": head_params, "lr": a.lr},
-        {"params": back_params, "lr": a.lr_backbone},
-    ], weight_decay=1e-4)
+    # Only the gated 0-init S0-3 residual (c1, c1b, c2) trains when lr_backbone == 0.0:
+    # locks s1/s2/pick/f_res bit-for-bit to accepted s0_2 so S0-1/S0-2 & H QUIET_NO_THREAT NEVER drift!
+    c_mods = (net.c1, net.c1b, net.c2)
+    c_ids = {id(p) for m in c_mods for p in m.parameters()}
+    if float(a.lr_backbone) <= 0.0:
+        for p in net.parameters():
+            if id(p) not in c_ids:
+                p.requires_grad_(False)
+        head_params = [p for p in net.parameters() if p.requires_grad]
+        params = head_params
+        opt = torch.optim.AdamW([{"params": head_params, "lr": a.lr}], weight_decay=1e-4)
+    else:
+        head_mods = (net.s1, net.s2, net.pick, net.f1, net.f1b, net.f2, net.c1, net.c1b, net.c2)
+        head_ids = {id(p) for m in head_mods for p in m.parameters()} | {id(net.keep_bias)}
+        head_params = [p for p in net.parameters() if p.requires_grad and id(p) in head_ids]
+        back_params = [p for p in net.parameters() if p.requires_grad and id(p) not in head_ids]
+        params = head_params + back_params
+        opt = torch.optim.AdamW([
+            {"params": head_params, "lr": a.lr},
+            {"params": back_params, "lr": a.lr_backbone},
+        ], weight_decay=1e-4)
     sched = torch.optim.lr_scheduler.CosineAnnealingLR(opt, T_max=a.epochs, eta_min=a.lr * 0.03)
 
     best = None

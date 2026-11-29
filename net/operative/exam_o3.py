@@ -1,14 +1,17 @@
-"""Exam, preflight, and retention runner for Operative O0-3
+"""Exam, preflight, retention, and live combined-arms battle runner for Operative O0-3
 ('Ranged Standoff LR Under Own Ranged Superiority').
 
 Subcommands:
     preflight  teach_o3 unit table + O0-1/O0-2 teacher_conflict == 0.0 + zero_diff == 0.0 (when torch available)
-               + O0-3 scene balance & label sanity.
+               + disjoint train/held range verification + non-deploy ptr mix + O0-3 scene balance.
     eval       Evaluate OpNet3 on S (n=192) or H (n=96) -> saves JSON, enforces gates.
     retention  Evaluate OpNet3 on O0-2 S (n=192) -> saves JSON, enforces gates.
+    battle     Paired live combined-arms (infantry + shooters + lord) battles O0-3 vs O0-2,
+               logging shooters_with_target, first_volley_s, hp_trade, timeout, contact, and ammo-loss exit.
 """
 import argparse
 import json
+import math
 import time
 from collections import Counter
 from pathlib import Path
@@ -18,6 +21,7 @@ try:
 except ImportError:
     torch = None
 
+from net.operative import o2_assault as O2
 from net.operative import o3_standoff as O3
 from net.operative import scenes_o2 as SO2
 from net.operative import scenes_o3 as SO3
@@ -42,8 +46,19 @@ def cmd_preflight(a):
     else:
         zd = {"skipped": "torch_unavailable_on_host_python"}
 
+    sp_tr = SO3.set_specs(40, 750_000_000, "train")
     sp_s = SO3.set_specs(a.n_scenes, 770_000_000, "S")
-    sp_h = SO3.held_specs(n=32, seed0=780_000_000)
+    sp_h = SO3.held_specs(n=40, seed0=780_000_000)
+
+    # Assert strict range disjointness: train <= 145 m, held==range_m >= 160 m
+    tr_max_r = max(O3.own_eff_range_keys(s["mine"]) for s in sp_tr)
+    h_rng_min = min(O3.own_eff_range_keys(s["mine"]) for s in sp_h if s["held"] == "range_m")
+    assert tr_max_r <= 145.0, f"Range leak into train: max={tr_max_r}m > 145m"
+    assert h_rng_min >= 160.0, f"Held range_m too short: min={h_rng_min}m < 160m"
+
+    ptrs_s = Counter(s["o3"]["snap_order"]["ptr"] for s in sp_s)
+    assert ptrs_s["deploy"] < len(sp_s), f"O0-3 S set is 100% deploy: {dict(ptrs_s)}"
+
     kinds_s = Counter(s["o3"]["kind"] for s in sp_s)
     labels_s = Counter(s["o3"]["teacher"] or "KEEP" for s in sp_s)
     axes_h = Counter(s["held"] for s in sp_h)
@@ -53,7 +68,8 @@ def cmd_preflight(a):
         "table_o3_passed": len(tbl),
         "zero_diff": zd,
         "teacher_conflict_o1_o2": cf,
-        "scenes_S": {"n": len(sp_s), "kinds": dict(kinds_s), "labels": dict(labels_s)},
+        "range_disjoint": {"train_max_m": tr_max_r, "held_range_min_m": h_rng_min, "passed": True},
+        "scenes_S": {"n": len(sp_s), "kinds": dict(kinds_s), "labels": dict(labels_s), "ptrs": dict(ptrs_s)},
         "scenes_H": {"n": len(sp_h), "axes": dict(axes_h), "labels": dict(labels_h)},
         "wall_s": round(time.time() - t0, 2),
         "passed": True,
@@ -82,11 +98,13 @@ def cmd_eval(a):
             idx = [i for i, sp in enumerate(specs) if sp.get("held") == ax]
             axes[ax] = TRO3.eval_o3_obs(net, [specs[i] for i in idx], [obs[i] for i in idx], device=a.device)
     m_min = 0.90 if a.set == "S" else 0.85
+    ae_ok = (tbl["AMMO_EXIT"]["n"] == 0) or (tbl["AMMO_EXIT"]["share"] is not None and tbl["AMMO_EXIT"]["share"] >= m_min)
     passed = (
         tbl["MAKES_LR"]["share"] is not None and tbl["MAKES_LR"]["share"] >= m_min
         and tbl["BAL_LS"]["share"] is not None and tbl["BAL_LS"]["share"] >= m_min
+        and ae_ok
         and all(tbl[f"QUIET_{k[4:]}"]["share"] is not None and tbl[f"QUIET_{k[4:]}"]["share"] <= 0.03
-                for k in ("O3N_DEF", "O3N_COME", "O3N_IN_RANGE"))
+                for k in SO3.QUIET_TWIN_KINDS)
     )
     out = {
         "set": a.set, "ckpt": str(a.ckpt), "ckpt_sha256": TRO3.sha256_file(a.ckpt),
@@ -126,6 +144,169 @@ def cmd_retention(a):
         raise SystemExit("O0-3 retention on O0-2 FAILED!")
 
 
+def _run_o3_battles(specs, side_fn, tac_ckpt, device, P, chunk=8):
+    """Run paired combined-arms battles (infantry + shooters + lord, ranged_group=True, lord_script='group')
+    collecting shooters_with_target, first_volley_s, hp_trade, contact, timeout, and LR/LS/LM counts."""
+    from net.matchup import duel as DU
+    from net.operative import enemy as OE
+    from net.stage0 import battle as BA
+    from net.stage0 import watch as W
+    from net.tactic import pin as PN
+    from net.tactic import raw as TR
+    from net.tactic import shootgrp as SG
+    from net.tactic import side as TS
+
+    tac_net, _ = PN.restore(tac_ckpt, device=device) if tac_ckpt else (None, None)
+    rows = []
+    for a in range(0, len(specs), chunk):
+        part = specs[a:a + chunk]
+        ps = max(BA.PER_SIDE, max(max(len(s["mine"]), len(s["theirs"])) for s in part) + 1)
+        B = len(part)
+        tac_p = PN.NetPlayer(tac_net, greedy=True) if tac_net is not None else PN.Keep()
+        s1 = side_fn(tac_p, part)
+        s2 = OE.O1Enemy(part)
+        w = W.Watch()
+        maps = [s["map"] for s in part]
+        st, card = DU.build(BA.NAME, BA.scene_battles(part), device, P, ps, maps=maps)
+        u0 = st.u
+        hp1_0 = (u0["hp"] * (u0["side"] == 1)).sum(1).clamp(min=1.0).clone()
+        hp2_0 = (u0["hp"] * (u0["side"] == 2)).sum(1).clamp(min=1.0).clone()
+        am0 = u0["a"].clone()
+        rng_m1 = (u0["side"] == 1) & ~u0["lord"] & SG.is_missile_infantry(card)
+
+        # Apply empty_ammo if spec requests ammo-exit check
+        for b, sp in enumerate(part):
+            ea = sp.get("empty_ammo")
+            if ea:
+                for j, on in enumerate(ea.get("mine") or []):
+                    if on:
+                        u0["a"][b, 1 + j] = 0.0
+                        am0[b, 1 + j] = 0.0
+
+        s1.start(st, P, device, card, None)
+        s2.start(st, P, device, card, None)
+        w.start(st, card)
+        seer = TR.Seer(P)
+        first_volley = [None] * B
+        swt_sum = [0.0] * B
+        swt_n = [0] * B
+        limit = max(int(s.get("limit", 360)) for s in part)
+
+        for sec in range(limit):
+            if bool(st.done.all()):
+                break
+            raw = seer.raw(st)
+            s1.tick(st, raw)
+            s2.tick(st, raw)
+            if sec >= 30 and sec % 5 == 0:
+                u = st.u
+                for b in range(B):
+                    if bool(st.done[b]):
+                        continue
+                    sh = rng_m1[b] & (u["men"][b] > 0) & ~u["r"][b] & (u["a"][b] > 0)
+                    if bool(sh.any()):
+                        en = (u["side"][b] == 2) & (u["men"][b] > 0) & ~u["r"][b]
+                        if bool(en.any()):
+                            dmat = torch.cdist(
+                                torch.stack([u["x"][b], u["z"][b]], -1),
+                                torch.stack([u["x"][b], u["z"][b]], -1),
+                            )
+                            in_r = (dmat[sh][:, en] <= u["range"][b, sh, None]).any(1)
+                            swt_sum[b] += float(in_r.float().mean().item())
+                            swt_n[b] += 1
+                    if first_volley[b] is None and bool((rng_m1[b] & (u["a"][b] < am0[b] - 1e-3)).any()):
+                        first_volley[b] = sec
+            for j in range(10):
+                o1 = s1.orders(st, j)
+                o2 = s2.orders(st, j)
+                st.step(o1.merge(o2, st.u["side"] == 2))
+            w.tick(st)
+
+        u = st.u
+        hp1 = (u["hp"] * (u["side"] == 1)).sum(1) / hp1_0
+        hp2 = (u["hp"] * (u["side"] == 2)).sum(1) / hp2_0
+        trades = (hp1 - hp2).detach().cpu().tolist()
+        tc = w.t_contact.detach().cpu().tolist()
+        for b, sp in enumerate(part):
+            b_ticks = [t for t in s1.ticks if t[0] == b]
+            ptrs = [O3.POINTERS_O3[t[3]] for t in b_ticks if t[3] >= 0 and t[3] < len(O3.POINTERS_O3)]
+            rows.append({
+                "seed": int(sp["seed"]),
+                "hp_trade": round(float(trades[b]), 4),
+                "contact": bool(math.isfinite(tc[b])),
+                "t_contact": None if not math.isfinite(tc[b]) else round(float(tc[b]), 1),
+                "timeout": not bool(st.done[b].item()),
+                "first_volley_s": first_volley[b],
+                "shooters_with_target": round(swt_sum[b] / max(swt_n[b], 1), 4),
+                "n_lr": sum(1 for p in ptrs if p == "LR"),
+                "n_ls": sum(1 for p in ptrs if p == "LS"),
+                "n_lm": sum(1 for p in ptrs if p == "LM"),
+            })
+    return rows
+
+
+def cmd_battle(a):
+    assert torch is not None, "battle requires PyTorch"
+    from sim.params import load
+    P = load()
+    t0 = time.time()
+    specs = SO3.battle_eval_specs(n=int(a.n), seed0=775_000_000, empty_ammo=False)
+    ammo_specs = SO3.battle_eval_specs(n=max(4, int(a.n) // 4), seed0=776_000_000, empty_ammo=True)
+
+    o3_net, _ = O3.restore_o3(a.ckpt, device=a.device) if a.ckpt and Path(a.ckpt).exists() else (None, None)
+    o3_player = O3.NetPlayerO3(o3_net) if o3_net is not None else O3.TeachO3Player()
+
+    o2_net, _ = O2.restore_o2(a.o2_ckpt, device=a.device) if a.o2_ckpt and Path(a.o2_ckpt).exists() else (None, None)
+    o2_player = O2.NetPlayerO2(o2_net) if o2_net is not None else O2.TeachO2Player()
+
+    r_o3 = _run_o3_battles(
+        specs,
+        lambda tp, part: O3.O3Side(tp, o3_player, part, seed=a.seed, lord_script="group", ranged_group=True),
+        a.tactic_ckpt, a.device, P, chunk=a.chunk,
+    )
+    r_o2 = _run_o3_battles(
+        specs,
+        lambda tp, part: O2.O2Side(tp, o2_player, part, seed=a.seed, lord_script="group", ranged_group=True),
+        a.tactic_ckpt, a.device, P, chunk=a.chunk,
+    )
+    r_ammo = _run_o3_battles(
+        ammo_specs,
+        lambda tp, part: O3.O3Side(tp, o3_player, part, seed=a.seed, lord_script="group", ranged_group=True),
+        a.tactic_ckpt, a.device, P, chunk=a.chunk,
+    )
+
+    def _agg(rows):
+        n = max(len(rows), 1)
+        fvs = [r["first_volley_s"] for r in rows if r["first_volley_s"] is not None]
+        return {
+            "n": len(rows),
+            "hp_trade": round(sum(r["hp_trade"] for r in rows) / n, 4),
+            "shooters_with_target": round(sum(r["shooters_with_target"] for r in rows) / n, 4),
+            "volley_share": round(len(fvs) / n, 4),
+            "first_volley_s": round(sum(fvs) / len(fvs), 1) if fvs else None,
+            "contact_share": round(sum(1 for r in rows if r["contact"]) / n, 4),
+            "timeout_share": round(sum(1 for r in rows if r["timeout"]) / n, 4),
+            "lr_share": round(sum(1 for r in rows if r["n_lr"] > 0) / n, 4),
+            "lm_share": round(sum(1 for r in rows if r["n_lm"] > 0) / n, 4),
+        }
+
+    diffs = [a_r["hp_trade"] - b_r["hp_trade"] for a_r, b_r in zip(r_o3, r_o2)]
+    out = {
+        "n": len(specs),
+        "o3_player": getattr(o3_player, "name", "O3"),
+        "o2_player": getattr(o2_player, "name", "O2"),
+        "o3": _agg(r_o3),
+        "o2": _agg(r_o2),
+        "paired_diff_vs_o2": round(sum(diffs) / max(len(diffs), 1), 4),
+        "ammo_exit": _agg(r_ammo),
+        "per_seed": [{"seed": a_r["seed"], "o3": a_r, "o2": b_r, "diff": round(d, 4)}
+                     for a_r, b_r, d in zip(r_o3, r_o2, diffs)],
+        "wall_s": round(time.time() - t0, 1),
+    }
+    _save_json(a.out, out)
+    print(json.dumps({k: v for k, v in out.items() if k != "per_seed"}, ensure_ascii=False), flush=True)
+
+
 def main():
     ap = argparse.ArgumentParser()
     sub = ap.add_subparsers(dest="cmd", required=True)
@@ -153,6 +334,17 @@ def main():
     p2.add_argument("--device", default=dev_def)
     p2.add_argument("--out", required=True)
     p2.set_defaults(fn=cmd_retention)
+
+    p3 = sub.add_parser("battle")
+    p3.add_argument("--ckpt", default="weights/operative/o0_3/final.pt")
+    p3.add_argument("--o2-ckpt", default="weights/operative/o0_2/final.pt")
+    p3.add_argument("--tactic-ckpt", default="weights/tactic/s3a/final.pt")
+    p3.add_argument("--n", type=int, default=16)
+    p3.add_argument("--chunk", type=int, default=8)
+    p3.add_argument("--seed", type=int, default=7703)
+    p3.add_argument("--device", default=dev_def)
+    p3.add_argument("--out", required=True)
+    p3.set_defaults(fn=cmd_battle)
 
     a = ap.parse_args()
     a.fn(a)

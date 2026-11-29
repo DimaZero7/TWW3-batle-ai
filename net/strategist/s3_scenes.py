@@ -527,12 +527,13 @@ def held_specs(n=96, seed0=630_000_000):
     return out
 
 
-def battle_eval_specs(n=64, seed0=625_000_000):
+def battle_eval_specs(n=64, seed0=625_000_000, include_att1=True):
+    """Build battle eval specs: 75% att==0 (defender cover) + 25% att==1 (attacker must NOT retreat into forest)."""
     assert_seed_range("S", seed0, n)
     out = []
     for i in range(n):
         sp = scene(int(seed0) + i, "S", held=None, twin=None)
-        sp["att"] = 0
+        sp["att"] = 1 if (include_att1 and (i % 4 == 3)) else 0
         sp["enemy"] = "human" if i % 2 == 0 else "nearest"
         out.append(sp)
     return out

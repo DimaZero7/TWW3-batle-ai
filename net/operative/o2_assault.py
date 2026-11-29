@@ -61,24 +61,52 @@ def ranged_share_keys(unit_keys):
     return float(sum(1 for k in unit_keys if is_ranged_key(k))) / float(len(unit_keys))
 
 
-def ranged_share_card(card1, mask):
-    """Fraction of ranged units in `mask` [N] using passport card [1, N, 69] (p28 has_missile | p39 | p41 | p47)."""
+def ranged_share_card(card1, mask, raw1=None):
+    """Fraction of ranged units in `mask` [N] using passport card [1, N, 69] (p28 has_missile | p39 | p41 | p47).
+    When `raw1` [1, N, RAW] is passed, only ammo-bearing shooters (`am > 0`) count as active ranged threat."""
     n = int(mask.sum().item())
     if n <= 0:
         return 0.0
     c = card1[0]
     rng = (c[:, 28] > 0.5) | (c[:, 39] > 0.5) | (c[:, 41] > 0.5) | (c[:, 47] > 0.5)
+    if raw1 is not None:
+        from net.tactic import raw as TR
+        rng = rng & (raw1[0, :, TR.I["ammo"]] > 0.0)
     return float((rng & mask).sum().item()) / float(n)
+
+
+def own_army_mask(side, raw, b, fc):
+    """All standing non-lord friendly units (grp 0 melee + grp 2 ranged when `side.ranged` is active)."""
+    mem = fc["mem"]
+    if getattr(side, "ranged", None) is not None:
+        from net.tactic import raw as TR
+        I = TR.I
+        S = raw[b]
+        ok = (S[:, I["alive"]] > 0) & ~(S[:, I["r"]] > 0)
+        mem = mem | (side.ranged[b] & ok)
+    return mem
 
 
 # ------------------------------------------------------------------ stateless teacher teach_o2
 
+def lm_locked(f, order=None, c=None):
+    """Single shared LM transition predicate used by BOTH teach_o2 and legal_o2:
+    True iff currently on LM AND enemy has NOT withdrawn past far_gap_m (100 m).
+    - While locked: LS and LM are masked out (KEEP only), preventing regression from assault back to standoff.
+    - If enemy withdraws beyond far_gap_m (> 100 m): BOTH teacher and legal mask unlock LS/LM re-issue."""
+    far_gap_m = float(c["far_gap_m"]) if c and "far_gap_m" in c else FAR_GAP_M
+    ptr = str(order["ptr"]) if order is not None else str(f.get("ptr", ""))
+    on_lm = bool(f.get("lm_same", False)) or (ptr == "LM")
+    return on_lm and (float(f.get("gap", 0.0)) <= far_gap_m)
+
+
 def teach_o2(f, order=None, c=None):
-    """Stateless O0-2 operative teacher (0.0% conflict with O0-1 advance.teach on all O0-1 scenes):
+    """Stateless O0-2 operative teacher (0.0% conflict with O0-1 advance.teach on all O0-1 scenes,
+    and 100% consistent with legal_o2 across all ptr/gap states):
       1. Common gates: att == 1, sec >= start_s, ~melee, ~comer, e_close_max < comes_ms.
+      1b. LM lock: if lm_locked(f, order, c) (on LM and enemy within far_gap_m) -> None ('keep').
       2. O0-2b (enemy ranged superiority): enemy_ranged_share > own_ranged_share + 0.15 & gap <= 140 m & ~lm_same -> 'LM'.
-      3. O0-1  (standoff advance): gap > 100 m & ptr != 'LS' & ~ls_same -> 'LS'
-               (also re-issues 'LS' if gap > 100 m & ~ls_same for full O0-1 parity).
+      3. O0-1  (standoff advance): gap > 100 m & ~ls_same -> 'LS'.
       4. O0-2a (passive holder after LS): ptr == 'LS' & gap <= 100 m & order_age >= 20 s & ~lm_same -> 'LM'.
       5. Else None ('KEEP').
     Returns (pointer | None, reason_str).
@@ -98,6 +126,9 @@ def teach_o2(f, order=None, c=None):
         return None, "comer"
     if float(f["e_close_max"]) >= comes_ms:
         return None, "comes"
+
+    if lm_locked(f, order, c):
+        return None, "keep"
 
     gap = float(f["gap"])
     ptr = str(order["ptr"]) if order is not None else str(f.get("ptr", "deploy"))
@@ -145,11 +176,16 @@ def cand_feats_o2(order, C, ls_zone, lm_zone):
     ]
 
 
-def legal_o2(f):
-    """[3] bool: KEEP always legal; once ptr == 'LM' (or lm_same), mask out BOTH LS and LM so Operative never
-    regresses from assault back to standoff; otherwise LS unless ls_same and LM always legal."""
-    on_lm = bool(f.get("lm_same", False)) or (str(f.get("ptr", "")) == "LM")
-    return [True, (not bool(f.get("ls_same", False))) and (not on_lm), not on_lm]
+def legal_o2(f, order=None, c=None):
+    """[3] bool: KEEP always legal; uses the exact same lm_locked rule as teach_o2:
+    - While on LM and enemy within far_gap_m (<= 100 m): masks out BOTH LS and LM (KEEP only).
+    - If enemy withdraws past far_gap_m (> 100 m): unlocks LS (unless ls_same) and LM (unless lm_same)."""
+    locked = lm_locked(f, order, c)
+    return [
+        True,
+        (not bool(f.get("ls_same", False))) and (not locked),
+        (not bool(f.get("lm_same", False))) and (not locked),
+    ]
 
 
 def mission_feats_o2(f, sec):
@@ -217,7 +253,8 @@ def table_o2():
 if torch is not None:
 
     def enrich_facts_o2(level, side, raw, card, b, f):
-        """Enrich lines.Level.facts dict `f` with O0-2 fields: lm, lm_same, own_ranged_share, enemy_ranged_share."""
+        """Enrich lines.Level.facts dict `f` with O0-2 fields: lm, lm_same, own_ranged_share, enemy_ranged_share.
+        Includes `side.ranged` (grp 2) when combined-arms ranged_group is active, and filters out empty-ammo shooters."""
         fc = f["fc"]
         g = level.geo
         g.blocked = level.blocked[b]
@@ -225,11 +262,12 @@ if torch is not None:
         o = level.order[b]
         d_olm = math.hypot(o["zone"][0] - lm[0], o["zone"][1] - lm[1])
         same_m = float(level.c.get("same_line_m", SAME_LINE_M))
+        own_all = own_army_mask(side, raw, b, fc)
         f2 = dict(f)
         f2["lm"] = lm
         f2["lm_same"] = (o["ptr"] == "LM") and (d_olm <= same_m)
-        f2["own_ranged_share"] = ranged_share_card(card[b:b + 1], fc["mem"])
-        f2["enemy_ranged_share"] = ranged_share_card(card[b:b + 1], fc["E"])
+        f2["own_ranged_share"] = ranged_share_card(card[b:b + 1], own_all, raw1=raw[b:b + 1])
+        f2["enemy_ranged_share"] = ranged_share_card(card[b:b + 1], fc["E"], raw1=raw[b:b + 1])
         f2["order_age"] = float(f["sec"]) - float(o["born"])
         f2["ptr"] = o["ptr"]
         return f2
@@ -421,7 +459,22 @@ if torch is not None:
     from net.operative import exam_o1 as _EX1
 
     class O2Side(_EX1.O1Side):
-        """Live operative side for O0-2 (extends O1Side with enrich_facts_o2, observe_o2, teach_o2, and LM -> verb='destroy')."""
+        """Live operative side for O0-2 (extends O1Side with enrich_facts_o2, observe_o2, teach_o2, LM -> verb='destroy',
+        and full combined-arms support including lord_script='group' + ranged_group=True)."""
+
+        def __init__(self, tactic_player, op_player, specs, seed=None, zones=None, recorder=None,
+                     shadow=None, visible=None, lord_script=None, ranged_group=None, group_player=None):
+            from net.stage0 import battle as BA
+            BA.TacticSide.__init__(
+                self, tactic_player, hygiene=True, zones=zones, seed=seed,
+                lord_script=lord_script, ranged_group=ranged_group, group_player=group_player,
+            )
+            self.visible = visible
+            self.op, self.specs = op_player, specs
+            self.recorder = recorder
+            self.view = recorder is not None or bool(getattr(op_player, "wants_view", False))
+            self.axes_b = {}
+            self.shadow = shadow
 
         def tick(self, st, raw):
             from net.operative import heads as HD
@@ -458,12 +511,18 @@ if torch is not None:
                     self.level.apply(self.wrap, raw, b, ptr, f2, self.units, sec)
                     self.n_change[b] += 1
                     self.moved_t[b] = True
-                lp = self.level.lord(self.wrap, raw, b, f2)
-                if lp is not None:
-                    self.lord_new[b] = lp
+                if self.lord_mode != "group":
+                    lp = self.level.lord(self.wrap, raw, b, f2)
+                    if lp is not None:
+                        self.lord_new[b] = lp
                 self.ticks.append([b, sec, int(lab is not None), -1 if ptr is None else LN.POINTERS.index(ptr),
                                    REASONS_O2.index(why), int(masked), round(f2["gap"], 2), round(f2["e_close_max"], 3)]
                                   + [round(float(x), 4) for x in f["row"]])
+
+        def orders(self, st, j):
+            if self.lord_mode == "group":
+                return super(_EX1.O1Side, self).orders(st, j)
+            return super().orders(st, j)
 
 
     def save_o2(path, net, extra=None):

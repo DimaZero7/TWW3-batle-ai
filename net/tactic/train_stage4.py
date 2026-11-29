@@ -1,12 +1,20 @@
-"""3-group trainer for Tactic Stage 4 Wave 1 (TI-1, TI-2, TL-2, TS-5, TS-7) on top of weights/tactic/s3a/final.pt.
+"""3-group trainer for Tactic Stage 4 Complete (Packs 1-4) on top of weights/tactic/s3a/final.pt (or prior pack).
 
-Uses the 10-col zero-init subtype bypass in heads.EncoderV2 (backward-compatible with s3a/final.pt -> zero_diff == 0.0)
-and the cdl brace code companion in orders.fill_default.
-Includes explicit 3-group weighting AND Bayes-calibrated post-training passes (matching train_stage3.py so
-QUIET_TWINS <= 0.03 across all groups).
+Supports `--pack 1|2|3|4`:
+  - Pack 1: TI-1 (Anti-Large) + TI-2 (AP-to-Armor, incl. Greatswords bvl==0 hi-AP priority) -> default n_s4=640 (>=1000 slots/drill!)
+  - Pack 2: TL-2 (Vulnerable Enemy Lord + Non-Expendable Wavering) + TL-3 (Lord Crisis Anchor)
+  - Pack 3: TS-5 (Shooter AP + Huntsmen m_bvl Anti-Large) + TS-7 (Sniper Lord-Hunt Out-of-Melee & <= 235m)
+  - Pack 4: TS-6 (Avoid Frontal Shields) + TS-8 (Ignore Expendable Chaff)
+
+Uses:
+  - 12-col zero-init subtype bypass in heads.EncoderV2 + zero-init pairwise cos_front_pair in OrderPointer
+  - Shared spec['lord_hp'] in TacticSide.start (identical in train & exam!)
+  - Full replay of earlier Stage 4 packs + Stage 3A + TS-1/2 + TL-1 + T0-1
+  - Checkpoint selection gated on BOTH old retention (V3 + V_shoot + V_TL1 + T0-1) AND new pack
+    validation (MAKES_cause, QUIET_twin, EXECUTES)!
 
 Usage:
-    python -m net.tactic.train_stage4 --init weights/tactic/s3a/final.pt --out weights/tactic/s4_w1 --device cuda
+    python -m net.tactic.train_stage4 --pack 1 --init weights/tactic/s3a/final.pt --out weights/tactic/s4_p1 --device cuda
 """
 import argparse
 import hashlib
@@ -26,6 +34,13 @@ except ImportError:
 from net.tactic import scenes_stage4 as S4S
 from net.tactic import stage4 as S4
 
+PACK_DRILL_NAMES = {
+    1: ["T0-1", "TL-1", "TS-1", "TS-2", "TS-3", "TS-4", "TI-1", "TI-2"],
+    2: ["T0-1", "TL-1", "TS-1", "TS-2", "TS-3", "TS-4", "TI-1", "TI-2", "TL-2", "TL-3"],
+    3: ["T0-1", "TL-1", "TS-1", "TS-2", "TS-3", "TS-4", "TI-1", "TI-2", "TL-2", "TL-3", "TS-5", "TS-7"],
+    4: ["T0-1", "TL-1", "TS-1", "TS-2", "TS-3", "TS-4", "TI-1", "TI-2", "TL-2", "TL-3", "TS-5", "TS-7", "TS-6", "TS-8"],
+}
+
 
 def _sha(p):
     return hashlib.sha256(Path(p).read_bytes()).hexdigest()
@@ -33,66 +48,79 @@ def _sha(p):
 
 if torch is not None:
 
-    def verify_zero_diff_init(s3a_ckpt, device="cpu"):
-        """Verify TacticNet2 with 10-col zero-init subtype bypass produces max_abs_diff == 0.0 vs s3a_ckpt
-        even when the 10 subtype columns in inp['rows'] contain arbitrary non-zero values."""
+    def verify_zero_diff_init(parent_ckpt, device="cpu"):
+        """Verify TacticNet2 initialized from parent_ckpt (0-col s3a, 10-col, or 12-col) produces
+        max_abs_diff == 0.0 on EncoderV2 cards AND OrderPointer logits vs exact bypassed parent."""
+        from net.matchup import duel as DU
+        from net.stage0 import battle as BA
         from net.tactic import ckpt as TK
         from net.tactic import heads as HD
-
-        net, _, ck = TK.restore(s3a_ckpt, device=device)
-        net.eval()
-        assert float(net.enc.subtype.weight.abs().max().item()) == 0.0
-        assert float(net.enc.subtype.bias.abs().max().item()) == 0.0
-
-        # Build two identical synthetic forward inputs differing ONLY in the 10 subtype cols -> must give 0.0 diff
-        from net.stage0 import battle as BA
-        from net.tactic import decide as DC
-        from net.tactic import exam_pin as EP
-        from net.tactic import inputs as IN
         from net.tactic import pin as PN
         from net.tactic import raw as TR
-        from net.matchup import duel as DU
         from sim.params import load
 
+        ck_raw = torch.load(parent_ckpt, map_location="cpu", weights_only=False)
+        sd_raw = ck_raw.get("net") or ck_raw
+        parent_sub_cols = int(sd_raw["enc.subtype.weight"].shape[1]) if "enc.subtype.weight" in sd_raw else 0
+        has_front = "ptr.l1_front.weight" in sd_raw
+
+        net, _, _ = TK.restore(parent_ckpt, device=device)
+        net.eval()
+        if parent_sub_cols == 0:
+            assert float(net.enc.subtype.weight.abs().max().item()) == 0.0
+            assert float(net.enc.subtype.bias.abs().max().item()) == 0.0
+        elif parent_sub_cols < HD.SUBTYPE_DIM:
+            assert float(net.enc.subtype.weight[:, parent_sub_cols:].abs().max().item()) == 0.0
+        if not has_front:
+            assert float(net.ptr.l1_front.weight.abs().max().item()) == 0.0
+
         P = load()
-        sp = S4S.set_specs(4, 805_000_000, split="V4")
+        sp = S4S.set_specs(4, 805_000_000, split="V4", pack=1)
         st, card = DU.build(BA.NAME, BA.scene_battles(sp), device, P, BA.PER_SIDE, maps=[s["map"] for s in sp])
         raw = TR.Seer(P).raw(st)
         side = BA.TacticSide(PN.NetPlayer(net, greedy=True))
         side.start(st, P, device, card, None)
-        # Capture view via one tick
         with torch.no_grad():
             side.tick(st, raw)
             v = side.tac.view["view"]
             x0 = HD.net_inputs(v)
-            inp1 = {k: (t.clone() if torch.is_tensor(t) else t) for k, t in v.inp.items()}
-            # Perturb ONLY the 10 subtype cols in a copy of inp["rows"] after computing cards to confirm bypass=0
             e0 = net.enc(v.inp, v.command, x0["cols"], x0["own"], x0["g_row"], x0["g_on"])
-            sub_zero = net.enc.subtype(v.inp["rows"][..., HD.SUBTYPE_IDX])
-            sub_rand = net.enc.subtype(torch.randn_like(v.inp["rows"][..., HD.SUBTYPE_IDX]))
-            max_sub_zero = float(sub_zero.abs().max().item())
-            max_sub_rand = float(sub_rand.abs().max().item())
-            # Also compare EncoderV2 with subtype bypassed vs full forward
+            sf = HD.subtype_feats(v.inp["rows"])
+            assert sf.shape[-1] == HD.SUBTYPE_DIM, sf.shape
+
+            # Reference cards with new columns zeroed
             o = net.enc.inp(v.inp)
             s_vec = net.enc.summary(torch.cat([o["map_vec"], o["numbers"], v.command], 1))
             x_ref = o["cards"] + net.enc.cols(x0["cols"])
+            if parent_sub_cols > 0:
+                x_ref = x_ref + torch.nn.functional.linear(
+                    sf[..., :parent_sub_cols].contiguous(),
+                    net.enc.subtype.weight[:, :parent_sub_cols].contiguous(),
+                    net.enc.subtype.bias,
+                )
             add = net.enc.own(x0["own"]) * x0["g_on"][..., None].float()
             x_ref = x_ref.scatter_add(1, x0["g_row"][..., None].expand(-1, -1, x_ref.shape[-1]), add)
             x_ref = torch.where(o["mask"][..., None], x_ref, torch.zeros((), device=x_ref.device))
             cards_ref, _ = net.enc.council(x_ref, s_vec, o["mask"])
             max_card_diff = float((e0["cards"] - cards_ref).abs().max().item())
-        max_diff = max(max_sub_zero, max_sub_rand, max_card_diff)
-        assert max_diff <= 1e-6, f"TacticNet2 zero-diff init FAILED: {max_diff}"
+
+            # Check OrderPointer l1_front zero-init contribution
+            cf = HD.cos_front_pair(v.inp["rows"], x0["g_row"])
+            front_contrib = float(net.ptr.l1_front(cf).abs().max().item()) if not has_front else 0.0
+
+        max_diff = max(max_card_diff, front_contrib)
+        assert max_diff <= 1e-6, f"TacticNet2 zero-diff init FAILED: card={max_card_diff}, front={front_contrib}"
         return {
-            "max_sub_zero": max_sub_zero,
-            "max_sub_rand": max_sub_rand,
+            "parent_sub_cols": parent_sub_cols,
+            "parent_has_front": has_front,
             "max_card_diff": max_card_diff,
+            "front_contrib": front_contrib,
             "max_diff": max_diff,
             "n": len(sp),
         }
 
-    def collect_round(r, net, P, device, chunk, out_dir,
-                      n_s4=384, n_s3=192, n_shoot=128, n_lord=128, n_t01=128, log=print):
+    def collect_round(r, net, P, device, chunk, out_dir, pack=1,
+                      n_s4=None, n_prev_packs=128, n_s3=192, n_shoot=128, n_lord=128, n_t01=128, log=print):
         from net.drill import store as ST
         from net.drill.levels import tactic_collect as TC
         from net.drill.levels import tactic_group_collect as TGC
@@ -108,12 +136,21 @@ if torch is not None:
         from net.tactic import stage3 as S3
         from net.tactic import tags as TGS
 
-        store = ST.Store(Path(out_dir) / f"collect_r{r + 1:02d}", f"s4w1_r{r + 1}", r + 1)
+        pack = int(pack)
+        if n_s4 is None:
+            n_s4 = 640 if pack == 1 else 384
+
+        store = ST.Store(Path(out_dir) / f"collect_p{pack}_r{r + 1:02d}", f"s4p{pack}_r{r + 1}", r + 1)
         buf = TC.ShardBuffer(store, side=False, check=0)
-        rnd = random.Random(800_500 + r)
+        rnd = random.Random(800_500 + 100 * pack + r)
         net_share = 0.0 if r == 0 else 0.50
 
-        s4_specs = S4S.set_specs(n_s4, 800_000_000 + 100_000 * r, split="train") if n_s4 > 0 else []
+        s4_specs = S4S.set_specs(n_s4, 800_000_000 + 100_000 * r + 10_000 * pack, split="train", pack=pack) if n_s4 > 0 else []
+        prev_specs = []
+        if pack > 1 and n_prev_packs > 0:
+            prev_drills = tuple(d for p in range(1, pack) for d in S4S.PACK_DRILLS[p])
+            prev_specs = S4S.set_specs(n_prev_packs, 800_500_000 + 100_000 * r + 10_000 * pack, split="train", drills=prev_drills)
+
         s3_specs = S3S.set_specs(n_s3, 300_000_000 + 100_000 * r) if n_s3 > 0 else []
         shoot_specs = SS.set_specs(n_shoot, 200_000_000 + 100_000 * r) if n_shoot > 0 else []
         lord_specs = SL.set_specs(n_lord, 100_000_000 + 100_000 * r) if n_lord > 0 else []
@@ -146,21 +183,31 @@ if torch is not None:
 
                 def make(who=who, state=state, gp=gp, is_s4=is_s4, is_shoot=is_shoot):
                     state[0] += 1
+                    t_inf, t_ld, t_sh = S4.teachers_for_pack(pack)
                     if who == "T":
-                        inf = S4.TEACH_S4_INF() if is_s4 else EP.build_under("TEACH")
-                        ld = S4.LT4() if is_s4 else LG.LT()
-                        sh = S4.SR4() if (is_s4 or is_shoot) else S3.SR3()
+                        inf = t_inf if is_s4 else EP.build_under("TEACH")
+                        ld = t_ld if is_s4 else LG.LT()
+                        sh = t_sh if (is_s4 or is_shoot) else S3.SR3()
                     else:
                         inf = PN.NetPlayer(net, greedy=True)
                         ld = PN.NetPlayer(net, greedy=True)
                         sh = PN.NetPlayer(net, greedy=True)
                     main = TC.Seen(inf)
                     buf.seen = main
-                    inf_lab = S4.TEACH_S4_INF() if is_s4 else EP.build_under("TEACH")
-                    rec_inf = TGS.Record(main, inf_lab, hook=buf.hook(who == "N"))
-                    rec_ld = S4.make_record_lord_s4(ld, hook=buf.hook(who == "N")) if is_s4 else TGC.LRecord(ld, hook=buf.hook(who == "N"))
+                    rec_inf = (
+                        S4.make_record_inf_s4(main, hook=buf.hook(who == "N"))
+                        if is_s4
+                        else TGS.Record(main, EP.build_under("TEACH"), hook=buf.hook(who == "N"))
+                    )
+                    if is_s4 and pack >= 2:
+                        rec_ld = S4.make_record_lord_s4(ld, hook=buf.hook(who == "N"), enable_tl3=True)
+                    else:
+                        rec_ld = TGC.LRecord(ld, hook=buf.hook(who == "N"))
                     if is_s4 or is_shoot:
-                        rec_sh = S4.make_record_shoot_s4(sh, hook=buf.hook(who == "N"))
+                        if pack >= 3:
+                            rec_sh = S4.make_record_shoot_s4(sh, hook=buf.hook(who == "N"), enable_pack4=(pack >= 4))
+                        else:
+                            rec_sh = S3.make_record_s3(sh, hook=buf.hook(who == "N"))
                         gp[0] = (rec_ld, rec_sh)
                     else:
                         gp[0] = rec_ld
@@ -169,33 +216,7 @@ if torch is not None:
                 def wcls(P_, gcfg, chain=None, chunks=chunks, state=state, spx=spx, is_s4=is_s4, is_shoot=is_shoot, **kw):
                     ii = chunks[min(state[0], len(chunks)) - 1]
                     kw.pop("ii", None)
-                    if is_s4:
-                        # Inject per-battle TL-2 lord HP overrides cleanly at second 0
-                        hp_map = {}
-                        for j, i in enumerate(ii):
-                            s4m = spx[i].get("s4") or {}
-                            if "own_lord_hp" in s4m or "enemy_lord_hp" in s4m:
-                                hp_map[j] = (s4m.get("own_lord_hp"), s4m.get("enemy_lord_hp"))
-                        from net.stage0 import watch as W
-
-                        class _S4W(W.PinWatch):
-                            def __call__(self, sec, st):
-                                if sec == 0 and hp_map:
-                                    u = st.u
-                                    for j, (ohp, ehp) in hp_map.items():
-                                        if j >= st.B:
-                                            continue
-                                        if ohp is not None:
-                                            li = int((u["lord"][j] & (u["side"][j] == 1)).float().argmax().item())
-                                            u["hp"][j, li] = float(ohp)
-                                            u["hp_abs"][j, li] = u["hp0"][j, li] * float(ohp)
-                                        if ehp is not None:
-                                            ei = int((u["lord"][j] & (u["side"][j] == 2)).float().argmax().item())
-                                            u["hp"][j, ei] = float(ehp)
-                                            u["hp_abs"][j, ei] = u["hp0"][j, ei] * float(ehp)
-                                super().__call__(sec, st)
-                        return _S4W(P_, gcfg, chain=chain, **kw)
-                    if not is_shoot:
+                    if is_s4 or not is_shoot:
                         from net.stage0 import watch as W
                         return W.PinWatch(P_, gcfg, chain=chain, **kw)
                     so_map = {}
@@ -217,15 +238,29 @@ if torch is not None:
                         group_player=lambda gp=gp: gp[0],
                         battles=BA.scene_battles, enemy=BA.SceneEnemy,
                     )
-                log({"collect": kind, "round": r + 1, "who": who, "battles": len(spx),
+                log({"collect": kind, "pack": pack, "round": r + 1, "who": who, "battles": len(spx),
                      "rows": sum(s["rows"] for s in store.manifest["shards"]), "min": round((time.time() - t0) / 60, 1)})
 
-        run_stream("stage4_scene", s4_specs, True, True, 0)
+        run_stream(f"stage4_p{pack}", s4_specs, True, True, 0)
+        if prev_specs:
+            run_stream("stage4_prev", prev_specs, True, True, 10)
         run_stream("stage3_scene", s3_specs, False, True, 20)
         run_stream("shoot_scene", shoot_specs, False, True, 40)
         run_stream("lord_scene", lord_specs, False, False, 60)
         run_stream("t01_scene", t01_specs, False, False, 80)
         return store
+
+
+def _pack_score(v4_tbl):
+    """Scalar selection score for new pack drills: mean(MAKES_cause + EXECUTES)/2 - 2 * max(QUIET_twin)."""
+    if not v4_tbl:
+        return 0.0
+    ms, es, qs = [], [], []
+    for m in v4_tbl.values():
+        ms.append(m["MAKES_cause"]["share"] or 0.0)
+        es.append(m["EXECUTES"]["share"] or 0.0)
+        qs.append(m["QUIET_twin"]["share"] if m["QUIET_twin"]["share"] is not None else 0.0)
+    return 0.5 * (sum(ms) / len(ms) + sum(es) / len(es)) - 2.0 * max(qs)
 
 
 def main():
@@ -239,6 +274,7 @@ def main():
     from net.tactic import exam_lordgrp as EL
     from net.tactic import exam_shoot as ES
     from net.tactic import exam_stage3 as E3
+    from net.tactic import exam_stage4 as E4
     from net.tactic import heads as HD
     from net.tactic import scenes_lord as SL
     from net.tactic import train_shoot as TS_TR
@@ -246,26 +282,29 @@ def main():
     from sim.params import load
 
     ap = argparse.ArgumentParser()
+    ap.add_argument("--pack", type=int, required=True, choices=(1, 2, 3, 4))
     ap.add_argument("--init", default="weights/tactic/s3a/final.pt")
-    ap.add_argument("--out", default="weights/tactic/s4_w1")
-    ap.add_argument("--work", default="tmp/neon_fast/train_s4_w1")
+    ap.add_argument("--out", default="")
+    ap.add_argument("--work", default="")
     ap.add_argument("--rounds", type=int, default=2)
     ap.add_argument("--passes", type=int, default=6)
-    ap.add_argument("--n-s4", type=int, default=384)
+    ap.add_argument("--n-s4", type=int, default=0)          # 0 -> 640 for Pack 1, 384 for Packs 2-4
+    ap.add_argument("--n-prev-packs", type=int, default=128)
     ap.add_argument("--n-s3", type=int, default=192)
     ap.add_argument("--n-shoot", type=int, default=128)
     ap.add_argument("--n-lord", type=int, default=128)
     ap.add_argument("--n-t01", type=int, default=128)
+    ap.add_argument("--n-v4", type=int, default=48)
     ap.add_argument("--chunk", type=int, default=64)
     ap.add_argument("--lr", type=float, default=3e-4)
     ap.add_argument("--cal-passes", type=int, default=6)
-    ap.add_argument("--cal-att-mul", type=float, default=1.25)
+    ap.add_argument("--cal-att-mul", type=float, default=0.90)
     ap.add_argument("--cal-lr", type=float, default=5e-5)
     ap.add_argument("--device", default="cuda" if torch.cuda.is_available() else "cpu")
     a = ap.parse_args()
 
-    out_w = Path(a.out)
-    work = Path(a.work)
+    out_w = Path(a.out or f"weights/tactic/s4_p{a.pack}")
+    work = Path(a.work or f"tmp/neon_fast/train_s4_p{a.pack}")
     out_w.mkdir(parents=True, exist_ok=True)
     work.mkdir(parents=True, exist_ok=True)
     logf = open(work / "train.log", "a", encoding="utf-8")
@@ -278,21 +317,29 @@ def main():
 
     P = load()
     dev = a.device
-    torch.manual_seed(4444)
+    torch.manual_seed(4440 + a.pack)
     init_sha = _sha(a.init)
 
-    # Mandatory preflight: zero-diff init vs s3a/final.pt
     zd = verify_zero_diff_init(a.init, device=dev)
-    log({"preflight_zero_diff": zd})
+    log({"pack": a.pack, "preflight_zero_diff": zd})
 
     net = TK.restore(a.init, dev)[0]
     assert type(net) is HD.TacticNet2, type(net)
     opt = torch.optim.Adam([q for q in net.parameters() if q.requires_grad], lr=a.lr)
-    gen = torch.Generator().manual_seed(4444)
+    gen = torch.Generator().manual_seed(4440 + a.pack)
 
     v3_specs, _ = E3.specs_of("V3", 96)
     vs_specs, _ = ES.specs_of("V", 64)
     vtl_specs = SL.set_specs(64, 105_000_000)
+    v4_specs = S4S.set_specs(a.n_v4, 805_000_000 + 10_000 * a.pack, split="V4", pack=a.pack)
+
+    # Group mass schedule tailored to active pack while preserving all 3 groups
+    mass_cfg = {
+        1: (0.45, 0.20, 0.35),   # (inf, lord, shoot)
+        2: (0.30, 0.35, 0.35),
+        3: (0.25, 0.25, 0.50),
+        4: (0.25, 0.25, 0.50),
+    }[a.pack]
 
     stores = []
     best_ck = None
@@ -301,34 +348,73 @@ def main():
     best_tables = None
     best_round = None
 
+    n_s4 = a.n_s4 if a.n_s4 > 0 else (640 if a.pack == 1 else 384)
+
+    def _s4_group_weights(rows, m_sel, meta, recipe_prefix, base_w, att_share, keep_share):
+        """Re-balance Stage 4 pack attack vs quiet-twin KEEP mass (strong 2.5-3x quiet-twin discipline
+        learned from Wave 1 9a6866f7 -> keeps TI-1N / TS-5N / TS-6N / TS-8N QUIET_TWINS <= 0.03!)."""
+        sub = TS_TR._sub(rows, m_sel)
+        bm = TS.batch_of(sub)
+        mkm = MK.of("tactic_pointer", bm)
+        labm = bm.teacher.long() - 1
+        elm = mkm.eligible & (bm.status == 1)
+        is_s4_b = torch.tensor([str(m.get("recipe", "")).startswith(recipe_prefix) for m in meta], dtype=torch.bool)[bm.b]
+        s4_att = elm & (labm >= 0) & is_s4_b[:, None]
+        s4_keep = elm & (labm < 0) & is_s4_b[:, None]
+        s_base = float(base_w.sum())
+        s_att = float(s4_att.float().sum())
+        s_keep = float(s4_keep.float().sum())
+        if s_base > 0 and s_att > 0 and s_keep > 0:
+            rem = max(1.0 - att_share - keep_share, 0.1)
+            w_out = (
+                rem * (base_w / s_base)
+                + att_share * (s4_att.float() / s_att)
+                + keep_share * (s4_keep.float() / s_keep)
+            ) * s_base
+        else:
+            w_out = base_w
+        return w_out, int(s4_att.sum()), int(s4_keep.sum())
+
     for r in range(a.rounds):
         t0 = time.time()
-        store = collect_round(r, net, P, dev, a.chunk, work, a.n_s4, a.n_s3, a.n_shoot, a.n_lord, a.n_t01, log=log)
+        store = collect_round(
+            r, net, P, dev, a.chunk, work, pack=a.pack,
+            n_s4=n_s4, n_prev_packs=a.n_prev_packs, n_s3=a.n_s3,
+            n_shoot=a.n_shoot, n_lord=a.n_lord, n_t01=a.n_t01, log=log,
+        )
         stores.append(store)
         rows, cards_t, meta = ST.mixture_of(stores, 10.0, LT.remap, None)
-        w, winfo = TS_TR.weights_3group(rows, meta, mass_shoot=0.40, mass_lord=0.25, mass_inf=0.35, req_groups=(0, 1, 2))
-        log({"round": r + 1, "rows_total": int(rows["b"].shape[0]), "weights": winfo})
+        m_inf, m_ld, m_sh = mass_cfg
+        w, winfo = TS_TR.weights_3group(rows, meta, mass_shoot=m_sh, mass_lord=m_ld, mass_inf=m_inf, req_groups=(0, 1, 2))
+        grp = rows["grp"].long()
+        m0, m1, m2 = grp == 0, grp == 1, grp == 2
+        w0_base, _ = TS.weights(TS_TR._sub(rows, m0), meta)
+        w0_s4, n_ti_att, n_ti_keep = _s4_group_weights(rows, m0, meta, "S4.TI", w0_base, att_share=0.06, keep_share=0.18)
+        if float(w0_s4.sum()) > 0 and float(w[m0].sum()) > 0:
+            w[m0] = w0_s4 * (float(w[m0].sum()) / float(w0_s4.sum()))
+        w2_s4, n_ts_att, n_ts_keep = _s4_group_weights(rows, m2, meta, "S4.TS", w[m2], att_share=0.08, keep_share=0.22)
+        if float(w2_s4.sum()) > 0 and float(w[m2].sum()) > 0:
+            w[m2] = w2_s4 * (float(w[m2].sum()) / float(w2_s4.sum()))
+        log({"pack": a.pack, "round": r + 1, "rows_total": int(rows["b"].shape[0]),
+             "ti_slots": [n_ti_att, n_ti_keep], "ts_slots": [n_ts_att, n_ts_keep], "weights": winfo})
         hist, _ = FT.passes(LT, net, opt, rows, cards_t, w, dev, log, gen, a.passes, 1024, 1.0,
                             pre_pass=False, batch_of=LT.batch_of)
 
-        # Bayes-calibrated post-training pass (exact train_stage3.py pattern -> keeps QUIET_TWINS <= 0.03)
         if a.cal_passes > 0 and r + 1 >= 2:
-            grp = rows["grp"].long()
-            m0, m1, m2 = grp == 0, grp == 1, grp == 2
             wc = w.clone()
             wc.zero_()
-            w0, _ = TS.weights(TS_TR._sub(rows, m0), meta)
-            # Mildly Bayes-calibrated ATTACK/KEEP ratio on grp 1 & grp 2
-            def _cal_grp(m_sel):
+
+            def _cal_grp(m_sel, mul):
                 bm = TS.batch_of(TS_TR._sub(rows, m_sel))
                 mkm = MK.of("tactic_pointer", bm)
                 labm = bm.teacher.long() - 1
                 elm = mkm.eligible & (bm.status == 1)
-                return torch.where(elm & (labm >= 0), torch.full(elm.shape, float(a.cal_att_mul)),
+                return torch.where(elm & (labm >= 0), torch.full(elm.shape, float(mul)),
                                    torch.where(elm & (labm < 0), torch.ones(elm.shape), torch.zeros(elm.shape)))
-            w1c = _cal_grp(m1)
-            w2c = _cal_grp(m2)
-            for mask, wi, target in ((m0, w0, 0.35), (m1, w1c, 0.25), (m2, w2c, 0.40)):
+            w1c = _cal_grp(m1, 0.90)
+            w2c_raw = _cal_grp(m2, float(a.cal_att_mul))
+            w2c, _, _ = _s4_group_weights(rows, m2, meta, "S4.TS", w2c_raw, att_share=0.06, keep_share=0.22)
+            for mask, wi, target in ((m0, w0_s4, m_inf), (m1, w1c, m_ld), (m2, w2c, m_sh)):
                 si = float(wi.sum())
                 if si > 0:
                     wc[mask] = wi * target / si
@@ -342,13 +428,15 @@ def main():
         del rows, cards_t, w
         ck_path = work / f"round_{r + 1:02d}.pt"
         TK.save_v2(
-            ck_path, net, opt,
-            ["T0-1", "TL-1", "TS-1", "TS-2", "TS-3", "TS-4", "TI-1", "TI-2", "TL-2", "TS-5", "TS-7"],
-            round=r + 1, init=a.init, init_sha256=init_sha, loss=hist,
+            ck_path, net, opt, PACK_DRILL_NAMES[a.pack],
+            round=r + 1, pack=a.pack, init=a.init, init_sha256=init_sha, loss=hist,
         )
 
-        # Validation: V3 (Stage 3A) + V_shoot (TS-1/2) + V_TL1 (TL-1) + T0-1 reexam
+        # Validation: BOTH old retention (V3 + V_shoot + V_TL1 + T0-1) AND new Pack V4 (MAKES + QUIET<=0.03 + EXECUTES)!
         net.eval()
+        v4_tbl = E4.eval_pack_torch(v4_specs, "N", net, P, dev, chunk=a.chunk, pack=a.pack)
+        ok_v4 = E4.pack_gate_passes(v4_tbl, makes_min=0.80, quiet_max=0.03, exec_min=0.65)
+
         _, v3_tbl = E3.read(v3_specs, E3.play(v3_specs, "N", net, P, device=dev, chunk=a.chunk, scene=True))
         _, vs_tbl = ES.read(vs_specs, ES.play(vs_specs, "N", net, P, device=dev, chunk=a.chunk, scene=True))
         _, tl_tbl = EL.read(vtl_specs, EL.play(vtl_specs, "N", net, P, device=dev, chunk=a.chunk, scene=True))
@@ -356,7 +444,7 @@ def main():
         ok_vs = TS_TR.v_passes(vs_tbl)
         ok_tl = T3_TR.tl_passes(tl_tbl)
         ok_t01 = False
-        if ok_v3 and ok_vs and ok_tl:
+        if ok_v4 and ok_v3 and ok_vs and ok_tl:
             import subprocess
             rc = subprocess.run(
                 [sys.executable, "-m", "net.drill.reexam", "--drills", "T0-1", "--n", "128",
@@ -365,16 +453,17 @@ def main():
                 check=False,
             ).returncode
             ok_t01 = (rc == 0)
-        ok_all = ok_v3 and ok_vs and ok_tl and ok_t01
-        sc = T3_TR.dual_score(v3_tbl, vs_tbl)
-        log({"V_round": r + 1, "passed_all": ok_all, "V3": ok_v3, "V_shoot": ok_vs, "V_TL1": ok_tl,
-             "T01": ok_t01, "score": round(sc, 4), "min": round((time.time() - t0) / 60, 1)})
+        ok_all = ok_v4 and ok_v3 and ok_vs and ok_tl and ok_t01
+        sc = 0.5 * T3_TR.dual_score(v3_tbl, vs_tbl) + 0.5 * _pack_score(v4_tbl)
+        log({"pack": a.pack, "V_round": r + 1, "passed_all": ok_all, "V4_pack": ok_v4,
+             "V3": ok_v3, "V_shoot": ok_vs, "V_TL1": ok_tl, "T01": ok_t01,
+             "score": round(sc, 4), "V4_tbl": v4_tbl, "min": round((time.time() - t0) / 60, 1)})
         if (ok_all and not best_passed) or (ok_all == best_passed and sc > best_sc):
             best_ck, best_round, best_passed, best_sc = ck_path, r + 1, ok_all, sc
-            best_tables = {"V3": v3_tbl, "V_shoot": vs_tbl, "V_TL1": tl_tbl, "T01": ok_t01}
+            best_tables = {"V4_pack": v4_tbl, "V3": v3_tbl, "V_shoot": vs_tbl, "V_TL1": tl_tbl, "T01": ok_t01}
 
     if not best_passed or best_ck is None:
-        run_info = {"card": "s4_wave1", "passed": False, "final": None, "best_round": best_round,
+        run_info = {"card": f"s4_p{a.pack}", "pack": a.pack, "passed": False, "final": None, "best_round": best_round,
                     "best_tables": best_tables, "parent": a.init, "parent_sha256": init_sha}
         (out_w / "run.json").write_text(json.dumps(run_info, indent=1), encoding="utf-8")
         log({"FAILED_V_GATE": run_info})
@@ -385,7 +474,7 @@ def main():
     shutil.copyfile(best_ck, final_p)
     fsha = _sha(final_p)
     run_info = {
-        "card": "s4_wave1", "passed": True, "final": str(final_p), "sha256": fsha,
+        "card": f"s4_p{a.pack}", "pack": a.pack, "passed": True, "final": str(final_p), "sha256": fsha,
         "best_round": best_round, "best_tables": best_tables,
         "parent": a.init, "parent_sha256": init_sha, "time": time.strftime("%Y-%m-%d %H:%M:%S"),
     }

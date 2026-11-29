@@ -1,12 +1,18 @@
-"""Scene generator for Tactic Stage 4 Wave 1 (5 Subtype-Targeted Drills across ALL 3 groups):
-  1. TI-1 / TI-1N  (grp 0): Anti-Large Match (bvl >= 6 vs bvl == 0 on pinned large vs small)
-  2. TI-2 / TI-2N  (grp 0): AP-to-Armor Match (high-AP vs low-AP on pinned armour >= 70 vs <= 30)
-  3. TL-2 / TL-2N  (grp 1): Lord Finisher (bound vulnerable enemy lord hp < 0.50 & own hp >= 0.65;
-                            bound wavering/shaken; quiet twin: healthy enemy lord / low own hp / unbound)
-  4. TS-5 / TS-5N  (grp 2): Shooter AP/Monster Match (active-combat contrast armour >= 70 | large vs armour <= 30 & small,
-                            with wrong subtype closer; quiet twins: same class / nearest matches / halted)
-  5. TS-7 / TS-7N  (grp 2): Sniper Lord-Hunt Out-of-Melee ONLY (Hochland Long Rifles / Warplock Jezzails vs unengaged
-                            enemy lord p36=1; CRITICAL quiet twin TS7N: enemy lord IN MELEE m == 1 -> KEEP!)
+"""Scene generator for Tactic Stage 4 Complete (Packs 1-4: 8 Subtype-Targeted Drills across ALL 3 groups):
+  Pack 1 (grp 0 Infantry):
+    - TI1  / TI1N        : Anti-Large Match (bvl >= 6 vs bvl == 0 on pinned large vs small)
+    - TI2  / TI2N        : AP-to-Armor Match (high-AP vs low-AP on pinned armour >= 70 vs <= 30, including
+                           Greatswords bvl==0 hi-AP vs armored large + cheap small!)
+  Pack 2 (grp 1 Lord):
+    - TL2_LORD / TL2N_LORD   : Bound vulnerable enemy lord (lord_hp shared in TacticSide.start for train & exam!)
+    - TL2_WAVER / TL2N_WAVER : Bound wavering non-expendable enemy (uses real `waver={'theirs': [False, True]}`!)
+    - TL3_CRISIS / TL3N_CRISIS: Lord Crisis Anchor — exact witness <-> target pair where ONLY anvil 1's morale flips!
+  Pack 3 (grp 2 Shooters):
+    - TS5  / TS5N        : Shooter AP / Anti-Large Match (high-AP, low-AP, AND Huntsmen m_bvl=8 -> large!)
+    - TS7  / TS7N        : Sniper Lord-Hunt Out-of-Melee ONLY & <= 235m (includes melee twin AND 234m vs 236m boundary twins!)
+  Pack 4 (grp 2 Shooters):
+    - TS6  / TS6N        : Avoid Frontal Shields (low-AP non-bvl non-blast; includes 59 deg vs 61 deg & flank/rear twins!)
+    - TS8  / TS8N        : Ignore Expendable Chaff (p55 == 1 closer vs non-expendable within +60 m -> shoot non-expendable!)
 
 Strictly disjoint seed ranges (800M..840M):
     train : [800_000_000, 805_000_000)
@@ -72,18 +78,35 @@ HI_AP_INF_HELD = {
     "emp": ["wh_main_emp_inf_greatswords"],
     "skv": ["wh2_main_skv_inf_death_runners_0", "wh2_dlc14_skv_inf_warp_grinder_0"],
 }
+# Non-expendable low-AP infantry (safe for TL-2/TL-3/TS-5 without triggering p55 expendable rules!)
 LO_AP_INF_TRAIN = {
     "emp": ["wh_main_emp_inf_swordsmen", "wh_main_emp_inf_spearmen_0"],
-    "skv": ["wh2_main_skv_inf_clanrats_0", "wh2_main_skv_inf_skavenslaves_0"],
+    "skv": ["wh2_main_skv_inf_clanrats_0", "wh2_main_skv_inf_clanrats_1"],
 }
 
 HI_ARM_EN_TRAIN = {
     "emp": ["wh_main_emp_inf_greatswords"],
     "skv": ["wh2_main_skv_inf_stormvermin_0", "wh2_main_skv_inf_stormvermin_1"],
 }
+# Strictly non-expendable low-armour small targets (0% conflict between TS-5 and TS-8!)
 LO_ARM_EN_TRAIN = {
     "emp": ["wh_main_emp_inf_swordsmen", "wh_main_emp_inf_spearmen_0"],
-    "skv": ["wh2_main_skv_inf_clanrats_0", "wh2_main_skv_inf_skavenslaves_0"],
+    "skv": ["wh2_main_skv_inf_clanrats_0", "wh2_main_skv_inf_clanrats_1"],
+}
+
+# Shielded vs unshielded low-armour small non-expendable targets for TS-6
+SHIELDED_EN_TRAIN = {
+    "emp": ["wh_main_emp_inf_spearmen_1", "wh_main_emp_inf_swordsmen"],
+    "skv": ["wh2_main_skv_inf_clanrats_1", "wh2_main_skv_inf_clanrat_spearmen_1"],
+}
+UNSHIELDED_EN_TRAIN = {
+    "emp": ["wh_main_emp_inf_spearmen_0", "wh_dlc04_emp_inf_flagellants_0"],
+    "skv": ["wh2_main_skv_inf_clanrats_0", "wh2_main_skv_inf_plague_monks"],
+}
+
+# Expendable chaff targets for TS-8 (p55 == 1)
+EXPENDABLE_EN = {
+    "skv": ["wh2_main_skv_inf_skavenslaves_0", "wh2_main_skv_inf_skavenslave_spearmen_0"],
 }
 
 HI_AP_SH_TRAIN = {
@@ -94,8 +117,13 @@ HI_AP_SH_HELD = {
     "emp": ["wh3_dlc25_emp_inf_nuln_ironsides"],
     "skv": ["wh2_dlc12_skv_inf_ratling_gun_0"],
 }
+# Huntsmen moved OUT of LO_AP_SH_TRAIN into BVL_SH_TRAIN (missile.bonus_v_large = 8 -> anti-large!)
+BVL_SH_TRAIN = {
+    "emp": ["wh2_dlc13_emp_inf_huntsmen_0"],
+    "skv": [],
+}
 LO_AP_SH_TRAIN = {
-    "emp": ["wh2_dlc13_emp_inf_archers_0", "wh2_dlc13_emp_inf_huntsmen_0"],
+    "emp": ["wh2_dlc13_emp_inf_archers_0"],
     "skv": ["wh2_main_skv_inf_skavenslave_slingers_0", "wh2_main_skv_inf_gutter_runner_slingers_0"],
 }
 LO_AP_SH_HELD = {
@@ -112,16 +140,28 @@ SH_RANGES = {
     "wh3_dlc25_emp_inf_hochland_long_rifles": 260.0,
     "wh2_dlc12_skv_inf_warplock_jezzails_0": 275.0,
     "wh2_dlc12_skv_inf_ratling_gun_0": 145.0,
-    "wh2_dlc13_emp_inf_archers_0": 130.0,
+    "wh2_dlc13_emp_inf_archers_0": 120.0,
     "wh_main_emp_inf_crossbowmen": 160.0,
-    "wh2_dlc13_emp_inf_huntsmen_0": 160.0,
+    "wh2_dlc13_emp_inf_huntsmen_0": 180.0,
     "wh2_main_skv_inf_skavenslave_slingers_0": 120.0,
-    "wh2_main_skv_inf_gutter_runner_slingers_0": 140.0,
-    "wh2_main_skv_inf_night_runners_1": 140.0,
+    "wh2_main_skv_inf_gutter_runner_slingers_0": 145.0,
+    "wh2_main_skv_inf_night_runners_1": 120.0,
 }
 
-DRILLS = ("TI1", "TI2", "TL2_LORD", "TL2_WAVER", "TS5", "TS7")
+PACK_DRILLS = {
+    1: ("TI1", "TI2"),
+    2: ("TL2_LORD", "TL2_WAVER", "TL3_CRISIS"),
+    3: ("TS5", "TS7"),
+    4: ("TS6", "TS8"),
+}
+DRILLS = ("TI1", "TI2", "TL2_LORD", "TL2_WAVER", "TL3_CRISIS", "TS5", "TS7", "TS6", "TS8")
 HELD_AXES = ("unit", "factions", "map")
+
+
+def drills_for_pack(pack):
+    if pack is None or str(pack) == "all":
+        return DRILLS
+    return PACK_DRILLS[int(pack)]
 
 
 def assert_seed_range(split, seed0, count):
@@ -133,7 +173,7 @@ def assert_seed_range(split, seed0, count):
 
 @contextlib.contextmanager
 def ctx_s4(enemy_lord=True):
-    """Context for Stage 4 Wave 1: 3-group mode (infantry + lord + ranged) with lord_group.enemy_lord=True."""
+    """Context for Stage 4: 3-group mode (infantry + lord + ranged) with lord_group.enemy_lord=True."""
     c = scfg()
     keys = ("lord_script", "lord_buttons", "enemy_lord_fights", "ranged_group")
     old = {k: c.get(k) for k in keys}
@@ -161,8 +201,10 @@ def _map_name(rnd, held):
     return "ksl_plains_01" if rnd.random() < 0.25 else "flat"
 
 
+# ------------------------------------------------------------------ Pack 1: TI-1 + TI-2
+
 def _make_ti1(seed, held=None):
-    """TI-1 (Anti-Large Match): 2 anvils pinning 1 large + 1 small enemy; 1 bvl striker + 1 non-bvl striker
+    """TI-1 (Anti-Large Match): 2 anvils pinning 1 large + 1 small enemy; 1 bvl striker + 1 non-bvl low-AP striker
     placed so naive nearest crosses (bvl closer to small, non-bvl closer to large -> must cross-match!).
     Twin TI1N: enemies halted out of melee -> KEEP!"""
     rnd = random.Random(int(seed) * 10007 + 101)
@@ -183,16 +225,15 @@ def _make_ti1(seed, held=None):
     s0 = rnd.uniform(-45.0, 45.0)
     f0 = rnd.uniform(-10.0, 15.0)
     flip = rnd.choice((-1.0, 1.0))
-    # Anvils at s0 +- 28m, f0 + 30m; strikers behind at f0 - 8m, crossed laterally by +-20m (delta_dist <= 35m < 60m)
     p_mine = [
-        (*SP.world(mz, s0 - flip * 28.0, f0 + 30.0), b1),   # anvil 0 faces small
-        (*SP.world(mz, s0 + flip * 28.0, f0 + 30.0), b1),   # anvil 1 faces large
-        (*SP.world(mz, s0 - flip * 20.0, f0 - 8.0), b1),    # bvl striker (closer to small -> must cross to large!)
-        (*SP.world(mz, s0 + flip * 20.0, f0 - 8.0), b1),    # non-bvl striker (closer to large -> must cross to small!)
+        (*SP.world(mz, s0 - flip * 28.0, f0 + 30.0), b1),
+        (*SP.world(mz, s0 + flip * 28.0, f0 + 30.0), b1),
+        (*SP.world(mz, s0 - flip * 20.0, f0 - 8.0), b1),    # bvl striker closer to small -> crosses to large!
+        (*SP.world(mz, s0 + flip * 20.0, f0 - 8.0), b1),    # non-bvl striker closer to large -> crosses to small!
     ]
     p_en_cause = [
-        (*SP.world(mz, s0 - flip * 28.0, f0 + 52.0), b2),   # small charges anvil 0
-        (*SP.world(mz, s0 + flip * 28.0, f0 + 52.0), b2),   # large charges anvil 1
+        (*SP.world(mz, s0 - flip * 28.0, f0 + 52.0), b2),   # small
+        (*SP.world(mz, s0 + flip * 28.0, f0 + 52.0), b2),   # large
     ]
     p_en_twin = [
         (*SP.world(mz, s0 - flip * 28.0, f0 + 110.0), b2),
@@ -217,7 +258,7 @@ def _make_ti1(seed, held=None):
     cause["plan_theirs"] = [{"kind": "at", "k": 0, "run": True}, {"kind": "at", "k": 1, "run": True}]
     cause["recipe"] = "S4.TI1"
     cause["s4"] = {
-        "drill": "TI1", "kind": "TI1", "cause": True, "held": held,
+        "drill": "TI1", "pack": 1, "kind": "TI1", "cause": True, "held": held,
         "bvl_slot": 1 + 2, "nbvl_slot": 1 + 3,
         "small_slot": PER_SIDE + 1 + 0, "large_slot": PER_SIDE + 1 + 1,
     }
@@ -227,13 +268,15 @@ def _make_ti1(seed, held=None):
     twin["plan_theirs"] = [{"kind": "halt", "k": 0, "gap": 300.0, "run": False},
                            {"kind": "halt", "k": 1, "gap": 300.0, "run": False}]
     twin["recipe"] = "S4.TI1N"
-    twin["s4"] = {"drill": "TI1", "kind": "TI1N", "cause": False, "held": held}
+    twin["s4"] = {"drill": "TI1", "pack": 1, "kind": "TI1N", "cause": False, "held": held}
     return cause, twin
 
 
 def _make_ti2(seed, held=None):
-    """TI-2 (AP-to-Armor Match): 2 anvils pinning 1 high-armor (>=70) + 1 low-armor (<=30) small enemy;
+    """TI-2 (AP-to-Armor Match): 2 anvils pinning 1 high-armor (>=70) + 1 low-armor (<=30) enemy;
     1 high-AP striker + 1 low-AP striker placed crossed (high-AP closer to low-armor, low-AP closer to high-armor).
+    Every 4th seed with f1=='emp' uses Greatswords (bvl==0, hi-AP) facing cheap small + armored LARGE Empire Knights
+    to exercise Pack 1's explicit TI-2-before-TI-1 priority for bvl==0 high-AP units!
     Twin TI2N: halted enemies -> KEEP!"""
     rnd = random.Random(int(seed) * 10007 + 202)
     c = scfg()
@@ -245,9 +288,14 @@ def _make_ti2(seed, held=None):
 
     anv1 = rnd.choice(LO_AP_INF_TRAIN[f1])
     anv2 = rnd.choice(LO_AP_INF_TRAIN[f1])
-    hi_ap = rnd.choice(HI_AP_INF_HELD[f1] if held == "unit" else HI_AP_INF_TRAIN[f1])
+    armored_large_case = (int(seed) % 4 == 0) and (f1 == "emp") and (f2 == "emp")
+    if armored_large_case:
+        hi_ap = "wh_main_emp_inf_greatswords"
+        en_hi = "wh_main_emp_cav_empire_knights"   # large AND armour=110 -> tests TI-2 > TI-1 for bvl=0 hi-AP!
+    else:
+        hi_ap = rnd.choice(HI_AP_INF_HELD[f1] if held == "unit" else HI_AP_INF_TRAIN[f1])
+        en_hi = rnd.choice(HI_ARM_EN_TRAIN[f2])
     lo_ap = rnd.choice(LO_AP_INF_TRAIN[f1])
-    en_hi = rnd.choice(HI_ARM_EN_TRAIN[f2])
     en_lo = rnd.choice(LO_ARM_EN_TRAIN[f2])
 
     s0 = rnd.uniform(-45.0, 45.0)
@@ -286,9 +334,10 @@ def _make_ti2(seed, held=None):
     cause["plan_theirs"] = [{"kind": "at", "k": 0, "run": True}, {"kind": "at", "k": 1, "run": True}]
     cause["recipe"] = "S4.TI2"
     cause["s4"] = {
-        "drill": "TI2", "kind": "TI2", "cause": True, "held": held,
+        "drill": "TI2", "pack": 1, "kind": "TI2", "cause": True, "held": held,
         "hi_ap_slot": 1 + 2, "lo_ap_slot": 1 + 3,
         "lo_arm_slot": PER_SIDE + 1 + 0, "hi_arm_slot": PER_SIDE + 1 + 1,
+        "armored_large_case": armored_large_case,
     }
 
     twin = copy.deepcopy(base)
@@ -296,14 +345,17 @@ def _make_ti2(seed, held=None):
     twin["plan_theirs"] = [{"kind": "halt", "k": 0, "gap": 300.0, "run": False},
                            {"kind": "halt", "k": 1, "gap": 300.0, "run": False}]
     twin["recipe"] = "S4.TI2N"
-    twin["s4"] = {"drill": "TI2", "kind": "TI2N", "cause": False, "held": held}
+    twin["s4"] = {"drill": "TI2", "pack": 1, "kind": "TI2N", "cause": False, "held": held}
     return cause, twin
 
+
+# ------------------------------------------------------------------ Pack 2: TL-2 + TL-3
 
 def _make_tl2_lord(seed, held=None):
     """TL-2a (Vulnerable Enemy Lord): enemy lord engaged/bound with our infantry at hp=0.35 (<0.50) while our lord
     has hp=1.0 (>=0.65) -> strike enemy lord!
-    Twin TL2N_LORD: healthy enemy lord (hp=0.85 >= 0.50) or low own lord hp (0.50 < 0.65) -> follow TL-1 / KEEP!"""
+    Uses shared spec['lord_hp'] handled by TacticSide.start in BOTH train AND exam!
+    Twin TL2N_LORD: healthy enemy lord (hp=0.85) or low own lord hp (0.50) -> KEEP!"""
     rnd = random.Random(int(seed) * 10007 + 303)
     c = scfg()
     f1, f2 = _factions(rnd, held)
@@ -319,7 +371,7 @@ def _make_tl2_lord(seed, held=None):
     p_mine = [(*SP.world(mz, s0 - 20.0, f0 + 15.0), b1), (*SP.world(mz, s0 + 20.0, f0 + 15.0), b1)]
     p_theirs = [(*SP.world(mz, s0 + 20.0, f0 + 42.0), b2)]
     lx1, lz1 = SP.world(mz, s0, f0 - 10.0)
-    lx2, lz2 = SP.world(mz, s0 - 20.0, f0 + 35.0)   # enemy lord right in front of anvil 0
+    lx2, lz2 = SP.world(mz, s0 - 20.0, f0 + 35.0)
 
     base = {
         "map": mp, "fac": {1: f1, 2: f2}, "factions": {1: c["factions"][f1], 2: c["factions"][f2]},
@@ -327,31 +379,33 @@ def _make_tl2_lord(seed, held=None):
         "lords": {1: (float(lx1), float(lz1), b1), 2: (float(lx2), float(lz2), b2)},
         "mine_zone": mz, "enemy_zone": ez,
         "worn": {"mine": [None, None], "theirs": [None]},
+        "steady_boost": {"mine": [True, True]},
         "plan_theirs": [{"kind": "halt", "k": 0, "gap": 300.0, "run": False}],
         "enemy": "scene", "limit": 150, "seed": int(seed), "held": held, "family": "S4",
     }
     cause = copy.deepcopy(base)
+    cause["lord_hp"] = {"mine": 1.0, "theirs": 0.35}
     cause["recipe"] = "S4.TL2_LORD"
     cause["s4"] = {
-        "drill": "TL2_LORD", "kind": "TL2_LORD", "cause": True, "held": held,
+        "drill": "TL2_LORD", "pack": 2, "kind": "TL2_LORD", "cause": True, "held": held,
         "own_lord_hp": 1.0, "enemy_lord_hp": 0.35, "target_slot": PER_SIDE,
     }
 
     twin = copy.deepcopy(base)
-    twin["recipe"] = "S4.TL2N_LORD"
-    # Alternate healthy enemy lord (hp=0.85) and low own lord hp (hp=0.50)
     low_own = (int(seed) % 2 == 1)
+    twin["lord_hp"] = {"mine": 0.50 if low_own else 1.0, "theirs": 0.35 if low_own else 0.85}
+    twin["recipe"] = "S4.TL2N_LORD"
     twin["s4"] = {
-        "drill": "TL2_LORD", "kind": "TL2N_LORD", "cause": False, "held": held,
-        "own_lord_hp": 0.50 if low_own else 1.0,
-        "enemy_lord_hp": 0.35 if low_own else 0.85,
+        "drill": "TL2_LORD", "pack": 2, "kind": "TL2N_LORD", "cause": False, "held": held,
+        "own_lord_hp": twin["lord_hp"]["mine"], "enemy_lord_hp": twin["lord_hp"]["theirs"],
         "twin_mode": "low_own_hp" if low_own else "healthy_elord",
     }
     return cause, twin
 
 
 def _make_tl2_waver(seed, held=None):
-    """TL-2b (Bound Wavering/Shaken): 2 bound enemies (farther wavering/shaken, nearer steady) -> lord finishes wavering!
+    """TL-2b (Bound Wavering Non-Expendable): 2 bound non-expendable enemies (nearer steady, farther wavering via real
+    `waver={'theirs': [False, True]}`) -> lord finishes wavering enemy 1!
     Twin TL2N_WAVER: unbound halted enemies -> KEEP!"""
     rnd = random.Random(int(seed) * 10007 + 404)
     c = scfg()
@@ -364,7 +418,7 @@ def _make_tl2_waver(seed, held=None):
     s0 = rnd.uniform(-40.0, 40.0)
     f0 = rnd.uniform(-10.0, 10.0)
     mine = [rnd.choice(LO_AP_INF_TRAIN[f1]), rnd.choice(LO_AP_INF_TRAIN[f1])]
-    theirs = [rnd.choice(LO_AP_INF_TRAIN[f2]), rnd.choice(LO_AP_INF_TRAIN[f2])]
+    theirs = [rnd.choice(LO_ARM_EN_TRAIN[f2]), rnd.choice(LO_ARM_EN_TRAIN[f2])]
     p_mine = [(*SP.world(mz, s0 - 20.0, f0 + 20.0), b1), (*SP.world(mz, s0 + 30.0, f0 + 25.0), b1)]
     p_en_cause = [(*SP.world(mz, s0 - 20.0, f0 + 42.0), b2), (*SP.world(mz, s0 + 30.0, f0 + 47.0), b2)]
     p_en_twin = [(*SP.world(mz, s0 - 20.0, f0 + 110.0), b2), (*SP.world(mz, s0 + 30.0, f0 + 115.0), b2)]
@@ -376,17 +430,17 @@ def _make_tl2_waver(seed, held=None):
         "mine": mine, "theirs": theirs, "places_mine": p_mine,
         "lords": {1: (float(lx1), float(lz1), b1), 2: (float(lx2), float(lz2), b2)},
         "mine_zone": mz, "enemy_zone": ez,
-        "worn": {"mine": [None, None], "theirs": [0.48, 0.48]},
-        "steady_boost": {"theirs": [True, False]},
+        "worn": {"mine": [None, None], "theirs": [None, None]},
+        "steady_boost": {"mine": [True, True], "theirs": [True, False]},
         "enemy": "scene", "limit": 150, "seed": int(seed), "held": held, "family": "S4",
     }
     cause = copy.deepcopy(base)
     cause["places_theirs"] = p_en_cause
     cause["plan_theirs"] = [{"kind": "at", "k": 0, "run": True}, {"kind": "at", "k": 1, "run": True}]
-    cause["waver_theirs"] = [False, True]
+    cause["waver"] = {"theirs": [False, True]}
     cause["recipe"] = "S4.TL2_WAVER"
     cause["s4"] = {
-        "drill": "TL2_WAVER", "kind": "TL2_WAVER", "cause": True, "held": held,
+        "drill": "TL2_WAVER", "pack": 2, "kind": "TL2_WAVER", "cause": True, "held": held,
         "target_slot": PER_SIDE + 1 + 1,
     }
 
@@ -394,16 +448,84 @@ def _make_tl2_waver(seed, held=None):
     twin["places_theirs"] = p_en_twin
     twin["plan_theirs"] = [{"kind": "halt", "k": 0, "gap": 300.0, "run": False},
                            {"kind": "halt", "k": 1, "gap": 300.0, "run": False}]
-    twin["steady_boost"] = {"theirs": [True, True]}
+    twin["steady_boost"] = {"mine": [True, True], "theirs": [True, True]}
     twin["recipe"] = "S4.TL2N_WAVER"
-    twin["s4"] = {"drill": "TL2_WAVER", "kind": "TL2N_WAVER", "cause": False, "held": held}
+    twin["s4"] = {"drill": "TL2_WAVER", "pack": 2, "kind": "TL2N_WAVER", "cause": False, "held": held}
     return cause, twin
 
 
+def _make_tl3_crisis(seed, held=None):
+    """TL-3 (Lord Crisis Anchor): 2 friendly non-expendable anchor infantry pinning 2 steady enemies:
+      - Anvil 0 (nearer our lord) is steady and fights Enemy 0.
+      - Anvil 1 (farther from our lord) is WAVERING (`waver={'mine': [False, True]}`) and fights Enemy 1!
+    Lord must cross to reinforce Anvil 1 by attacking Enemy 1 (preserving exact witness <-> target link)!
+    Twin TL3N_CRISIS: IDENTICAL geometry & enemies, ONLY Anvil 1's morale flips to steady -> lord picks nearer Enemy 0 (TL-1)
+    or when enemies halted -> KEEP!"""
+    rnd = random.Random(int(seed) * 10007 + 455)
+    c = scfg()
+    f1, f2 = _factions(rnd, held)
+    mp = _map_name(rnd, held)
+    east = rnd.random() < 0.5
+    mz, ez = SP.zone(1 if east else 0), SP.zone(0 if east else 1)
+    b1, b2 = float(mz["b"]), (float(mz["b"]) + 180.0) % 360.0
+
+    s0 = rnd.uniform(-40.0, 40.0)
+    f0 = rnd.uniform(-10.0, 10.0)
+    mine = [rnd.choice(LO_AP_INF_TRAIN[f1]), rnd.choice(LO_AP_INF_TRAIN[f1])]
+    theirs = [rnd.choice(LO_ARM_EN_TRAIN[f2]), rnd.choice(LO_ARM_EN_TRAIN[f2])]
+    p_mine = [(*SP.world(mz, s0 - 22.0, f0 + 20.0), b1), (*SP.world(mz, s0 + 32.0, f0 + 25.0), b1)]
+    p_en = [(*SP.world(mz, s0 - 22.0, f0 + 42.0), b2), (*SP.world(mz, s0 + 32.0, f0 + 47.0), b2)]
+    p_en_halt = [(*SP.world(mz, s0 - 22.0, f0 + 115.0), b2), (*SP.world(mz, s0 + 32.0, f0 + 120.0), b2)]
+    lx1, lz1 = SP.world(mz, s0 - 18.0, f0 - 6.0)   # clearly nearer Enemy 0 than Enemy 1
+    lx2, lz2 = SP.world(mz, s0, f0 + 220.0)
+
+    base = {
+        "map": mp, "fac": {1: f1, 2: f2}, "factions": {1: c["factions"][f1], 2: c["factions"][f2]},
+        "mine": mine, "theirs": theirs, "places_mine": p_mine,
+        "lords": {1: (float(lx1), float(lz1), b1), 2: (float(lx2), float(lz2), b2)},
+        "mine_zone": mz, "enemy_zone": ez,
+        "worn": {"mine": [None, None], "theirs": [None, None]},
+        "steady_boost": {"mine": [True, False], "theirs": [True, True]},
+        "enemy": "scene", "limit": 150, "seed": int(seed), "held": held, "family": "S4",
+    }
+    cause = copy.deepcopy(base)
+    cause["places_theirs"] = p_en
+    cause["plan_theirs"] = [{"kind": "at", "k": 0, "run": True}, {"kind": "at", "k": 1, "run": True}]
+    cause["waver"] = {"mine": [False, True]}       # ONLY Anvil 1 (fighting Enemy 1) is in crisis!
+    cause["recipe"] = "S4.TL3_CRISIS"
+    cause["s4"] = {
+        "drill": "TL3_CRISIS", "pack": 2, "kind": "TL3_CRISIS", "cause": True, "held": held,
+        "target_slot": PER_SIDE + 1 + 1, "crisis_witness": 1 + 1,
+    }
+
+    twin = copy.deepcopy(base)
+    # Alternate exact morale-flip contrast (steady -> TL-1 nearer Enemy 0, NOT Enemy 1!) and quiet halted twin (KEEP)
+    halt_mode = (int(seed) % 2 == 1)
+    if halt_mode:
+        twin["places_theirs"] = p_en_halt
+        twin["plan_theirs"] = [{"kind": "halt", "k": 0, "gap": 300.0, "run": False},
+                               {"kind": "halt", "k": 1, "gap": 300.0, "run": False}]
+    else:
+        twin["places_theirs"] = p_en
+        twin["plan_theirs"] = [{"kind": "at", "k": 0, "run": True}, {"kind": "at", "k": 1, "run": True}]
+    twin["steady_boost"] = {"mine": [True, True], "theirs": [True, True]}
+    twin["recipe"] = "S4.TL3N_CRISIS"
+    twin["s4"] = {
+        "drill": "TL3_CRISIS", "pack": 2, "kind": "TL3N_CRISIS", "cause": False, "held": held,
+        "twin_mode": "halted" if halt_mode else "steady_flip",
+        "nearer_slot": None if halt_mode else (PER_SIDE + 1 + 0),
+    }
+    return cause, twin
+
+
+# ------------------------------------------------------------------ Pack 3: TS-5 (w/ Huntsmen m_bvl) + TS-7 (<= 235m)
+
 def _make_ts5(seed, held=None):
-    """TS-5 (Shooter AP/Monster Match): advancing contrasting enemies (armour >= 70 | large) vs (armour <= 30 & small)
-    with the WRONG subtype closer to our shooters -> high-AP shooters pick high-armor/large, low-AP pick low-armor small!
-    Twins TS5N: cycle same-class (no contrast), nearest-matches (fire-at-will already right), and halted (idle) -> KEEP!"""
+    """TS-5 (Shooter AP / Anti-Large Match): advancing contrasting enemies with the WRONG subtype closer:
+      - high_ap shooters: target high-armor/large (farther) over low-armor small (closer)
+      - low_ap shooters : target low-armor small (farther) over high-armor/large (closer)
+      - bvl shooters (Huntsmen m_bvl=8): target LARGE (farther) over small (closer)!
+    Twins TS5N: same-class / nearest-matches / halted -> KEEP!"""
     rnd = random.Random(int(seed) * 10007 + 505)
     c = scfg()
     f1, f2 = _factions(rnd, held)
@@ -412,22 +534,31 @@ def _make_ts5(seed, held=None):
     mz, ez = SP.zone(1 if east else 0), SP.zone(0 if east else 1)
     b1, b2 = float(mz["b"]), (float(mz["b"]) + 180.0) % 360.0
 
-    is_hi_shooter = (int(seed) % 2 == 0)
-    sh_pool = (HI_AP_SH_HELD[f1] if held == "unit" else HI_AP_SH_TRAIN[f1]) if is_hi_shooter else (
-        LO_AP_SH_HELD[f1] if held == "unit" else LO_AP_SH_TRAIN[f1]
-    )
+    mode = ("high", "low", "bvl")[int(seed) % 3]
+    if mode == "bvl" and (f1 != "emp" or held == "unit"):
+        mode = "high" if (int(seed) % 2 == 0) else "low"
+
+    if mode == "bvl":
+        sh_pool = BVL_SH_TRAIN["emp"]
+    elif mode == "high":
+        sh_pool = HI_AP_SH_HELD[f1] if held == "unit" else HI_AP_SH_TRAIN[f1]
+    else:
+        sh_pool = LO_AP_SH_HELD[f1] if held == "unit" else LO_AP_SH_TRAIN[f1]
+
     n_sh = rnd.choice((2, 3))
     sh_keys = [rnd.choice(sh_pool) for _ in range(n_sh)]
     inf_keys = [rnd.choice(LO_AP_INF_TRAIN[f1])]
     min_rng = min(SH_RANGES[k] for k in sh_keys)
 
-    en_hi = rnd.choice((LARGE_HELD[f2] if held == "unit" else LARGE_TRAIN[f2]) if rnd.random() < 0.55 else HI_ARM_EN_TRAIN[f2])
+    if mode == "bvl":
+        en_hi = rnd.choice(LARGE_HELD[f2] if held == "unit" else LARGE_TRAIN[f2])
+    else:
+        en_hi = rnd.choice((LARGE_HELD[f2] if held == "unit" else LARGE_TRAIN[f2]) if rnd.random() < 0.55 else HI_ARM_EN_TRAIN[f2])
     en_lo = rnd.choice(LO_ARM_EN_TRAIN[f2])
 
     s0 = rnd.uniform(-45.0, 45.0)
     f0 = rnd.uniform(-15.0, 15.0)
     places_sh = [(*SP.world(mz, s0 + (i - (n_sh - 1) / 2.0) * 38.0, f0), b1) for i in range(n_sh)]
-    # Infantry on flank for clear direct-fire LOS
     flank = rnd.choice((-1.0, 1.0))
     places_inf = [(*SP.world(mz, s0 + flank * 85.0, f0 + 25.0), b1)]
     lx1, lz1 = SP.world(mz, s0, f0 - 35.0)
@@ -435,8 +566,7 @@ def _make_ts5(seed, held=None):
 
     d_near = min_rng * rnd.uniform(0.55, 0.65)
     d_far = min_rng * rnd.uniform(0.74, 0.84)
-    # Wrong subtype closer: high-AP shooter sees low-armor closer, high-armor/large farther (and vice versa)
-    en_near_key, en_far_key = (en_lo, en_hi) if is_hi_shooter else (en_hi, en_lo)
+    en_near_key, en_far_key = (en_lo, en_hi) if mode in ("high", "bvl") else (en_hi, en_lo)
     p_near = (*SP.world(mz, s0 - flank * 18.0, f0 + d_near), b2)
     p_far = (*SP.world(mz, s0 + flank * 18.0, f0 + d_far), b2)
 
@@ -455,42 +585,37 @@ def _make_ts5(seed, held=None):
         "enemy": "scene", "limit": 120, "seed": int(seed), "held": held, "family": "S4",
     }
     cause = copy.deepcopy(base)
-    # Both enemies advance toward our flank infantry (closing >= 1.0 m/s toward shooters too!)
-    cause["plan_theirs"] = [
-        {"kind": "at", "k": 1, "run": False},
-        {"kind": "at", "k": 1, "run": False},
-    ]
+    cause["plan_theirs"] = [{"kind": "at", "k": 1, "run": False}, {"kind": "at", "k": 1, "run": False}]
     cause["recipe"] = "S4.TS5"
     cause["s4"] = {
-        "drill": "TS5", "kind": "TS5", "cause": True, "held": held,
-        "shooter_ap": "high" if is_hi_shooter else "low",
-        "target_slot": PER_SIDE + 1 + 1,
+        "drill": "TS5", "pack": 3, "kind": "TS5", "cause": True, "held": held,
+        "shooter_mode": mode, "target_slot": PER_SIDE + 1 + 1,
     }
 
     twin = copy.deepcopy(base)
     tmode = ("same_class", "nearest_ok", "halted")[int(seed) % 3]
     if tmode == "same_class":
-        same_k = en_lo if is_hi_shooter else en_hi
+        same_k = en_lo if mode in ("high", "bvl") else en_hi
         twin["theirs"] = [same_k, same_k]
         twin["plan_theirs"] = [{"kind": "at", "k": 1, "run": False}, {"kind": "at", "k": 1, "run": False}]
     elif tmode == "nearest_ok":
-        # Swap near/far so nearest ALREADY matches shooter's AP class -> KEEP!
         twin["theirs"] = [en_far_key, en_near_key]
         twin["plan_theirs"] = [{"kind": "at", "k": 1, "run": False}, {"kind": "at", "k": 1, "run": False}]
     else:
-        # Both halted out of melee (matches TS-1..4 parent quiet twins!) -> KEEP!
         twin["plan_theirs"] = [{"kind": "halt", "k": 0, "gap": 300.0, "run": False},
                                {"kind": "halt", "k": 0, "gap": 300.0, "run": False}]
     twin["recipe"] = "S4.TS5N"
-    twin["s4"] = {"drill": "TS5", "kind": "TS5N", "cause": False, "held": held, "twin_mode": tmode}
+    twin["s4"] = {"drill": "TS5", "pack": 3, "kind": "TS5N", "cause": False, "held": held, "twin_mode": tmode}
     return cause, twin
 
 
 def _make_ts7(seed, held=None):
-    """TS-7 (Sniper Lord-Hunt Out-of-Melee ONLY): snipers (Hochland Long Rifles / Warplock Jezzails, p39=1 & p29>=0.50)
-    with unengaged (~m) enemy lord (p36=1) in range -> shoot lord!
-    CRITICAL quiet twin TS7N: enemy lord IN MELEE (m == 1, fighting our infantry where sim single_entity_in_melee = 0.0!)
-    -> strictly KEEP!"""
+    """TS-7 (Sniper Lord-Hunt Out-of-Melee ONLY & <= 235 m): snipers (Hochland Long Rifles / Warplock Jezzails)
+    with unengaged (~m) enemy lord within <= 235 m -> shoot lord!
+    Twins TS7N:
+      - even seed: enemy lord IN MELEE (m == 1) -> KEEP!
+      - odd seed : sharp distance boundary (cause at ~225..232 m <= 235 m vs twin at ~242..252 m > 235 m,
+                   IDENTICAL m == 0, LOS, and ammo!) -> KEEP!"""
     rnd = random.Random(int(seed) * 10007 + 707)
     c = scfg()
     f1, f2 = _factions(rnd, held)
@@ -504,22 +629,24 @@ def _make_ts7(seed, held=None):
     sh_keys = [sn_key] * n_sh
     inf_keys = [rnd.choice(LO_AP_INF_TRAIN[f1])]
     en_keys = [rnd.choice(LO_ARM_EN_TRAIN[f2])]
-    rng_m = SH_RANGES[sn_key]
 
     s0 = rnd.uniform(-40.0, 40.0)
     f0 = rnd.uniform(-15.0, 15.0)
     flank = rnd.choice((-1.0, 1.0))
-    places_sh = [(*SP.world(mz, s0 + (i - (n_sh - 1) / 2.0) * 38.0, f0), b1) for i in range(n_sh)]
-    # Infantry on flank (clear direct-fire LOS to enemy lord)
+    places_sh = [(*SP.world(mz, s0 + (i - (n_sh - 1) / 2.0) * 32.0, f0), b1) for i in range(n_sh)]
     inf_s, inf_f = s0 + flank * 75.0, f0 + 90.0
     places_inf = [(*SP.world(mz, inf_s, inf_f), b1)]
     lx1, lz1 = SP.world(mz, s0, f0 - 35.0)
 
-    # Enemy infantry closer (~130m), enemy lord unengaged farther (~185-225m <= 260m)
     en_place = [(*SP.world(mz, s0 - flank * 35.0, f0 + 130.0), b2)]
-    el_cause = (*SP.world(mz, s0 + flank * 10.0, f0 + rnd.uniform(175.0, min(rng_m - 25.0, 225.0))), b2)
-    # Twin TS7N: enemy lord RIGHT ON TOP of our flank infantry (enters melee m == 1 immediately -> KEEP!)
-    el_twin = (*SP.world(mz, inf_s, inf_f + 6.0), b2)
+    dist_boundary = (int(seed) % 2 == 1)
+    if dist_boundary:
+        # Sharp 235m boundary twin (identical m==0, LOS, ammo): cause ~220m, twin ~248m (still inside 260/275m weapon range!)
+        el_cause = (*SP.world(mz, s0, f0 + 220.0), b2)
+        el_twin = (*SP.world(mz, s0, f0 + 248.0), b2)
+    else:
+        el_cause = (*SP.world(mz, s0 + flank * 10.0, f0 + rnd.uniform(175.0, 222.0)), b2)
+        el_twin = (*SP.world(mz, inf_s, inf_f + 6.0), b2)   # right on top of flank infantry -> m == 1!
 
     mine = inf_keys + sh_keys
     p_mine = places_inf + places_sh
@@ -536,17 +663,169 @@ def _make_ts7(seed, held=None):
     cause["lords"] = {1: (float(lx1), float(lz1), b1), 2: el_cause}
     cause["recipe"] = "S4.TS7"
     cause["s4"] = {
-        "drill": "TS7", "kind": "TS7", "cause": True, "held": held,
-        "target_slot": PER_SIDE, "enemy_lord_in_melee": False,
+        "drill": "TS7", "pack": 3, "kind": "TS7", "cause": True, "held": held,
+        "target_slot": PER_SIDE, "enemy_lord_in_melee": False, "dist_boundary": dist_boundary,
     }
 
     twin = copy.deepcopy(base)
     twin["lords"] = {1: (float(lx1), float(lz1), b1), 2: el_twin}
     twin["recipe"] = "S4.TS7N"
     twin["s4"] = {
-        "drill": "TS7", "kind": "TS7N", "cause": False, "held": held,
-        "target_slot": None, "enemy_lord_in_melee": True,
+        "drill": "TS7", "pack": 3, "kind": "TS7N", "cause": False, "held": held,
+        "target_slot": None,
+        "twin_mode": "beyond_235m" if dist_boundary else "in_melee",
+        "enemy_lord_in_melee": not dist_boundary,
     }
+    return cause, twin
+
+
+# ------------------------------------------------------------------ Pack 4: TS-6 (Frontal Shields) + TS-8 (Expendable Chaff)
+
+def _make_ts6(seed, held=None):
+    """TS-6 (Avoid Frontal Shields): low-AP non-bvl non-blast shooters facing:
+      - Nearer active low-armour small non-expendable enemy WITH shields facing shooter (cos_front >= 0.50)
+      - Farther (+25..45 m <= 60 m) active low-armour small non-expendable enemy UNSHIELDED (p17 == 0)
+      -> pick unshielded!
+    Twins TS6N:
+      - flank_exposed: shielded target turned > 60 deg (75..140 deg) -> exposed flank/rear -> KEEP!
+      - both_unshielded: both targets unshielded -> KEEP!
+      - nearest_unshielded: unshielded is already nearer -> KEEP!"""
+    rnd = random.Random(int(seed) * 10007 + 606)
+    c = scfg()
+    f1, f2 = _factions(rnd, held)
+    mp = _map_name(rnd, held)
+    east = rnd.random() < 0.5
+    mz, ez = SP.zone(1 if east else 0), SP.zone(0 if east else 1)
+    b1, b2 = float(mz["b"]), (float(mz["b"]) + 180.0) % 360.0
+
+    sh_pool = LO_AP_SH_HELD[f1] if held == "unit" else LO_AP_SH_TRAIN[f1]
+    n_sh = rnd.choice((2, 3))
+    sh_keys = [rnd.choice(sh_pool) for _ in range(n_sh)]
+    inf_keys = [rnd.choice(LO_AP_INF_TRAIN[f1])]
+    min_rng = min(SH_RANGES[k] for k in sh_keys)
+
+    en_sh = rnd.choice(SHIELDED_EN_TRAIN[f2])
+    en_un = rnd.choice(UNSHIELDED_EN_TRAIN[f2])
+
+    s0 = rnd.uniform(-40.0, 40.0)
+    f0 = rnd.uniform(-15.0, 15.0)
+    flank = rnd.choice((-1.0, 1.0))
+    places_sh = [(*SP.world(mz, s0 + (i - (n_sh - 1) / 2.0) * 32.0, f0), b1) for i in range(n_sh)]
+    places_inf = [(*SP.world(mz, s0 + flank * 80.0, f0 + 25.0), b1)]
+    lx1, lz1 = SP.world(mz, s0, f0 - 35.0)
+    lx2, lz2 = SP.world(mz, s0, f0 + min_rng + 180.0)
+
+    d_near = min_rng * rnd.uniform(0.55, 0.64)
+    d_far = min_rng * rnd.uniform(0.74, 0.84)
+    p_near = (*SP.world(mz, s0 - flank * 16.0, f0 + d_near), b2)
+    p_far = (*SP.world(mz, s0 + flank * 16.0, f0 + d_far), b2)
+
+    mine = inf_keys + sh_keys
+    p_mine = places_inf + places_sh
+    base = {
+        "map": mp, "fac": {1: f1, 2: f2}, "factions": {1: c["factions"][f1], 2: c["factions"][f2]},
+        "mine": mine, "theirs": [en_sh, en_un], "places_mine": p_mine, "places_theirs": [p_near, p_far],
+        "lords": {1: (float(lx1), float(lz1), b1), 2: (float(lx2), float(lz2), b2)},
+        "mine_zone": mz, "enemy_zone": ez,
+        "worn": {"mine": [None] * len(mine), "theirs": [None, None]},
+        "steady_boost": {"theirs": [True, True]},
+        "enemy": "scene", "limit": 120, "seed": int(seed), "held": held, "family": "S4",
+    }
+    cause = copy.deepcopy(base)
+    # Advance toward shooter line (facing shooter -> frontal shield active!)
+    cause["plan_theirs"] = [{"kind": "at", "k": 1, "run": False}, {"kind": "at", "k": 1, "run": False}]
+    cause["recipe"] = "S4.TS6"
+    cause["s4"] = {
+        "drill": "TS6", "pack": 4, "kind": "TS6", "cause": True, "held": held,
+        "target_slot": PER_SIDE + 1 + 1, "shielded_slot": PER_SIDE + 1 + 0,
+    }
+
+    twin = copy.deepcopy(base)
+    tmode = ("both_unshielded", "nearest_unshielded", "halted")[int(seed) % 3]
+    if tmode == "both_unshielded":
+        twin["theirs"] = [en_un, en_un]
+        twin["plan_theirs"] = [{"kind": "at", "k": 1, "run": False}, {"kind": "at", "k": 1, "run": False}]
+    elif tmode == "nearest_unshielded":
+        twin["theirs"] = [en_un, en_sh]
+        twin["plan_theirs"] = [{"kind": "at", "k": 1, "run": False}, {"kind": "at", "k": 1, "run": False}]
+    else:
+        twin["plan_theirs"] = [{"kind": "halt", "k": 0, "gap": 300.0, "run": False},
+                               {"kind": "halt", "k": 0, "gap": 300.0, "run": False}]
+    twin["recipe"] = "S4.TS6N"
+    twin["s4"] = {"drill": "TS6", "pack": 4, "kind": "TS6N", "cause": False, "held": held, "twin_mode": tmode}
+    return cause, twin
+
+
+def _make_ts8(seed, held=None):
+    """TS-8 (Ignore Expendable Chaff): shooters facing nearer active expendable chaff (Skavenslaves, p55==1)
+    and farther (+20..45 m <= 60 m) active non-expendable enemy (Clanrats/Stormvermin, p55==0) -> pick non-expendable!
+    Twins TS8N: chaff-only (all expendable), nearest already non-expendable, or halted -> KEEP!"""
+    rnd = random.Random(int(seed) * 10007 + 808)
+    c = scfg()
+    f1 = "skv" if held == "factions" else rnd.choice(("emp", "skv"))
+    f2 = "skv"   # Skaven has authentic expendable chaff (skavenslaves_0, skavenslave_spearmen_0)
+    mp = _map_name(rnd, held)
+    east = rnd.random() < 0.5
+    mz, ez = SP.zone(1 if east else 0), SP.zone(0 if east else 1)
+    b1, b2 = float(mz["b"]), (float(mz["b"]) + 180.0) % 360.0
+
+    use_hi = (int(seed) % 2 == 0)
+    sh_pool = (HI_AP_SH_HELD[f1] if held == "unit" else HI_AP_SH_TRAIN[f1]) if use_hi else (
+        LO_AP_SH_HELD[f1] if held == "unit" else LO_AP_SH_TRAIN[f1]
+    )
+    n_sh = rnd.choice((2, 3))
+    sh_keys = [rnd.choice(sh_pool) for _ in range(n_sh)]
+    inf_keys = [rnd.choice(LO_AP_INF_TRAIN[f1])]
+    min_rng = min(SH_RANGES[k] for k in sh_keys)
+
+    en_exp = rnd.choice(EXPENDABLE_EN["skv"])
+    en_real = rnd.choice(LO_ARM_EN_TRAIN["skv"] if not use_hi else HI_ARM_EN_TRAIN["skv"])
+
+    s0 = rnd.uniform(-40.0, 40.0)
+    f0 = rnd.uniform(-15.0, 15.0)
+    flank = rnd.choice((-1.0, 1.0))
+    places_sh = [(*SP.world(mz, s0 + (i - (n_sh - 1) / 2.0) * 34.0, f0), b1) for i in range(n_sh)]
+    places_inf = [(*SP.world(mz, s0 + flank * 85.0, f0 + 25.0), b1)]
+    lx1, lz1 = SP.world(mz, s0, f0 - 35.0)
+    lx2, lz2 = SP.world(mz, s0, f0 + min_rng + 180.0)
+
+    d_near = min_rng * rnd.uniform(0.55, 0.64)
+    d_far = min_rng * rnd.uniform(0.74, 0.84)
+    p_near = (*SP.world(mz, s0 - flank * 16.0, f0 + d_near), b2)
+    p_far = (*SP.world(mz, s0 + flank * 16.0, f0 + d_far), b2)
+
+    mine = inf_keys + sh_keys
+    p_mine = places_inf + places_sh
+    base = {
+        "map": mp, "fac": {1: f1, 2: f2}, "factions": {1: c["factions"][f1], 2: c["factions"][f2]},
+        "mine": mine, "theirs": [en_exp, en_real], "places_mine": p_mine, "places_theirs": [p_near, p_far],
+        "lords": {1: (float(lx1), float(lz1), b1), 2: (float(lx2), float(lz2), b2)},
+        "mine_zone": mz, "enemy_zone": ez,
+        "worn": {"mine": [None] * len(mine), "theirs": [None, None]},
+        "steady_boost": {"theirs": [True, True]},
+        "enemy": "scene", "limit": 120, "seed": int(seed), "held": held, "family": "S4",
+    }
+    cause = copy.deepcopy(base)
+    cause["plan_theirs"] = [{"kind": "at", "k": 1, "run": False}, {"kind": "at", "k": 1, "run": False}]
+    cause["recipe"] = "S4.TS8"
+    cause["s4"] = {
+        "drill": "TS8", "pack": 4, "kind": "TS8", "cause": True, "held": held,
+        "target_slot": PER_SIDE + 1 + 1, "chaff_slot": PER_SIDE + 1 + 0,
+    }
+
+    twin = copy.deepcopy(base)
+    tmode = ("chaff_only", "nearest_real", "halted")[int(seed) % 3]
+    if tmode == "chaff_only":
+        twin["theirs"] = [en_exp, en_exp]
+        twin["plan_theirs"] = [{"kind": "at", "k": 1, "run": False}, {"kind": "at", "k": 1, "run": False}]
+    elif tmode == "nearest_real":
+        twin["theirs"] = [en_real, en_exp]
+        twin["plan_theirs"] = [{"kind": "at", "k": 1, "run": False}, {"kind": "at", "k": 1, "run": False}]
+    else:
+        twin["plan_theirs"] = [{"kind": "halt", "k": 0, "gap": 300.0, "run": False},
+                               {"kind": "halt", "k": 0, "gap": 300.0, "run": False}]
+    twin["recipe"] = "S4.TS8N"
+    twin["s4"] = {"drill": "TS8", "pack": 4, "kind": "TS8N", "cause": False, "held": held, "twin_mode": tmode}
     return cause, twin
 
 
@@ -555,13 +834,18 @@ _BUILDERS = {
     "TI2": _make_ti2,
     "TL2_LORD": _make_tl2_lord,
     "TL2_WAVER": _make_tl2_waver,
+    "TL3_CRISIS": _make_tl3_crisis,
     "TS5": _make_ts5,
     "TS7": _make_ts7,
+    "TS6": _make_ts6,
+    "TS8": _make_ts8,
 }
 
 
-def set_specs(n, seed0, split="train", held=None, drills=DRILLS):
-    """Build n balanced Stage 4 Wave 1 scenes (50% cause / 50% paired quiet twins across all 5 drills)."""
+def set_specs(n, seed0, split="train", held=None, drills=None, pack=None):
+    """Build n balanced Stage 4 scenes (50% cause / 50% paired quiet twins) for the selected pack or drills."""
+    if drills is None:
+        drills = drills_for_pack(pack)
     assert_seed_range(split, seed0, max(n // 2, 1))
     out = []
     i = 0
@@ -575,11 +859,11 @@ def set_specs(n, seed0, split="train", held=None, drills=DRILLS):
     return out[:n]
 
 
-def held_specs(n=108, seed0=820_000_000):
+def held_specs(n=108, seed0=820_000_000, pack=None, drills=None):
     per = n // len(HELD_AXES)
     assert per * len(HELD_AXES) == n and per % 2 == 0
     out = []
     for j, ax in enumerate(HELD_AXES):
         s0 = int(seed0) + j * 100_000
-        out += set_specs(per, s0, split="H4", held=ax)
+        out += set_specs(per, s0, split="H4", held=ax, drills=drills, pack=pack)
     return out

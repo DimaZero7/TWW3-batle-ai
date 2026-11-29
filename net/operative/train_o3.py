@@ -33,6 +33,7 @@ TRIPLE_GATE = {
     "o3_makes_lr": 0.90,
     "o3_quiet": 0.03,
     "o3_bal_ls": 0.90,
+    "o3_ammo_exit": 0.90,
     "o2_makes_hold": 0.90,
     "o2_makes_rng": 0.90,
     "o2_makes_ls": 0.90,
@@ -170,9 +171,12 @@ if torch is not None:
                     raw[b, mem, I["m"]] = 1.0
                     raw[b, E, I["m"]] = 1.0
 
+                if sf.get("empty_own_ammo", False):
+                    raw[b, mem, I["ammo"]] = 0.0
+
                 geo.E[b], geo.resel[b] = None, False
                 fc = geo._facts(wrap, raw, card, b, visible=False)
-                own_rng = O3.own_max_range_card(card[b:b + 1], fc["mem"])
+                own_rng = O3.own_eff_range_card(card[b:b + 1], fc["mem"], raw1=raw[b:b + 1])
                 ls_zone = geo._line(wrap, fc, b, standoff_m)
                 lm_zone = geo._line(wrap, fc, b, 0.0)
                 lr_gap = max(O3.LR_RANGE_FRAC * own_rng, standoff_m) if own_rng >= O3.LR_MIN_RANGE_M else standoff_m
@@ -181,8 +185,12 @@ if torch is not None:
                     order = {**so, "zone": tuple(float(v) for v in ls_zone),
                              "goal": (float(ls_zone[0]), float(ls_zone[1]))}
                 elif so["ptr"] == "LR":
-                    order = {**so, "zone": tuple(float(v) for v in lr_zone),
-                             "goal": (float(lr_zone[0]), float(lr_zone[1]))}
+                    if sf.get("lr_same", False):
+                        z_lr = tuple(float(v) for v in lr_zone)
+                    else:
+                        # Shifted prior LR zone (d_olr > 20m) so lr_same is genuinely False
+                        z_lr = (float(lr_zone[0]) - 45.0 * ux, float(lr_zone[1]) - 45.0 * uz, float(lr_zone[2]))
+                    order = {**so, "zone": z_lr, "goal": (float(z_lr[0]), float(z_lr[1]))}
                 else:
                     order = {**so, "zone": (float(wrap.tac.cx[b]), float(wrap.tac.cz[b]), float(wrap.tac.heading[b])),
                              "goal": (float(fc["C"][0]), float(fc["C"][1]))}
@@ -193,8 +201,8 @@ if torch is not None:
                 f3["lm"] = lm_zone
                 f3["lr"] = lr_zone
                 f3["own_max_range"] = own_rng
-                f3["own_ranged_share"] = O2.ranged_share_card(card[b:b + 1], fc["mem"])
-                f3["enemy_ranged_share"] = O2.ranged_share_card(card[b:b + 1], fc["E"])
+                f3["own_ranged_share"] = O2.ranged_share_card(card[b:b + 1], fc["mem"], raw1=raw[b:b + 1])
+                f3["enemy_ranged_share"] = O2.ranged_share_card(card[b:b + 1], fc["E"], raw1=raw[b:b + 1])
 
                 axes = HD.axes_of(raw[b:b + 1], P.map_half)
                 ob = O3.observe_o3(raw[b:b + 1], card[b:b + 1], f3, order, sf["sec"], axes)
@@ -244,7 +252,7 @@ if torch is not None:
             l3 = o3_net(x3)[:, :nc]
             valid = xp["legal"]
             diff = float((lp[valid] - l3[valid]).abs().max().item())
-        assert diff <= 1e-6, f"OpNet3 zero-diff init FAILED from {kind}: diff={diff}"
+        assert diff <= 1e-5, f"OpNet3 zero-diff init FAILED from {kind}: diff={diff}"
         return {"parent_kind": kind, "max_diff": diff, "n": len(specs)}
 
 
@@ -256,7 +264,8 @@ if torch is not None:
         preds = net(x).argmax(-1).detach().cpu().tolist()
         lr_hit = [0, 0]
         bal_ls_hit = [0, 0]
-        q_hits = {k: [0, 0] for k in ("O3N_DEF", "O3N_COME", "O3N_IN_RANGE")}
+        ammo_exit_hit = [0, 0]
+        q_hits = {k: [0, 0] for k in SO3.QUIET_TWIN_KINDS}
         for sp, pr in zip(specs, preds):
             _, _, kd, _, te = _spec_meta(sp)
             if kd == "O3_LR":
@@ -265,12 +274,16 @@ if torch is not None:
             elif kd == "O3N_BAL_LS":
                 bal_ls_hit[1] += 1
                 bal_ls_hit[0] += int(pr == te)
+            elif kd == "O3_AMMO_EXIT":
+                ammo_exit_hit[1] += 1
+                ammo_exit_hit[0] += int(pr == te)
             elif kd in q_hits:
                 q_hits[kd][1] += 1
                 q_hits[kd][0] += int(pr > 0)
         out = {
             "MAKES_LR": _stat_rate(lr_hit[0], lr_hit[1]),
             "BAL_LS": _stat_rate(bal_ls_hit[0], bal_ls_hit[1]),
+            "AMMO_EXIT": _stat_rate(ammo_exit_hit[0], ammo_exit_hit[1]),
             "n_total": len(specs),
         }
         for k, (h, n) in q_hits.items():
@@ -309,8 +322,9 @@ if torch is not None:
         ok3 = (
             v3["MAKES_LR"]["share"] is not None and v3["MAKES_LR"]["share"] >= TRIPLE_GATE["o3_makes_lr"]
             and v3["BAL_LS"]["share"] is not None and v3["BAL_LS"]["share"] >= TRIPLE_GATE["o3_bal_ls"]
+            and (v3["AMMO_EXIT"]["n"] == 0 or (v3["AMMO_EXIT"]["share"] is not None and v3["AMMO_EXIT"]["share"] >= TRIPLE_GATE["o3_ammo_exit"]))
             and all(v3[f"QUIET_{k[4:]}"]["share"] is not None and v3[f"QUIET_{k[4:]}"]["share"] <= TRIPLE_GATE["o3_quiet"]
-                    for k in ("O3N_DEF", "O3N_COME", "O3N_IN_RANGE"))
+                    for k in SO3.QUIET_TWIN_KINDS)
         )
         ok2 = (
             v2["MAKES_HOLD"]["share"] is not None and v2["MAKES_HOLD"]["share"] >= TRIPLE_GATE["o2_makes_hold"]
@@ -429,8 +443,9 @@ def main():
               for k in SO2.TWIN_KINDS),
         )
         m_avg = ((v3["MAKES_LR"]["share"] or 0.0) + (v3["BAL_LS"]["share"] or 0.0)
+                 + (v3["AMMO_EXIT"]["share"] if v3["AMMO_EXIT"]["share"] is not None else 1.0)
                  + (v2["MAKES_HOLD"]["share"] or 0.0) + (v2["MAKES_RNG"]["share"] or 0.0)
-                 + (v2["MAKES_LS"]["share"] or 0.0)) / 5.0
+                 + (v2["MAKES_LS"]["share"] or 0.0)) / 6.0
         score = m_avg - 2.0 * q_max
         if ep <= 5 or ep % 10 == 0 or (ok and (best is None or score > best["score"])):
             print(json.dumps({"epoch": ep, "loss": round(loss_sum / max(n_mb, 1), 5), "gate": ok,

@@ -6,15 +6,20 @@ Strictly disjoint seed ranges (750M..790M):
     S     : [770_000_000, 780_000_000)
     H     : [780_000_000, 790_000_000)
 
-Scene kinds:
+Strictly disjoint shooter range pools:
+    train / V / S   : 120..145 m ONLY (archers, handgunners, skavenslave_slingers, night_runners_1, gutter_runner_slingers)
+    held == range_m : 160..275 m ONLY (crossbowmen, huntsmen, hochland_long_rifles, warplock_jezzails) — NEVER in train!
+
+Scene kinds (mix of deploy + live non-deploy ptr states LS/LR):
   Cause:
-    O3_LR        : att=1, own_ranged_share > enemy_ranged_share + 0.15, gap > 0.85 * own_max_range,
+    O3_LR        : att=1, own ammo-bearing ranged_share > enemy + 0.15, (gap > 0.85 * own_eff_range OR ptr=='LS'),
                    enemy holding (e_close < 1.0) -> LR.
-  Paired quiet twins:
+  Paired twins & contrast cases:
     O3N_DEF      : att == 0 -> KEEP.
     O3N_COME     : enemy advancing (e_close >= 1.0) -> KEEP.
-    O3N_IN_RANGE : already within 0.85 * own_max_range -> KEEP.
+    O3N_IN_RANGE : already within 0.85 * own_eff_range (mix of deploy and ptr=='LR' lr_same=True) -> KEEP.
     O3N_BAL_LS   : own_rs <= enemy_rs + 0.15 (balanced ranged/melee) at same far gap -> LS (NOT LR!).
+    O3_AMMO_EXIT : ptr == 'LR' with all own shooters empty_ammo (own_eff_range=0, own_rs=0) -> LS (gap>100m) / LM (gap<=100m).
 """
 import math
 import random
@@ -31,7 +36,39 @@ SEED_RANGES = {
     "H":     (780_000_000, 790_000_000),
 }
 
-TWIN_KINDS = ("O3N_DEF", "O3N_COME", "O3N_IN_RANGE", "O3N_BAL_LS")
+# Strictly <= 145 m in train/V/S so held-out range_m (160..275 m) NEVER leaks into train!
+RANGED_O3_TRAIN = {
+    "emp": [
+        "wh2_dlc13_emp_inf_archers_0",          # 120 m
+        "wh_main_emp_inf_handgunners",          # 145 m
+    ],
+    "skv": [
+        "wh2_main_skv_inf_skavenslave_slingers_0",  # 120 m
+        "wh2_main_skv_inf_night_runners_1",         # 120 m
+        "wh2_main_skv_inf_gutter_runner_slingers_0",# 145 m
+    ],
+}
+
+# Held-out unseen shooter units within train range band (145 m)
+RANGED_O3_HELD_UNIT = {
+    "emp": ["wh3_dlc25_emp_inf_nuln_ironsides"],     # 145 m
+    "skv": ["wh2_dlc12_skv_inf_ratling_gun_0"],      # 145 m
+}
+
+# Strictly >= 160 m — ONLY used when held == "range_m"
+RANGED_O3_HELD_RANGE = {
+    "emp": [
+        "wh_main_emp_inf_crossbowmen",               # 160 m
+        "wh2_dlc13_emp_inf_huntsmen_0",              # 180 m
+        "wh3_dlc25_emp_inf_hochland_long_rifles",    # 275 m
+    ],
+    "skv": [
+        "wh2_dlc12_skv_inf_warplock_jezzails_0",     # 275 m
+    ],
+}
+
+TWIN_KINDS = ("O3N_DEF", "O3N_COME", "O3N_IN_RANGE", "O3N_BAL_LS", "O3_AMMO_EXIT")
+QUIET_TWIN_KINDS = ("O3N_DEF", "O3N_COME", "O3N_IN_RANGE")
 HELD_AXES = ("unit", "map", "size", "range_m")
 
 
@@ -40,6 +77,19 @@ def assert_seed_range(split, seed0, count):
     s0, s1 = int(seed0), int(seed0) + max(int(count), 1)
     if not (lo <= s0 and s1 <= hi):
         raise ValueError(f"seed range [{s0}, {s1}) for split {split!r} violates disjoint bounds [{lo}, {hi})")
+
+
+def _draw_o3_army(rnd, fac, n, n_rng, held=None):
+    mp = SO2.MELEE_HELD[fac] if held == "unit" else SO2.MELEE_TRAIN[fac]
+    if held == "range_m":
+        rp = RANGED_O3_HELD_RANGE[fac]
+    elif held == "unit":
+        rp = RANGED_O3_HELD_UNIT[fac]
+    else:
+        rp = RANGED_O3_TRAIN[fac]
+    arr = [rnd.choice(rp) for _ in range(n_rng)] + [rnd.choice(mp) for _ in range(n - n_rng)]
+    rnd.shuffle(arr)
+    return arr
 
 
 def scene(seed, split, held=None, twin=None):
@@ -58,23 +108,34 @@ def scene(seed, split, held=None, twin=None):
 
     n_own_rng = max(2, int(math.ceil(n * 0.45)))
     n_en_rng = 0 if rnd.random() < 0.70 else max(0, n_own_rng - 2)
-    mine = SO2._draw_mixed(rnd, f1, n, n_own_rng, held=held)
-    theirs = SO2._draw_mixed(rnd, f2, n, n_en_rng, held=held)
-    if held == "range_m":
-        # Replace an existing ranged unit with a longer-range shooter (preserves exact ranged share!)
-        long_p = ["wh_main_emp_inf_crossbowmen", "wh2_dlc13_emp_inf_huntsmen_0"] if f1 == "emp" else ["wh2_dlc12_skv_inf_warplock_jezzails_0"]
-        r_idx = next((i for i, k in enumerate(mine) if O2.is_ranged_key(k)), 0)
-        mine[r_idx] = rnd.choice(long_p)
+    mine = _draw_o3_army(rnd, f1, n, n_own_rng, held=held)
+    theirs = _draw_o3_army(rnd, f2, n, n_en_rng, held=None if held == "range_m" else held)
 
-    own_rng = O3.own_max_range_keys(mine)
+    own_rng = O3.own_eff_range_keys(mine)
     lr_thresh = O3.LR_RANGE_FRAC * own_rng
     gap = lr_thresh + rnd.uniform(30.0, 150.0)
     att = 1
-    sec = float(rnd.choice((30, 45, 60, 75)))
+    sec = float(rnd.choice((30, 45, 60, 75, 90, 120)))
     born = 0.0
-    ptr = "deploy"
+    # Non-deploy states mixed into train/V/S/H!
+    r_state = rnd.random()
+    if r_state < 0.50:
+        ptr = "deploy"
+        born = 0.0
+    elif r_state < 0.85:
+        ptr = "LS"
+        born = max(15.0, sec - float(rnd.choice((15, 25, 40))))
+        if rnd.random() < 0.45:
+            # Active LS walk already inside 0.85 * R -> must still halt at LR!
+            gap = max(65.0, lr_thresh * rnd.uniform(0.65, 0.96))
+    else:
+        ptr = "LR"
+        born = max(15.0, sec - float(rnd.choice((20, 35, 50))))
+    lr_same = False
+    ls_same = False
     e_close_max = 0.0
     en_mode = "hold"
+    empty_own_ammo = False
 
     if twin == "O3N_DEF":
         att = 0
@@ -82,12 +143,29 @@ def scene(seed, split, held=None, twin=None):
         e_close_max = round(rnd.uniform(1.8, 3.5), 2)
         en_mode = "walkin"
     elif twin == "O3N_IN_RANGE":
-        gap = max(50.0, lr_thresh * rnd.uniform(0.55, 0.88))
+        gap = max(55.0, lr_thresh * rnd.uniform(0.55, 0.88))
+        if rnd.random() < 0.50:
+            ptr = "deploy"
+            born = 0.0
+            lr_same = False
+        else:
+            ptr = "LR"
+            born = max(15.0, sec - float(rnd.choice((15, 30, 45))))
+            lr_same = True
     elif twin == "O3N_BAL_LS":
-        # Balanced ranged share (no own superiority) at far gap > 140m -> teacher picks LS (not LR!)
         actual_own_rng = sum(1 for k in mine if O2.is_ranged_key(k))
-        theirs = SO2._draw_mixed(rnd, f2, n, actual_own_rng, held=held)
+        theirs = _draw_o3_army(rnd, f2, n, actual_own_rng, held=None if held == "range_m" else held)
         gap = max(150.0, lr_thresh + rnd.uniform(30.0, 120.0))
+        ptr = "deploy"
+        born = 0.0
+        lr_same = False
+    elif twin == "O3_AMMO_EXIT":
+        # Own shooters ran out of ammo while on LR -> must exit LR (LS if gap > 100m else LM)!
+        ptr = "LR"
+        born = max(15.0, sec - float(rnd.choice((30, 45, 60))))
+        empty_own_ammo = True
+        lr_same = True
+        gap = rnd.uniform(115.0, 190.0) if (int(seed) % 2 == 0) else rnd.uniform(60.0, 92.0)
 
     mid_x = rnd.uniform(-120.0, 120.0)
     mid_z = rnd.uniform(-120.0, 120.0)
@@ -103,7 +181,8 @@ def scene(seed, split, held=None, twin=None):
         2: (ex + 60.0 * fwd[0], ez_c + 60.0 * fwd[1], hb),
     }
 
-    own_rs = O2.ranged_share_keys(mine)
+    own_rs = 0.0 if empty_own_ammo else O2.ranged_share_keys(mine)
+    eff_rng = 0.0 if empty_own_ammo else float(own_rng)
     en_rs = O2.ranged_share_keys(theirs)
     snap_order = {
         "skill": 0, "ptr": ptr,
@@ -114,21 +193,27 @@ def scene(seed, split, held=None, twin=None):
     snap_facts = {
         "att": att, "sec": sec, "melee": False, "comer": False,
         "e_close_max": e_close_max, "gap": round(float(gap), 3),
-        "ls_same": False, "lm_same": False, "lr_same": False,
+        "ls_same": ls_same, "lm_same": False, "lr_same": lr_same,
         "own_ranged_share": round(own_rs, 4),
         "enemy_ranged_share": round(en_rs, 4),
-        "own_max_range": round(float(own_rng), 2),
+        "own_max_range": round(eff_rng, 2),
         "order_age": round(sec - born, 3),
         "ptr": ptr,
-        "moving": False, "own_v": 0.0,
+        "moving": (ptr == "LS"), "own_v": 2.2 if (ptr == "LS") else 0.0,
+        "empty_own_ammo": empty_own_ammo,
     }
     teacher_ptr, teacher_why = O3.teach_o3(snap_facts, snap_order)
     if twin is None:
         assert teacher_ptr == "LR", f"O0-3 cause seed {seed} gave {teacher_ptr} ({teacher_why})!"
     elif twin == "O3N_BAL_LS":
         assert teacher_ptr == "LS", f"O0-3 O3N_BAL_LS seed {seed} gave {teacher_ptr} ({teacher_why})!"
+    elif twin == "O3_AMMO_EXIT":
+        want = "LM" if (gap <= O2.FAR_GAP_M or (en_rs > O2.ASSAULT_RNG_MARGIN and gap <= O2.ASSAULT_RNG_GAP_M)) else "LS"
+        assert teacher_ptr == want, f"O0-3 O3_AMMO_EXIT seed {seed} gave {teacher_ptr} ({teacher_why}), want {want}!"
     else:
         assert teacher_ptr is None, f"O0-3 twin {twin} seed {seed} fired {teacher_ptr} ({teacher_why})!"
+
+    empty_ammo_spec = {"mine": [O2.is_ranged_key(k) for k in mine], "theirs": [False] * n} if empty_own_ammo else None
 
     return {
         "kind": "o3",
@@ -144,6 +229,7 @@ def scene(seed, split, held=None, twin=None):
         "places_theirs": places_theirs,
         "lords": lords,
         "worn": {"mine": [None] * n, "theirs": [None] * n},
+        "empty_ammo": empty_ammo_spec,
         "reserve": [],
         "enemy": "o1",
         "limit": 630,
@@ -188,4 +274,16 @@ def held_specs(n=96, seed0=780_000_000):
     for j, ax in enumerate(HELD_AXES):
         s0 = int(seed0) + j * 100_000
         out += set_specs(per, s0, "H", held=ax)
+    return out
+
+
+def battle_eval_specs(n=16, seed0=775_000_000, empty_ammo=False):
+    """Combined-arms battle specs (infantry + shooters + lord) vs passive holding enemy for live O0-3 vs O0-2 eval."""
+    assert_seed_range("S", seed0, n)
+    out = []
+    for i in range(n):
+        sp = scene(int(seed0) + i, "S", held=None, twin="O3_AMMO_EXIT" if empty_ammo else None)
+        # Ensure clean battle start from deploy (or LR if empty_ammo test) with enemy holding at standoff distance
+        sp["limit"] = 360
+        out.append(sp)
     return out

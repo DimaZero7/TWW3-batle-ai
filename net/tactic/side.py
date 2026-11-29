@@ -427,7 +427,8 @@ class Side:
                 self.tac.player = self.player
         if self.ranged_group and self.ranged is not None and bool(self.ranged.any()):
             from net.tactic import shootgrp as SG
-            own_all = self.mine | self.ranged | (self.hide if self.group else torch.zeros_like(self.hide))
+            # Always include own Lord (self.hide) in own_all so blast FF mask protects our Lord even when group=False
+            own_all = self.mine | self.ranged | self.hide
             u_leg, g_mask = SG.legal_ranged(full_raw, card, self.ranged, own_all)
             g2 = g.clone() if g is not None else self.groups0.clone()
             alive = full_raw[..., TR.I["alive"]] > 0

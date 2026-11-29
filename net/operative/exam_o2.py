@@ -98,8 +98,9 @@ def cmd_eval(a):
         raise SystemExit(f"O0-2 eval FAILED on set {a.set}!")
 
 
-def run_g_hold_battles(specs, op_player_factory, device="cpu", tactic="TEACH", chunk=32, seed0=729000, compile=False):
-    """Run live simulated G_hold battles using O2Side (returns per-battle contact & hp_trade summary)."""
+def run_g_hold_battles(specs, op_player_factory, device="cpu", tactic="TEACH", chunk=32, seed0=729000, compile=False,
+                       side_cls=None):
+    """Run live simulated G_hold battles using O2Side (or O1Side for paired O0-1 baseline)."""
     import copy
     import math
     from net.matchup import duel as DU
@@ -112,6 +113,7 @@ def run_g_hold_battles(specs, op_player_factory, device="cpu", tactic="TEACH", c
 
     P = load()
     gen = scfg()["general"]
+    s_cls = O2.O2Side if side_cls is None else side_cls
     per_b = []
     for ci, a0 in enumerate(range(0, len(specs), chunk)):
         batch = [copy.deepcopy(s) for s in specs[a0:a0 + chunk]]
@@ -119,7 +121,7 @@ def run_g_hold_battles(specs, op_player_factory, device="cpu", tactic="TEACH", c
         torch.manual_seed(seed)
         ps = EX1._per_side(batch)
         zones = [s.get("zone") for s in batch]
-        mine = O2.O2Side(EP.build_under(tactic), op_player_factory(), batch, seed=seed, zones=zones, visible=True)
+        mine = s_cls(EP.build_under(tactic), op_player_factory(), batch, seed=seed, zones=zones, visible=True)
         foe = SA.Enemy(batch, device, ps)
         watch = EX1.O1Watch(P, gen, chain=mine, specs=batch, per_side=ps)
         limit = max(int(s["limit"]) for s in batch)
@@ -137,6 +139,7 @@ def run_g_hold_battles(specs, op_player_factory, device="cpu", tactic="TEACH", c
                 lm_issued[int(row[0])] += 1
         for j in range(len(batch)):
             per_b.append({
+                "seed": int(batch[j].get("seed", a0 + j)),
                 "contact": bool(math.isfinite(tc[j]) and tc[j] < limit),
                 "t_contact": round(tc[j], 1) if (math.isfinite(tc[j]) and tc[j] < limit) else None,
                 "trade": round(float(tr[j]), 4),
@@ -155,19 +158,37 @@ def run_g_hold_battles(specs, op_player_factory, device="cpu", tactic="TEACH", c
 def cmd_battle(a):
     assert torch is not None, "battle requires PyTorch"
     from net.operative import advance as AD
+    from net.operative import ckpt as OCK
+    from net.operative import exam_o1 as EX1
+    from net.operative import heads as OHD
     from net.operative import scenes_o1 as SO1
     t0 = time.time()
     specs = SO1.general_set(n=int(a.n or 32), hold=True)
     net, _ = O2.restore_o2(a.ckpt, device=a.device)
     net.eval()
+    o1_net, _ = OCK.restore_o1(a.o1_ckpt, device=a.device)
+    o1_net.eval()
     r_net = run_g_hold_battles(specs, lambda: O2.NetPlayerO2(net), device=a.device, tactic=a.tactic, chunk=a.chunk)
+    r_o1 = run_g_hold_battles(specs, lambda: OHD.NetPlayer(o1_net), device=a.device, tactic=a.tactic, chunk=a.chunk,
+                              side_cls=EX1.O1Side)
     r_teach = run_g_hold_battles(specs, lambda: O2.TeachO2Player(), device=a.device, tactic=a.tactic, chunk=a.chunk)
     r_def = run_g_hold_battles(specs, lambda: AD.Default(), device=a.device, tactic=a.tactic, chunk=a.chunk)
     out = {
-        "set": "G_hold", "n": len(specs), "ckpt": str(a.ckpt), "tactic": a.tactic,
+        "set": "G_hold", "n": len(specs), "ckpt": str(a.ckpt), "o1_ckpt": str(a.o1_ckpt), "tactic": a.tactic,
         "NET_O2": {k: v for k, v in r_net.items() if k != "per_battle"},
+        "NET_O1": {k: v for k, v in r_o1.items() if k != "per_battle"},
         "TEACH_O2": {k: v for k, v in r_teach.items() if k != "per_battle"},
         "DEFAULT": {k: v for k, v in r_def.items() if k != "per_battle"},
+        "per_seed": [
+            {
+                "seed": x["seed"],
+                "NET_O2": {"contact": x["contact"], "t_contact": x["t_contact"], "trade": x["trade"], "lm_orders": x["lm_orders"]},
+                "NET_O1": {"contact": y["contact"], "t_contact": y["t_contact"], "trade": y["trade"]},
+                "TEACH_O2": {"contact": z["contact"], "t_contact": z["t_contact"], "trade": z["trade"]},
+                "DEFAULT": {"contact": d["contact"], "trade": d["trade"]},
+            }
+            for x, y, z, d in zip(r_net["per_battle"], r_o1["per_battle"], r_teach["per_battle"], r_def["per_battle"])
+        ],
         "wall_s": round(time.time() - t0, 1),
     }
     _save_json(a.out, out)
@@ -197,6 +218,7 @@ def main():
 
     p2 = sub.add_parser("battle")
     p2.add_argument("--ckpt", default="weights/operative/o0_2/final.pt")
+    p2.add_argument("--o1-ckpt", default="weights/operative/o0_1/final.pt")
     p2.add_argument("--tactic", default="TEACH")
     p2.add_argument("--n", type=int, default=32)
     p2.add_argument("--chunk", type=int, default=32)

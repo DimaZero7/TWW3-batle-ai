@@ -53,16 +53,32 @@ def unit_range_m(key):
     return float(m.get("range_m") or 0.0)
 
 
-def own_max_range_keys(unit_keys):
-    """Max missile range (m) across unit_keys (0.0 if no ranged units)."""
-    return max((unit_range_m(k) for k in unit_keys), default=0.0)
+def own_eff_range_keys(unit_keys):
+    """Effective missile range (m): MIN range across own ranged units (0.0 if no ranged units).
+    Using min (not max) guarantees ALL own shooters can fire at 0.85 * R instead of halting out of range
+    for shorter-range shooters because of a single long-range Jezzail."""
+    rngs = [unit_range_m(k) for k in unit_keys if unit_range_m(k) > 0.0]
+    return min(rngs) if rngs else 0.0
 
 
-def own_max_range_card(card1, mask):
-    """Max missile range (m) across standing members in `mask` [N] using card col 29 (range_m / 500)."""
+own_max_range_keys = own_eff_range_keys
+
+
+def own_eff_range_card(card1, mask, raw1=None):
+    """Effective missile range (m): MIN range across standing AMMO-BEARING shooters in `mask` [N]
+    using card col 29 (range_m / 500) and raw ammo (`am > 0` when `raw1` is given). Returns 0.0 if none."""
     if int(mask.sum().item()) <= 0:
         return 0.0
-    return float(card1[0, mask, 29].max().item()) * 500.0
+    rng_m = mask & (card1[0, :, 29] > 0.0)
+    if raw1 is not None:
+        from net.tactic import raw as TR
+        rng_m = rng_m & (raw1[0, :, TR.I["ammo"]] > 0.0)
+    if int(rng_m.sum().item()) <= 0:
+        return 0.0
+    return float(card1[0, rng_m, 29].min().item()) * 500.0
+
+
+own_max_range_card = own_eff_range_card
 
 
 # ------------------------------------------------------------------ stateless teacher teach_o3
@@ -70,13 +86,17 @@ def own_max_range_card(card1, mask):
 def teach_o3(f, order=None, c=None):
     """Stateless O0-3 operative teacher (0.0% conflict with O0-1 advance.teach AND O0-2 teach_o2):
       1. Common gates: att == 1, sec >= start_s, ~melee, ~comer, e_close_max < comes_ms.
-      2. O0-2b (enemy ranged superiority): enemy_rs > own_rs + 0.15 & gap <= 140 m & ~lm_same & ptr != 'LM' -> 'LM'.
-      3. O0-3  (own ranged superiority standoff): own_rs > enemy_rs + 0.15 & own_max_range >= 70 m & ptr != 'LM':
-           - if gap > 0.85 * own_max_range & ~lr_same -> 'LR' ('standoff_ranged')
+      2. Unified LM transition: shared `O2.lm_locked(f, order, c)` (locked while on LM & gap <= far_gap_m;
+         unlocks cleanly if enemy withdraws past far_gap_m).
+      3. O0-2b (enemy ranged superiority): enemy_rs > own_rs + 0.15 & gap <= 140 m & ~lm_same & ~locked -> 'LM'.
+      4. O0-3 ammo-exit: if currently on LR (`ptr == 'LR'`) and no ammo-bearing shooters remain (`own_rng < 70m`),
+         exit LR immediately -> 'LS' (if gap > 100m) else 'LM' (never stall with 0 shots!).
+      5. O0-3 (own ranged superiority standoff): own_rs > enemy_rs + 0.15 & own_rng >= 70 m & ~locked:
+           - if (gap > 0.85 * own_rng or ptr == 'LS') & ~lr_same -> 'LR' ('standoff_ranged')
            - else -> None ('keep': already in standoff range; never walk shooters into melee LS!)
-      4. O0-1  (standoff advance): gap > 100 m & ~ls_same & ptr != 'LM' -> 'LS'.
-      5. O0-2a (passive holder after LS): ptr == 'LS' & gap <= 100 m & order_age >= 20 s & ~lm_same -> 'LM'.
-      6. Else None ('KEEP').
+      6. O0-1 (standoff advance): gap > 100 m & ~ls_same & ~locked -> 'LS'.
+      7. O0-2a (passive holder after LS): ptr == 'LS' & gap <= 100 m & order_age >= 20 s & ~lm_same & ~locked -> 'LM'.
+      8. Else None ('KEEP').
     Returns (pointer | None, reason_str).
     """
     start_s = float(c["start_s"]) if c and "start_s" in c else O2.START_S
@@ -104,21 +124,32 @@ def teach_o3(f, order=None, c=None):
     en_rs = float(f.get("enemy_ranged_share", 0.0))
     own_rng = float(f.get("own_max_range", 0.0))
     ls_same = bool(f.get("ls_same", False))
-    lm_same = bool(f.get("lm_same", ptr == "LM"))
-    lr_same = bool(f.get("lr_same", ptr == "LR"))
+    lm_same = bool(f.get("lm_same", False))
+    lr_same = bool(f.get("lr_same", False))
+    locked = O2.lm_locked(f, order, c)
+    if locked:
+        return None, "keep"
 
     # O0-2b: enemy ranged superiority within 140 m -> close in directly with LM
-    if (en_rs > own_rs + O2.ASSAULT_RNG_MARGIN) and (gap <= O2.ASSAULT_RNG_GAP_M) and (not lm_same) and (ptr != "LM"):
+    if (en_rs > own_rs + O2.ASSAULT_RNG_MARGIN) and (gap <= O2.ASSAULT_RNG_GAP_M) and (not lm_same):
         return "LM", "assault_ranged"
 
-    # O0-3: own ranged superiority -> halt at 0.85 * own_max_range (LR) instead of LS (45 m)
-    if (own_rs > en_rs + LR_RNG_MARGIN) and (own_rng >= LR_MIN_RANGE_M) and (ptr != "LM"):
-        if (gap > LR_RANGE_FRAC * own_rng) and (not lr_same):
+    # O0-3 ammo-loss auto-exit: on LR with no ammo-bearing shooters left -> close in!
+    if (ptr == "LR") and (own_rng < LR_MIN_RANGE_M):
+        if (gap > far_gap_m) and (not ls_same):
+            return "LS", "advance"
+        if not lm_same:
+            return "LM", "assault_hold"
+        return None, "keep"
+
+    # O0-3: own ranged superiority -> halt at 0.85 * own_eff_range (LR) instead of LS (45 m)
+    if (own_rs > en_rs + LR_RNG_MARGIN) and (own_rng >= LR_MIN_RANGE_M):
+        if ((gap > LR_RANGE_FRAC * own_rng) or (ptr == "LS")) and (not lr_same):
             return "LR", "standoff_ranged"
         return None, "keep"
 
     # O0-1: advance to standoff line LS when gap > 100 m
-    if (gap > far_gap_m) and (not ls_same) and (ptr != "LM"):
+    if (gap > far_gap_m) and (not ls_same):
         return "LS", "advance"
 
     # O0-2a: passive holder after LS -> close in with LM
@@ -168,15 +199,16 @@ def cand_feats_o3(order, C, ls_zone, lm_zone, lr_zone):
     ]
 
 
-def legal_o3(f):
-    """[4] bool: KEEP always legal; once on LM, mask LS/LM/LR; LR legal only when own_max_range >= 70 m and ~lr_same."""
-    on_lm = bool(f.get("lm_same", False)) or (str(f.get("ptr", "")) == "LM")
+def legal_o3(f, c=None):
+    """[4] bool: KEEP always legal; shares O2.lm_locked with teach_o3 so teacher output is ALWAYS legal!
+    LR legal only when own_eff_range >= 70 m, ~lr_same, and ~locked."""
+    locked = O2.lm_locked(f, None, c)
     has_rng = float(f.get("own_max_range", 0.0)) >= LR_MIN_RANGE_M
     return [
         True,
-        (not bool(f.get("ls_same", False))) and (not on_lm),
-        not on_lm,
-        has_rng and (not bool(f.get("lr_same", False))) and (not on_lm),
+        (not bool(f.get("ls_same", False))) and (not locked),
+        (not bool(f.get("lm_same", False))) and (not locked),
+        has_rng and (not bool(f.get("lr_same", False))) and (not locked),
     ]
 
 
@@ -229,14 +261,24 @@ def table_o3():
          {"gap": 220.0, "own_ranged_share": 0.5, "own_max_range": 160.0, "lr_same": True}, lr_ord, None),
         ("O0-3 twin balanced rng: own 0.4 vs enemy 0.4, gap=220m -> LS",
          {"gap": 220.0, "own_ranged_share": 0.4, "enemy_ranged_share": 0.4, "own_max_range": 160.0}, dep, "LS"),
-        ("O0-3 twin already LM: ptr=LM -> KEEP",
-         {"gap": 220.0, "own_ranged_share": 0.5, "own_max_range": 160.0, "lm_same": True}, lm_ord, None),
+        ("O0-3 twin already LM within assault range: ptr=LM, gap=75m -> KEEP",
+         {"gap": 75.0, "own_ranged_share": 0.5, "own_max_range": 160.0, "lm_same": True}, lm_ord, None),
+        ("O0-3 LM enemy withdrew far (gap=220m, own rng sup) -> LR unlocked",
+         {"gap": 220.0, "own_ranged_share": 0.5, "own_max_range": 160.0, "lm_same": False}, lm_ord, "LR"),
+        ("O0-3 active LS walk with own rng sup -> LR halt (never walk shooters into 45m!)",
+         {"gap": 115.0, "own_ranged_share": 0.5, "own_max_range": 160.0, "lr_same": False}, ls_old, "LR"),
+        ("O0-3 ammo-depleted on LR at gap=130m -> LS exit",
+         {"gap": 130.0, "own_ranged_share": 0.0, "own_max_range": 0.0, "lr_same": False}, lr_ord, "LS"),
+        ("O0-3 ammo-depleted on LR at gap=85m -> LM exit",
+         {"gap": 85.0, "own_ranged_share": 0.0, "own_max_range": 0.0, "lr_same": False}, lr_ord, "LM"),
     ]
     out = []
     for name, df, od, want in cases:
-        f = {**base_f, **df}
+        f = {**base_f, **df, "ptr": od["ptr"]}
         got, why = teach_o3(f, od)
         assert got == want, f"{name}: got={got} ({why}), want={want}"
+        leg = legal_o3(f)
+        assert leg[label_idx_o3(got)], f"{name}: teacher {got} illegal under legal_o3={leg}!"
         out.append((name, want, got, why))
     return out
 
@@ -246,12 +288,13 @@ def table_o3():
 if torch is not None:
 
     def enrich_facts_o3(level, side, raw, card, b, f):
-        """Enrich lines.Level.facts dict `f` with O0-2 + O0-3 fields (lm, lr, own_max_range, ranged shares)."""
+        """Enrich lines.Level.facts dict `f` with O0-2 + O0-3 fields (lm, lr, ammo-bearing own_eff_range, ranged shares)."""
         f3 = O2.enrich_facts_o2(level, side, raw, card, b, f)
         fc = f["fc"]
         g = level.geo
         g.blocked = level.blocked[b]
-        own_rng = own_max_range_card(card[b:b + 1], fc["mem"])
+        own_all = O2.own_army_mask(side, raw, b, fc)
+        own_rng = own_eff_range_card(card[b:b + 1], own_all, raw1=raw[b:b + 1])
         lr_gap = max(LR_RANGE_FRAC * own_rng, float(level.c["standoff_m"])) if own_rng >= LR_MIN_RANGE_M else float(level.c["standoff_m"])
         lr = g._line(side, fc, b, lr_gap)
         o = level.order[b]
@@ -530,8 +573,8 @@ if torch is not None:
 
     from net.operative import exam_o1 as _EX1
 
-    class O3Side(_EX1.O1Side):
-        """Live operative side for O0-3 (supports KEEP, LS, LM, LR with exact zero-diff init)."""
+    class O3Side(O2.O2Side):
+        """Live operative side for O0-3 (supports KEEP, LS, LM, LR + combined-arms lord_script='group' & ranged_group=True)."""
 
         def tick(self, st, raw):
             from net.operative import heads as HD
@@ -567,9 +610,10 @@ if torch is not None:
                     self.level.apply(self.wrap, raw, b, ptr, f3, self.units, sec)
                     self.n_change[b] += 1
                     self.moved_t[b] = True
-                lp = self.level.lord(self.wrap, raw, b, f3)
-                if lp is not None:
-                    self.lord_new[b] = lp
+                if self.lord_mode != "group":
+                    lp = self.level.lord(self.wrap, raw, b, f3)
+                    if lp is not None:
+                        self.lord_new[b] = lp
                 self.ticks.append([b, sec, int(lab is not None), -1 if ptr is None else POINTERS_O3.index(ptr),
                                    REASONS_O3.index(why), int(masked), round(f3["gap"], 2), round(f3["e_close_max"], 3)]
                                   + [round(float(x), 4) for x in f["row"]])

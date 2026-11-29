@@ -270,6 +270,10 @@ function M.start(opts)
             if order.kind == 'hold' and not handle.chain then guard[it.name] = {} end
             return 'given'
         end
+        if order.kind == 'hold' and order.stop_fire then
+            orders.stop_firing(uc)
+            return 'given'
+        end
         if order.kind == 'hold' and handle.chain then
             -- Under the chain a hold is the simulator's: stand and fire at will, no target of the bridge's (08.11:
             -- the bridge's pick of the nearest - a fast, side-stepping unit - walked and turned the held jezzails 35 s

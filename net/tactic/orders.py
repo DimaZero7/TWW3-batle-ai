@@ -102,11 +102,11 @@ def cdl_brace_mask(fx, reach_m=None):
     return my_cdl & near_large.any(2)
 
 
-def _assault_fill(fx, skill, tgt, side, command):
+def _assault_fill(fx, skill, tgt, side, command, exempt=None):
     """Gated STRICTLY on verb == 'destroy' (command[:, VERB_DESTROY_IDX] > 0.5, set by Operative LM).
     Assigns SC.ATTACK + across-the-front rank-paired standing enemy target to each able non-ranged melee
-    infantry unit with tgt < 0 and not in melee (~fx.g_m), respecting Walk(fx) striker caps.
-    Mutates tgt and side in-place where assigned and returns updated skill.
+    infantry unit with tgt < 0 and not in melee (~fx.g_m) and not exempt (e.g. cdl_brace_mask), respecting
+    Walk(fx) striker caps. Mutates tgt and side in-place where assigned and returns updated skill.
     Fast-paths immediately with 0.0 diff whenever verb == 'hold'."""
     if command is None:
         return skill
@@ -121,6 +121,8 @@ def _assault_fill(fx, skill, tgt, side, command):
         non_mi = non_mi | (x[..., col] > 0.5)
     is_melee_inf = ~non_mi.gather(1, fx.g_row)
     elig = destroy[:, None] & fx.able & ~fx.g_m & (tgt < 0) & is_melee_inf
+    if exempt is not None:
+        elig = elig & ~exempt
     if not bool(elig.any()):
         return skill
 
@@ -170,26 +172,27 @@ def fill_default(fx, skill, tgt, idle, back=False, cdl_brace=None, command=None,
     of mine left without a target under 'hold' - and, with back, under an attack whose target ended (attack, no target:
     config orders.back_default). One function for the teacher (pin.Teacher), the default player C (pin.Counter) and the
     network's player (pin.NetPlayer).
-    Code companion (Stage 4): when cdl_brace is enabled (default True, config orders.cdl_brace), cdl (p56 > 0.5)
-    infantry facing an approaching large enemy within 90 m stays/switches to HOLD (braced for charge_defence +
-    charge_reflection) instead of COUNTER. Fast-path returns bit-for-bit identical output on all non-large scenes.
+    Code companion (Stage 4): cdl_brace runs BEFORE _assault_fill so cdl (p56 > 0.5) infantry facing an approaching
+    large enemy within 90 m stays/switches to HOLD (braced!) even under O0-2 LM (verb == 'destroy').
     Assault close-in (O0-2 LM): gated STRICTLY on command verb == 'destroy' (command[:, 0] > 0.5); bit-for-bit 0.0
     diff whenever verb == 'hold' or command is None."""
+    use_brace = bool(c_orders().get("cdl_brace", True)) if cdl_brace is None else bool(cdl_brace)
+    br = cdl_brace_mask(fx) if use_brace else None
     out = skill
     if command is not None and bool((command[:, VERB_DESTROY_IDX] > 0.5).any()):
-        out = _assault_fill(fx, out, tgt, side, command)
+        out = _assault_fill(fx, out, tgt, side, command, exempt=br)
     if idle is None:
+        if br is not None and bool(br.any()):
+            idle_now = fx.able & ~fx.g_m & (tgt < 0) & ((out == SC.HOLD) | (out == SC.COUNTER) | ((out == SC.ATTACK) & back))
+            out = torch.where(br & idle_now, torch.full_like(out, SC.HOLD), out)
         return out
     on = fx.able & (tgt < 0) & ((out == SC.HOLD) | ((out == SC.ATTACK) & back))
     if getattr(fx, "ranged", None) is not None:
         on = on & ~fx.ranged[:, None]
     out = torch.where(on, torch.full_like(out, idle), out)
-    use_brace = bool(c_orders().get("cdl_brace", True)) if cdl_brace is None else bool(cdl_brace)
-    if use_brace and idle != SC.HOLD:
-        br = cdl_brace_mask(fx)
-        if bool(br.any()):
-            idle_now = fx.able & ~fx.g_m & (tgt < 0) & ((out == SC.HOLD) | (out == SC.COUNTER) | ((out == SC.ATTACK) & back))
-            out = torch.where(br & idle_now, torch.full_like(out, SC.HOLD), out)
+    if br is not None and idle != SC.HOLD and bool(br.any()):
+        idle_now = fx.able & ~fx.g_m & (tgt < 0) & ((out == SC.HOLD) | (out == SC.COUNTER) | ((out == SC.ATTACK) & back))
+        out = torch.where(br & idle_now, torch.full_like(out, SC.HOLD), out)
     return out
 
 

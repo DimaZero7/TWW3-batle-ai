@@ -218,7 +218,7 @@ def ability_timers(doc, names, slots, passports=None, own=1):
     return out
 
 
-def orders_list(names, side, kind, x, z, target, run, own=1, face=None, width=None):
+def orders_list(names, side, kind, x, z, target, run, own=1, face=None, width=None, hold_fire=None):
     """The network's orders [N] (numpy, the simulator's layout) -> one dict per unit of side `own`. face, width [N]
     (Orders.face / Orders.width: degrees of the world's bearing / m, < 0 none): a hold's, a move's or a withdraw's
     "face" / "width" when given (the unit network's formation: net/unit/decode.to_orders)."""
@@ -241,6 +241,8 @@ def orders_list(names, side, kind, x, z, target, run, own=1, face=None, width=No
                 o = {"unit": name, "kind": "hold"}
             else:
                 o.update(target=names[t], run=bool(run[i]))
+        if hold_fire is not None and o["kind"] == "hold" and bool(hold_fire[i]):
+            o["stop_fire"] = True
         out.append(o)
     return out
 
@@ -280,6 +282,8 @@ def orders_text(batch, move, orders, think_ms=None, abilities=(), mode=None):
                     if not (math.isfinite(o[f]) and o[f] >= 0):
                         raise ValueError(f"order {f} not finite or negative: {o}")
                     line += f" {f} " + fmt.format(o[f])
+            if k == "hold" and o.get("stop_fire"):
+                line += " stop_fire 1"
         lines.append(line)
     for a in abilities:
         target = a.get("target") or ""
@@ -318,6 +322,8 @@ def parse_orders(text):
             for f, v in zip(rest[::2], rest[1::2]):
                 if f in ("face", "width"):
                     o[f] = float(v)
+                elif f == "stop_fire":
+                    o["stop_fire"] = (v == "1")
             doc["orders"][w[1]] = o
         elif w[0] == "ability":
             doc["abilities"].append({"unit": w[1], "key": w[2], **({"target": w[3]} if len(w) > 3 else {})})

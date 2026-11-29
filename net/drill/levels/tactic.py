@@ -119,7 +119,8 @@ def logits(net, batch, inp=None):
     enc = _enc(net, batch, inp)
     o = batch.obs
     g_row = o["g_row"].long()
-    lg = net.ptr.logits_all(enc["cards"], o["own"], g_row, o["pair"], batch.legal[..., 1:])
+    pf = HD.cos_front_pair(inp["rows"], g_row) if "rows" in inp else None
+    lg = net.ptr.logits_all(enc["cards"], o["own"], g_row, o["pair"], batch.legal[..., 1:], pair_front=pf)
     out = {"pointer": lg, "enc": enc}
     if isinstance(net, HD.TacticNet3):
         cards = enc["cards"]

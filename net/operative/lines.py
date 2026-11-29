@@ -70,7 +70,8 @@ class Level:
 
     def _order0(self, side, b, C):
         tac = side.tac
-        return {"skill": 0, "ptr": "deploy", "zone": (float(tac.cx[b]), float(tac.cz[b]), float(tac.heading[b])),
+        r0 = b * tac.G
+        return {"skill": 0, "ptr": "deploy", "zone": (float(tac.cx[r0]), float(tac.cz[r0]), float(tac.heading[r0])),
                 "goal": (float(C[0]), float(C[1])), "born": 0.0}
 
     def facts(self, side, raw, card, b, sec, visible=None):
@@ -105,7 +106,8 @@ class Level:
              "fc": fc, "ls": ls, "gls": gls}
         # the level's input row (INPUT)
         tac = side.tac
-        zh = float(tac.heading[b]) * TR.DEG
+        r0 = b * tac.G
+        zh = float(tac.heading[r0]) * TR.DEG
         dx, dz = ex - float(C[0]), ez - float(C[1])
         e_r, e_f = dx * math.cos(zh) - dz * math.sin(zh), dx * math.sin(zh) + dz * math.cos(zh)
         rel = fc["h"] * TR.DEG - zh

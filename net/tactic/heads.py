@@ -68,10 +68,72 @@ OWN = 16
 OWN2 = OWN + len(OR.APPROACHES)          # own() with the approach one-hot (orders.own(approach=True))
 PAIR = 7
 SIDE_X = len(CL.SIDE_PAIR) + len(CL.SIDE_ROW) + 2      # side_feats + held
-# Stage 4 zero-init subtype bypass columns read directly from inp["rows"] (omitted by frozen card8):
-# (dmg, ap, bvl, bvi, shield, range, m_dmg, m_ap, cdl, direct)
-SUBTYPE_COLS = ("p10", "p11", "p12", "p13", "p17", "p29", "p31", "p32", "p56", "p66")
-SUBTYPE_IDX = tuple(RW.RI[c] for c in SUBTYPE_COLS)
+# Stage 4 zero-init subtype bypass columns (12 cols; omitted by frozen card8):
+# 0..9:  (dmg, ap, bvl, bvi, shield, range, m_dmg, m_ap, cdl, direct)  [10-col Wave 1 layout]
+# 10:    p55 (expendable, already in rows.py passport col 55)
+# 11:    m_bvl (missile.bonus_v_large / 20.0, e.g. Huntsmen 8/20 = 0.40, extracted cleanly from passport lookup)
+SUBTYPE_ROW_COLS = ("p10", "p11", "p12", "p13", "p17", "p29", "p31", "p32", "p56", "p66", "p55")
+SUBTYPE_ROW_IDX = tuple(RW.RI[c] for c in SUBTYPE_ROW_COLS)
+SUBTYPE_COLS = SUBTYPE_ROW_COLS + ("m_bvl",)
+SUBTYPE_IDX = SUBTYPE_ROW_IDX  # backward-compatible alias for direct row indices (11 cols)
+SUBTYPE_W1_DIM = 10
+SUBTYPE_DIM = len(SUBTYPE_COLS)
+assert SUBTYPE_DIM == 12
+
+_MBVL_CACHE = {}
+
+
+def _mbvl_table(device):
+    """Config-driven (vecs [M, 69], vals [M]) of all units in units.json with missile.bonus_v_large > 0
+    (normalized by / 20.0, e.g. Huntsmen 8/20 = 0.40, Warp Lightning Cannon 70/20 = 3.50)."""
+    key = str(device)
+    if key not in _MBVL_CACHE:
+        from net.cards import passport as PP
+        ps = PP.load()
+        vecs, vals = [], []
+        for _, p in sorted(ps.items()):
+            bvl = float((p.get("missile") or {}).get("bonus_v_large") or 0.0)
+            if bvl > 0.0:
+                vecs.append(PP.features(p))
+                vals.append(bvl / 20.0)
+        if vecs:
+            _MBVL_CACHE[key] = (
+                torch.tensor(vecs, dtype=torch.float32, device=device),
+                torch.tensor(vals, dtype=torch.float32, device=device),
+            )
+        else:
+            _MBVL_CACHE[key] = (None, None)
+    return _MBVL_CACHE[key]
+
+
+def missile_bvl_norm(rows):
+    """[..., K] float: missile.bonus_v_large / 20.0 extracted cleanly from passport cols rows[..., :69]
+    without altering card8's 185-col input tensor."""
+    out = torch.zeros(rows.shape[:-1], dtype=rows.dtype, device=rows.device)
+    vecs, vals = _mbvl_table(rows.device)
+    if vecs is None:
+        return out
+    p69 = rows[..., :vecs.shape[-1]]
+    # Fast guard: only rows with has_missile (p28 > 0.5) can have missile bonus_v_large
+    has_m = p69[..., 28] > 0.5
+    if not bool(has_m.any()):
+        return out
+    diff = (p69[..., None, :] - vecs.to(rows.dtype)).abs().amax(-1)
+    best_d, best_m = diff.min(-1)
+    hit = has_m & (best_d < 1e-3)
+    if bool(hit.any()):
+        out = torch.where(hit, vals.to(rows.dtype)[best_m], out)
+    return out
+
+
+def subtype_feats(rows, mask=None):
+    """[..., 12] float: 11 direct subtype passport cols from rows + m_bvl (missile.bonus_v_large / 20.0)."""
+    base = rows[..., SUBTYPE_ROW_IDX]
+    mbvl = missile_bvl_norm(rows)[..., None]
+    sub = torch.cat([base, mbvl], -1)
+    if mask is not None:
+        sub = sub * mask[..., None].to(sub.dtype)
+    return sub
 
 
 def c_net():
@@ -123,28 +185,53 @@ def side_feats(fx):
     return torch.cat([CL.side_pairs(fx), CL.side_rows(fx)[:, None].expand(-1, fx.G, -1, -1)], -1)
 
 
+def cos_front_pair(rows, g_row):
+    """[M, G, K, 1] float: cos(angle from target k's facing to unit g's position) in [-1, 1].
+    +1.0 = g is directly in front of k (frontal shield blocks!); 0.0 = 90 deg flank; -1.0 = rear.
+    Cleanly separates 59 deg (> 0.5) vs 61 deg (< 0.5) and opposite-side shooters for TS-6."""
+    RI = RW.RI
+    s = rows[..., RI["right"]]
+    f = rows[..., RI["forward"]]
+    fcos = rows[..., RI["front_cos"]]
+    fsin = rows[..., RI["front_sin"]]
+    gs = s.gather(1, g_row)
+    gf = f.gather(1, g_row)
+    ds = gs[:, :, None] - s[:, None, :]
+    df = gf[:, :, None] - f[:, None, :]
+    d = torch.sqrt(ds * ds + df * df).clamp(min=1e-6)
+    cos_f = (ds * fsin[:, None, :] + df * fcos[:, None, :]) / d
+    return cos_f.clamp(-1.0, 1.0)[..., None]
+
+
 class OrderPointer(nn.Module):
     def __init__(self, width, pair=PAIR, own=OWN, hidden=None, null_bias=None):
         super().__init__()
         h = int(hidden or c_net()["pair_hidden"])
         self.l1 = nn.Linear(2 * width + own + pair, h)
+        # Zero-init pairwise frontal-angle feature bypass (TS-6: cos angle from target front to shooter g)
+        self.l1_front = nn.Linear(1, h, bias=False)
         self.l2 = nn.Linear(h, 1)
         self.null = nn.Linear(width + own, 1)
         with torch.no_grad():
+            self.l1_front.weight.zero_()
             self.l2.weight.zero_()
             self.l2.bias.zero_()
             self.null.weight.zero_()
             self.null.bias.fill_(float(c_net()["null_bias"] if null_bias is None else null_bias))
 
-    def logits_all(self, cards, own, g_row, pair, opn):
+    def logits_all(self, cards, own, g_row, pair, opn, pair_front=None):
         """[M, G, 1 + K]: cards [M, K, W] (after the council), own [M, G, OWN], g_row [M, G] my units' rows, pair
-        [M, G, K, P], opn [M, G, K] the open keys (closed ones NEG); column 0 the null key."""
+        [M, G, K, P], opn [M, G, K] the open keys (closed ones NEG); column 0 the null key.
+        pair_front [M, G, K, 1] optional zero-init pairwise frontal cosine feature."""
         M, K, W = cards.shape
         G = g_row.shape[1]
         cg = cards.gather(1, g_row[..., None].expand(-1, -1, W))                       # [M, G, W]
         x = torch.cat([cg[:, :, None].expand(-1, -1, K, -1), own[:, :, None].expand(-1, -1, K, -1),
                        cards[:, None].expand(-1, G, -1, -1), pair], -1)
-        s = self.l2(F.relu(self.l1(x)))[..., 0].masked_fill(~opn, NEG)                 # [M, G, K]
+        hdn = self.l1(x)
+        if pair_front is not None:
+            hdn = hdn + self.l1_front(pair_front)
+        s = self.l2(F.relu(hdn))[..., 0].masked_fill(~opn, NEG)                        # [M, G, K]
         n = self.null(torch.cat([cg, own], -1))                                         # [M, G, 1]
         return torch.cat([n, s], -1)
 
@@ -170,8 +257,9 @@ def choose_orders(enc, fx, pointer, given=None, greedy=True, extra_pair=None, si
     def one(g, op, pr):
         if extra_pair is not None:
             pr = torch.cat([pr, extra_pair[:, g]], -1)
+        pf = cos_front_pair(enc["rows"], fx.g_row[:, g:g + 1]) if "rows" in enc else None
         lg = pointer.logits_all(enc["cards"], enc["own"][:, g:g + 1], fx.g_row[:, g:g + 1], pr[:, None],
-                                op[:, None])[:, 0]                                     # [R, 1 + K]
+                                op[:, None], pair_front=pf)[:, 0]                      # [R, 1 + K]
         lg = torch.where(head[:, g:g + 1], lg, torch.full_like(lg, NEG))
         lg[:, 0] = torch.where(head[:, g], lg[:, 0], torch.zeros_like(lg[:, 0]))       # (not head-free: null only)
         lg_out[:, g] = lg
@@ -353,8 +441,11 @@ def net_inputs(v):
 
 
 def pad_subtype_state(state_dict, module, prefix=""):
-    """Return a shallow copy of state_dict with zero-init `subtype.{weight,bias}` filled if absent
-    (backward-compatible loading of pre-Stage-4 tactic_v2 / tactic_v3 checkpoints -> exact 0.0 logit diff)."""
+    """Return a shallow copy of state_dict with zero-init `subtype.{weight,bias}` padded to current SUBTYPE_DIM (12):
+      - 0-col pre-Stage-4 ckpts (e.g. s3a/final.pt): creates all-zero [W, 12] weight and [W] bias
+      - 10-col Wave 1 ckpts: copies cols 0:10 bit-for-bit and pads cols 10:12 with exact zeros
+      - 12-col ckpts: loads directly unchanged
+    Guarantees exact zero_diff == 0.0 across 0-col, 10-col, and 12-col checkpoints."""
     sd = dict(state_dict)
     w_key = f"{prefix}subtype.weight"
     b_key = f"{prefix}subtype.bias"
@@ -364,11 +455,31 @@ def pad_subtype_state(state_dict, module, prefix=""):
         w_key = f"{prefix}enc.subtype.weight"
         b_key = f"{prefix}enc.subtype.bias"
     if sub is not None:
+        want_in = sub.weight.shape[1]
         if w_key not in sd:
             sd[w_key] = torch.zeros_like(sub.weight)
+        elif sd[w_key].shape[1] < want_in:
+            pad_w = torch.zeros((sub.weight.shape[0], want_in - sd[w_key].shape[1]),
+                                dtype=sd[w_key].dtype, device=sd[w_key].device)
+            sd[w_key] = torch.cat([sd[w_key], pad_w], dim=1)
         if b_key not in sd:
             sd[b_key] = torch.zeros_like(sub.bias)
+    # Also zero-pad OrderPointer.l1_front.weight when absent in pre-Pack-4 checkpoints -> exact zero_diff == 0.0
+    ptr = getattr(module, "ptr", None) if hasattr(module, "ptr") else (module if hasattr(module, "l1_front") else None)
+    if ptr is not None and hasattr(ptr, "l1_front"):
+        fk = f"{prefix}ptr.l1_front.weight" if hasattr(module, "ptr") else f"{prefix}l1_front.weight"
+        if fk not in sd:
+            sd[fk] = torch.zeros_like(ptr.l1_front.weight)
     return sd
+
+
+def _apply_subtype(layer, sub):
+    """Contiguous split linear over [0:10] + [10:12] so loading a 10-col checkpoint into 12-col EncoderV2
+    gives literal 0.0 bit-for-bit diff even on CPU AVX2 GEMM."""
+    return (
+        F.linear(sub[..., :SUBTYPE_W1_DIM].contiguous(), layer.weight[:, :SUBTYPE_W1_DIM].contiguous(), layer.bias)
+        + F.linear(sub[..., SUBTYPE_W1_DIM:].contiguous(), layer.weight[:, SUBTYPE_W1_DIM:].contiguous())
+    )
 
 
 class EncoderV2(DC.Encoder):
@@ -393,13 +504,13 @@ class EncoderV2(DC.Encoder):
     def forward(self, inp, order, cols, own, g_row, g_on):
         o = self.inp(inp)
         s = self.summary(torch.cat([o["map_vec"], o["numbers"], order], 1))
-        sub = inp["rows"][..., SUBTYPE_IDX] * o["mask"][..., None].float()
-        x = o["cards"] + self.cols(cols) + self.subtype(sub)
+        sub = subtype_feats(inp["rows"], o["mask"])
+        x = o["cards"] + self.cols(cols) + _apply_subtype(self.subtype, sub)
         add = self.own(own) * g_on[..., None].float()                                   # [R, G, W]
         x = x.scatter_add(1, g_row[..., None].expand(-1, -1, x.shape[-1]), add)
         x = torch.where(o["mask"][..., None], x, torch.zeros((), device=x.device))
         cards, sm = self.council(x, s, o["mask"])
-        return {"cards": cards, "summary": sm, "mask": o["mask"], "slot": o["slot"], "map": o["map_near"], "own": own}
+        return {"cards": cards, "summary": sm, "mask": o["mask"], "slot": o["slot"], "map": o["map_near"], "own": own, "rows": inp["rows"]}
 
 
 class TacticNet2(nn.Module):
@@ -453,13 +564,13 @@ class EncoderV3(EncoderV2):
     def forward(self, inp, order, cols, own, g_row, g_on, s2):
         o = self.inp(inp)
         s = self.summary(torch.cat([o["map_vec"], o["numbers"], order], 1))
-        sub = inp["rows"][..., SUBTYPE_IDX] * o["mask"][..., None].float()
-        x = o["cards"] + self.cols(cols) + self.subtype(sub) + self.side_rows(s2)
+        sub = subtype_feats(inp["rows"], o["mask"])
+        x = o["cards"] + self.cols(cols) + _apply_subtype(self.subtype, sub) + self.side_rows(s2)
         add = (self.own(own[..., :OWN]) + self.own_ap(own[..., OWN:])) * g_on[..., None].float()
         x = x.scatter_add(1, g_row[..., None].expand(-1, -1, x.shape[-1]), add)
         x = torch.where(o["mask"][..., None], x, torch.zeros((), device=x.device))
         cards, sm = self.council(x, s, o["mask"])
-        return {"cards": cards, "summary": sm, "mask": o["mask"], "slot": o["slot"], "map": o["map_near"], "own": own}
+        return {"cards": cards, "summary": sm, "mask": o["mask"], "slot": o["slot"], "map": o["map_near"], "own": own, "rows": inp["rows"]}
 
 
 class PointerV3(OrderPointer):
@@ -475,7 +586,7 @@ class PointerV3(OrderPointer):
                 layer.weight.zero_()
                 layer.bias.zero_()
 
-    def logits_all(self, cards, own, g_row, pair, opn):
+    def logits_all(self, cards, own, g_row, pair, opn, pair_front=None):
         M, K, W = cards.shape
         G = g_row.shape[1]
         o16, oa = own[..., :OWN], own[..., OWN:]
@@ -483,6 +594,8 @@ class PointerV3(OrderPointer):
         x = torch.cat([cg[:, :, None].expand(-1, -1, K, -1), o16[:, :, None].expand(-1, -1, K, -1),
                        cards[:, None].expand(-1, G, -1, -1), pair], -1)
         hdn = self.l1(x) + self.l1_ap(oa)[:, :, None]
+        if pair_front is not None:
+            hdn = hdn + self.l1_front(pair_front)
         s = self.l2(F.relu(hdn))[..., 0].masked_fill(~opn, NEG)
         n = self.null(torch.cat([cg, o16], -1)) + self.null_ap(oa)
         return torch.cat([n, s], -1)

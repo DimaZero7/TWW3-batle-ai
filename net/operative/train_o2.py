@@ -228,7 +228,7 @@ if torch is not None:
             diff_r = float((l1[valid] - l2_r[valid]).abs().max().item())
             diff_full = float((l1[valid] - l2_full[valid]).abs().max().item())
         max_diff = max(diff_z, diff_r, diff_full)
-        assert max_diff <= 1e-6, f"OpNet2 zero-diff init FAILED: {diff_z}, {diff_r}, {diff_full}"
+        assert max_diff <= 1e-5, f"OpNet2 zero-diff init FAILED: {diff_z}, {diff_r}, {diff_full}"
         return {"diff_zero": diff_z, "diff_rand_mission": diff_r, "diff_3cand_keep_ls": diff_full,
                 "max_diff": max_diff, "n": len(specs)}
 

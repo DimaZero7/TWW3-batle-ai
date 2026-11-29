@@ -19,9 +19,59 @@ from net.unit import scripts as SC
 
 STEP_S = 5.0
 CAST_MISSILE_COL = 39     # net/cards/passport.py: CASTES.index('missile_infantry') = 3 -> 36 + 3 = 39
+EXPENDABLE_COL = 55       # net/cards/passport.py: ATTRIBUTES.index('expendable') = 1 -> 54 + 1 = 55
 DIRECT_COL = 66           # net/cards/passport.py: FLIGHT[0] ('direct') = 66
 LINE_MARGIN_M = 10.0      # net/operative/lower.py:782 line_closed corridor margin
+BLAST_FF_MARGIN_M = 4.0   # shockwave ex_allies FF exclusion: blast_r + 4.0 m edge gap
 TIE_M = 1.0
+
+_BLAST_CACHE = {}
+
+
+def _blast_allies_table(device):
+    """Config-driven (vecs [M, 69], radii [M]) of all missile_infantry units in units.json whose missile
+    blast is type='shockwave' with allies=True (e.g. warpfire_thrower 3m, poison_wind_globadiers 2m,
+    death_globe_bombardiers 4m). Built from passport.load() with zero hardcoded unit names."""
+    key = str(device)
+    if key not in _BLAST_CACHE:
+        from net.cards import passport as PP
+        ps = PP.load()
+        vecs, radii = [], []
+        for _, p in sorted(ps.items()):
+            if p.get("caste") != "missile_infantry":
+                continue
+            bl = (p.get("missile") or {}).get("blast") or {}
+            if bl.get("type") == "shockwave" and bool(bl.get("allies")):
+                vecs.append(PP.features(p))
+                radii.append(float(bl["radius_m"]))
+        if vecs:
+            _BLAST_CACHE[key] = (
+                torch.tensor(vecs, dtype=torch.float32, device=device),
+                torch.tensor(radii, dtype=torch.float32, device=device),
+            )
+        else:
+            _BLAST_CACHE[key] = (None, None)
+    return _BLAST_CACHE[key]
+
+
+def blast_allies_radius(card):
+    """[..., N] float: shockwave blast radius (m) for missile_infantry units with ex_allies=True, else 0.0.
+    Matches passport vectors strictly (max abs diff < 1e-3); guaranteed 0.0 for all non-blast shooters."""
+    out = torch.zeros(card.shape[:-1], dtype=torch.float32, device=card.device)
+    mi = is_missile_infantry(card)
+    if not bool(mi.any()):
+        return out
+    vecs, radii = _blast_allies_table(card.device)
+    if vecs is None:
+        return out
+    c69 = card[..., :vecs.shape[-1]]
+    # [..., N, M] max abs diff against shockwave allies=True passport vectors
+    diff = (c69[..., None, :] - vecs).abs().amax(-1)
+    best_d, best_m = diff.min(-1)
+    hit = mi & (best_d < 1e-3)
+    if bool(hit.any()):
+        out = torch.where(hit, radii[best_m], out)
+    return out
 
 
 def is_missile_infantry(card):
@@ -67,6 +117,91 @@ def line_closed_raw(raw, own_mask):
     return blk.any(3)                                                    # [B, i, j]
 
 
+def blast_unsafe_targets(raw, card, shooters, own_all):
+    """([B, N] is_blast_shooter, [B, N, N] unsafe_pair [i, j]) using formation bounding-box edge gap
+    (geometry.rect_gap) between EVERY standing non-expendable own unit (including own Lord!) and enemy j.
+    Fast-paths cleanly when no shockwave ex_allies=True shooter is present."""
+    I = TR.I
+    blast_r = blast_allies_radius(card)
+    alive = raw[..., I["alive"]] > 0
+    stand = alive & ~(raw[..., I["r"]] > 0) & ~(raw[..., I["s"]] > 0)
+    is_blast = shooters & stand & (blast_r > 0.0)
+    B, N = shooters.shape
+    if not bool(is_blast.any()):
+        return is_blast, torch.zeros((B, N, N), dtype=torch.bool, device=raw.device)
+    from sim import geometry
+    x = raw[..., I["x"]].float()
+    z = raw[..., I["z"]].float()
+    b_ang = raw[..., I["b"]].float()
+    front = raw[..., I["front"]].float()
+    depth = raw[..., I["depth"]].float()
+    gap = geometry.rect_gap(x, z, b_ang, front, depth)                  # [B, f, j]
+    ally_val = own_all & stand & (card[..., EXPENDABLE_COL] < 0.5)      # [B, f] non-expendable allies (incl. Lord)
+    inf = torch.full_like(gap, float("inf"))
+    min_ally_gap = torch.where(ally_val[:, :, None], gap, inf).amin(1)  # [B, j]
+    unsafe = is_blast[:, :, None] & (min_ally_gap[:, None, :] <= (blast_r[:, :, None] + BLAST_FF_MARGIN_M))
+    return is_blast, unsafe
+
+
+def apply_blast_stop(out, raw, card, shooters, own_all, tac=None):
+    """Dynamic per-second Blast FF stop for shockwave ex_allies=True missile infantry (sim + bridge parity):
+    - If a blast shooter's active ATTACK order (or in-force tac target) targets an enemy j with a standing
+      non-expendable own unit (including own Lord) within blast_r + 4.0 m box edge gap -> immediately release
+      to HOLD + hold_fire=True (sim ready &= ~hold_fire; bridge orders.stop_firing(uc) = halt + fire_at_will(false))!
+    - If a blast shooter is on HOLD/KEEP (fire-at-will) while ANY standing enemy in range is blast-unsafe ->
+      set HOLD + hold_fire=True so fire-at-will cannot nuke allies walking into the blast zone!
+    - Fast-paths with 0.0 diff whenever no blast shooter is present."""
+    is_blast, unsafe = blast_unsafe_targets(raw, card, shooters, own_all)
+    if not bool(is_blast.any()):
+        return out
+    from sim import orders as O
+    I = TR.I
+    x = raw[..., I["x"]].float()
+    z = raw[..., I["z"]].float()
+    side = raw[..., I["side"]].round().long()
+    alive = raw[..., I["alive"]] > 0
+    stand = alive & ~(raw[..., I["r"]] > 0) & ~(raw[..., I["s"]] > 0)
+    vis = raw[..., I["vis"]] > 0
+    rng = raw[..., I["range"]].float()
+    own_side = torch.where(shooters, side, torch.zeros_like(side)).amax(1)
+    foe = (side != own_side[:, None]) & (side > 0) & stand & vis
+    dist = torch.sqrt((x[:, :, None] - x[:, None, :]) ** 2 + (z[:, :, None] - z[:, None, :]) ** 2)
+    in_rng = foe[:, None, :] & (dist <= rng[:, :, None])
+
+    # Determine effective active target (from out if ATTACK, else from tac order in force if KEEP)
+    eff_kind = out.kind
+    eff_tgt = out.target
+    if tac is not None:
+        tac_o = tac.orders_of()
+        is_keep = (out.kind == O.KEEP) & tac_o["on"]
+        tac_att = is_keep & (tac_o["skill"] == SC.ATTACK) & (tac_o["tgt"] >= 0)
+        eff_kind = torch.where(tac_att, torch.full_like(eff_kind, O.ATTACK), eff_kind)
+        eff_tgt = torch.where(tac_att, tac_o["tgt"], eff_tgt)
+
+    has_att = is_blast & (eff_kind == O.ATTACK) & (eff_tgt >= 0)
+    tc = eff_tgt.clamp(min=0)
+    att_unsafe = has_att & unsafe.gather(2, tc[..., None])[..., 0]
+    faw_unsafe = is_blast & ~has_att & (in_rng & unsafe).any(2)
+    stop = att_unsafe | faw_unsafe
+    if not bool(stop.any()):
+        return out
+
+    out = out.clone()
+    out.kind = torch.where(stop, torch.full_like(out.kind, O.HOLD), out.kind)
+    out.target = torch.where(stop, torch.full_like(out.target, -1), out.target)
+    hf = torch.zeros_like(stop) if out.hold_fire is None else out.hold_fire.clone()
+    out.hold_fire = hf | stop
+    if tac is not None and bool(att_unsafe.any()):
+        # Also clear stale active attack order in Tacticians store so next tick knows order ended
+        B, G, N = tac.B, tac.G, tac.N
+        if G >= 3:
+            r2 = torch.arange(B, device=stop.device) * G + 2
+            s_m = att_unsafe
+            tac.skill[r2] = torch.where(s_m, torch.full_like(tac.skill[r2], SC.HOLD), tac.skill[r2])
+            tac.tgt[r2] = torch.where(s_m, torch.full_like(tac.tgt[r2], -1), tac.tgt[r2])
+    return out
+
+
 def legal_ranged(raw, card, shooters, own_all):
     """([B, N, N] per-shooter legal [i, j], [B, N] group mask any_i) for ranged group 2.
     For each shooter slot i in `shooters`:
@@ -74,6 +209,8 @@ def legal_ranged(raw, card, shooters, own_all):
       - enemy j is alive, seen (vis > 0), standing (~r & ~s), different side
       - centre-to-centre dist(i, j) <= range(i)
       - if direct fire (p66 > 0.5): ~line_closed_raw(i, j)
+      - if shockwave blast with ex_allies=True: no standing non-expendable (p55 < 0.5) own unit
+        (including own Lord) within blast_r + 4.0 m formation box edge gap of j.
     """
     I = TR.I
     x = raw[..., I["x"]].float()
@@ -98,6 +235,8 @@ def legal_ranged(raw, card, shooters, own_all):
         & (dist <= rng[:, :, None])
         & (~direct[:, :, None] | ~closed)
     )
+    _, unsafe = blast_unsafe_targets(raw, card, sh_ok, own_all)
+    ok = ok & ~unsafe
     return ok, ok.any(1)
 
 

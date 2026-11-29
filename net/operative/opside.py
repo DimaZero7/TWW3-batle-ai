@@ -115,9 +115,10 @@ class OpScript:
         I = TR.I
         x, z = raw[b, :, I["x"]], raw[b, :, I["z"]]
         tac = side.tac
+        r0 = b * tac.G
         try:
             ax = type("Axes", (), {})()
-            ax.cx, ax.cz, ax.heading = tac.cx[b:b + 1], tac.cz[b:b + 1], tac.heading[b:b + 1]
+            ax.cx, ax.cz, ax.heading = tac.cx[r0:r0 + 1], tac.cz[r0:r0 + 1], tac.heading[r0:r0 + 1]
             ps = TE.pieces(raw[b:b + 1], ax, ef[None])[0]
         except Exception:                       # (no pieces: E's standing infantry as one piece)
             ps = []
@@ -135,9 +136,10 @@ class OpScript:
         from net.unit import scripts as SC
         I = TR.I
         tac = side.tac
+        r0 = b * tac.G
         S = raw[b]
         ok = (S[:, I["alive"]] > 0) & ~(S[:, I["r"]] > 0)
-        mem = tac.mine[b] & ok
+        mem = tac.mine[r0] & ok
         if not bool(mem.any()):
             return None
         own = int(round(float(S[mem.nonzero()[0, 0], I["side"]])))
@@ -200,10 +202,11 @@ class OpScript:
         'taken' bound, whichever is farther)."""
         from net.unit import scripts as SC
         tac = side.tac
+        r0 = b * tac.G
         ux, uz = fc["u"]
         mem = fc["mem"]
-        s_, f_ = tac.fr["s"][b][mem], tac.fr["f"][b][mem]
-        hd = tac.fr["hd"][b][mem]
+        s_, f_ = tac.fr["s"][r0][mem], tac.fr["f"][r0][mem]
+        hd = tac.fr["hd"][r0][mem]
         ms, mf = float(s_.mean()), float(f_.mean())
         ex, ez = fc["Ec"]
         a_front = float((f_ - mf + fc["dep"][mem] / 2).max())       # (our front ahead of the frames' centroid)
@@ -242,16 +245,17 @@ class OpScript:
         faces u if the members' places fit in its tiles there (within 1 m), else it keeps its turn."""
         from net.tactic import cfg as tcfg
         tac = side.tac
+        r0 = b * tac.G
         sl = fc["mem"].nonzero()[:, 0].tolist()
         px = [float(fc["x"][i]) for i in sl]
         pz = [float(fc["z"][i]) for i in sl]
-        so = [float(tac.fr["s"][b, i]) for i in sl]
-        fo = [float(tac.fr["f"][b, i]) for i in sl]
+        so = [float(tac.fr["s"][r0, i]) for i in sl]
+        fo = [float(tac.fr["f"][r0, i]) for i in sl]
         ms, mf = sum(so) / len(sl), sum(fo) / len(sl)
         tile = float(tcfg()["tile_m"])
-        hz, dz_ = float(tac.cols[b]) * tile / 2, float(tac.rows[b]) * tile / 2
+        hz, dz_ = float(tac.cols[r0]) * tile / 2, float(tac.rows[r0]) * tile / 2
         best = None
-        for hdeg in (fc["h"], float(tac.heading[b])):
+        for hdeg in (fc["h"], float(tac.heading[r0])):
             h = hdeg * TR.DEG
             c, sn = math.cos(h), math.sin(h)
             cx = sum(px) / len(sl) - (ms * c + mf * sn)
@@ -260,7 +264,7 @@ class OpScript:
             for i, X, Zz in zip(sl, px, pz):
                 dx, dz = X - cx, Zz - cz
                 s1, f1 = dx * c - dz * sn, dx * sn + dz * c
-                hw, hd = float(tac.fr["hw"][b, i]), float(tac.fr["hd"][b, i])
+                hw, hd = float(tac.fr["hw"][r0, i]), float(tac.fr["hd"][r0, i])
                 worst = max(worst, abs(s1) + hw - hz, abs(f1) + hd - dz_, 0.0)
                 fr[i] = (s1, f1)
             if best is None or worst < best[2] - 1e-6:
@@ -272,39 +276,53 @@ class OpScript:
     def _apply(self, side, raw, b, zone, units, frames=None, verb=None):
         """The zone of battle b through lower.Tacticians.apply(moved=True); frames {slot: (s, f)} (a HALT) written in
         the zone's axes; the members' 'last' order KEEP (a move) or HOLD (a HALT); the arrival's point.
-        verb: optional decide.VERBS index written to g.verb[b, 0] (None preserves side.groups0.verb bit-for-bit)."""
+        verb: optional decide.VERBS index written to g.verb[b, 0] (None preserves side.groups0.verb bit-for-bit).
+        Combined arms (G >= 3, ranged group 2): moves ranged group 2 rigidly with grp 0 so shooters advance with the line."""
         from net.tactic import cfg as tcfg
+        from net.tactic import decide as DC
         from sim import orders as O
         tac = side.tac
         B = tac.B
         g = side.groups0.clone()
-        g.member = torch.where(tac.mine.view(B, tac.G, tac.N)[:, 0], torch.zeros_like(g.member),
-                               torch.full_like(g.member, -1))
+        if tac.G == 1:
+            g.member = torch.where(tac.mine.view(B, tac.G, tac.N)[:, 0], torch.zeros_like(g.member),
+                                   torch.full_like(g.member, -1))
         g.cx, g.cz, g.heading = (tac.cx.view(B, tac.G).clone(), tac.cz.view(B, tac.G).clone(),
                                  tac.heading.view(B, tac.G).clone())
+        old_cx, old_cz = float(g.cx[b, 0].item()), float(g.cz[b, 0].item())
         if verb is not None:
             g.verb[b, 0] = int(verb)
         task = torch.zeros((B, tac.G), dtype=torch.bool, device=tac.dev)
         g.cx[b, 0], g.cz[b, 0], g.heading[b, 0] = zone
         task[b, 0] = True
+        if tac.G >= 3 and bool(g.on[b, 2]):
+            # Combined-arms ranged group: rigid shift with infantry group 0, always verb='hold'
+            dx_z, dz_z = float(zone[0]) - old_cx, float(zone[1]) - old_cz
+            g.cx[b, 2] = g.cx[b, 2] + dx_z
+            g.cz[b, 2] = g.cz[b, 2] + dz_z
+            g.heading[b, 2] = float(zone[2])
+            g.verb[b, 2] = DC.VERBS.index("hold")
+            task[b, 2] = True
         task = task & g.on
         tac.apply(g, task, task.clone(), side.hidden(raw))
+        r0 = b * tac.G
         if frames:
             tile = float(tcfg()["tile_m"])
-            hz, dz_ = float(tac.cols[b]) * tile / 2, float(tac.rows[b]) * tile / 2
+            hz, dz_ = float(tac.cols[r0]) * tile / 2, float(tac.rows[r0]) * tile / 2
             for i, (s, f) in frames.items():
-                hw, hd = float(tac.fr["hw"][b, i]), float(tac.fr["hd"][b, i])
-                tac.fr["s"][b, i] = max(-hz + hw, min(hz - hw, s))           # (kept inside the zone)
-                tac.fr["f"][b, i] = max(-dz_ + hd, min(dz_ - hd, f))
-                tac.fr_on[b, i] = True
+                hw, hd = float(tac.fr["hw"][r0, i]), float(tac.fr["hd"][r0, i])
+                tac.fr["s"][r0, i] = max(-hz + hw, min(hz - hw, s))           # (kept inside the zone)
+                tac.fr["f"][r0, i] = max(-dz_ + hd, min(dz_ - hd, f))
+                tac.fr_on[r0, i] = True
         if units is None:
             return
         units.write(tac)
         S = raw[b]
         ok = (S[:, TR.I["alive"]] > 0) & ~(S[:, TR.I["r"]] > 0)
-        mem = tac.mine[b] & ok
+        mem = tac.mine[r0] & ok
+        mem_reset = mem | (tac.mine[r0 + 2] & ok) if (tac.G >= 3 and bool(g.on[b, 2])) else mem
         kind = O.HOLD if frames else O.KEEP
-        units.intended.kind[b] = torch.where(mem, torch.full_like(units.intended.kind[b], kind), units.intended.kind[b])
+        units.intended.kind[b] = torch.where(mem_reset, torch.full_like(units.intended.kind[b], kind), units.intended.kind[b])
         if bool(mem.any()):
             self.goal[b] = torch.stack([units.area["x"][b][mem].mean(), units.area["z"][b][mem].mean()])
 
@@ -357,7 +375,9 @@ class OpScript:
             if act in ("go", "halt", "at", "march", "met"):
                 self.phase[b] = act
             if zone is not None:
-                self._apply(side, raw, b, zone, units, frames)
+                from net.tactic import decide as DC
+                vb = DC.VERBS.index("destroy") if act == "march" else DC.VERBS.index("hold")
+                self._apply(side, raw, b, zone, units, frames, verb=vb)
             # the lord (module doc)
             li = side.hide[b].nonzero()[:, 0].tolist()
             lact = None

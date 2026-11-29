@@ -250,6 +250,10 @@ class TacticChain:
         self.lord_held = self.lord_held | self.hide
         if lord and not self.parked:                    # (plan `holder`: the lord's MOVE behind the moved zone)
             out = self.op.lord_orders(out, self.hide, lord)
+        if self.side.ranged_group and self.side.ranged is not None and bool(self.side.ranged.any()):
+            from net.tactic import shootgrp as SG
+            own_all = self.side.mine | self.side.ranged | self.hide
+            out = SG.apply_blast_stop(out, r, self.card, self.side.ranged, own_all, tac=self.side.tac)
         self.inside, self.sec, self.raw_u = inside, sec, raw_u
         self.times["unit_ms"] = (time.perf_counter() - t3) * 1000
         return out, intended, rec
@@ -276,8 +280,9 @@ class TacticChain:
         o, _, rec = self.step(r, sec)
         col = lambda f: getattr(o, f)[0].cpu().numpy()        # noqa: E731
         side = [int(u["side"]) for u in doc["units"]]
+        hf = None if o.hold_fire is None else o.hold_fire[0].cpu().numpy()
         out = exchange.orders_list(self.names, side, col("kind"), col("x"), col("z"), col("target"), col("run"),
-                                   own=self.own, face=col("face"), width=col("width"))
+                                   own=self.own, face=col("face"), width=col("width"), hold_fire=hf)
         I = V.I
         ctrl = {n for i, n in enumerate(self.names)
                 if side[i] == self.own and float(self.raw_u[0, i, I["alive"]]) > 0

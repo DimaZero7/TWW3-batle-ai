@@ -493,7 +493,7 @@ class TacticSide(UnitSide):
 
     def __init__(self, player, hygiene=True, unit_level=None, zones=None, seed=None, worn=None, fearless=None,
                  lord_script=None, lord_buttons=None, group_player=None, waver=None, steady_boost=None,
-                 ranged_group=None, empty_ammo=None):
+                 ranged_group=None, empty_ammo=None, lord_hp=None):
         from net.unit import scripts as SC
         super().__init__(SC.Unit() if unit_level is None else unit_level, gate=True, unit_greedy=False,
                          lord_script=lord_script, lord_buttons=lord_buttons)
@@ -504,6 +504,7 @@ class TacticSide(UnitSide):
         self.fearless = fearless
         self.waver, self.steady_boost = waver, steady_boost
         self.empty_ammo = empty_ammo
+        self.lord_hp = lord_hp
         self.ranged_group = bool(cfg().get("ranged_group", False)) if ranged_group is None else bool(ranged_group)
 
     def start(self, st, P, device, card, unit_net):
@@ -556,6 +557,19 @@ class TacticSide(UnitSide):
                     for j, on in enumerate((ea or {}).get(side) or []):
                         if on:
                             u["a"][b, base + j] = 0.0
+        if self.lord_hp is not None:
+            for b, lh in enumerate(self.lord_hp):
+                if not lh:
+                    continue
+                for key, s_id in (("mine", 1), ("theirs", 2), (1, 1), (2, 2)):
+                    val = lh.get(key)
+                    if val is None:
+                        continue
+                    lm = u["lord"][b] & (u["side"][b] == s_id) & (u["men"][b] > 0)
+                    if bool(lm.any()):
+                        li = int(lm.float().argmax().item())
+                        u["hp"][b, li] = float(val)
+                        u["hp_abs"][b, li] = u["hp0"][b, li] * float(val)
         self.mine = (u["side"] == 1) & ~u["lord"] & (u["men"] > 0)
         ranged = None
         if self.ranged_group:
@@ -567,8 +581,24 @@ class TacticSide(UnitSide):
                                 u["x"], u["z"], u["b"], self.mine, self.hide, self.zones, ranged=ranged)
         if self.ranged_group and ranged is not None:
             self.mine = self.mine & ~ranged
+        self._blast_shooters = None
+        if self.ranged_group and ranged is not None and bool(ranged.any()):
+            from net.tactic import shootgrp as SG
+            br = SG.blast_allies_radius(card)
+            if bool((ranged & (br > 0.0)).any()):
+                self._blast_shooters = ranged
+                self._blast_seer = TR.Seer(P)
         self.tac, self.worst = self.wrap.tac, self.wrap.worst
         self.acc = {k: torch.zeros(B, device=device) for k in ("unpinned_attacks", "two_on_side")}
+
+    def orders(self, st, j):
+        o = super().orders(st, j)
+        if self._blast_shooters is not None:
+            from net.tactic import shootgrp as SG
+            raw = self._blast_seer.raw(st)
+            own_all = self.mine | self._blast_shooters | self.hide
+            o = SG.apply_blast_stop(o, raw, self.setup.card, self._blast_shooters, own_all, tac=self.tac)
+        return o
 
     def _wear(self, u):
         """The worn starts (class doc): my units at slots 1.., theirs at PER_SIDE + 1.. (scene_battles' order)."""
@@ -696,6 +726,7 @@ def play_tactic(specs, player, P, device, hygiene=True, chunk=512, compile=None,
         waver = [s.get("waver") for s in batch]
         steady = [s.get("steady_boost") for s in batch]
         empty_ammo = [s.get("empty_ammo") for s in batch]
+        lord_hp = [s.get("lord_hp") for s in batch]
         mine = TacticSide(player(ii) if chunk_args else player(), hygiene=hygiene,
                           zones=zones if any(z is not None for z in zones) else None, seed=seed,
                           worn=worn if any(w is not None for w in worn) else None,
@@ -703,6 +734,7 @@ def play_tactic(specs, player, P, device, hygiene=True, chunk=512, compile=None,
                           waver=waver if any(w is not None for w in waver) else None,
                           steady_boost=steady if any(x is not None for x in steady) else None,
                           empty_ammo=empty_ammo if any(x is not None for x in empty_ammo) else None,
+                          lord_hp=lord_hp if any(x is not None for x in lord_hp) else None,
                           group_player=None if group_player is None else
                           (group_player(ii) if chunk_args else group_player()))
         foe = Scripts([s["enemy"] for s in batch], device) if enemy is None else enemy(batch, device)
