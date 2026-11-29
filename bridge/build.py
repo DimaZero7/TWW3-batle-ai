@@ -413,7 +413,7 @@ def probe_module(target):
 def parser_of():
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("target", choices=sorted(TARGETS))
-    parser.add_argument("--speed", type=int, choices=(1, 3, 10, 20, 40),
+    parser.add_argument("--speed", type=int, choices=(1, 3, 4, 10, 20, 40),
                         help="battle speed (default 20; human: 1; --no-draw: 40, and 40 only with it)")
     parser.add_argument("--timeout", type=int, help="model seconds, 30..3600 (default 600; human: 3600)")
     parser.add_argument("--tick-ms", type=int, help="ms between samples (default 1000; the probes 500)")

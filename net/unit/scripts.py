@@ -332,6 +332,14 @@ class Unit:
                 wx, wz = x - x.gather(1, nc), z - z.gather(1, nc)
                 wn = torch.sqrt(wx * wx + wz * wz).clamp(min=1e-6)
                 o = _set(o, threat, O.WITHDRAW, x=x + wx / wn * 35.0, z=z + wz / wn * 35.0, run=True, face=-1.0)
+        # idle ranged facing reflex: after WITHDRAW / target loss, turn stationary non-firing shooter on HOLD
+        # toward the nearest live seen enemy whenever off-front >= 30 deg (above reissue.FACE_DEG=22.5 -> no order spam)
+        if bool((own & is_rng & ~f.melee & (o.kind == O.HOLD) & (o.face < 0)).any()):
+            n_s = f.nearest(f.foe)
+            idle_turn = (own & is_rng & ~f.melee & (o.kind == O.HOLD) & (o.face < 0)
+                         & ~(_c(raw, "fire") > 0) & ~(_c(raw, "mv") > 0)
+                         & (n_s >= 0) & (f.off_front(n_s) >= 30.0))
+            o = _set(o, idle_turn, O.HOLD, x=x, z=z, run=False, face=f.bearing(n_s))
         busy = (att & main_ok & ~is_rng) | wd
         hit = own & (j >= 0) & ~busy & (~is_rng | f.melee)
         o = _set(o, hit, O.ATTACK, target=j, run=True, face=-1.0)
