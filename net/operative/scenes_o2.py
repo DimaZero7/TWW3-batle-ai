@@ -190,8 +190,7 @@ def scene(seed, split, cause_kind="O2_HOLD", held=None, twin=None):
     if twin == "O2N_DEF":
         att = 0
     elif twin == "O2N_COME":
-        e_close_max = round(rnd.uniform(1.5, 5.2), 2)
-        single_comer = rnd.random() < 0.45
+        e_close_max = round(rnd.uniform(1.8, 4.2), 2)
         if rnd.random() < 0.35:
             sec = float(rnd.choice((300, 360, 420, 480, 540, 600)))
         en_mode = "walkin"
