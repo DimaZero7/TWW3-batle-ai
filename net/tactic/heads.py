@@ -61,12 +61,17 @@ from net.tactic import cfg
 from net.tactic import cols as CL
 from net.tactic import decide as DC
 from net.tactic import orders as OR
+from net.tactic import rows as RW
 from net.unit.net import NEG, Block
 
 OWN = 16
 OWN2 = OWN + len(OR.APPROACHES)          # own() with the approach one-hot (orders.own(approach=True))
 PAIR = 7
 SIDE_X = len(CL.SIDE_PAIR) + len(CL.SIDE_ROW) + 2      # side_feats + held
+# Stage 4 zero-init subtype bypass columns read directly from inp["rows"] (omitted by frozen card8):
+# (dmg, ap, bvl, bvi, shield, range, m_dmg, m_ap, cdl, direct)
+SUBTYPE_COLS = ("p10", "p11", "p12", "p13", "p17", "p29", "p31", "p32", "p56", "p66")
+SUBTYPE_IDX = tuple(RW.RI[c] for c in SUBTYPE_COLS)
 
 
 def c_net():
@@ -347,6 +352,25 @@ def net_inputs(v):
     return {"cols": cols, "own": own, "g_row": fx.g_row, "g_on": g_on_of(fx)}
 
 
+def pad_subtype_state(state_dict, module, prefix=""):
+    """Return a shallow copy of state_dict with zero-init `subtype.{weight,bias}` filled if absent
+    (backward-compatible loading of pre-Stage-4 tactic_v2 / tactic_v3 checkpoints -> exact 0.0 logit diff)."""
+    sd = dict(state_dict)
+    w_key = f"{prefix}subtype.weight"
+    b_key = f"{prefix}subtype.bias"
+    sub = getattr(module, "subtype", None)
+    if sub is None and hasattr(module, "enc"):
+        sub = getattr(module.enc, "subtype", None)
+        w_key = f"{prefix}enc.subtype.weight"
+        b_key = f"{prefix}enc.subtype.bias"
+    if sub is not None:
+        if w_key not in sd:
+            sd[w_key] = torch.zeros_like(sub.weight)
+        if b_key not in sd:
+            sd[b_key] = torch.zeros_like(sub.bias)
+    return sd
+
+
 class EncoderV2(DC.Encoder):
     """(module doc) forward(inp, order, cols, own, g_row, g_on) -> {cards, summary, mask, slot, map, own}."""
 
@@ -354,17 +378,23 @@ class EncoderV2(DC.Encoder):
         super().__init__()
         W = int(cfg()["council"]["width"])
         self.col_names = d2_cols()[0]
+        self.subtype_cols = SUBTYPE_COLS
         self.cols = nn.Linear(len(self.col_names), W)
+        self.subtype = nn.Linear(len(SUBTYPE_COLS), W)
         self.own = nn.Linear(OWN, W)
-        for layer in (self.cols, self.own):
+        for layer in (self.cols, self.subtype, self.own):
             with torch.no_grad():
                 layer.weight.zero_()
                 layer.bias.zero_()
 
+    def load_state_dict(self, state_dict, strict=True, assign=False):
+        return super().load_state_dict(pad_subtype_state(state_dict, self), strict=strict, assign=assign)
+
     def forward(self, inp, order, cols, own, g_row, g_on):
         o = self.inp(inp)
         s = self.summary(torch.cat([o["map_vec"], o["numbers"], order], 1))
-        x = o["cards"] + self.cols(cols)
+        sub = inp["rows"][..., SUBTYPE_IDX] * o["mask"][..., None].float()
+        x = o["cards"] + self.cols(cols) + self.subtype(sub)
         add = self.own(own) * g_on[..., None].float()                                   # [R, G, W]
         x = x.scatter_add(1, g_row[..., None].expand(-1, -1, x.shape[-1]), add)
         x = torch.where(o["mask"][..., None], x, torch.zeros((), device=x.device))
@@ -381,6 +411,9 @@ class TacticNet2(nn.Module):
         self.ptr = OrderPointer(int(cfg()["council"]["width"]))
         if card:
             self.enc.load_card()
+
+    def load_state_dict(self, state_dict, strict=True, assign=False):
+        return super().load_state_dict(pad_subtype_state(state_dict, self), strict=strict, assign=assign)
 
     def encode(self, v, x=None):
         """The encoder on a View (v.inp, v.command); x - net_inputs(v) if already built."""
@@ -420,7 +453,8 @@ class EncoderV3(EncoderV2):
     def forward(self, inp, order, cols, own, g_row, g_on, s2):
         o = self.inp(inp)
         s = self.summary(torch.cat([o["map_vec"], o["numbers"], order], 1))
-        x = o["cards"] + self.cols(cols) + self.side_rows(s2)
+        sub = inp["rows"][..., SUBTYPE_IDX] * o["mask"][..., None].float()
+        x = o["cards"] + self.cols(cols) + self.subtype(sub) + self.side_rows(s2)
         add = (self.own(own[..., :OWN]) + self.own_ap(own[..., OWN:])) * g_on[..., None].float()
         x = x.scatter_add(1, g_row[..., None].expand(-1, -1, x.shape[-1]), add)
         x = torch.where(o["mask"][..., None], x, torch.zeros((), device=x.device))
@@ -477,7 +511,10 @@ class TacticNet3(nn.Module):
     def frozen(self):
         return list(self.enc.inp.analysis.parameters()) + list(self.enc.inp.squeeze.parameters())
 
-    NEW = ("enc.own_ap.", "enc.side_rows.", "ptr.l1_ap.", "ptr.null_ap.", "side.")
+    NEW = ("enc.own_ap.", "enc.side_rows.", "enc.subtype.", "ptr.l1_ap.", "ptr.null_ap.", "side.")
+
+    def load_state_dict(self, state_dict, strict=True, assign=False):
+        return super().load_state_dict(pad_subtype_state(state_dict, self), strict=strict, assign=assign)
 
     def load_v2(self, sd):
         """A tactic_v2 network's state into the old parts (module doc); every key of sd must land, the missing ones

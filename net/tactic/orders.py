@@ -54,17 +54,65 @@ def default_skill():
     return SC.SKILLS.index(str(c_orders().get("default_skill", "hold")))
 
 
-def fill_default(fx, skill, tgt, idle, back=False):
+CDL_COL = RW.RI["p56"]             # attribute charge_defense_vs_large
+LARGE_COLS = (RW.RI["p50"], RW.RI["p51"], RW.RI["p52"])  # size != small (medium, large, very_large)
+CDL_BRACE_M = 90.0                 # brace range (m) when large enemy approaches a cdl infantry unit
+CDL_CLOSE_MS = 1.0                 # radial closing speed threshold (m/s) for approaching large enemy
+CDL_COS_MIN = 0.5                  # cos(60 deg) approach alignment
+
+
+def cdl_brace_mask(fx, reach_m=None):
+    """[R, G] bool: my able non-ranged infantry unit g has charge_defense_vs_large (p56 > 0.5) AND faces an
+    approaching standing non-melee large enemy (size != small: p50|p51|p52) within reach_m (default 90 m).
+    Fast-paths to all-False whenever no large enemy exists (keeps all T0-1 non-large scenes bit-for-bit identical)."""
+    x = fx.rr["rows"]
+    large_e = (
+        fx.enemy & ~fx.r & ~fx.m
+        & ((x[..., LARGE_COLS[0]] > 0.5) | (x[..., LARGE_COLS[1]] > 0.5) | (x[..., LARGE_COLS[2]] > 0.5))
+    )
+    if not bool(large_e.any()):
+        return torch.zeros_like(fx.able)
+    my_cdl = (x[..., CDL_COL] > 0.5).gather(1, fx.g_row) & fx.able & ~fx.g_m
+    if getattr(fx, "ranged", None) is not None:
+        my_cdl = my_cdl & ~fx.ranged[:, None]
+    if not bool(my_cdl.any()):
+        return torch.zeros_like(fx.able)
+    rm = float(c_orders().get("cdl_brace_m", CDL_BRACE_M) if reach_m is None else reach_m)
+    gs = fx.s.gather(1, fx.g_row)                                  # [R, G]
+    gf = fx.f.gather(1, fx.g_row)                                  # [R, G]
+    ws = gs[:, :, None] - fx.s[:, None, :]                         # [R, G, K] enemy -> my unit g
+    wf = gf[:, :, None] - fx.f[:, None, :]
+    d = torch.sqrt(ws * ws + wf * wf).clamp(min=1e-6)
+    closing = (fx.vs[:, None, :] * ws + fx.vf[:, None, :] * wf) / d
+    cosv = closing / fx.speed[:, None, :].clamp(min=1e-6)
+    gi = fx.g_row[:, :, None].expand(-1, -1, fx.K)
+    cm = comes(fx).gather(1, gi)
+    approaching = cm | ((closing >= CDL_CLOSE_MS) & (cosv >= CDL_COS_MIN))
+    near_large = large_e[:, None, :] & (fx.g_dist <= rm) & approaching
+    return my_cdl & near_large.any(2)
+
+
+def fill_default(fx, skill, tgt, idle, back=False, cdl_brace=None):
     """[r, G] skill with the level's default idle (a unit/scripts.SKILLS index; None: no fill) handed to every able unit
     of mine left without a target under 'hold' - and, with back, under an attack whose target ended (attack, no target:
     config orders.back_default). One function for the teacher (pin.Teacher), the default player C (pin.Counter) and the
-    network's player (pin.NetPlayer)."""
+    network's player (pin.NetPlayer).
+    Code companion (Stage 4): when cdl_brace is enabled (default True, config orders.cdl_brace), cdl (p56 > 0.5)
+    infantry facing an approaching large enemy within 90 m stays/switches to HOLD (braced for charge_defence +
+    charge_reflection) instead of COUNTER. Fast-path returns bit-for-bit identical output on all non-large scenes."""
     if idle is None:
         return skill
     on = fx.able & (tgt < 0) & ((skill == SC.HOLD) | ((skill == SC.ATTACK) & back))
     if getattr(fx, "ranged", None) is not None:
         on = on & ~fx.ranged[:, None]
-    return torch.where(on, torch.full_like(skill, idle), skill)
+    out = torch.where(on, torch.full_like(skill, idle), skill)
+    use_brace = bool(c_orders().get("cdl_brace", True)) if cdl_brace is None else bool(cdl_brace)
+    if use_brace and idle != SC.HOLD:
+        br = cdl_brace_mask(fx)
+        if bool(br.any()):
+            idle_now = fx.able & ~fx.g_m & (tgt < 0) & ((out == SC.HOLD) | (out == SC.COUNTER) | ((out == SC.ATTACK) & back))
+            out = torch.where(br & idle_now, torch.full_like(out, SC.HOLD), out)
+    return out
 
 
 def comes(fx):
