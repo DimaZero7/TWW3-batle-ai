@@ -52,7 +52,9 @@ param(
     [switch]$NoStepLock,
     # the lord line's lane instrument (bridge/companion/lord_script.py): 'T' only by this parameter - an inherited
     # BAI_LORD_SCRIPT of the caller's shell never reaches the companion
-    [ValidateSet('', 'T')][string]$LordScript = ''
+    [ValidateSet('', 'T')][string]$LordScript = '',
+    # Battle AI tactical difficulty: 1 = Normal (default), 3 = Very Hard AI brains + fair stats (--fair-vh build)
+    [ValidateSet(1, 3)][int]$BattleDifficulty = 1
 )
 $ErrorActionPreference = 'Stop'
 $Target = 'nn-arena'
@@ -153,6 +155,7 @@ try {
     if (-not (Wait-CompanionReady $ready $stamp $ReadySeconds $companion)) { throw ("The companion wrote no readiness mark for this run within {0} s: the game is not started" -f $ReadySeconds) }
     $graphicsArgs = @{}
     if ($Graphics) { $graphicsArgs['Graphics'] = $Graphics }
+    if ($BattleDifficulty -ne 1) { $graphicsArgs['BattleDifficulty'] = $BattleDifficulty }
     & (Join-Path $PSScriptRoot 'launch.ps1') -Target $Target -LingerSeconds $LingerSeconds @graphicsArgs
     $code = $LASTEXITCODE
 } finally {

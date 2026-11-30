@@ -181,17 +181,31 @@ def check_syntax(script):
     return True
 
 
-def build(target, run_config, dependencies=None, scenario=None, kv=None, out=None, entry=None, mem_diag=False):
+FAIR_VH_KV = {
+    "morale": {
+        "difficulty_modifier_player_hard": 0.0,
+        "difficulty_modifier_player_very_hard": 0.0,
+    }
+}
+
+
+def build(target, run_config, dependencies=None, scenario=None, kv=None, out=None, entry=None, mem_diag=False,
+          fair_vh=False):
     """dependencies defaults to the required mods; every battle loads them.
     scenario overrides the target's scenario file (a name in bridge/scenarios/, or a path).
     kv ({section: {key: value}}, a probe only): the pack carries its own rule tables with these rows
     (bridge/pack/kvtable.py); the run's config and manifest name them (kv, kv_label).
+    fair_vh (nn-arena only): strips the hidden player leadership penalty on Hard/Very Hard (-2/-4) via
+    _kv_morale_tables so battle_difficulty 3 + battle_ai_stats_modifier 1 gives VH AI brains with 100% fair stats.
     out: the output folder (default build/<target>/)."""
     if dependencies is None:
         dependencies = project.required_mods()
     if kv:
         assert target in KV_TARGETS, f"--kv is for the probes {KV_TARGETS}"
         run_config = dict(run_config, kv=kv, kv_label=kvtable.label(kv))
+    if fair_vh:
+        assert target == "nn-arena", "--fair-vh is for nn-arena only"
+        run_config = dict(run_config, fair_vh=True)
     spec = dict(TARGETS[target])
     if entry:                                # (--mem-diag only)
         spec["entry"] = entry
@@ -213,7 +227,7 @@ def build(target, run_config, dependencies=None, scenario=None, kv=None, out=Non
         f"script\\battle\\{folder}\\scenario.lua": SCENARIO_LUA,
         f"script\\battle\\{folder}\\{spec['packed_scenario']}": scenario_xml,
     }
-    files.update(kvtable.entries(kv or {}))
+    files.update(kvtable.entries(kv or (FAIR_VH_KV if fair_vh else {})))
     if (run_config or {}).get("live_label"):
         # the labelling's marks over the battle (bridge/lua/apps/battle/label_overlay.lua): the group icons; the enemy
         # cards' pictures (bridge/lua/apps/battle/enemy_cards.lua) by the units' keys
@@ -247,6 +261,9 @@ def build(target, run_config, dependencies=None, scenario=None, kv=None, out=Non
         manifest["mem_diag"] = True
     if kv:
         manifest["kv_override"] = kv
+    if fair_vh:
+        manifest["fair_vh"] = True
+        manifest["kv_override"] = FAIR_VH_KV
     if (run_config or {}).get("no_draw"):
         manifest["no_draw"] = True
     (out / "manifest.json").write_text(json.dumps(manifest, indent=2) + "\n", encoding="utf-8")
@@ -520,6 +537,9 @@ def parser_of():
                              "next to our pack turns the view / present call into a nop after the start and back at "
                              "the end (bridge/lua/apps/battle/no_draw.lua; site no_draw of memreader.json sites_file); "
                              "refused in the game - drawn, event v2_refused; speed 40 by default")
+    parser.add_argument("--fair-vh", action="store_true",
+                        help="nn-arena only: zero the hidden player leadership penalty on Hard/Very Hard (-2/-4) "
+                             "in _kv_morale_tables so battle_difficulty=3 + battle_ai_stats_modifier=1 has 100%% fair stats")
     parser.add_argument("--kv", action="append", metavar="[SECTION.]KEY=VALUE|xN",
                         help="a probe only: a row of the game's rule tables (_kv_morale/_kv_rules/_kv_fatigue: section "
                              "morale/battle/fatigue) set to VALUE or N times the game's value, by a table of the probe's "
@@ -606,6 +626,8 @@ def check_args(parser, args):
         parser.error("--mem-diag is for nn-arena --own-ai net only (bridge/config/memreader.json mem_diag)")
     if args.kv and args.target not in KV_TARGETS:
         parser.error(f"--kv is for the probes: {', '.join(KV_TARGETS)}")
+    if args.fair_vh and args.target != "nn-arena":
+        parser.error("--fair-vh is for nn-arena only")
     if args.target in PROBES:
         plans = tuple(probe_module(args.target).PLANS)
         plan = getattr(args, PROBES[args.target][1])
@@ -701,7 +723,8 @@ def main(argv=None):
             dependencies = (dependencies or project.required_mods()) + [mem_sites.dependency()]
     manifest = build(args.target, run_config, scenario=args.scenario, **({"kv": kv} if kv else {}),
                      **({"dependencies": dependencies} if dependencies else {}), out=args.out,
-                     **({"entry": MEM_DIAG_ENTRY, "mem_diag": True} if args.mem_diag else {}))
+                     **({"entry": MEM_DIAG_ENTRY, "mem_diag": True} if args.mem_diag else {}),
+                     **({"fair_vh": True} if args.fair_vh else {}))
     print(json.dumps(manifest, indent=2))
     return 0
 
