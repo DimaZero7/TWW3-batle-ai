@@ -18,6 +18,8 @@ from types import SimpleNamespace
 
 try:
     import torch
+    import torch._inductor.config as _ic
+    _ic.max_fusion_size = 16
 except ImportError:
     torch = None
 
@@ -343,10 +345,14 @@ def eval_pack_torch(specs, arm, net, P, device, chunk=64, pack=4):
             else:
                 rec["executed"] = False
 
+    class _PinWatch(W.PinWatch):
+        def __init__(self, *args, ii=None, **kw):
+            super().__init__(*args, **kw)
+
     with S4S.ctx_s4(enemy_lord=True):
         EP.run_player(
             "N", specs, seeds, chunk, SimpleNamespace(device=device, sim=""), P,
-            make=make, on_chunk=keep, watch_cls=W.PinWatch, full=False, by_limit=False,
+            make=make, on_chunk=keep, watch_cls=_PinWatch, full=False, by_limit=False,
             chunk_args=True, group_player=lambda ii: gp_box[0],
             battles=BA.scene_battles, enemy=BA.SceneEnemy,
         )

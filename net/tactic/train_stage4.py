@@ -28,6 +28,8 @@ from types import SimpleNamespace
 
 try:
     import torch
+    import torch._inductor.config as _ic
+    _ic.max_fusion_size = 16
 except ImportError:
     torch = None
 
