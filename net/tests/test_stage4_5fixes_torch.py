@@ -361,14 +361,18 @@ def test_fix4_o4b_battery_facts_endgame_breakout_and_kite_reissue(monkeypatch):
     leg = O4.legal_o4(f4_kite, old_lm, lvl.c)
     assert leg[O4.CANDIDATES_O4.index("LM")] is True
 
-    # Case C: Quiet twin — enemy closing fast (e_close_max=2.0) -> KEEP
-    f4_come = dict(f4, e_close_max=2.0)
+    # Case C: Genuine enemy main-army charge (e_close_main=2.0, gap<130m) -> KEEP,
+    # while single-unit wiggle exploit (e_close_max=8.5, e_close_main=0.0) STILL advances!
+    lvl.order[0] = {"ptr": "deploy", "zone": (0.0, -150.0, 0.0), "goal": (0.0, -150.0), "born": 0.0, "skill": 0}
+    f4_come = dict(f4, e_close_max=2.0, e_close_main=2.0, gap=90.0)
     assert O4.teach_o4(f4_come, lvl.order[0], lvl.c)[0] is None
+    f4_wiggle = dict(f4, e_close_max=8.5, e_close_main=0.0)
+    assert O4.teach_o4(f4_wiggle, lvl.order[0], lvl.c)[0] in ("LR", "LM")
 
 
 def test_fix_bugs_a_b_c_rigid_lr_endgame_lm_and_monster_escort(monkeypatch):
     """Regression test for Bugs A, B, C:
-      - Bug A: No L0 mid-march line split + opening LR deferred when enemy recently moved (< 25s quiet).
+      - Bug A: No L0 mid-march line split + NO defer_open hack (fires LR cleanly at t=30s when outranged).
       - Bug B: Rigid G2 shooter LR translation on ksl_plains_01 clears blocked terrain (0 blocked shooters,
                >= 22m pairwise shooter spacing, G3 escort corners rigidly synced).
       - Bug C: Endgame ranged-only LM fires with o0_4b even when 1 own G0 unit touches 1 melee enemy,
@@ -408,20 +412,15 @@ def test_fix_bugs_a_b_c_rigid_lr_endgame_lm_and_monster_escort(monkeypatch):
     ch.start(doc, r0)
     ch.step(r0, 0)
 
-    # Bug A: Enemy moving at t=20s defers opening LR at t=30s (only 10s quiet < 25s)
+    # Bug A + B: Single enemy unit moving at t=20s does NOT block LR at t=30s (defer_open removed);
+    # LR fires immediately at t=30s -> ALL shooters clear of blocked terrain AND well spaced!
     r_mv = r0.clone()
     en_inf = ch.names.index("enemy_clan_1")
     r_mv[0, en_inf, I["vz"]] = -3.5
     ch.step(r_mv, 20)
-    assert ch.op_last_enemy_move_s == 20.0
     ch.step(r0, 30)
     note30 = ch.op_notes[-1]
-    assert note30["ptr"] == "KEEP" and note30["defer_open"] is True, f"Expected opening LR deferred, got {note30}"
-
-    # Bug B: At t=45s (25s continuous stillness), LR fires -> ALL shooters clear of blocked terrain AND well spaced!
-    ch.step(r0, 45)
-    note45 = ch.op_notes[-1]
-    assert note45["ptr"] == "LR", f"Expected LR after 25s stillness, got {note45}"
+    assert note30["ptr"] == "LR", f"Expected LR immediately at t=30s, got {note30}"
     blk = OPS.blocked_of("ksl_plains_01")
     sh_slots = ch.side.ranged[0].nonzero()[:, 0].tolist()
     sh_pts = [(float(ch.units.area["x"][0, i]), float(ch.units.area["z"][0, i])) for i in sh_slots]
@@ -505,6 +504,129 @@ def test_fix_bugs_a_b_c_rigid_lr_endgame_lm_and_monster_escort(monkeypatch):
     r_ogre[0, ogre_idx, I["x"]] = float(r0[0, left_sh, I["x"]]) - 45.0
     r_ogre[0, ogre_idx, I["z"]] = float(r0[0, left_sh, I["z"]]) + 10.0
     ch.step(r_ogre, 421)
-    assert ch.side._escort_state[0]["released"] is False, "G3 must stay guarding while monstrous flanker is <=85m from shooters!"
+    assert ch.side._escort_state[0]["released"] is False, "G3 must stay guarding while monstrous flanker is <=100m from shooters!"
     e_slots = ch.side.escort[0].nonzero()[:, 0].tolist()
     assert any(int(ch.side.tac.skill[3, ei]) == SC.ATTACK and int(ch.side.tac.tgt[3, ei]) == ogre_idx for ei in e_slots)
+
+
+def test_anti_human_camper_exploit_and_escort_anti_distraction(monkeypatch):
+    """Anti-Human Camper Exploit + G3 Escort Anti-Distraction test:
+      1. Enemy Jezzails (275m) + WLC (430m) camp stationary at ~320m while 1 enemy wolf runs back and forth
+         at 8.5 m/s (e_close_max = 8.5, e_close_main = 0.0) AND live WH3 e_braced=30s + wolf mv=1, f=1.
+         Assert our Operative STILL breaks out with LR at t=30s (never fooled into 34/34 KEEP!),
+         G2 shooters translate rigidly with 0 blocked tiles, and G3 escort moves rigidly on both corners!
+      2. G3 Escort Anti-Distraction: while fast enemies (wolves) are alive, regular infantry at 70m from shooters
+         (55m from escort) MUST NOT distract escort into melee; infantry directly <=45m of a shooter OR a fast wolf
+         entering <=100m of a shooter triggers immediate intercept!
+    """
+    from bridge.companion import deploy as DP
+    from bridge.companion.tactic_chain import TacticChain
+    from net.operative import o4_outranged as O4
+    from net.operative import opside as OPS
+    from net.tactic import ckpt as TC
+    from net.tactic import raw as TR
+    from net.unit import scripts as SC
+
+    monkeypatch.setenv("BAI_RANGED_GROUP", "1")
+    s3_ckpt = Path("weights/strategist/s0_3_v2/final.pt")
+    tac_ckpt = Path("weights/tactic/s4_c1_v2/final.pt")
+    op_ckpt = Path("weights/operative/o0_4b/final.pt")
+    if not (s3_ckpt.is_file() and tac_ckpt.is_file() and op_ckpt.is_file()):
+        pytest.skip("checkpoints missing")
+
+    doc = _make_20v20_showcase_doc(t_ms=0, move=0)
+    strat = DP.StrategistS3(str(s3_ckpt), task="hold", device="cpu", allow_flat=True)
+    _, rec = strat.decide(doc)
+    assert rec["errors"] == 0, f"Tightened escort deploy errors: {rec['errors']}"
+    for u in doc["units"]:
+        if u["n"] in rec["places"]:
+            px, pz, pb, pw = rec["places"][u["n"]]
+            u["x"], u["z"], u["b"], u["ow"] = px, pz, pb, pw
+        elif u["n"].startswith("enemy_"):
+            # Position enemy camping line + Jezzails/WLC at ~320m from our shooters
+            if any(k in u["n"] for k in ("jezzail", "wlc")):
+                u["z"] = 120.0
+            else:
+                u["z"] = 60.0
+
+    tac_net, _, _ = TC.restore(str(tac_ckpt), "cpu")
+    op_net, _ = O4.restore_o4(str(op_ckpt), "cpu")
+    ch = TacticChain(tac_net.eval(), greedy=True, device="cpu", allow_flat=True,
+                     op_net=op_net.eval(), op_kind=O4.KIND_O4, op_task="hold", plans=strat.plans)
+    r0 = ch.seer.raw(doc)
+    I = TR.I
+    ch.start(doc, r0)
+    ch.step(r0, 0)
+
+    # Record initial G2 shooter & G3 escort area centers
+    sh_slots = ch.side.ranged[0].nonzero()[:, 0].tolist()
+    e_slots = ch.side.escort[0].nonzero()[:, 0].tolist()
+    sh_z0 = sum(float(ch.units.area["z"][0, i]) for i in sh_slots) / len(sh_slots)
+    esc_z0 = sum(float(ch.units.area["z"][0, i]) for i in e_slots) / len(e_slots)
+
+    # At t=30s: 1 wolf sprints at 8.5 m/s toward us (e_close_max > 7.0, mv=1, f=1), own units braced 120s!
+    r30 = r0.clone()
+    wolf1 = ch.names.index("enemy_wolf_1")
+    r30[0, wolf1, I["vz"]] = -8.5
+    r30[0, wolf1, I["mv"]] = 1.0
+    r30[0, wolf1, I["f"]] = 1.0
+    for nm_f in ("enemy_slinger_1", "enemy_jezzail_2", "enemy_clan_3"):
+        idx_f = ch.names.index(nm_f)
+        r30[0, idx_f, I["mv"]] = 1.0
+        r30[0, idx_f, I["f"]] = 1.0
+    for gi in ch.side.mine[0].nonzero()[:, 0].tolist():
+        r30[0, gi, I["e_braced"]] = 120.0
+    ch.step(r30, 30)
+    note30 = ch.op_notes[-1]
+    assert note30["outranged"] is True, note30
+    assert note30["e_close_max"] >= 6.5, f"Expected wolf e_close_max >= 6.5, got {note30}"
+    assert abs(note30["e_close_main"]) < 0.5, f"Expected stationary main army e_close_main ~0, got {note30}"
+    assert note30["ptr"] == "LR", f"Anti-human camper exploit failed: expected LR at t=30s, got {note30}"
+
+    # Verify G2 shooters translated forward rigidly with 0 blocked tiles, and G3 escort moved rigidly on both corners!
+    sh_z1 = sum(float(ch.units.area["z"][0, i]) for i in sh_slots) / len(sh_slots)
+    esc_z1 = sum(float(ch.units.area["z"][0, i]) for i in e_slots) / len(e_slots)
+    assert sh_z1 > sh_z0 + 40.0, f"G2 shooters did not advance rigidly on LR: {sh_z0:.1f} -> {sh_z1:.1f}"
+    assert esc_z1 > esc_z0 + 40.0, f"G3 escort did not advance rigidly on LR: {esc_z0:.1f} -> {esc_z1:.1f}"
+    blk = OPS.blocked_of("ksl_plains_01")
+    if blk is not None:
+        ch.op_level.geo.blocked = blk
+        for si in sh_slots:
+            sx, sz = float(ch.units.area["x"][0, si]), float(ch.units.area["z"][0, si])
+            assert not ch.op_level.geo._pt_blocked_or_oob(sx, sz), f"Shooter {ch.names[si]} blocked at ({sx:.1f}, {sz:.1f})"
+
+    # 2. G3 Escort Anti-Distraction: while fast wolves are alive, regular infantry 70m away from shooters
+    #    (55m from right escort) MUST NOT distract right escort into melee!
+    ch2 = TacticChain(tac_net.eval(), greedy=True, device="cpu", allow_flat=True, plans=strat.plans)
+    r0_2 = ch2.seer.raw(doc)
+    ch2.start(doc, r0_2)
+    ch2.step(r0_2, 0)
+    tac2 = ch2.side.tac
+    wings = ch2.side._escort_state[0]["wings"]
+    el_i, er_i = wings[0], wings[1]
+    right_sh = max(sh_slots, key=lambda i: float(r0[0, i, I["x"]]))
+    clan1 = ch2.names.index("enemy_clan_1")
+    wolf2 = ch2.names.index("enemy_wolf_2")
+
+    # Place regular infantry 70m outside right shooter (only ~50m from right escort) while wolves stay far
+    r_dist = r0.clone()
+    for idx, nm in enumerate(ch2.names):
+        if nm.startswith("enemy_"):
+            r_dist[0, idx, I["z"]] = 350.0
+    r_dist[0, clan1, I["x"]] = float(r0[0, right_sh, I["x"]]) + 70.0
+    r_dist[0, clan1, I["z"]] = float(r0[0, right_sh, I["z"]])
+    ch2.step(r_dist, 5)
+    assert int(tac2.skill[3, er_i]) == SC.HOLD, f"Right escort got distracted by infantry 70m from shooters!"
+
+    # Now infantry closes directly within <= 40m of right shooter -> emergency intercept fires!
+    r_emg = r_dist.clone()
+    r_emg[0, clan1, I["x"]] = float(r0[0, right_sh, I["x"]]) + 38.0
+    ch2.step(r_emg, 6)
+    assert int(tac2.skill[3, er_i]) == SC.ATTACK and int(tac2.tgt[3, er_i]) == clan1
+
+    # Now infantry backs off, and fast wolf_2 enters at 94m (<= 100m INTERCEPT_SHOOTER_M) -> immediate intercept!
+    r_wf = r_dist.clone()
+    r_wf[0, wolf2, I["x"]] = float(r0[0, right_sh, I["x"]]) + 94.0
+    r_wf[0, wolf2, I["z"]] = float(r0[0, right_sh, I["z"]])
+    ch2.step(r_wf, 7)
+    assert int(tac2.skill[3, er_i]) == SC.ATTACK and int(tac2.tgt[3, er_i]) == wolf2

@@ -137,7 +137,6 @@ class TacticChain:
         self.op_net, self.op_kind, self.op_task = op_net, op_kind, op_task
         self.plans = plans if plans is not None else {}
         self.op_level, self.op_axes, self.op_next_s, self.op_notes = None, None, None, []
-        self.op_last_enemy_move_s = 0.0
         self.last_seen, self.forest_mem = {}, {}
         self.forest_mem_hits, self.forest_mem_events = 0, 0
         # the lord line's lane instrument (lord_script.py; BAI_LORD_SCRIPT=T, watch.ps1 -LordScript T): our lord by fixed
@@ -219,7 +218,6 @@ class TacticChain:
         if self.op is not None:
             self.start_info["op"] = "holder:" + self.op_arm
         self.op_level, self.op_axes, self.op_next_s, self.op_notes = None, None, None, []
-        self.op_last_enemy_move_s = 0.0
         if self.op_net is not None:
             from net.operative import lines as LN
             att = 1 if self.op_task == "destroy" else 0
@@ -383,6 +381,15 @@ class TacticChain:
         lg = self.op_net(HD.stack([obs]))[0]
         k = int(lg.argmax().item())
         ptr = None if k == 0 else cands[k]
+        # General O0-4 outranged counter-advance alignment: when enemy dominates >=200m long-range while we cannot
+        # return fire and enemy main line is NOT genuinely closing (immune to 1 wiggling wolf/skirmisher & live WH3
+        # e_braced/mv/f distribution shift), advance the entire combined-arms box rigidly into mid-range fire (LR/LS/LM).
+        outr_override_used = False
+        if self.op_kind == O4.KIND_O4:
+            ov = O4.outranged_override(f_en, order, c, legal=obs["legal"].tolist())
+            if ov is not None and (ptr is None or (ptr == "LR" and ov == "LM")):
+                ptr = ov
+                outr_override_used = True
         # Endgame ranged-only breakout: when main melee is won (had_contact, ranged-dominated or outranged with <=2
         # enemy melee left, <=1 own G0 melee) and surviving enemy shooters/artillery sit outside our return fire,
         # commit cleanly to LM whenever LM is legal (not lm_same & not lm_locked_o4), and do not melee-mask LM!
@@ -392,18 +399,18 @@ class TacticChain:
             and int(f_en.get("own_melee_count", 99)) <= 1
             and int(f_en.get("enemy_melee_count", 99)) <= 2
         )
-        comes_ms = float(c.get("comes_ms", 1.2))
         if (
             endgame_ok
             and ptr in (None, "LR", "LS")
             and not bool(f_en.get("comer", False))
-            and float(f_en.get("e_close_max", 0.0)) < comes_ms
+            and not O4.enemy_genuinely_closing(f_en, c)
             and bool(obs["legal"][O4.CANDIDATES_O4.index("LM")].item())
         ):
             ptr = "LM"
-        # Never retreat backwards into a map corner on post-contact LR while outranged: switch to LM forward instead!
+        # Never retreat backwards away from the enemy on LR (pre-contact or post-contact!):
+        # if LR would move our line farther from Ec than we already stand, switch to LM (if post-contact/artillery) or KEEP.
         had_contact_pre = bool(getattr(self.op_level, "had_contact", [False])[0])
-        if ptr == "LR" and had_contact_pre and "lr" in f_en and "fc" in f_en:
+        if ptr == "LR" and "lr" in f_en and "fc" in f_en:
             import math as _math
             _fc = f_en["fc"]
             _ec = _fc["Ec"]
@@ -411,9 +418,10 @@ class TacticChain:
             _lr = f_en["lr"]
             _d_now = _math.hypot(float(_c0[0]) - float(_ec[0]), float(_c0[1]) - float(_ec[1]))
             _d_lr = _math.hypot(float(_lr[0]) - float(_ec[0]), float(_lr[1]) - float(_ec[1]))
-            if _d_lr > _d_now + 15.0:
+            if _d_lr > _d_now + 10.0:
                 if (
-                    self.op_kind == O4.KIND_O4
+                    had_contact_pre
+                    and self.op_kind == O4.KIND_O4
                     and bool(obs["legal"][O4.CANDIDATES_O4.index("LM")].item())
                     and not bool(f_en.get("comer", False))
                 ):
@@ -424,21 +432,6 @@ class TacticChain:
         masked = (ptr is not None) and bool(f_en["melee"]) and (not allow_endgame_lm)
         if masked:
             ptr = None
-        # Confirm enemy has been continuously stationary (>= 25 s without closing >= 1.0 m/s) before opening LR/LS
-        # from deploy when defending, so we don't march downhill off high ground on a brief AI redeploy pause!
-        cur_ord_pre = self.op_level.order[0]
-        had_contact = bool(getattr(self.op_level, "had_contact", [False])[0])
-        defer_opening = False
-        if (
-            ptr in ("LR", "LS")
-            and self.op_task != "destroy"
-            and not had_contact
-            and cur_ord_pre is not None
-            and cur_ord_pre.get("ptr") == "deploy"
-            and (float(sec) - float(self.op_last_enemy_move_s)) < 25.0
-        ):
-            ptr = None
-            defer_opening = True
         if ptr is not None:
             self.op_level.apply(self.side, r, 0, ptr, f_en, self.units, sec)
         # Combined-arms LM shooter escort: advance Group 2 shooters behind infantry (including during melee!)
@@ -462,8 +455,10 @@ class TacticChain:
         d_bat = f_en.get("d_battery", float("inf"))
         self.op_notes.append({
             "sec": float(sec), "kind": self.op_kind, "ptr": ptr or "KEEP", "masked": masked,
-            "defer_open": defer_opening, "ranged_follow": ranged_followed,
+            "outr_override": outr_override_used, "ranged_follow": ranged_followed,
             "gap": round(float(f_en["gap"]), 1), "e_close_max": round(float(f_en["e_close_max"]), 2),
+            "e_close_main": round(float(f_en.get("e_close_main", 0.0)), 2),
+            "unanswered_fire": bool(f_en.get("unanswered_fire_pressure", False)),
             "own_rs": round(float(f_en.get("own_ranged_share", 0.0)), 3),
             "enemy_rs": round(float(f_en.get("enemy_ranged_share_all", f_en.get("enemy_ranged_share", 0.0))), 3),
             "enemy_rs_all": round(float(f_en.get("enemy_ranged_share_all", f_en.get("enemy_ranged_share", 0.0))), 3),
@@ -488,7 +483,7 @@ class TacticChain:
         t2 = time.perf_counter()
         # Honest observer-side forest memory update BEFORE any row hiding
         self._update_forest_memory(r, sec)
-        # Latch main-line (G0) melee contact and track enemy approach motion on every 1s step
+        # Latch main-line (G0) melee contact on every 1s step
         if self.op_level is not None:
             if not hasattr(self.op_level, "had_contact"):
                 self.op_level.had_contact = [False]
@@ -496,24 +491,6 @@ class TacticChain:
             g0_st = self.side.mine[0] & (S0[:, TR.I["alive"]] > 0) & ~(S0[:, TR.I["r"]] > 0)
             if bool((g0_st & (S0[:, TR.I["m"]] > 0)).any()):
                 self.op_level.had_contact[0] = True
-                self.op_last_enemy_move_s = float(sec)
-            elif bool(g0_st.any()):
-                en_vis = (
-                    (S0[:, TR.I["side"]].round().long() != self.own)
-                    & (S0[:, TR.I["side"]] > 0)
-                    & (S0[:, TR.I["alive"]] > 0)
-                    & ~(S0[:, TR.I["r"]] > 0)
-                    & (S0[:, TR.I["vis"]] > 0)
-                )
-                if bool(en_vis.any()):
-                    cx0 = S0[g0_st, TR.I["x"]].mean()
-                    cz0 = S0[g0_st, TR.I["z"]].mean()
-                    tx = cx0 - S0[en_vis, TR.I["x"]]
-                    tz = cz0 - S0[en_vis, TR.I["z"]]
-                    tn = torch.sqrt(tx * tx + tz * tz).clamp(min=1e-6)
-                    closing = (S0[en_vis, TR.I["vx"]] * tx + S0[en_vis, TR.I["vz"]] * tz) / tn
-                    if float(closing.max().item()) >= 1.0:
-                        self.op_last_enemy_move_s = float(sec)
         rec = None
         if self.next_tac is None:
             self.next_tac = sec

@@ -52,13 +52,14 @@ BVL_MIN = 6.0
 MIN_SHOOTERS = 2
 MIN_MELEE = 6
 
-INTERCEPT_SHOOTER_M = 85.0   # intercept enemies entering within 85 m of any standing shooter
+INTERCEPT_SHOOTER_M = 100.0  # intercept fast/large threats entering within 100 m of any standing shooter
 INTERCEPT_SELF_M = 65.0      # or within 65 m of escort itself (while still <= CHASE_LEASH_M of shooters)
-CHASE_LEASH_M = 105.0        # anti-bait leash: drop chase if target flees > 105 m from nearest standing shooter
+INF_EMERGENCY_SHOOTER_M = 45.0  # while fast enemies are alive, only intercept regular infantry <= 45 m from a shooter
+CHASE_LEASH_M = 115.0        # anti-bait leash: drop chase if target flees > 115 m from nearest standing shooter
 WING_SPLIT_M = 20.0          # opposite-wing exclusion margin when opposite escort is standing & closer
 OUTWARD_DEG = 35.0           # outward corner guard angle (+-35 deg from shooter group heading)
 POST_HYST_M = 14.0           # corner post update hysteresis to avoid order jitter
-CORNER_MARGIN_M = 22.0       # lateral clearance outside standing shooter box edge
+CORNER_MARGIN_M = 12.0       # lateral clearance outside standing shooter box edge
 FRAME_HALF_M = 24.0          # 48 m x 48 m escort guard frame
 
 
@@ -213,8 +214,8 @@ def sync_escort_to_ranged_zone(side, raw, b):
     f_vals = [float(tac.fr["f"][r2, si].item()) for si in sh_sl]
     s_min, s_max = min(s_vals), max(s_vals)
     f_med = sorted(f_vals)[len(f_vals) // 2]
-    s_left = max(-190.0, s_min - CORNER_MARGIN_M - 15.0)
-    s_right = min(190.0, s_max + CORNER_MARGIN_M + 15.0)
+    s_left = max(-190.0, s_min - CORNER_MARGIN_M - 4.0)
+    s_right = min(190.0, s_max + CORNER_MARGIN_M + 4.0)
 
     tac.cx[r3] = cx2
     tac.cz[r3] = cz2
@@ -333,8 +334,8 @@ def tick_escort(side, raw, card, now=0.0):
             s_max = min(160.0, max(p[0] for p in sh_loc))
             f_med = sorted(p[1] for p in sh_loc)[len(sh_loc) // 2]
 
-            s_left = max(-190.0, s_min - CORNER_MARGIN_M - 15.0)
-            s_right = min(190.0, s_max + CORNER_MARGIN_M + 15.0)
+            s_left = max(-190.0, s_min - CORNER_MARGIN_M - 4.0)
+            s_right = min(190.0, s_max + CORNER_MARGIN_M + 4.0)
 
             tac.cx[r3] = sh_cx
             tac.cz[r3] = sh_cz
@@ -403,22 +404,25 @@ def tick_escort(side, raw, card, now=0.0):
                         tac.tgt[r3, ei] = -1
                         cur_t = -1
 
-                # Build split-sector threat candidates
+                # Build split-sector threat candidates (anti-distraction: while active fast enemies live,
+                # only intercept priority-0 fast/large threats at 100m, or regular infantry directly <=45m of a shooter!)
                 cands = []
                 for j in foe_slots:
                     d_sh = d_sh_map[j]
                     if d_sh > CHASE_LEASH_M:
                         continue
+                    prio = 0 if j in fast_or_monster_set else (1 if j not in ranged_en_set else 2)
                     d_self = math.hypot(float(x[j].item()) - ex, float(z[j].item()) - ez)
-                    if not (d_sh <= INTERCEPT_SHOOTER_M or d_self <= INTERCEPT_SELF_M):
+                    if active_fast and prio > 0:
+                        if d_sh > INF_EMERGENCY_SHOOTER_M:
+                            continue
+                    elif not (d_sh <= INTERCEPT_SHOOTER_M or d_self <= INTERCEPT_SELF_M):
                         continue
                     # Split-sector anti-exploit: do not cross to opposite wing when opposite escort is free & closer
                     if other_ok and (sgn * s_en_map[j] < -WING_SPLIT_M):
                         d_other = math.hypot(float(x[j].item()) - ox, float(z[j].item()) - oz)
                         if d_other + 5.0 < d_self:
                             continue
-                    # Priority: 0 = fast unit or monstrous/large melee flanker, 1 = other melee threat, 2 = ranged threat
-                    prio = 0 if j in fast_or_monster_set else (1 if j not in ranged_en_set else 2)
                     cands.append((prio, d_sh, d_self, j))
 
                 if cands:

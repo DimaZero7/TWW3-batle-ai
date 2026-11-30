@@ -589,7 +589,7 @@ class StrategistS3:
             escort_spec = []   # [(f_off, u, s_c, b_u)]
             if len(escort) == 2 and s_f_vals:
                 max_esc_w = max(float(u.get("ow") or 30.0) for u in escort)
-                esc_s = max_sh_half + max(18.0, 0.5 * max_esc_w + gap_m + 5.0)
+                esc_s = max_sh_half + max(ESC.CORNER_MARGIN_M, 0.5 * max_esc_w + gap_m)
                 f_esc = 0.5 * (s_f_vals[0] + s_f_vals[-1])
                 max_zone_s = zf / 2.0 - edge_pad - 0.5 * max_esc_w - 4.0
                 if esc_s > max_zone_s:

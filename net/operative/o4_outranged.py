@@ -44,6 +44,15 @@ OUTRANGED_MIN_GAP_M = 100.0
 OUTRANGED_BAT_MIN_M = 85.0
 OUTRANGED_OWN_RS_MIN = 0.25
 
+# Robust main-army closing & unanswered fire pressure thresholds (anti-single-unit-wiggle exploit)
+MAIN_CLOSE_MS = 1.5
+MAIN_CLOSE_GAP_M = 130.0
+BATTERY_SHRINK_M = 8.0
+OUTRANGED_EARLY_S = 20.0
+OUTRANGED_PERSIST_S = 15.0
+OUTRANGED_REISSUE_S = 20.0
+OUTRANGED_COMMIT_BAT_M = 150.0
+
 # Endgame ranged-only breakout & LM kite-reissue thresholds
 ENDGAME_EN_RS_MIN = 0.65
 ENDGAME_MIN_DIST_M = 60.0
@@ -147,11 +156,96 @@ def lm_locked_o4(f, order=None, c=None):
     return True
 
 
+def enemy_genuinely_closing(f, c=None):
+    """True iff the enemy's main line (not a single wiggling wolf/skirmisher!) is genuinely advancing into us:
+      - When robust `e_close_main` (median closing velocity of visible standing non-fast, non-ranged enemies) is
+        present AND we are under outranged battery fire (`is_outranged(f)`):
+        requires `e_close_main >= 1.5 m/s` AND (`d_battery_shrinking` OR `gap < 130 m`).
+      - Otherwise falls back identically to single-unit `e_close_max >= comes_ms` for exact O0-1..O0-3 parity.
+    """
+    comes_ms = float(c["comes_ms"]) if c and "comes_ms" in c else O2.COMES_MS
+    if is_outranged(f) and "e_close_main" in f:
+        e_main = float(f["e_close_main"])
+        bat_shr = bool(f.get("d_battery_shrinking", False))
+        gap = float(f.get("gap", float("inf")))
+        return (e_main >= MAIN_CLOSE_MS) and (bat_shr or gap < MAIN_CLOSE_GAP_M)
+    return float(f.get("e_close_max", 0.0)) >= comes_ms
+
+
+def outranged_override(f, order=None, c=None, legal=None):
+    """General Mid-Range Superiority / Outranged Counter-Advance alignment for live O0-4:
+    When enemy dominates long-range (>=200m) while we cannot return fire (`is_outranged_battery`), enemy main line is
+    NOT genuinely closing (`~enemy_genuinely_closing`), `~melee`, `~comer`, `sec >= 20s`, and `~lm_locked_o4`:
+      - Advance the entire combined-arms box rigidly (`LR` into 0.85 * own_rng, or `LS`/`LM` if pure melee).
+      - If `ptr == 'LR'` and `order_age >= 20s` while still outranged: commit `LM` (when `d_battery <= 150m` or under
+        `>= 280m` artillery) or re-advance `LR` (if `d_battery > own_rng` and not `lr_same`).
+    Returns ('LR' | 'LS' | 'LM' | None). Returns None immediately when not outranged (0% effect on O0-1..O0-3)."""
+    if not bool(f.get("is_outranged_battery", False)):
+        return None
+    sec = float(f.get("sec", 0.0))
+    if sec < OUTRANGED_EARLY_S:
+        return None
+    if bool(f.get("melee", False)) or bool(f.get("comer", False)):
+        return None
+    if enemy_genuinely_closing(f, c):
+        return None
+    if lm_locked_o4(f, order, c):
+        return None
+
+    leg = legal if legal is not None else legal_o4(f, order, c)
+    ok_ls = bool(leg[CANDIDATES_O4.index("LS")])
+    ok_lm = bool(leg[CANDIDATES_O4.index("LM")])
+    ok_lr = bool(leg[CANDIDATES_O4.index("LR")])
+
+    ptr = str(order["ptr"]) if order is not None else str(f.get("ptr", "deploy"))
+    born = float(order["born"]) if order is not None else float(f.get("born", 0.0))
+    order_age = float(f["order_age"]) if "order_age" in f else (sec - born)
+
+    gap = float(f.get("gap", 0.0))
+    d_bat = float(f.get("d_battery", float("inf")))
+    eff_gap = float(f.get("effective_gap", gap))
+    own_rs = float(f.get("own_ranged_share", 0.0))
+    own_rng = float(f.get("own_max_range", 0.0))
+    en_rng = float(f.get("enemy_max_range", 0.0))
+    lr_same = bool(f.get("lr_same", False))
+    ls_same = bool(f.get("ls_same", False))
+    lm_same = bool(f.get("lm_same", False))
+    outr_dur = float(f.get("outranged_dur_s", 0.0))
+
+    # Arrived/persistent LR still under long-range fire (>= 20s): escalate to LM (or re-advance LR if kited)
+    if ptr == "LR" and (order_age >= ART_PRESSURE_AGE_S or (lr_same and outr_dur >= OUTRANGED_REISSUE_S)):
+        if (
+            (d_bat <= OUTRANGED_COMMIT_BAT_M)
+            or (en_rng >= ART_PRESSURE_EN_MIN_M and en_rng >= own_rng + ART_PRESSURE_DIFF_M and gap <= OUTRANGED_COMMIT_BAT_M)
+            or (lr_same and en_rng >= ART_PRESSURE_EN_MIN_M and order_age >= ART_PRESSURE_AGE_S)
+        ):
+            if (not lm_same) and ok_lm:
+                return "LM"
+            return None
+        if (not lr_same) and (d_bat > own_rng) and ok_lr:
+            return "LR"
+        if lr_same and (d_bat <= OUTRANGED_COMMIT_BAT_M) and (not lm_same) and ok_lm:
+            return "LM"
+
+    # Primary outranged counter-advance: close into mid-range firing box (LR) or standoff/assault (LS/LM)
+    if (own_rs >= OUTRANGED_OWN_RS_MIN) and (own_rng >= O3.LR_MIN_RANGE_M) and (eff_gap > O3.LR_RANGE_FRAC * own_rng):
+        if (not lr_same) and ok_lr:
+            return "LR"
+        return None
+    if eff_gap > O2.ASSAULT_RNG_GAP_M:
+        if (not ls_same) and ok_ls:
+            return "LS"
+        return None
+    if (not lm_same) and ok_lm:
+        return "LM"
+    return None
+
+
 # ------------------------------------------------------------------ stateless teacher teach_o4
 
 def teach_o4(f, order=None, c=None):
     """Stateless O0-4 operative teacher (exact 0% conflict with O0-1/O0-2/O0-3 on all non-outranged states):
-      1. Common live gates: sec >= start_s, ~melee, ~comer, e_close_max < comes_ms, ~lm_locked_o4.
+      1. Common live gates: sec >= start_s, ~melee, ~comer, ~enemy_genuinely_closing, ~lm_locked_o4.
       2. Secondary O0-4 artillery pressure exit from LR (checked BEFORE LR keep so arrived LR vs rear WLC exits to LM):
            - if ptr == 'LR' & order_age >= 20s & en_rng >= 280m & en_rng >= own_rng + 80m & gap <= 140m & ~lm_same:
                'LM' ('outranged_art_assault')
@@ -170,7 +264,6 @@ def teach_o4(f, order=None, c=None):
     Returns (pointer | None, reason_str).
     """
     start_s = float(c["start_s"]) if c and "start_s" in c else O2.START_S
-    comes_ms = float(c["comes_ms"]) if c and "comes_ms" in c else O2.COMES_MS
 
     sec = float(f["sec"])
     if sec < start_s:
@@ -179,7 +272,7 @@ def teach_o4(f, order=None, c=None):
         return None, "melee"
     if bool(f["comer"]):
         return None, "comer"
-    if float(f["e_close_max"]) >= comes_ms:
+    if enemy_genuinely_closing(f, c):
         return None, "comes"
     if lm_locked_o4(f, order, c):
         return None, "keep"
@@ -495,6 +588,28 @@ if torch is not None:
             and (d_any_ranged > endgame_thr)
         )
         eff_gap = d_bat if is_outr_bat else (d_any_ranged if endgame_ro else float(fc["gap"]))
+
+        # Robust main-army closing speed (median over visible standing non-fast, non-ranged enemies; fallback all visible)
+        vx_c, vz_c = S[:, I["vx"]].float(), S[:, I["vz"]].float()
+        tx_c, tz_c = g0_x - x, g0_z - z
+        tn_c = torch.sqrt(tx_c * tx_c + tz_c * tz_c).clamp(min=1e-6)
+        close_c = (vx_c * tx_c + vz_c * tz_c) / tn_c
+        en_fast = card[b, :, 5].float() >= (6.5 / 10.0) - 1e-4
+        en_main = en_all & ~en_fast & ~en_is_ranged_type
+        if bool(en_main.any()):
+            e_close_main = float(close_c[en_main].median().item())
+        elif bool(en_all.any()):
+            e_close_main = float(close_c[en_all].median().item())
+        else:
+            e_close_main = 0.0
+
+        # Own army standing HP & shooter ammo/firing telemetry for unanswered fire pressure tracking
+        own_side_val = int(round(float(S[mem.nonzero()[0, 0], I["side"]]))) if bool(mem.any()) else 1
+        own_standing = (S[:, I["side"]].round().long() == own_side_val) & ok
+        own_hp_sum = float(S[own_standing, I["hp"]].float().sum().item()) if bool(own_standing.any()) else 0.0
+        own_ammo_sum = float(S[sh_ok, I["ammo"]].float().sum().item()) if bool(sh_ok.any()) else 0.0
+        any_own_firing = bool((sh_ok & (S[:, I["fire"]].float() > 0.0)).any()) if bool(sh_ok.any()) else False
+
         return {
             "d_battery": d_bat,
             "battery_range": bat_rng,
@@ -507,6 +622,10 @@ if torch is not None:
             "enemy_melee_count": enemy_melee_count,
             "endgame_ranged_only": endgame_ro,
             "effective_gap": eff_gap,
+            "e_close_main": e_close_main,
+            "own_hp_sum": own_hp_sum,
+            "own_ammo_sum": own_ammo_sum,
+            "any_own_firing": any_own_firing,
             "en_all": en_all,
             "en_ranged_mask": en_ranged_mask,
         }
@@ -517,11 +636,12 @@ if torch is not None:
         f4 = O3.enrich_facts_o3(level, side, raw, card, b, f)
         fc = f4["fc"]
         vis = getattr(level, "visible", False)
+        B_n = max(int(getattr(level, "B", b + 1)), b + 1)
         if not hasattr(level, "had_contact"):
-            level.had_contact = [False] * int(getattr(level, "B", b + 1))
+            level.had_contact = [False] * B_n
         if bool(fc["melee"]):
             level.had_contact[b] = True
-        had_contact = bool(level.had_contact[b]) or bool(getattr(level, "contact", [False] * (b + 1))[b])
+        had_contact = bool(level.had_contact[b]) or bool(getattr(level, "contact", [False] * B_n)[b])
         en_mask = enemy_army_mask(raw, card, b, fc, visible=vis)
         f4["enemy_max_range"] = enemy_max_range_card(card[b:b + 1], en_mask, raw1=raw[b:b + 1])
 
@@ -530,6 +650,78 @@ if torch is not None:
         f4["_en_ranged_mask"] = bf["en_ranged_mask"]
         if bool(bf["en_all"].any()):
             f4["enemy_ranged_share"] = float(bf["enemy_ranged_share_all"])
+
+        # Per-battle battery closing & unanswered fire pressure tracking (idempotent on repeated calls at same sec)
+        for attr, init_val in (
+            ("_o4_last_sec", None),
+            ("_o4_prev_dbat", float("inf")),
+            ("_o4_cur_dbat", float("inf")),
+            ("_o4_outr_since", None),
+            ("_o4_hp_start", None),
+            ("_o4_prev_hp", None),
+            ("_o4_cur_hp", None),
+            ("_o4_prev_ammo", None),
+            ("_o4_cur_ammo", None),
+        ):
+            if not hasattr(level, attr):
+                setattr(level, attr, [init_val] * B_n)
+        sec_now = float(f4.get("sec", 0.0))
+        d_bat = float(bf["d_battery"])
+        hp_now = float(bf["own_hp_sum"])
+        ammo_now = float(bf["own_ammo_sum"])
+        last_s = level._o4_last_sec[b]
+        if last_s is None:
+            level._o4_last_sec[b] = sec_now
+            level._o4_prev_dbat[b] = d_bat
+            level._o4_cur_dbat[b] = d_bat
+            level._o4_outr_since[b] = sec_now if bf["is_outranged_battery"] else None
+            level._o4_hp_start[b] = hp_now
+            level._o4_prev_hp[b] = hp_now
+            level._o4_cur_hp[b] = hp_now
+            level._o4_prev_ammo[b] = ammo_now
+            level._o4_cur_ammo[b] = ammo_now
+        elif sec_now > last_s + 1e-6:
+            level._o4_last_sec[b] = sec_now
+            level._o4_prev_dbat[b] = level._o4_cur_dbat[b]
+            level._o4_cur_dbat[b] = d_bat
+            if bf["is_outranged_battery"]:
+                if level._o4_outr_since[b] is None:
+                    level._o4_outr_since[b] = sec_now
+            else:
+                level._o4_outr_since[b] = None
+            level._o4_prev_hp[b] = level._o4_cur_hp[b]
+            level._o4_cur_hp[b] = hp_now
+            level._o4_prev_ammo[b] = level._o4_cur_ammo[b]
+            level._o4_cur_ammo[b] = ammo_now
+
+        prev_dbat = float(level._o4_prev_dbat[b])
+        d_bat_delta = (d_bat - prev_dbat) if (math.isfinite(d_bat) and math.isfinite(prev_dbat)) else 0.0
+        d_bat_shrinking = math.isfinite(d_bat) and math.isfinite(prev_dbat) and ((prev_dbat - d_bat) >= BATTERY_SHRINK_M)
+        outr_since = level._o4_outr_since[b]
+        outr_dur = (sec_now - float(outr_since)) if (bf["is_outranged_battery"] and outr_since is not None) else 0.0
+        hp_start = float(level._o4_hp_start[b] or 0.0)
+        prev_hp = float(level._o4_prev_hp[b] or 0.0)
+        prev_ammo = float(level._o4_prev_ammo[b] or 0.0)
+        hp_drop_start = (hp_start - hp_now) / max(hp_start, 1e-6) if hp_start > 0.0 else 0.0
+        hp_drop_tick = (prev_hp - hp_now) / max(prev_hp, 1e-6) if prev_hp > 0.0 else 0.0
+        own_fired = bool(bf["any_own_firing"]) or ((prev_ammo - ammo_now) > 0.01)
+        en_rng = float(f4["enemy_max_range"])
+        own_rng = float(f4["own_max_range"])
+        unanswered_fire = (not bool(fc["melee"])) and (
+            ((hp_drop_start >= 0.02 or hp_drop_tick >= 0.015) and not own_fired)
+            or (
+                bool(bf["is_outranged_battery"])
+                and math.isfinite(d_bat)
+                and (d_bat <= en_rng + 40.0)
+                and (d_bat > max(own_rng - 10.0, OUTRANGED_BAT_MIN_M))
+                and (outr_dur >= OUTRANGED_PERSIST_S)
+            )
+        )
+        f4["d_battery_delta"] = d_bat_delta
+        f4["d_battery_shrinking"] = d_bat_shrinking
+        f4["outranged_dur_s"] = outr_dur
+        f4["unanswered_fire_pressure"] = unanswered_fire
+        f4["enemy_genuinely_closing"] = enemy_genuinely_closing(f4, level.c)
 
         # Compute clean battery/endgame-targeted zones when stray-unit negative gap or endgame breakout applies
         o = level.order[b]
