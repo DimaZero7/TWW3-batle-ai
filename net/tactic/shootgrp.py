@@ -24,6 +24,15 @@ DIRECT_COL = 66           # net/cards/passport.py: FLIGHT[0] ('direct') = 66
 LINE_MARGIN_M = 10.0      # net/operative/lower.py:782 line_closed corridor margin
 BLAST_FF_MARGIN_M = 4.0   # shockwave ex_allies FF exclusion: blast_r + 4.0 m edge gap
 TIE_M = 1.0
+SHIELD_COL = 17           # net/cards/passport.py: shield["missile_block_chance"] / 100.0
+RUN_SPEED_COL = 5         # net/cards/passport.py: speed["run"] / 10.0
+RANGE_COL = 29            # net/cards/passport.py: missile["range_m"] / 500.0
+WARMACHINE_COL = 47       # net/cards/passport.py: CASTES.index('warmachine') = 11 -> 47
+HIGH_PRIORITY_LARGE_COLS = (42, 43, 44, 51, 52)  # monstrous_infantry, monstrous_cavalry, monster, large, very_large
+FAST_THREAT_RUN_NORM = 0.65      # speed >= 65
+SNIPER_RANGE_NORM = 0.40         # range >= 200m
+EXPENDABLE_FOCUS_CAP = 2         # max shooters on an expendable target when non-expendable targets are legal
+REEVAL_AGE_S = 10.0              # seconds before shooters can re-evaluate low-priority / shielded targets
 
 _BLAST_CACHE = {}
 
@@ -202,7 +211,21 @@ def apply_blast_stop(out, raw, card, shooters, own_all, tac=None):
     return out
 
 
-def legal_ranged(raw, card, shooters, own_all):
+def high_priority_threats(card):
+    """[..., N] bool: 100% passport-driven high-priority ranged targets:
+    monsters / monstrous infantry / monstrous cavalry / large / very_large, fast flankers (speed >= 65),
+    or long-range snipers / artillery (range >= 200m or warmachine)."""
+    hp = (
+        (card[..., RUN_SPEED_COL] >= FAST_THREAT_RUN_NORM - 1e-4)
+        | (card[..., RANGE_COL] >= SNIPER_RANGE_NORM - 1e-4)
+        | (card[..., WARMACHINE_COL] > 0.5)
+    )
+    for col in HIGH_PRIORITY_LARGE_COLS:
+        hp = hp | (card[..., col] > 0.5)
+    return hp
+
+
+def legal_ranged(raw, card, shooters, own_all, cap_expendable=False):
     """([B, N, N] per-shooter legal [i, j], [B, N] group mask any_i) for ranged group 2.
     For each shooter slot i in `shooters`:
       - shooter is alive, standing (not routing/shattered), not in melee, ammo > 0
@@ -211,6 +234,9 @@ def legal_ranged(raw, card, shooters, own_all):
       - if direct fire (p66 > 0.5): ~line_closed_raw(i, j)
       - if shockwave blast with ex_allies=True: no standing non-expendable (p55 < 0.5) own unit
         (including own Lord) within blast_r + 4.0 m formation box edge gap of j.
+      - if cap_expendable=True: when non-expendable threats (monsters, ogres, wolves, snipers, heavy inf)
+        are legal for a shooter, cap expendable targets (p55 > 0.5) at <= EXPENDABLE_FOCUS_CAP (2) shooters
+        so the entire firing line never piles onto 1 expendable trash unit while monsters walk in free.
     """
     I = TR.I
     x = raw[..., I["x"]].float()
@@ -237,7 +263,105 @@ def legal_ranged(raw, card, shooters, own_all):
     )
     _, unsafe = blast_unsafe_targets(raw, card, sh_ok, own_all)
     ok = ok & ~unsafe
+    if cap_expendable and bool(ok.any()):
+        is_exp = card[..., EXPENDABLE_COL] > 0.5                         # [B, N]
+        is_hp = high_priority_threats(card) & ~is_exp                    # [B, N]
+        B, N = shooters.shape
+        ok = ok.clone()
+        for b in range(B):
+            exp_enemies = (foe[b] & is_exp[b]).nonzero()[:, 0].tolist()
+            if not exp_enemies:
+                continue
+            for e in exp_enemies:
+                sh_for_e = ok[b, :, e].nonzero()[:, 0].tolist()
+                if not sh_for_e:
+                    continue
+                only_exp = []
+                val_no_hp = []
+                val_has_hp = []
+                for i in sh_for_e:
+                    has_non_exp = bool((ok[b, i] & ~is_exp[b]).any().item())
+                    if not has_non_exp:
+                        only_exp.append(i)
+                    elif bool((ok[b, i] & is_hp[b]).any().item()):
+                        val_has_hp.append(i)
+                    else:
+                        val_no_hp.append(i)
+                # Shooters with legal high-priority threats never waste fire on expendable trash
+                for i in val_has_hp:
+                    ok[b, i, e] = False
+                # Cap total shooters allowed to target expendable e at EXPENDABLE_FOCUS_CAP
+                # (keeping only_exp untouched so no shooter ever goes idle)
+                allow_extra = max(0, EXPENDABLE_FOCUS_CAP - len(only_exp))
+                if len(val_no_hp) > allow_extra:
+                    val_no_hp.sort(key=lambda i: float(dist[b, i, e].item()))
+                    for i in val_no_hp[allow_extra:]:
+                        ok[b, i, e] = False
     return ok, ok.any(1)
+
+
+def unlock_shooter_reeval(tac, raw, card, shooters, unit_legal, now, min_age_s=REEVAL_AGE_S):
+    """Controlled Group 2 shooter target re-evaluation (breaking the permanent ~fx.striking lock on trash):
+    Clears stale/low-priority shooter targets in `tac` BEFORE TacticNet ticks so `head_free(fx)` unlocks
+    and TacticNet itself re-aims onto high-priority threats (monsters, monstrous inf, fast flankers, snipers)
+    or unshielded targets! Zero forced targets — purely unlocks `~fx.striking`."""
+    if tac is None or tac.G < 3 or shooters is None or unit_legal is None:
+        return 0
+    I = TR.I
+    B, G = tac.B, tac.G
+    hp_all = high_priority_threats(card)
+    exp_all = card[..., EXPENDABLE_COL] > 0.5
+    shld_all = card[..., SHIELD_COL] > 0.05
+    x = raw[..., I["x"]].float()
+    z = raw[..., I["z"]].float()
+    now = float(now)
+    unlocked = 0
+    for b in range(B):
+        r2 = b * G + 2
+        sh_sl = shooters[b].nonzero()[:, 0].tolist()
+        hp_b = hp_all[b] & ~exp_all[b]
+        exp_b = exp_all[b]
+        shld_b = shld_all[b]
+        for i in sh_sl:
+            if int(tac.skill[r2, i].item()) != SC.ATTACK:
+                continue
+            t_cur = int(tac.tgt[r2, i].item())
+            if t_cur < 0:
+                continue
+            leg_i = unit_legal[b, i]
+            if not bool(leg_i.any().item()):
+                continue
+            age = now - float(tac.born[r2, i].item())
+            cur_is_hp = bool(hp_b[t_cur].item())
+            cur_is_exp = bool(exp_b[t_cur].item())
+            cur_is_shld = bool(shld_b[t_cur].item())
+            hp_leg = leg_i & hp_b
+            has_hp = bool(hp_leg.any().item())
+            should_unlock = False
+            # 1. Immediate unlock: shooting non-priority target while a high-priority threat is legally in range
+            if (not cur_is_hp) and has_hp:
+                should_unlock = True
+            # 2. Age-based re-eval (>= 10s): shooting expendable or shielded target when unshielded/non-exp is legal
+            elif age >= float(min_age_s) and (cur_is_exp or cur_is_shld):
+                better = leg_i & ~exp_b & (~shld_b | hp_b)
+                if bool(better.any().item()):
+                    should_unlock = True
+            # 3. Age-based re-eval (>= 10s): another high-priority threat is >= 25m closer than current target
+            elif age >= float(min_age_s) and cur_is_hp and has_hp:
+                d_cur = math.hypot(float(x[b, t_cur].item()) - float(x[b, i].item()),
+                                   float(z[b, t_cur].item()) - float(z[b, i].item()))
+                d_hp = min(
+                    math.hypot(float(x[b, j].item()) - float(x[b, i].item()),
+                               float(z[b, j].item()) - float(z[b, i].item()))
+                    for j in hp_leg.nonzero()[:, 0].tolist()
+                )
+                if d_hp + 25.0 < d_cur:
+                    should_unlock = True
+            if should_unlock:
+                tac.tgt[r2, i] = -1
+                tac.skill[r2, i] = SC.HOLD
+                unlocked += 1
+    return unlocked
 
 
 def _raw_rows(v, col):

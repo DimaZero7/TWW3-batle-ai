@@ -263,7 +263,8 @@ if torch is not None:
         fc = f["fc"]
         g = level.geo
         g.blocked = level.blocked[b]
-        lm = g._line(side, fc, b, 0.0)
+        g.nav = level.nav[b] if hasattr(level, "nav") else None
+        lm = g._line(side, fc, b, 0.0, mode="LM")
         o = level.order[b]
         d_olm = math.hypot(o["zone"][0] - lm[0], o["zone"][1] - lm[1])
         same_m = float(level.c.get("same_line_m", SAME_LINE_M))

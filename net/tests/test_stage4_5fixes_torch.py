@@ -412,22 +412,29 @@ def test_fix_bugs_a_b_c_rigid_lr_endgame_lm_and_monster_escort(monkeypatch):
     ch.start(doc, r0)
     ch.step(r0, 0)
 
-    # Bug A + B: Single enemy unit moving at t=20s does NOT block LR at t=30s (defer_open removed);
-    # LR fires immediately at t=30s -> ALL shooters clear of blocked terrain AND well spaced!
-    r_mv = r0.clone()
-    en_inf = ch.names.index("enemy_clan_1")
+    # Bug A + B: With BattlePlan CLOSE_TO_MIDRANGE, LR fires immediately at t=0 (0s AFK!);
+    # without BattlePlan opening (legacy plans with escort only), single enemy moving at t=20s does NOT block LR at t=30s!
+    assert ch.op_notes and ch.op_notes[0]["ptr"] == "LR", f"Expected BattlePlan LR at t=0, got {ch.op_notes}"
+    ch_leg = TacticChain(tac_net.eval(), greedy=True, device="cpu", allow_flat=True,
+                         op_net=op_net.eval(), op_kind=O4.KIND_O4, op_task="hold",
+                         plans={doc["batch"]: {"escort": rec["escort"]}})
+    r0_leg = ch_leg.seer.raw(doc)
+    ch_leg.start(doc, r0_leg)
+    ch_leg.step(r0_leg, 0)
+    r_mv = r0_leg.clone()
+    en_inf = ch_leg.names.index("enemy_clan_1")
     r_mv[0, en_inf, I["vz"]] = -3.5
-    ch.step(r_mv, 20)
-    ch.step(r0, 30)
-    note30 = ch.op_notes[-1]
+    ch_leg.step(r_mv, 20)
+    ch_leg.step(r0_leg, 30)
+    note30 = ch_leg.op_notes[-1]
     assert note30["ptr"] == "LR", f"Expected LR immediately at t=30s, got {note30}"
     blk = OPS.blocked_of("ksl_plains_01")
-    sh_slots = ch.side.ranged[0].nonzero()[:, 0].tolist()
-    sh_pts = [(float(ch.units.area["x"][0, i]), float(ch.units.area["z"][0, i])) for i in sh_slots]
+    sh_slots = ch_leg.side.ranged[0].nonzero()[:, 0].tolist()
+    sh_pts = [(float(ch_leg.units.area["x"][0, i]), float(ch_leg.units.area["z"][0, i])) for i in sh_slots]
     if blk is not None:
-        ch.op_level.geo.blocked = blk
+        ch_leg.op_level.geo.blocked = blk
         for si, (sx, sz) in zip(sh_slots, sh_pts):
-            assert not ch.op_level.geo._pt_blocked_or_oob(sx, sz), f"Shooter {ch.names[si]} landed on blocked ({sx:.1f}, {sz:.1f})!"
+            assert not ch_leg.op_level.geo._pt_blocked_or_oob(sx, sz), f"Shooter {ch_leg.names[si]} landed on blocked ({sx:.1f}, {sz:.1f})!"
     # Also directly verify the exact 175431 blocked-cliff case ((-0.6, 34.0) blocked=1 on ksl_plains_01):
     # _clear_ranged_zone must move ALL shooters off blocked ground while keeping >= 22m separation!
     if blk is not None:
@@ -543,16 +550,18 @@ def test_anti_human_camper_exploit_and_escort_anti_distraction(monkeypatch):
             px, pz, pb, pw = rec["places"][u["n"]]
             u["x"], u["z"], u["b"], u["ow"] = px, pz, pb, pw
         elif u["n"].startswith("enemy_"):
-            # Position enemy camping line + Jezzails/WLC at ~320m from our shooters
+            # Position enemy camping line + Jezzails/WLC at ~195m gap / ~370m (< 390m) from our front-edge shooters
             if any(k in u["n"] for k in ("jezzail", "wlc")):
-                u["z"] = 120.0
+                u["z"] = 140.0
             else:
-                u["z"] = 60.0
+                u["z"] = 110.0
 
     tac_net, _, _ = TC.restore(str(tac_ckpt), "cpu")
     op_net, _ = O4.restore_o4(str(op_ckpt), "cpu")
+    # Test anti-human camper exploit (single wolf wiggling at t=30s) on standalone O0-4b (without BattlePlan t=0 opening)
     ch = TacticChain(tac_net.eval(), greedy=True, device="cpu", allow_flat=True,
-                     op_net=op_net.eval(), op_kind=O4.KIND_O4, op_task="hold", plans=strat.plans)
+                     op_net=op_net.eval(), op_kind=O4.KIND_O4, op_task="hold",
+                     plans={doc["batch"]: {"escort": rec["escort"]}})
     r0 = ch.seer.raw(doc)
     I = TR.I
     ch.start(doc, r0)

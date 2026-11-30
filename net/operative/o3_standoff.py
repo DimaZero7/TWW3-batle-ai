@@ -297,6 +297,7 @@ if torch is not None:
         fc = f["fc"]
         g = level.geo
         g.blocked = level.blocked[b]
+        g.nav = level.nav[b] if hasattr(level, "nav") else None
         own_all = O2.own_army_mask(side, raw, b, fc)
         own_rng = own_eff_range_card(card[b:b + 1], own_all, raw1=raw[b:b + 1])
         standoff_m = float(level.c["standoff_m"])
@@ -310,7 +311,7 @@ if torch is not None:
                 sh_med = float(fc["along"][sh_ok].median().item())
                 shooter_offset_m = max(0.0, min(70.0, our_front - sh_med))
         lr_gap = max(LR_RANGE_FRAC * own_rng - shooter_offset_m, standoff_m) if own_rng >= LR_MIN_RANGE_M else standoff_m
-        lr = g._line(side, fc, b, lr_gap)
+        lr = g._line(side, fc, b, lr_gap, mode="LR", own_rng=own_rng)
         o = level.order[b]
         d_olr = math.hypot(o["zone"][0] - lr[0], o["zone"][1] - lr[1])
         same_m = float(level.c.get("same_line_m", O2.SAME_LINE_M))

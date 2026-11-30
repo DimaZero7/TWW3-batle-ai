@@ -137,6 +137,7 @@ class TacticChain:
         self.op_net, self.op_kind, self.op_task = op_net, op_kind, op_task
         self.plans = plans if plans is not None else {}
         self.op_level, self.op_axes, self.op_next_s, self.op_notes = None, None, None, []
+        self.battle_plan, self._plan_opening_ptr = None, None
         self.last_seen, self.forest_mem = {}, {}
         self.forest_mem_hits, self.forest_mem_events = 0, 0
         # the lord line's lane instrument (lord_script.py; BAI_LORD_SCRIPT=T, watch.ps1 -LordScript T): our lord by fixed
@@ -180,9 +181,10 @@ class TacticChain:
         eg_on = True if env_eg in (None, "") else (env_eg != "0")
         escort_mask, esc_order = None, None
         eg = False
+        plan_b = self.plans.get(self.batch) if isinstance(self.plans, dict) else None
+        self.battle_plan = plan_b if (isinstance(plan_b, dict) and "doctrine" in plan_b) else None
         if rg and eg_on:
             en_side = (r[..., TR.I["side"]].round().long() != self.own) & (r[..., TR.I["side"]] > 0) & (r[..., TR.I["alive"]] > 0)
-            plan_b = self.plans.get(self.batch) if isinstance(self.plans, dict) else None
             plan_esc = plan_b.get("escort") if isinstance(plan_b, dict) else None
             r_sl0 = ranged[0].nonzero()[:, 0].tolist()
             h0 = torch.tensor([float(b[0, r_sl0[0]]) if r_sl0 else 0.0], device=r.device)
@@ -191,13 +193,14 @@ class TacticChain:
             )
             eg = bool(escort_mask.any())
         self.side = TS.Side(PN.NetPlayer(self.net, greedy=self.greedy), self.hygiene, dev,
-                            group=grp, ranged_group=rg, escort_group=eg).start(
+                            group=grp, ranged_group=rg, escort_group=eg, shooter_reeval=True).start(
                                 x, z, b, mine, hide, ranged=ranged if rg else None,
                                 escort=escort_mask if eg else None, escort_order=esc_order if eg else None)
         inf_m = (mine & ~ranged & ~escort_mask) if (rg and eg) else ((mine & ~ranged) if rg else mine)
         self.members = [n for i, n in enumerate(self.names) if bool(inf_m[0, i])]
         N = r.shape[1]
-        self.units = GameUnits(r[..., :TR.BASE], self.keys, self.card, self.P, SC.Unit(idle_face_infantry=True),
+        self.units = GameUnits(r[..., :TR.BASE], self.keys, self.card, self.P,
+                               SC.Unit(idle_face_infantry=True, no_shooter_stack=True),
                                targets=False, still=True, aim=True, lords=hide)
         self.units.gate = reissue.Gate(1, N, dev)
         _frame0(self.units, self.units.setup.own)
@@ -218,11 +221,22 @@ class TacticChain:
         if self.op is not None:
             self.start_info["op"] = "holder:" + self.op_arm
         self.op_level, self.op_axes, self.op_next_s, self.op_notes = None, None, None, []
+        self._plan_opening_ptr = None
+        if self.battle_plan is not None:
+            self.start_info["battle_plan"] = self.battle_plan
         if self.op_net is not None:
             from net.operative import lines as LN
+            from net.operative import nav as NAV
             att = 1 if self.op_task == "destroy" else 0
-            self.op_level = LN.Level(1, [att], blocked=[OPS.blocked_of(doc.get("map"))], visible=True)
-            self.op_next_s = int(self.op_level.c["start_s"])
+            nav_map = NAV.load_nav_map(doc.get("map"))
+            self.op_level = LN.Level(1, [att], blocked=[OPS.blocked_of(doc.get("map"))], visible=True, nav=[nav_map])
+            init_ptr = (self.battle_plan or {}).get("initial_op_ptr", "KEEP")
+            if init_ptr in ("LR", "LS", "LM"):
+                # BattlePlan t=0 coherence: execute opening phase immediately at t=0..5s (0s AFK!)
+                self.op_next_s = 0
+                self._plan_opening_ptr = str(init_ptr)
+            else:
+                self.op_next_s = int(self.op_level.c["start_s"])
             self.start_info["op"] = f"{self.op_kind}:task={self.op_task}"
         if doc.get("lords"):
             self.start_info["lords"] = doc.get("lords")
@@ -341,20 +355,32 @@ class TacticChain:
 
     @torch.no_grad()
     def _step_op_net(self, r, sec):
-        """Trained operative O0-1 / O0-2 / O0-3 / O0-4 step (every 15 s from start_s=30 s, exact parity with O4Side):
-        runs lines.Level.facts + enrich_facts_o{2,3,4} + observe_o{1,2,3,4} -> op_net argmax -> applies LS / LM / LR
-        to self.side (and self.units), returning optional lord MOVE dict when not in lord group mode."""
+        """Trained operative O0-1 / O0-2 / O0-3 / O0-4 step (every 15 s from start_s=30 s, or t=0..5s under
+        BattlePlan opening doctrine): runs lines.Level.facts + enrich_facts_o{2,3,4} + observe_o{1,2,3,4} ->
+        op_net argmax -> applies LS / LM / LR to self.side (and self.units), logging BOTH net_ptr and exec_ptr."""
         if self.op_level is None or self.op_next_s is None or sec < self.op_next_s:
             return {}
         t_op = time.perf_counter()
         c = self.op_level.c
-        while self.op_next_s <= sec:
-            self.op_next_s += int(c["decide_s"])
+        plan_doctrine = (self.battle_plan or {}).get("doctrine")
+        opening_pending = self._plan_opening_ptr is not None and sec <= 10.0
         f = self.op_level.facts(self.side, r, self.card, 0, sec)
         if f is None:
+            if opening_pending and sec < 10.0:
+                # Retry next second while waiting for initial enemy visibility during t=0..10s opening
+                self.op_next_s = int(sec) + 1
+            else:
+                self._plan_opening_ptr = None
+                while self.op_next_s <= sec:
+                    self.op_next_s += int(c["decide_s"])
             self.times["op_ms"] = (time.perf_counter() - t_op) * 1000
-            self.op_notes.append({"sec": float(sec), "kind": self.op_kind, "ptr": None, "reason": "unseen"})
+            self.op_notes.append({
+                "sec": float(sec), "kind": self.op_kind, "net_ptr": "KEEP", "exec_ptr": "KEEP",
+                "ptr": None, "reason": "unseen", "plan_doctrine": plan_doctrine,
+            })
             return {}
+        while self.op_next_s <= sec:
+            self.op_next_s += int(c["decide_s"])
         from net.operative import heads as HD
         from net.operative import o2_assault as O2
         from net.operative import o3_standoff as O3
@@ -380,16 +406,26 @@ class TacticChain:
             cands = HD.CANDIDATES
         lg = self.op_net(HD.stack([obs]))[0]
         k = int(lg.argmax().item())
-        ptr = None if k == 0 else cands[k]
-        # General O0-4 outranged counter-advance alignment: when enemy dominates >=200m long-range while we cannot
-        # return fire and enemy main line is NOT genuinely closing (immune to 1 wiggling wolf/skirmisher & live WH3
-        # e_braced/mv/f distribution shift), advance the entire combined-arms box rigidly into mid-range fire (LR/LS/LM).
+        net_ptr = None if k == 0 else cands[k]
+        ptr = net_ptr
+        op_reason = "net"
+
+        # BattlePlan t=0 opening phase: execute Strategist's opening doctrine immediately at t=0..5s (0s AFK!)
+        if opening_pending:
+            init_ptr = self._plan_opening_ptr
+            self._plan_opening_ptr = None
+            if init_ptr in cands and (init_ptr != "LR" or float(f_en.get("own_max_range", 0.0)) >= O3.LR_MIN_RANGE_M):
+                ptr = init_ptr
+                op_reason = f"battle_plan:{plan_doctrine}"
+
+        # General O0-4 outranged counter-advance alignment (skipped if BattlePlan opening already fired this tick)
         outr_override_used = False
-        if self.op_kind == O4.KIND_O4:
+        if self.op_kind == O4.KIND_O4 and not op_reason.startswith("battle_plan:"):
             ov = O4.outranged_override(f_en, order, c, legal=obs["legal"].tolist())
             if ov is not None and (ptr is None or (ptr == "LR" and ov == "LM")):
                 ptr = ov
                 outr_override_used = True
+                op_reason = "outranged_override"
         # Endgame ranged-only breakout: when main melee is won (had_contact, ranged-dominated or outranged with <=2
         # enemy melee left, <=1 own G0 melee) and surviving enemy shooters/artillery sit outside our return fire,
         # commit cleanly to LM whenever LM is legal (not lm_same & not lm_locked_o4), and do not melee-mask LM!
@@ -407,6 +443,7 @@ class TacticChain:
             and bool(obs["legal"][O4.CANDIDATES_O4.index("LM")].item())
         ):
             ptr = "LM"
+            op_reason = "endgame_breakout"
         # Never retreat backwards away from the enemy on LR or non-endgame LM (pre-contact or post-contact!):
         # if the computed zone would move our line farther from Ec than we already stand (e.g. blocked cliff step-back),
         # cancel the backwards zone shift (never turn our shooters 180 deg around mid-battle!).
@@ -432,12 +469,15 @@ class TacticChain:
                         and _math.hypot(float(f_en["lm"][0]) - float(_ec[0]), float(f_en["lm"][1]) - float(_ec[1])) <= _d_now + 10.0
                     ):
                         ptr = "LM"
+                        op_reason = "backwards_lr_to_lm"
                     else:
                         ptr = None
+                        op_reason = "backwards_cancel"
         allow_endgame_lm = (ptr == "LM") and endgame_ok
         masked = (ptr is not None) and bool(f_en["melee"]) and (not allow_endgame_lm)
         if masked:
             ptr = None
+            op_reason = "melee_masked"
         if ptr is not None:
             self.op_level.apply(self.side, r, 0, ptr, f_en, self.units, sec)
         # Combined-arms LM shooter escort: advance Group 2 shooters behind infantry (including during melee!)
@@ -445,6 +485,7 @@ class TacticChain:
         cur_ord = self.op_level.order[0]
         if cur_ord is not None and cur_ord.get("ptr") == "LM":
             self.op_level.geo.blocked = self.op_level.blocked[0]
+            self.op_level.geo.nav = self.op_level.nav[0] if hasattr(self.op_level, "nav") else None
             ranged_followed = self.op_level.geo.follow_ranged_on_lm(
                 self.side, r, self.card, 0, self.units,
                 own_rng=float(f_en.get("own_max_range", 0.0)),
@@ -460,7 +501,10 @@ class TacticChain:
         cur = self.op_level.order[0]
         d_bat = f_en.get("d_battery", float("inf"))
         self.op_notes.append({
-            "sec": float(sec), "kind": self.op_kind, "ptr": ptr or "KEEP", "masked": masked,
+            "sec": float(sec), "kind": self.op_kind,
+            "net_ptr": net_ptr or "KEEP", "exec_ptr": ptr or "KEEP", "ptr": ptr or "KEEP",
+            "reason": op_reason, "plan_doctrine": plan_doctrine,
+            "masked": masked,
             "outr_override": outr_override_used, "ranged_follow": ranged_followed,
             "gap": round(float(f_en["gap"]), 1), "e_close_max": round(float(f_en["e_close_max"]), 2),
             "e_close_main": round(float(f_en.get("e_close_main", 0.0)), 2),
@@ -615,6 +659,35 @@ class TacticChain:
         i = int(i)
         return self.names[i] if 0 <= i < len(self.names) else None
 
+    def _vision_groups(self, moved=False):
+        """Snapshot of active Side groups in game/vision/record.py schema so game.vision prints GROUPS cleanly."""
+        from net.tactic import decide as DC
+        tac = self.side.tac
+        if tac is None:
+            return []
+        gs = []
+        for gi in range(tac.G):
+            if not bool(tac.active[gi].item()):
+                continue
+            u_idx = tac.mine[gi].nonzero()[:, 0].tolist()
+            if not u_idx:
+                continue
+            v_idx = int(tac.order[gi, :len(DC.VERBS)].argmax().item())
+            verb = DC.VERBS[v_idx] if 0 <= v_idx < len(DC.VERBS) else "hold"
+            gs.append({
+                "g": int(gi),
+                "units": [self.names[i] for i in u_idx],
+                "verb": verb,
+                "pace": "any",
+                "cx": round(float(tac.cx[gi].item()), 1),
+                "cz": round(float(tac.cz[gi].item()), 1),
+                "heading": round(float(tac.heading[gi].item()), 1),
+                "task": 1,
+                "moved": int(moved and gi in (0, 2)),
+                "reformed": 0,
+            })
+        return gs
+
     def _extra(self, doc, rec, new):
         row = {"sec": self.sec, "tick_ms": self.tick_ms, "ms": {k: round(v, 2) for k, v in self.times.items()}}
         if new:
@@ -622,10 +695,21 @@ class TacticChain:
         if self.forest_mem or self.forest_mem_hits:
             row["forest_mem"] = {"active": len(self.forest_mem), "hits": self.forest_mem_hits,
                                  "events": self.forest_mem_events}
+        op_fired = False
         if getattr(self, "op_notes", None):
             row["op"], self.op_notes = self.op_notes, []
+            op_fired = any(n.get("exec_ptr", n.get("ptr")) not in (None, "KEEP") for n in row["op"])
         elif getattr(self, "op", None) is not None and self.op.notes:
             row["op"] = self.op.pop_notes()
+            op_fired = any(n.get("zone") is not None for n in row["op"])
+        # Emit game.vision GROUPS + inside telemetry on battle start & every operative step
+        if new or "op" in row:
+            vgs = self._vision_groups(moved=op_fired)
+            if vgs:
+                row["operative"] = vgs
+        own = self.units.setup.own[0]
+        row["inside"] = {self.names[i]: bool(self.inside[0, i].item())
+                         for i in range(len(self.names)) if bool(own[i].item())}
         if self.n_ticks <= self.dump_ticks:
             row["doc"] = doc               # (every second's: the replay's velocities need the documents between ticks)
         if rec is None:
@@ -664,5 +748,8 @@ class TacticChain:
         if ops:
             last = ops[-1]
             if "ptr" in last:
-                line += f" | op {last['kind']} -> {last['ptr']} (gap {last.get('gap', '?')}m)"
+                np_s = last.get("net_ptr", last["ptr"])
+                ep_s = last.get("exec_ptr", last["ptr"])
+                rs_s = last.get("reason", "")
+                line += f" | op {last['kind']} net={np_s} exec={ep_s} ({rs_s}, gap {last.get('gap', '?')}m)"
         return line

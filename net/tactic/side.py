@@ -149,11 +149,12 @@ class Side:
     """(module doc)"""
 
     def __init__(self, player, hygiene=True, device="cpu", group=False, group_player=None, ranged_group=False,
-                 escort_group=False):
+                 escort_group=False, shooter_reeval=False):
         self.player, self.hygiene, self.device = player, hygiene, device
         self.group = bool(group)
         self.ranged_group = bool(ranged_group)
         self.escort_group = bool(escort_group)
+        self.shooter_reeval = bool(shooter_reeval)
         self.escort = None
         self.escort_order = None
         self.escort_face = None
@@ -460,7 +461,7 @@ class Side:
             own_all = self.mine | self.ranged | self.hide
             if self.escort is not None:
                 own_all = own_all | self.escort
-            u_leg, g_mask = SG.legal_ranged(full_raw, card, self.ranged, own_all)
+            u_leg, g_mask = SG.legal_ranged(full_raw, card, self.ranged, own_all, cap_expendable=self.shooter_reeval)
             g2 = g.clone() if g is not None else self.groups0.clone()
             alive = full_raw[..., TR.I["alive"]] > 0
             B, G = self.tac.B, self.tac.G
@@ -472,6 +473,8 @@ class Side:
             task2 = torch.zeros_like(g2.on)
             task2[:, 2] = True
             self.tac.apply(g2, task2, task2.clone(), full_raw)
+            if self.shooter_reeval:
+                SG.unlock_shooter_reeval(self.tac, full_raw, card, self.ranged, u_leg, now)
             self.tac.view_ranged = None
             self.tac.player = self.rplayer
             try:

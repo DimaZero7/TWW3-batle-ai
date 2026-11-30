@@ -226,10 +226,11 @@ class Unit:
     the enemy: stop' (both on)."""
     name = "unit"
 
-    def __init__(self, turn=True, taken=True, idle_face_infantry=False):
+    def __init__(self, turn=True, taken=True, idle_face_infantry=False, no_shooter_stack=False):
         self.turn = turn
         self.taken = taken
         self.idle_face_infantry = bool(idle_face_infantry)
+        self.no_shooter_stack = bool(no_shooter_stack)
         self.trace = None
         self.comer = None
 
@@ -302,6 +303,22 @@ class Unit:
             too_far = att_go & is_rng & ammo_ok & ~f.melee & (d_tgt > rng_val)
             o = _set(o, too_far & in_frame, O.HOLD, x=x, z=z, run=False, face=f.bearing(tgt))
             o = _set(o, too_far & ~in_frame, O.MOVE, x=ar["x"], z=ar["z"], run=run_to, face=course)
+            if self.no_shooter_stack:
+                # Zero shooter stacking: while marching outside its firing frame (~in_frame) AND either far from
+                # its frame (>22m) or crowded near another standing friendly shooter (<24m), keep O.MOVE to its
+                # assigned frame instead of stopping mid-choke to shoot — UNLESS an enemy is dangerously close (<=75m).
+                sh_att = att_go & is_rng & ammo_ok & ~f.melee & ~too_far
+                if bool((sh_att & ~in_frame).any()):
+                    B_n, N_n = x.shape
+                    eye_n = torch.eye(N_n, dtype=torch.bool, device=raw.device)[None]
+                    side_n = _c(raw, "side")
+                    ally_sh = (side_n[:, :, None] == side_n[:, None, :]) & f.standing[:, None, :] & is_rng[:, None, :] & ~eye_n
+                    d_cc = torch.sqrt((x[:, :, None] - x[:, None, :]) ** 2 + (z[:, :, None] - z[:, None, :]) ** 2)
+                    big = torch.full_like(d_cc, 1e9)
+                    d_ally_sh = torch.where(ally_sh, d_cc, big).amin(2)
+                    d_near_en = torch.where(f.foe, d_cc, big).amin(2)
+                    keep_move = sh_att & ~in_frame & ((dist > 22.0) | (d_ally_sh < 24.0)) & (d_near_en > 75.0)
+                    o = _set(o, keep_move, O.MOVE, x=ar["x"], z=ar["z"], run=run_to, face=course)
         # attack round the target's flank (drill T0-2; module doc 'attack'): WALK to P, then the attack above
         ap = order.get("approach")
         self.trace = None

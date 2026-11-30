@@ -476,8 +476,10 @@ def table_o4():
 if torch is not None:
 
     def _fc_for_target(raw, b, fc, E_mask):
-        """Build an outlier-proof facts dict `fc_bat` using median G0 position -> target cluster `E_mask`
-        for computing clean LM/LR/LS zones when a stray unit corrupted `fc['gap']` or enemy battery kited."""
+        """Build an outlier-proof facts dict `fc_bat` using median G0 position -> trimmed target cluster `E_mask`
+        for computing clean LM/LR/LS zones when a stray unit corrupted `fc['gap']` or enemy battery kited.
+        Excludes isolated enemy outliers behind our line (`a_E < -120m`) and uses 20th-percentile (instead of
+        raw min) for `e_front_E` / `e_cmin_E` so scattered stragglers can NEVER drag LR backwards into a map corner!"""
         from net.operative import opside as OPS
         from net.tactic import raw as TR
         I = TR.I
@@ -487,7 +489,17 @@ if torch is not None:
             return fc
         x, z = S[:, I["x"]].float(), S[:, I["z"]].float()
         C_med = torch.stack([x[mem].median(), z[mem].median()])
-        Ec = torch.stack([x[E_mask].median(), z[E_mask].median()])
+        Ec0 = torch.stack([x[E_mask].median(), z[E_mask].median()])
+        d0 = Ec0 - C_med
+        dist0 = max(float(torch.sqrt((d0 ** 2).sum()).item()), 1e-6)
+        ux0, uz0 = float(d0[0].item()) / dist0, float(d0[1].item()) / dist0
+        a_E0 = (x - Ec0[0]) * ux0 + (z - Ec0[1]) * uz0
+        # Trim isolated enemy outliers behind our line (a_E < -120m) if main enemy cluster remains
+        E_trim = E_mask & (a_E0 >= -120.0)
+        if not bool(E_trim.any()):
+            E_trim = E_mask
+
+        Ec = torch.stack([x[E_trim].median(), z[E_trim].median()])
         d = Ec - C_med
         dist = max(float(torch.sqrt((d ** 2).sum()).item()), 1e-6)
         ux, uz = float(d[0].item()) / dist, float(d[1].item()) / dist
@@ -496,16 +508,27 @@ if torch is not None:
         fr, dp, bb = S[:, I["front"]].float(), S[:, I["depth"]].float(), S[:, I["b"]].float()
         ext = OPS.extent(fr, dp, bb, ux, uz)
         a_E = (x - Ec[0]) * ux + (z - Ec[1]) * uz
-        e_front = float((along - ext)[E_mask].min().item())
-        e_cmin = float(along[E_mask].min().item())
+
+        n_e = int(E_trim.sum().item())
+        if n_e >= 3:
+            e_front = float(torch.quantile((along - ext)[E_trim], 0.20).item())
+            e_cmin = float(torch.quantile(along[E_trim], 0.20).item())
+            e_front_E = float(torch.quantile((a_E - ext)[E_trim], 0.20).item())
+            e_cmin_E = float(torch.quantile(a_E[E_trim], 0.20).item())
+        else:
+            e_front = float((along - ext)[E_trim].min().item())
+            e_cmin = float(along[E_trim].min().item())
+            e_front_E = float((a_E - ext)[E_trim].min().item())
+            e_cmin_E = float(a_E[E_trim].min().item())
+
         our_front = float((along + ext)[mem].max().item())
         out = dict(fc)
         out.update(
-            C=C_med, u=(ux, uz), h=h, E=E_mask,
+            C=C_med, u=(ux, uz), h=h, E=E_trim,
             e_front=e_front, e_cmin=e_cmin, gap=e_front - our_front,
             Ec=(float(Ec[0].item()), float(Ec[1].item())),
-            e_front_E=float((a_E - ext)[E_mask].min().item()),
-            e_cmin_E=float(a_E[E_mask].min().item()),
+            e_front_E=e_front_E,
+            e_cmin_E=e_cmin_E,
             along=along,
         )
         return out
@@ -761,9 +784,11 @@ if torch is not None:
                 fc_bat = _fc_for_target(raw, b, fc, e_tgt)
                 g = level.geo
                 g.blocked = level.blocked[b]
-                lm_b = g._line(side, fc_bat, b, 0.0)
-                ls_b = g._line(side, fc_bat, b, float(level.c["standoff_m"]))
-                lr_b = g._line(side, fc_bat, b, float(f4["lr_gap"]))
+                g.nav = level.nav[b] if hasattr(level, "nav") else None
+                lm_b = g._line(side, fc_bat, b, 0.0, mode="LM")
+                ls_b = g._line(side, fc_bat, b, float(level.c["standoff_m"]), mode="LS")
+                lr_b = g._line(side, fc_bat, b, float(f4["lr_gap"]), mode="LR", own_rng=f4["own_max_range"])
+                f4["fc"] = fc_bat
                 f4["lm"] = lm_b
                 f4["ls"] = ls_b
                 f4["lr"] = lr_b

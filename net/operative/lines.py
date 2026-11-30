@@ -52,7 +52,7 @@ def geo_conf():
 
 
 class Level:
-    def __init__(self, B, att, blocked=None, visible=None):
+    def __init__(self, B, att, blocked=None, visible=None, nav=None):
         self.B = B
         # (the teacher's predicates on the seen foes only - the network's selection, design_merged 5; config
         # o1.visible, default False: the legacy teacher of the 22.11 exams)
@@ -61,6 +61,7 @@ class Level:
         self.geo = OPS.OpScript("D", B=B)
         self.geo.c = geo_conf()
         self.blocked = list(blocked) if blocked is not None else [None] * B
+        self.nav = list(nav) if nav is not None else [None] * B
         self.order = [None] * B
         self.moved = [False] * B
         self.lord_pt = [None] * B
@@ -78,6 +79,7 @@ class Level:
         """(module doc) -> dict or None. visible None: the level's own (self.visible)."""
         g = self.geo
         g.blocked = self.blocked[b]
+        g.nav = self.nav[b] if hasattr(self, "nav") else None
         g.E[b], g.resel[b] = None, False                 # (E picked anew: the level keeps no memory but its order)
         fc = g._facts(side, raw, card, b, visible=self.visible if visible is None else bool(visible))
         if fc is None:
@@ -93,7 +95,7 @@ class Level:
         tx, tz = C[0] - fc["x"], C[1] - fc["z"]
         tn = torch.sqrt(tx * tx + tz * tz).clamp(min=1e-6)
         close = (vx * tx + vz * tz) / tn
-        ls = g._line(side, fc, b, float(self.c["standoff_m"]))
+        ls = g._line(side, fc, b, float(self.c["standoff_m"]), mode="LS")
         L = g.last_L
         ex, ez = fc["Ec"]
         ux, uz = fc["u"]
@@ -136,6 +138,7 @@ class Level:
         from net.tactic import decide as DC
         g = self.geo
         g.blocked = self.blocked[b]
+        g.nav = self.nav[b] if hasattr(self, "nav") else None
         fc = f["fc"]
         frames = None
         if ptr == "LS":

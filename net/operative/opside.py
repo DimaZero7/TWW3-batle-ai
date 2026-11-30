@@ -87,10 +87,12 @@ def extent(front, depth, b, ux, uz):
 
 
 class OpScript:
-    def __init__(self, arm, names=None, B=1, blocked=None):
+    def __init__(self, arm, names=None, B=1, blocked=None, nav=None):
         assert arm in ARMS, arm
         self.arm, self.names, self.c = arm, names, conf()
         self.blocked = blocked             # (blocked_of: the map's 'cannot stand' grid; None - none)
+        self.nav = nav                     # (nav.NavMap: corridor + height planner; None - legacy flat/blocked)
+        self.last_nav_info = None
         self.phase = ["wait"] * B
         self.goal = [None] * B
         self.ref = [None] * B              # (the quiet clock's start: the last observation that was not quiet)
@@ -196,10 +198,11 @@ class OpScript:
                     e_close=e_close, comer=comer, melee=melee, dep=dp, x=x, z=z, along=along)
 
     # -- the zone's moves
-    def _line(self, side, fc, b, gap):
+    def _line(self, side, fc, b, gap, mode=None, own_rng=0.0):
         """(cx, cz, heading) of the rigid move (module doc 'line'): the zone turned to face u, the standing members'
         frames' centroid put on the line through E's centroid along u, L m short of it - L sets the gap (or the
-        'taken' bound, whichever is farther)."""
+        'taken' bound, whichever is farther). When self.nav (NavMap) is attached, refines the zone for corridor
+        passability (avoiding cliffs bisecting the march) and elevation (avoiding valley traps)."""
         from net.unit import scripts as SC
         tac = side.tac
         r0 = b * tac.G
@@ -225,7 +228,23 @@ class OpScript:
                 break
             L += float(self.c["blocked_step_m"])
         self.last_L = L
-        return cx, cz, fc["h"]
+        h_out = fc["h"]
+        if self.nav is not None and self.nav.has_terrain:
+            cx, cz, h_out, self.last_nav_info = self.nav.refine_zone(
+                (float(fc["C"][0]), float(fc["C"][1])),
+                (cx, cz, h_out),
+                (float(ex), float(ez)),
+                s_.tolist(),
+                f_.tolist(),
+                mode=mode or ("LM" if gap <= 0 else "LR"),
+                own_rng=float(own_rng),
+                r_m=float(self.c["blocked_r_m"]),
+            )
+        elif self.blocked is not None:
+            xb0, xb1, zb0, zb1 = self._map_bounds_xy(45.0)
+            cx = max(xb0, min(xb1, cx))
+            cz = max(zb0, min(zb1, cz))
+        return cx, cz, h_out
 
     def _map_bounds_xy(self, margin=28.0):
         """Playable (x_min, x_max, z_min, z_max) derived from passable.npz grid if loaded, else None."""
@@ -320,15 +339,15 @@ class OpScript:
                 if not bad:
                     return best_cx, best_cz, {}
 
-        # Step 3: per-slot passable nudge for any remaining blocked slot, keeping >= 22 m min separation
+        # Step 3: per-slot passable nudge for any remaining blocked slot, keeping >= 38 m min separation
         cx2, cz2 = best_cx, best_cz
         placed = {i: (s_map[i], f_map[i]) for i in sh_slots if i not in best_bad}
         overrides = {}
-        min_sep_sq = 22.0 * 22.0
+        min_sep_sq = 38.0 * 38.0
         nudge_steps = sorted(
             ((ds * ds + df * df, ds, df)
-             for df in (0.0, -10.0, 10.0, -20.0, 20.0, -30.0, 30.0, -40.0, -50.0)
-             for ds in (0.0, -12.0, 12.0, -24.0, 24.0, -36.0, 36.0, -48.0, 48.0)
+             for df in (0.0, -12.0, 12.0, -24.0, 24.0, -36.0, 36.0, -48.0, 48.0, -60.0)
+             for ds in (0.0, -14.0, 14.0, -28.0, 28.0, -42.0, 42.0, -56.0, 56.0)
              if not (ds == 0.0 and df == 0.0)),
             key=lambda t: t[0],
         )
@@ -424,6 +443,14 @@ class OpScript:
         if verb is not None:
             g.verb[b, 0] = int(verb)
         task = torch.zeros((B, tac.G), dtype=torch.bool, device=tac.dev)
+        zx0, zz0, zh0 = float(zone[0]), float(zone[1]), float(zone[2])
+        if self.nav is not None:
+            zx0, zz0 = self.nav.clamp_xy(zx0, zz0, margin=45.0)
+        elif self.blocked is not None:
+            xb0, xb1, zb0, zb1 = self._map_bounds_xy(45.0)
+            zx0 = max(xb0, min(xb1, zx0))
+            zz0 = max(zb0, min(zb1, zz0))
+        zone = (zx0, zz0, zh0)
         g.cx[b, 0], g.cz[b, 0], g.heading[b, 0] = zone
         task[b, 0] = True
         r0 = b * tac.G
@@ -446,10 +473,16 @@ class OpScript:
             c1, s1 = math.cos(new_h0), math.sin(new_h0)
             cx2 = float(zone[0]) + s_rel * c1 + f_rel * s1
             cz2 = float(zone[1]) - s_rel * s1 + f_rel * c1
-            # Never drag Group 2 shooters BACKWARDS away from the enemy on an LM assault (e.g. cliff step-back!)
+            # Never drag Group 2 shooters BACKWARDS away from the enemy on BOTH LM and LR/LS moves!
             old_cx2, old_cz2 = float(g.cx[b, 2].item()), float(g.cz[b, 2].item())
-            if verb == DC.VERBS.index("destroy") and ((cx2 - old_cx2) * s1 + (cz2 - old_cz2) * c1) < -10.0:
+            if frames is None and ((cx2 - old_cx2) * s1 + (cz2 - old_cz2) * c1) < -10.0:
                 cx2, cz2 = old_cx2, old_cz2
+            if self.nav is not None:
+                cx2, cz2 = self.nav.clamp_xy(cx2, cz2, margin=45.0)
+            elif self.blocked is not None:
+                xb0, xb1, zb0, zb1 = self._map_bounds_xy(45.0)
+                cx2 = max(xb0, min(xb1, cx2))
+                cz2 = max(zb0, min(zb1, cz2))
             S_b = raw[b]
             ok_b = (S_b[:, TR.I["alive"]] > 0) & ~(S_b[:, TR.I["r"]] > 0)
             sh_sl = (tac.mine[r2] & ok_b & tac.fr_on[r2]).nonzero()[:, 0].tolist()
