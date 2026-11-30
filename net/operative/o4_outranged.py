@@ -471,6 +471,7 @@ if torch is not None:
         own_melee_count = int((mem & (S[:, I["m"]].float() > 0.0)).sum().item())
         enemy_melee_count = int((en_honest_alive & ~en_is_ranged_type).sum().item())
         en_rs_all = float(en_ranged_mask.sum().item()) / float(en_denom) if en_denom > 0 else 0.0
+        en_rs_type = float((en_all & en_is_ranged_type).sum().item()) / float(en_denom) if en_denom > 0 else 0.0
         if bool(en_ranged_mask.any()):
             d_any_ranged = min(
                 math.hypot(float(x[j].item()) - ref_x, float(z[j].item()) - ref_z)
@@ -480,11 +481,16 @@ if torch is not None:
             d_any_ranged = float("inf")
 
         endgame_thr = max(float(own_rng) - 10.0, ENDGAME_MIN_DIST_M) if float(own_rng) >= O3.LR_MIN_RANGE_M else ENDGAME_MIN_DIST_M
-        endgame_melee_ok = (not bool(fc["melee"])) or (own_melee_count <= 1 and enemy_melee_count <= 1)
+        endgame_melee_ok = (not bool(fc["melee"])) or (own_melee_count <= 1 and enemy_melee_count <= 2)
+        endgame_ranged_dom = (
+            (en_rs_all >= ENDGAME_EN_RS_MIN)
+            or (en_rs_type >= ENDGAME_EN_RS_MIN and en_rs_all >= 0.45)
+            or (is_outr_bat and enemy_melee_count <= 2)
+        )
         endgame_ro = (
             bool(had_contact)
             and endgame_melee_ok
-            and (en_rs_all >= ENDGAME_EN_RS_MIN)
+            and endgame_ranged_dom
             and bool(en_ranged_mask.any())
             and (d_any_ranged > endgame_thr)
         )

@@ -383,24 +383,43 @@ class TacticChain:
         lg = self.op_net(HD.stack([obs]))[0]
         k = int(lg.argmax().item())
         ptr = None if k == 0 else cands[k]
-        # Endgame ranged-only breakout: when main melee is won (had_contact, >=65% enemy ranged, <=1 enemy melee,
-        # <=1 own G0 melee) and surviving enemy shooters/artillery sit outside our return fire (not charging us),
+        # Endgame ranged-only breakout: when main melee is won (had_contact, ranged-dominated or outranged with <=2
+        # enemy melee left, <=1 own G0 melee) and surviving enemy shooters/artillery sit outside our return fire,
         # commit cleanly to LM whenever LM is legal (not lm_same & not lm_locked_o4), and do not melee-mask LM!
         endgame_ok = (
             self.op_kind == O4.KIND_O4
             and bool(f_en.get("endgame_ranged_only", False))
             and int(f_en.get("own_melee_count", 99)) <= 1
-            and int(f_en.get("enemy_melee_count", 99)) <= 1
+            and int(f_en.get("enemy_melee_count", 99)) <= 2
         )
         comes_ms = float(c.get("comes_ms", 1.2))
         if (
             endgame_ok
-            and ptr is None
+            and ptr in (None, "LR", "LS")
             and not bool(f_en.get("comer", False))
             and float(f_en.get("e_close_max", 0.0)) < comes_ms
             and bool(obs["legal"][O4.CANDIDATES_O4.index("LM")].item())
         ):
             ptr = "LM"
+        # Never retreat backwards into a map corner on post-contact LR while outranged: switch to LM forward instead!
+        had_contact_pre = bool(getattr(self.op_level, "had_contact", [False])[0])
+        if ptr == "LR" and had_contact_pre and "lr" in f_en and "fc" in f_en:
+            import math as _math
+            _fc = f_en["fc"]
+            _ec = _fc["Ec"]
+            _c0 = _fc["C"]
+            _lr = f_en["lr"]
+            _d_now = _math.hypot(float(_c0[0]) - float(_ec[0]), float(_c0[1]) - float(_ec[1]))
+            _d_lr = _math.hypot(float(_lr[0]) - float(_ec[0]), float(_lr[1]) - float(_ec[1]))
+            if _d_lr > _d_now + 15.0:
+                if (
+                    self.op_kind == O4.KIND_O4
+                    and bool(obs["legal"][O4.CANDIDATES_O4.index("LM")].item())
+                    and not bool(f_en.get("comer", False))
+                ):
+                    ptr = "LM"
+                else:
+                    ptr = None
         allow_endgame_lm = (ptr == "LM") and endgame_ok
         masked = (ptr is not None) and bool(f_en["melee"]) and (not allow_endgame_lm)
         if masked:
