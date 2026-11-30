@@ -407,27 +407,33 @@ class TacticChain:
             and bool(obs["legal"][O4.CANDIDATES_O4.index("LM")].item())
         ):
             ptr = "LM"
-        # Never retreat backwards away from the enemy on LR (pre-contact or post-contact!):
-        # if LR would move our line farther from Ec than we already stand, switch to LM (if post-contact/artillery) or KEEP.
+        # Never retreat backwards away from the enemy on LR or non-endgame LM (pre-contact or post-contact!):
+        # if the computed zone would move our line farther from Ec than we already stand (e.g. blocked cliff step-back),
+        # cancel the backwards zone shift (never turn our shooters 180 deg around mid-battle!).
         had_contact_pre = bool(getattr(self.op_level, "had_contact", [False])[0])
-        if ptr == "LR" and "lr" in f_en and "fc" in f_en:
+        if ptr in ("LR", "LM") and not (endgame_ok and ptr == "LM") and "fc" in f_en:
             import math as _math
             _fc = f_en["fc"]
             _ec = _fc["Ec"]
             _c0 = _fc["C"]
-            _lr = f_en["lr"]
             _d_now = _math.hypot(float(_c0[0]) - float(_ec[0]), float(_c0[1]) - float(_ec[1]))
-            _d_lr = _math.hypot(float(_lr[0]) - float(_ec[0]), float(_lr[1]) - float(_ec[1]))
-            if _d_lr > _d_now + 10.0:
-                if (
-                    had_contact_pre
-                    and self.op_kind == O4.KIND_O4
-                    and bool(obs["legal"][O4.CANDIDATES_O4.index("LM")].item())
-                    and not bool(f_en.get("comer", False))
-                ):
-                    ptr = "LM"
-                else:
-                    ptr = None
+            _zkey = "lr" if ptr == "LR" else "lm"
+            if _zkey in f_en:
+                _zt = f_en[_zkey]
+                _d_zt = _math.hypot(float(_zt[0]) - float(_ec[0]), float(_zt[1]) - float(_ec[1]))
+                if _d_zt > _d_now + 10.0:
+                    if (
+                        ptr == "LR"
+                        and had_contact_pre
+                        and self.op_kind == O4.KIND_O4
+                        and bool(obs["legal"][O4.CANDIDATES_O4.index("LM")].item())
+                        and not bool(f_en.get("comer", False))
+                        and "lm" in f_en
+                        and _math.hypot(float(f_en["lm"][0]) - float(_ec[0]), float(f_en["lm"][1]) - float(_ec[1])) <= _d_now + 10.0
+                    ):
+                        ptr = "LM"
+                    else:
+                        ptr = None
         allow_endgame_lm = (ptr == "LM") and endgame_ok
         masked = (ptr is not None) and bool(f_en["melee"]) and (not allow_endgame_lm)
         if masked:

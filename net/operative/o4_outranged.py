@@ -160,7 +160,9 @@ def enemy_genuinely_closing(f, c=None):
     """True iff the enemy's main line (not a single wiggling wolf/skirmisher!) is genuinely advancing into us:
       - When robust `e_close_main` (median closing velocity of visible standing non-fast, non-ranged enemies) is
         present AND we are under outranged battery fire (`is_outranged(f)`):
-        requires `e_close_main >= 1.5 m/s` AND (`d_battery_shrinking` OR `gap < 130 m`).
+        True when `e_close_main >= 1.5 m/s` AND (`d_battery_shrinking` OR `gap < 130 m`),
+        OR when enemy main line is already close (`gap < 80 m` & `e_close_main >= 1.0 m/s`),
+        OR when both main line and battery are steadily advancing (`gap < 120 m` & `e_close_main >= 0.8 m/s` & `d_battery_shrinking`).
       - Otherwise falls back identically to single-unit `e_close_max >= comes_ms` for exact O0-1..O0-3 parity.
     """
     comes_ms = float(c["comes_ms"]) if c and "comes_ms" in c else O2.COMES_MS
@@ -168,7 +170,11 @@ def enemy_genuinely_closing(f, c=None):
         e_main = float(f["e_close_main"])
         bat_shr = bool(f.get("d_battery_shrinking", False))
         gap = float(f.get("gap", float("inf")))
-        return (e_main >= MAIN_CLOSE_MS) and (bat_shr or gap < MAIN_CLOSE_GAP_M)
+        return (
+            ((e_main >= MAIN_CLOSE_MS) and (bat_shr or gap < MAIN_CLOSE_GAP_M))
+            or ((e_main >= 1.0) and (gap < 80.0))
+            or ((e_main >= 0.8) and bat_shr and (gap < 120.0))
+        )
     return float(f.get("e_close_max", 0.0)) >= comes_ms
 
 
@@ -212,15 +218,19 @@ def outranged_override(f, order=None, c=None, legal=None):
     lm_same = bool(f.get("lm_same", False))
     outr_dur = float(f.get("outranged_dur_s", 0.0))
 
-    # Arrived/persistent LR still under long-range fire (>= 20s): escalate to LM (or re-advance LR if kited).
-    # CRITICAL: Never escalate mid-march (`gap > 150m` and centroid still > 35m from LR zone) — that rips the line apart!
+    # Arrived/persistent LR still under long-range fire (>= 20s): escalate to LM ONLY when we are actually stalled
+    # at range under camping artillery (never mid-march `gap > 150m`, and never when enemy melee line is already
+    # < 75m away about to hit our braced LR wall where our shooters should fire freely!).
     d_zone_c = float("inf")
     if order is not None and "zone" in order and "fc" in f and "C" in f["fc"]:
         _c0 = f["fc"]["C"]
         d_zone_c = math.hypot(float(order["zone"][0]) - float(_c0[0]), float(order["zone"][1]) - float(_c0[1]))
     arrived_lr = (gap <= OUTRANGED_COMMIT_BAT_M) or (d_zone_c <= 35.0)
+    en_melee_n = int(f.get("enemy_melee_count", 99))
+    stalled_at_range = (gap > 75.0) or (en_melee_n <= 2)
+    e_still = float(f.get("e_close_main", 0.0)) < 0.8 and not bool(f.get("d_battery_shrinking", False))
     if ptr == "LR" and (order_age >= ART_PRESSURE_AGE_S or (lr_same and outr_dur >= OUTRANGED_REISSUE_S)):
-        if arrived_lr and (
+        if arrived_lr and stalled_at_range and e_still and (
             (d_bat <= OUTRANGED_COMMIT_BAT_M)
             or (en_rng >= ART_PRESSURE_EN_MIN_M and en_rng >= own_rng + ART_PRESSURE_DIFF_M)
         ):
@@ -229,7 +239,7 @@ def outranged_override(f, order=None, c=None, legal=None):
             return None
         if (not lr_same) and (d_bat > own_rng) and ok_lr:
             return "LR"
-        if arrived_lr and lr_same and (d_bat <= OUTRANGED_COMMIT_BAT_M) and (not lm_same) and ok_lm:
+        if arrived_lr and stalled_at_range and e_still and lr_same and (d_bat <= OUTRANGED_COMMIT_BAT_M) and (not lm_same) and ok_lm:
             return "LM"
 
     # Primary outranged counter-advance: close into mid-range firing box (LR) or standoff/assault (LS/LM)

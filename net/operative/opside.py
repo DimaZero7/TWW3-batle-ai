@@ -446,6 +446,10 @@ class OpScript:
             c1, s1 = math.cos(new_h0), math.sin(new_h0)
             cx2 = float(zone[0]) + s_rel * c1 + f_rel * s1
             cz2 = float(zone[1]) - s_rel * s1 + f_rel * c1
+            # Never drag Group 2 shooters BACKWARDS away from the enemy on an LM assault (e.g. cliff step-back!)
+            old_cx2, old_cz2 = float(g.cx[b, 2].item()), float(g.cz[b, 2].item())
+            if verb == DC.VERBS.index("destroy") and ((cx2 - old_cx2) * s1 + (cz2 - old_cz2) * c1) < -10.0:
+                cx2, cz2 = old_cx2, old_cz2
             S_b = raw[b]
             ok_b = (S_b[:, TR.I["alive"]] > 0) & ~(S_b[:, TR.I["r"]] > 0)
             sh_sl = (tac.mine[r2] & ok_b & tac.fr_on[r2]).nonzero()[:, 0].tolist()
