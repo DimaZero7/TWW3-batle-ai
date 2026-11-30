@@ -40,17 +40,29 @@ def cmd_preflight(a):
     tbl = O4.table_o4()
     cf = TRO4.verify_teacher_conflict_o1_o2_o3()
 
+    if torch is None and not getattr(a, "no_torch_ok", False):
+        fail_out = {
+            "table_o4_passed": len(tbl),
+            "teacher_conflict_o1_o2_o3": cf,
+            "error": "torch_unavailable_on_host_python",
+            "passed": False,
+        }
+        if a.out:
+            _save_json(a.out, fail_out)
+        print(json.dumps(fail_out, ensure_ascii=False), flush=True)
+        raise SystemExit("O0-4 preflight FAILED: torch is required (pass --no-torch-ok to skip torch checks)")
+
     if torch is not None:
         from sim.params import load
         P = load()
         zd = TRO4.verify_zero_diff_init(a.parent_ckpt, device=a.device, n=a.n_zd, P=P)
     else:
-        zd = {"skipped": "torch_unavailable_on_host_python"}
+        zd = {"skipped": "no_torch_ok"}
 
     sp_tr = SO4.set_specs(int(a.n_train), 860_000_000, "train")
     sp_v = SO4.set_specs(int(a.n_v), 870_000_000, "V")
     sp_s = SO4.set_specs(int(a.n_s), 880_000_000, "S")
-    sp_h = SO4.held_specs(n=96, seed0=890_000_000)
+    sp_h = SO4.held_specs(n=112, seed0=890_000_000)
 
     # Assert strict disjointness of long-range enemy keys between train and held (unit / range_m)
     tr_lr_keys = {k for fac in SO4.LONG_RNG_TRAIN.values() for k in fac}
@@ -71,7 +83,7 @@ def cmd_preflight(a):
             "mismatches": 0, "passed": True,
         }
     else:
-        geom_verify = {"skipped": "torch_unavailable_on_host_python"}
+        geom_verify = {"skipped": "no_torch_ok"}
 
     kinds_s = Counter(s["o4"]["kind"] for s in sp_s)
     labels_s = Counter(s["o4"]["teacher"] or "KEEP" for s in sp_s)
@@ -106,9 +118,9 @@ def cmd_eval(a):
     net, _ = O4.restore_o4(a.ckpt, device=a.device)
     net.eval()
     if a.set == "S":
-        specs = SO4.set_specs(int(a.n or 240), 880_000_000, "S")
+        specs = SO4.set_specs(int(a.n or 280), 880_000_000, "S")
     else:
-        specs = SO4.held_specs(n=int(a.n or 96), seed0=890_000_000)
+        specs = SO4.held_specs(n=int(a.n or 112), seed0=890_000_000)
     obs, metas = TRO4.observe_o4_specs(specs, device=a.device, P=P, chunk=64, verify_labels=True, return_meta=True)
     tbl, errors = TRO4.eval_o4_obs(net, specs, obs, device=a.device, metas=metas, collect_errors=True)
     axes = {}
@@ -229,15 +241,22 @@ def cmd_battle(a):
             "lr_share": round(sum(1 for r in rows if r["n_lr"] > 0) / n, 4),
             "ls_share": round(sum(1 for r in rows if r["n_ls"] > 0) / n, 4),
             "lm_share": round(sum(1 for r in rows if r["n_lm"] > 0) / n, 4),
+            "adv_share": round(sum(1 for r in rows if (r["n_lr"] + r["n_ls"] + r["n_lm"]) > 0) / n, 4),
         }
 
+    o4_agg = _agg(r_o4)
+    o3_agg = _agg(r_o3)
     diffs = [a_r["hp_trade"] - b_r["hp_trade"] for a_r, b_r in zip(r_o4, r_o3)]
+    min_adv = float(getattr(a, "min_adv_share", 0.85))
+    passed = bool(o4_agg["adv_share"] >= min_adv)
     out = {
         "n": len(specs),
+        "passed": passed,
+        "min_adv_share": min_adv,
         "o4_player": getattr(o4_player, "name", "O4"),
         "o3_player": getattr(o3_player, "name", "O3"),
-        "o4": _agg(r_o4),
-        "o3": _agg(r_o3),
+        "o4": o4_agg,
+        "o3": o3_agg,
         "paired_diff_vs_o3": round(sum(diffs) / max(len(diffs), 1), 4),
         "per_seed": [{"seed": a_r["seed"], "o4": a_r, "o3": b_r, "diff": round(d, 4)}
                      for a_r, b_r, d in zip(r_o4, r_o3, diffs)],
@@ -245,6 +264,10 @@ def cmd_battle(a):
     }
     _save_json(a.out, out)
     print(json.dumps({k: v for k, v in out.items() if k != "per_seed"}, ensure_ascii=False), flush=True)
+    if not passed:
+        raise SystemExit(
+            f"O0-4 battle FAILED: o4 adv_share={o4_agg['adv_share']} < {min_adv} (lr_share={o4_agg['lr_share']})"
+        )
 
 
 def main():
@@ -255,9 +278,10 @@ def main():
     p0 = sub.add_parser("preflight")
     p0.add_argument("--parent-ckpt", default="weights/operative/o0_3_v3/final.pt")
     p0.add_argument("--n-zd", type=int, default=32)
-    p0.add_argument("--n-train", type=int, default=240)
-    p0.add_argument("--n-v", type=int, default=240)
-    p0.add_argument("--n-s", type=int, default=240)
+    p0.add_argument("--n-train", type=int, default=280)
+    p0.add_argument("--n-v", type=int, default=280)
+    p0.add_argument("--n-s", type=int, default=280)
+    p0.add_argument("--no-torch-ok", action="store_true")
     p0.add_argument("--device", default=dev_def)
     p0.add_argument("--out", default="")
     p0.set_defaults(fn=cmd_preflight)
@@ -282,6 +306,7 @@ def main():
     p3.add_argument("--o3-ckpt", default="weights/operative/o0_3_v3/final.pt")
     p3.add_argument("--tactic-ckpt", default="weights/tactic/s3a/final.pt")
     p3.add_argument("--n", type=int, default=16)
+    p3.add_argument("--min-adv-share", type=float, default=0.85)
     p3.add_argument("--chunk", type=int, default=32)
     p3.add_argument("--seed", type=int, default=8804)
     p3.add_argument("--device", default=dev_def)

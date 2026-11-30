@@ -79,21 +79,23 @@ def enemy_max_range_card(card1, mask, raw1=None):
 
 def enemy_army_mask(raw, card, b, fc, visible=False):
     """Standing non-lord enemy units (superset of fc['E'] so rear-line artillery split into another piece
-    is still detected in 20v20 live battles, while remaining identical to fc['E'] on single-cluster scenes)."""
+    is still detected in 20v20 live battles, while remaining identical to fc['E'] on single-cluster scenes).
+    Strictly applies alive & ~routing & ~lord (& vis when visible=True) to the ENTIRE union."""
     from net.tactic import raw as TR
     from net.tactic import side as TS
     I = TR.I
     S = raw[b]
     mem = fc["mem"]
     if not bool(mem.any()):
-        return fc["E"]
+        return torch.zeros_like(fc["E"])
     own = int(round(float(S[mem.nonzero()[0, 0], I["side"]])))
     ok = (S[:, I["alive"]] > 0) & ~(S[:, I["r"]] > 0)
-    foe = ok & (S[:, I["side"]].round().long() != own) & (S[:, I["side"]] > 0)
-    if visible:
-        foe = foe & (S[:, I["vis"]] > 0)
+    foe = (S[:, I["side"]].round().long() != own) & (S[:, I["side"]] > 0)
     lord = card[b, :, TS.LORD_CARD] > 0.5 if card is not None else torch.zeros_like(foe)
-    return fc["E"] | (foe & ~lord)
+    valid = ok & ~lord
+    if visible:
+        valid = valid & (S[:, I["vis"]] > 0)
+    return (fc["E"] | foe) & valid
 
 
 def is_outranged(f):

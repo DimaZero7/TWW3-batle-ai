@@ -17,13 +17,15 @@ Causes (5 balanced types):
     O4_ATT_LR     : att=1, own mixed (own_rs>=0.35, 120..160m, balanced en_rs) vs long-range at gap 200..340m -> LR
     O4_LR_ART_LM  : att=0/1, ptr='LR', order_age>=25s, gap 95..126m (<= own_rng), enemy artillery >=280m -> LM
 
-Quiet twins (6 balanced types -> MUST output KEEP):
+Quiet twins (7 balanced types -> MUST output KEEP):
     O4N_DEF_NO_ART       : att=0, enemy only short-range (<=160m) or melee at gap 200..320m -> KEEP
     O4N_DEF_EMPTY_AMMO   : att=0, enemy long-range units have ammo==0 -> KEEP
     O4N_DEF_OUT_OF_RANGE : att=0, enemy snipers (260..290m) at gap > en_rng + 90m -> KEEP
     O4N_COME             : att=0/1, enemy closing (e_close_max >= 1.8 m/s) -> KEEP
     O4N_IN_OWN_RNG       : att=0, ptr='deploy', already inside own_rng (gap <= own_rng - 18m) -> KEEP
     O4N_MATCHED_RNG      : att=0, both sides have matching long-range weapons (en_rng < own_rng + 40m) -> KEEP
+    O4N_LR_HOLD          : ptr='LR', lr_same=True (mid-march gap 165..235m age 15/30s; arrived early age 15s<20s;
+                           or arrived vs snipers <280m age 30s) -> KEEP (never abort active LR march!)
 """
 import math
 import random
@@ -111,6 +113,7 @@ TWIN_KINDS = (
     "O4N_COME",
     "O4N_IN_OWN_RNG",
     "O4N_MATCHED_RNG",
+    "O4N_LR_HOLD",
 )
 HELD_AXES = ("map", "size", "unit", "range_m")
 
@@ -181,6 +184,8 @@ def scene(seed, split, kind="O4_DEF_LR", held=None):
     e_close_max = 0.0
     en_mode = "hold"
     empty_enemy_ammo = False
+    moving = False
+    own_v = 0.0
 
     n_mix_own = max(2, int(math.ceil(n * 0.40)))    # guarantees own_rs >= 0.35 (for n=4..7: 2/4=0.5, 2/5=0.4, 3/6=0.5, 3/7=0.43)
     n_en_lr = rnd.choice((1, 2))
@@ -274,7 +279,7 @@ def scene(seed, split, kind="O4_DEF_LR", held=None):
         gap_hi = own_rng - 20.0
         gap_lo = max(65.0, gap_hi - 35.0)
         gap = rnd.uniform(gap_lo, gap_hi)
-    else:  # O4N_MATCHED_RNG
+    elif kind == "O4N_MATCHED_RNG":
         att = 0
         f2 = f1
         lr_key = rnd.choice(_long_rng_pool(f1, held))
@@ -282,6 +287,46 @@ def scene(seed, split, kind="O4_DEF_LR", held=None):
         mine = _build_army(rnd, f1, n, n_short=0, n_long=n_en_lr, held=held, fixed_long=lr_key)
         theirs = _build_army(rnd, f2, n, n_short=0, n_long=n_en_lr, held=held, fixed_long=lr_key)
         gap = rnd.uniform(210.0, 330.0)
+    else:  # O4N_LR_HOLD: active LR march / early arrival / sniper-only arrival -> MUST stay KEEP!
+        ptr = "LR"
+        lr_same = True
+        mine = _build_army(rnd, f1, n, n_short=n_mix_own, n_long=0, held=held)
+        own_rng = O3.own_eff_range_keys(mine)
+        r_sub = rnd.random()
+        # Sub-case A (mid-march LR, gap > own_rng, age 15s or 30s) -> KEEP
+        # Sub-case B (arrived early on LR, gap <= own_rng, order_age < 20s vs artillery) -> KEEP
+        # Sub-case C (arrived on LR vs snipers < 280m, gap <= own_rng, age >= 25s; non-held only to keep held ranges disjoint) -> KEEP
+        if r_sub < 0.50:
+            att = rnd.choice((0, 1))
+            theirs = _build_army(rnd, f2, n, n_short=rnd.choice((0, 1)), n_long=n_en_lr, held=held)
+            en_rng = O4.enemy_max_range_keys(theirs)
+            sec = float(rnd.choice((45, 60, 75, 90)))
+            age = float(rnd.choice((15, 30)))
+            born = max(15.0, sec - age)
+            gap_lo = max(165.0, own_rng + 25.0)
+            gap_hi = min(235.0, en_rng + 20.0)
+            gap = rnd.uniform(gap_lo, max(gap_lo + 10.0, gap_hi))
+            if rnd.random() < 0.60:
+                moving = True
+                own_v = round(rnd.uniform(1.5, 2.8), 2)
+        elif r_sub < 0.75 or held in ("unit", "range_m"):
+            att = 0
+            theirs = _build_army(rnd, f2, n, n_short=rnd.choice((0, 1)), n_long=n_en_lr, held=held, art_only=True)
+            sec = float(rnd.choice((45, 60, 75, 90)))
+            age = float(rnd.choice((5, 10, 15)))
+            born = max(15.0, sec - age)
+            gap_hi = min(own_rng - 18.0, 128.0)
+            gap_lo = max(85.0, min(105.0, gap_hi - 18.0))
+            gap = rnd.uniform(gap_lo, gap_hi)
+        else:
+            att = 0
+            theirs = _build_army(rnd, f2, n, n_short=rnd.choice((0, 1)), n_long=n_en_lr, held=held, sniper_only=True)
+            sec = float(rnd.choice((60, 75, 90, 120)))
+            age = float(rnd.choice((25, 30, 45)))
+            born = max(15.0, sec - age)
+            gap_hi = min(own_rng - 18.0, 128.0)
+            gap_lo = max(85.0, min(105.0, gap_hi - 18.0))
+            gap = rnd.uniform(gap_lo, gap_hi)
 
     mid_lim = 60.0 if kind == "O4N_DEF_OUT_OF_RANGE" else 110.0
     mid_x = rnd.uniform(-mid_lim, mid_lim)
@@ -319,7 +364,7 @@ def scene(seed, split, kind="O4_DEF_LR", held=None):
         "enemy_max_range": round(float(en_rng), 2),
         "order_age": round(sec - born, 3),
         "ptr": ptr,
-        "moving": False, "own_v": 0.0,
+        "moving": bool(moving), "own_v": float(own_v),
         "empty_enemy_ammo": empty_enemy_ammo,
     }
     teacher_ptr, teacher_why = O4.teach_o4(snap_facts, snap_order)
@@ -391,7 +436,7 @@ def set_specs(n, seed0, split, held=None):
     return causes + twins
 
 
-def held_specs(n=96, seed0=890_000_000):
+def held_specs(n=112, seed0=890_000_000):
     per = n // len(HELD_AXES)
     assert per * len(HELD_AXES) == n and per % 2 == 0
     out = []

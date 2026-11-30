@@ -187,7 +187,9 @@ if torch is not None:
 
         P = P or load()
         o1_c = op_cfg()["o1"]
-        standoff_m = float(LN.conf()["standoff_m"])
+        ln_c = LN.conf()
+        standoff_m = float(ln_c["standoff_m"])
+        same_m = float(ln_c.get("same_line_m", O2.SAME_LINE_M))
         out = []
         metas = []
         mismatches = []
@@ -255,8 +257,17 @@ if torch is not None:
                 lr_gap = max(O3.LR_RANGE_FRAC * own_rng, standoff_m) if own_rng >= O3.LR_MIN_RANGE_M else standoff_m
                 lr_zone = geo._line(wrap, fc, b, lr_gap)
                 if so["ptr"] == "LS":
-                    order = {**so, "zone": tuple(float(v) for v in ls_zone),
-                             "goal": (float(ls_zone[0]), float(ls_zone[1]))}
+                    if sf.get("ls_same", True):
+                        z_ls = tuple(float(v) for v in ls_zone)
+                    else:
+                        z_ls = (float(ls_zone[0]) - 45.0 * ux, float(ls_zone[1]) - 45.0 * uz, float(ls_zone[2]))
+                    order = {**so, "zone": z_ls, "goal": (float(z_ls[0]), float(z_ls[1]))}
+                elif so["ptr"] == "LM":
+                    if sf.get("lm_same", True):
+                        z_lm = tuple(float(v) for v in lm_zone)
+                    else:
+                        z_lm = (float(lm_zone[0]) - 45.0 * ux, float(lm_zone[1]) - 45.0 * uz, float(lm_zone[2]))
+                    order = {**so, "zone": z_lm, "goal": (float(z_lm[0]), float(z_lm[1]))}
                 elif so["ptr"] == "LR":
                     if sf.get("lr_same", False):
                         z_lr = tuple(float(v) for v in lr_zone)
@@ -268,6 +279,13 @@ if torch is not None:
                     order = {**so, "zone": (float(wrap.tac.cx[b]) + float(dx_d), float(wrap.tac.cz[b]) + float(dz_d),
                                             float(wrap.tac.heading[b])),
                              "goal": (float(fc["C"][0]) + float(dx_d), float(fc["C"][1]) + float(dz_d))}
+
+                d_ols = math.hypot(order["zone"][0] - ls_zone[0], order["zone"][1] - ls_zone[1])
+                d_olm = math.hypot(order["zone"][0] - lm_zone[0], order["zone"][1] - lm_zone[1])
+                d_olr = math.hypot(order["zone"][0] - lr_zone[0], order["zone"][1] - lr_zone[1])
+                actual_ls_same = (order["ptr"] == "LS") and (d_ols <= same_m)
+                actual_lm_same = (order["ptr"] == "LM") and (d_olm <= same_m)
+                actual_lr_same = (order["ptr"] == "LR") and (d_olr <= same_m)
 
                 vx, vz = raw[b, :, I["vx"]], raw[b, :, I["vz"]]
                 tx, tz = fc["C"][0] - fc["x"], fc["C"][1] - fc["z"]
@@ -285,6 +303,9 @@ if torch is not None:
                 f4["lr"] = lr_zone
                 f4["gap"] = actual_gap
                 f4["e_close_max"] = actual_e_close
+                f4["ls_same"] = actual_ls_same
+                f4["lm_same"] = actual_lm_same
+                f4["lr_same"] = actual_lr_same
                 f4["own_max_range"] = own_rng
                 f4["enemy_max_range"] = en_rng
                 f4["own_ranged_share"] = own_rs
@@ -486,7 +507,7 @@ def main():
     ap.add_argument("--n-o4", type=int, default=2048)
     ap.add_argument("--n-o3", type=int, default=1536)
     ap.add_argument("--n-o2", type=int, default=1536)
-    ap.add_argument("--n-v", type=int, default=240)
+    ap.add_argument("--n-v", type=int, default=280)
     ap.add_argument("--epochs", type=int, default=60)
     ap.add_argument("--batch", type=int, default=128)
     ap.add_argument("--lr", type=float, default=3e-3)
