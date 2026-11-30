@@ -386,6 +386,24 @@ class TacticChain:
             ptr = None
         if ptr is not None:
             self.op_level.apply(self.side, r, 0, ptr, f_en, self.units, sec)
+        else:
+            # General march-halt (L0): if marching on LR/LS and enemy starts charging at us (ec >= 1.5 or comer)
+            # within 180m while our infantry is still >35m short of the advance zone, HALT in place so infantry
+            # braces and shooters stop walking and open fire instead of sprinting unbraced into an enemy charge!
+            cur_pre = self.op_level.order[0]
+            if (
+                cur_pre is not None
+                and cur_pre.get("ptr") in ("LR", "LS")
+                and not bool(f_en["melee"])
+                and (float(f_en["e_close_max"]) >= 1.5 or bool(f_en["comer"]))
+                and float(f_en["gap"]) <= 180.0
+            ):
+                import math
+                C_now = f_en["fc"]["C"]
+                d_to_z = math.hypot(float(C_now[0]) - cur_pre["zone"][0], float(C_now[1]) - cur_pre["zone"][1])
+                if d_to_z > 35.0:
+                    self.op_level.apply(self.side, r, 0, "L0", f_en, self.units, sec)
+                    ptr = "L0"
         # Combined-arms LM shooter escort: advance Group 2 shooters behind infantry (including during melee!)
         ranged_followed = False
         cur_ord = self.op_level.order[0]
