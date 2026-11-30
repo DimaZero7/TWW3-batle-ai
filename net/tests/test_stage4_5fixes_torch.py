@@ -583,6 +583,11 @@ def test_anti_human_camper_exploit_and_escort_anti_distraction(monkeypatch):
     assert abs(note30["e_close_main"]) < 0.5, f"Expected stationary main army e_close_main ~0, got {note30}"
     assert note30["ptr"] == "LR", f"Anti-human camper exploit failed: expected LR at t=30s, got {note30}"
 
+    # Mid-march at t=60s (order_age=30s >= 20s, STILL far from LR at gap ~210m): MUST hold LR (KEEP), NEVER break into LM!
+    ch.step(r30, 60)
+    note60 = ch.op_notes[-1]
+    assert note60["ptr"] == "KEEP", f"Mid-march LR must not prematurely flip to LM at gap={note60['gap']}: {note60}"
+
     # Verify G2 shooters translated forward rigidly with 0 blocked tiles, and G3 escort moved rigidly on both corners!
     sh_z1 = sum(float(ch.units.area["z"][0, i]) for i in sh_slots) / len(sh_slots)
     esc_z1 = sum(float(ch.units.area["z"][0, i]) for i in e_slots) / len(e_slots)

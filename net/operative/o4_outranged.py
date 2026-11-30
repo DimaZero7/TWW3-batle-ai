@@ -212,19 +212,24 @@ def outranged_override(f, order=None, c=None, legal=None):
     lm_same = bool(f.get("lm_same", False))
     outr_dur = float(f.get("outranged_dur_s", 0.0))
 
-    # Arrived/persistent LR still under long-range fire (>= 20s): escalate to LM (or re-advance LR if kited)
+    # Arrived/persistent LR still under long-range fire (>= 20s): escalate to LM (or re-advance LR if kited).
+    # CRITICAL: Never escalate mid-march (`gap > 150m` and centroid still > 35m from LR zone) — that rips the line apart!
+    d_zone_c = float("inf")
+    if order is not None and "zone" in order and "fc" in f and "C" in f["fc"]:
+        _c0 = f["fc"]["C"]
+        d_zone_c = math.hypot(float(order["zone"][0]) - float(_c0[0]), float(order["zone"][1]) - float(_c0[1]))
+    arrived_lr = (gap <= OUTRANGED_COMMIT_BAT_M) or (d_zone_c <= 35.0)
     if ptr == "LR" and (order_age >= ART_PRESSURE_AGE_S or (lr_same and outr_dur >= OUTRANGED_REISSUE_S)):
-        if (
+        if arrived_lr and (
             (d_bat <= OUTRANGED_COMMIT_BAT_M)
-            or (en_rng >= ART_PRESSURE_EN_MIN_M and en_rng >= own_rng + ART_PRESSURE_DIFF_M and gap <= OUTRANGED_COMMIT_BAT_M)
-            or (lr_same and en_rng >= ART_PRESSURE_EN_MIN_M and order_age >= ART_PRESSURE_AGE_S)
+            or (en_rng >= ART_PRESSURE_EN_MIN_M and en_rng >= own_rng + ART_PRESSURE_DIFF_M)
         ):
             if (not lm_same) and ok_lm:
                 return "LM"
             return None
         if (not lr_same) and (d_bat > own_rng) and ok_lr:
             return "LR"
-        if lr_same and (d_bat <= OUTRANGED_COMMIT_BAT_M) and (not lm_same) and ok_lm:
+        if arrived_lr and lr_same and (d_bat <= OUTRANGED_COMMIT_BAT_M) and (not lm_same) and ok_lm:
             return "LM"
 
     # Primary outranged counter-advance: close into mid-range firing box (LR) or standoff/assault (LS/LM)

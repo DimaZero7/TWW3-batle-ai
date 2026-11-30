@@ -325,11 +325,32 @@ def tick_escort(side, raw, card, now=0.0):
 
         if (active_fast or flanking_monster_near) and has_shooters:
             st["released"] = False
-            # Live shooter box center (median — outlier-proof if 1 shooter routes/lags) & heading
+            # Live shooter box center (median — outlier-proof if 1 shooter routes/lags) & heading.
+            # When shooters are actively marching (>25m from their G2 target zone after LR/LM), anchor G3 corner
+            # posts to the G2 TARGET frames so escorts march in lockstep with shooters instead of lagging behind!
             h2 = float(tac.heading[r2].item())
             sh_cx = float(x[sh_ok].median().item())
             sh_cz = float(z[sh_ok].median().item())
-            sh_loc = [_world_to_local(float(x[si].item()), float(z[si].item()), sh_cx, sh_cz, h2) for si in sh_idx]
+            cx2, cz2 = float(tac.cx[r2].item()), float(tac.cz[r2].item())
+            tgt_pts = [
+                _local_to_world(float(tac.fr["s"][r2, si].item()), float(tac.fr["f"][r2, si].item()), cx2, cz2, h2)
+                for si in sh_idx if bool(tac.fr_on[r2, si].item())
+            ]
+            use_target_zone = False
+            if tgt_pts:
+                tgt_cx = sorted(p[0] for p in tgt_pts)[len(tgt_pts) // 2]
+                tgt_cz = sorted(p[1] for p in tgt_pts)[len(tgt_pts) // 2]
+                if math.hypot(tgt_cx - sh_cx, tgt_cz - sh_cz) > 25.0:
+                    use_target_zone = True
+            if use_target_zone:
+                anchor_cx, anchor_cz = cx2, cz2
+                sh_loc = [
+                    (float(tac.fr["s"][r2, si].item()), float(tac.fr["f"][r2, si].item()))
+                    for si in sh_idx if bool(tac.fr_on[r2, si].item())
+                ]
+            else:
+                anchor_cx, anchor_cz = sh_cx, sh_cz
+                sh_loc = [_world_to_local(float(x[si].item()), float(z[si].item()), sh_cx, sh_cz, h2) for si in sh_idx]
             s_min = max(-160.0, min(p[0] for p in sh_loc))
             s_max = min(160.0, max(p[0] for p in sh_loc))
             f_med = sorted(p[1] for p in sh_loc)[len(sh_loc) // 2]
@@ -337,8 +358,8 @@ def tick_escort(side, raw, card, now=0.0):
             s_left = max(-190.0, s_min - CORNER_MARGIN_M - 4.0)
             s_right = min(190.0, s_max + CORNER_MARGIN_M + 4.0)
 
-            tac.cx[r3] = sh_cx
-            tac.cz[r3] = sh_cz
+            tac.cx[r3] = anchor_cx
+            tac.cz[r3] = anchor_cz
             tac.heading[r3] = h2
             tac.active[r3] = bool((e_mask & alive).any())
 
@@ -348,7 +369,7 @@ def tick_escort(side, raw, card, now=0.0):
             for wi, ei in enumerate(wings):
                 sgn = -1.0 if wi == 0 else 1.0
                 ps = s_left if wi == 0 else s_right
-                wx, wz = _local_to_world(ps, f_med, sh_cx, sh_cz, h2)
+                wx, wz = _local_to_world(ps, f_med, anchor_cx, anchor_cz, h2)
                 out_b = (h2 + sgn * OUTWARD_DEG) % 360.0
                 wing_info[ei] = (sgn, wx, wz, out_b)
                 side.escort_face[b, ei] = out_b
@@ -358,7 +379,7 @@ def tick_escort(side, raw, card, now=0.0):
                 if prev_xy is None or (not bool(tac.fr_on[r3, ei])) or math.hypot(wx - prev_xy[0], wz - prev_xy[1]) >= POST_HYST_M:
                     st["post_xy"][ei] = (wx, wz)
                 px_u, pz_u = st["post_xy"][ei]
-                ls_u, lf_u = _world_to_local(px_u, pz_u, sh_cx, sh_cz, h2)
+                ls_u, lf_u = _world_to_local(px_u, pz_u, anchor_cx, anchor_cz, h2)
                 tac.fr["s"][r3, ei] = ls_u
                 tac.fr["f"][r3, ei] = lf_u
                 tac.fr["hw"][r3, ei] = FRAME_HALF_M
