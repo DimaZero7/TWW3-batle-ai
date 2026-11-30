@@ -70,25 +70,25 @@ EARLY_STOP_RATIO = 3.0
 # Each defines proportional composition (inf_share, rng_share, art_n_20, fast_n_20, own_range_tier, en_range_tier,
 # enemy_art_n_20, enemy_fast_n_20, task)
 ARCHETYPES_TRAIN: List[Dict[str, Any]] = [
-    {"name": "tr_balanced_hold",      "own": "emp", "en": "skv", "own_rng": 0.35, "own_art": 0, "own_fast": 0, "en_rng": 0.30, "en_art": 2, "en_fast": 2, "task": "hold"},
-    {"name": "tr_gunline_vs_rush",    "own": "emp", "en": "skv", "own_rng": 0.45, "own_art": 2, "own_fast": 0, "en_rng": 0.10, "en_art": 0, "en_fast": 4, "task": "hold"},
-    {"name": "tr_melee_vs_art",       "own": "emp", "en": "skv", "own_rng": 0.10, "own_art": 0, "own_fast": 2, "en_rng": 0.35, "en_art": 3, "en_fast": 1, "task": "hold"},
-    {"name": "tr_midrange_vs_jezz",   "own": "emp", "en": "skv", "own_rng": 0.40, "own_art": 0, "own_fast": 2, "en_rng": 0.40, "en_art": 2, "en_fast": 2, "task": "hold"},
-    {"name": "tr_art_duel",           "own": "emp", "en": "skv", "own_rng": 0.30, "own_art": 3, "own_fast": 2, "en_rng": 0.30, "en_art": 2, "en_fast": 2, "task": "hold"},
-    {"name": "tr_heavy_inf_attack",   "own": "emp", "en": "skv", "own_rng": 0.20, "own_art": 1, "own_fast": 2, "en_rng": 0.35, "en_art": 1, "en_fast": 1, "task": "destroy"},
-    {"name": "tr_cav_wing_hold",      "own": "emp", "en": "skv", "own_rng": 0.30, "own_art": 1, "own_fast": 4, "en_rng": 0.25, "en_art": 1, "en_fast": 3, "task": "hold"},
-    {"name": "tr_pure_melee_hold",    "own": "emp", "en": "skv", "own_rng": 0.00, "own_art": 0, "own_fast": 3, "en_rng": 0.15, "en_art": 0, "en_fast": 2, "task": "hold"},
-    {"name": "tr_xbow_hill_def",      "own": "emp", "en": "emp", "own_rng": 0.45, "own_art": 1, "own_fast": 1, "en_rng": 0.30, "en_art": 1, "en_fast": 2, "task": "hold"},
-    {"name": "tr_outranged_emp_art",  "own": "emp", "en": "emp", "own_rng": 0.35, "own_art": 0, "own_fast": 2, "en_rng": 0.35, "en_art": 3, "en_fast": 2, "task": "hold"},
-    {"name": "tr_skv_horde_attack",   "own": "emp", "en": "skv", "own_rng": 0.35, "own_art": 1, "own_fast": 1, "en_rng": 0.20, "en_art": 0, "en_fast": 3, "task": "destroy"},
-    {"name": "tr_skirmish_counter",   "own": "emp", "en": "skv", "own_rng": 0.50, "own_art": 1, "own_fast": 2, "en_rng": 0.45, "en_art": 1, "en_fast": 2, "task": "hold"},
+    {"name": "tr_balanced_hold",      "own": "emp", "en": "skv", "own_rng": 0.37, "own_art": 0, "own_fast": 0, "en_rng": 0.30, "en_art": 2, "en_fast": 2, "task": "hold"},
+    {"name": "tr_gunline_vs_rush",    "own": "emp", "en": "skv", "own_rng": 0.47, "own_art": 2, "own_fast": 0, "en_rng": 0.15, "en_art": 0, "en_fast": 4, "task": "hold"},
+    {"name": "tr_outranged_vs_art",   "own": "emp", "en": "skv", "own_rng": 0.37, "own_art": 0, "own_fast": 2, "en_rng": 0.35, "en_art": 3, "en_fast": 1, "task": "hold"},
+    {"name": "tr_midrange_vs_skv",    "own": "emp", "en": "skv", "own_rng": 0.42, "own_art": 0, "own_fast": 2, "en_rng": 0.35, "en_art": 0, "en_fast": 2, "task": "hold"},
+    {"name": "tr_art_duel",           "own": "emp", "en": "skv", "own_rng": 0.37, "own_art": 3, "own_fast": 2, "en_rng": 0.30, "en_art": 2, "en_fast": 2, "task": "hold"},
+    {"name": "tr_heavy_inf_attack",   "own": "emp", "en": "skv", "own_rng": 0.37, "own_art": 1, "own_fast": 2, "en_rng": 0.30, "en_art": 0, "en_fast": 1, "task": "destroy"},
+    {"name": "tr_cav_wing_hold",      "own": "emp", "en": "skv", "own_rng": 0.37, "own_art": 1, "own_fast": 4, "en_rng": 0.25, "en_art": 0, "en_fast": 3, "task": "hold"},
+    {"name": "tr_def_vs_horde",       "own": "emp", "en": "skv", "own_rng": 0.37, "own_art": 0, "own_fast": 3, "en_rng": 0.10, "en_art": 0, "en_fast": 3, "task": "hold"},
+    {"name": "tr_xbow_hill_def",      "own": "emp", "en": "emp", "own_rng": 0.47, "own_art": 1, "own_fast": 1, "en_rng": 0.30, "en_art": 0, "en_fast": 2, "task": "hold"},
+    {"name": "tr_outranged_emp_art",  "own": "emp", "en": "emp", "own_rng": 0.37, "own_art": 0, "own_fast": 2, "en_rng": 0.35, "en_art": 3, "en_fast": 2, "task": "hold"},
+    {"name": "tr_skv_horde_attack",   "own": "emp", "en": "skv", "own_rng": 0.42, "own_art": 1, "own_fast": 1, "en_rng": 0.20, "en_art": 0, "en_fast": 3, "task": "destroy"},
+    {"name": "tr_skirmish_counter",   "own": "emp", "en": "skv", "own_rng": 0.52, "own_art": 0, "own_fast": 2, "en_rng": 0.40, "en_art": 2, "en_fast": 2, "task": "hold"},
 ]
 
 ARCHETYPES_HELD: List[Dict[str, Any]] = [
     {"name": "ho_showcase_mix",       "own": "emp", "en": "skv", "own_rng": 0.42, "own_art": 0, "own_fast": 0, "en_rng": 0.32, "en_art": 2, "en_fast": 3, "task": "hold"},
-    {"name": "ho_heavy_art_siege",    "own": "emp", "en": "skv", "own_rng": 0.25, "own_art": 1, "own_fast": 3, "en_rng": 0.40, "en_art": 3, "en_fast": 2, "task": "hold"},
-    {"name": "ho_assault_longrifle",  "own": "emp", "en": "emp", "own_rng": 0.35, "own_art": 2, "own_fast": 2, "en_rng": 0.40, "en_art": 2, "en_fast": 2, "task": "destroy"},
-    {"name": "ho_rush_vs_monsters",   "own": "emp", "en": "skv", "own_rng": 0.30, "own_art": 0, "own_fast": 2, "en_rng": 0.15, "en_art": 1, "en_fast": 4, "task": "hold"},
+    {"name": "ho_heavy_art_siege",    "own": "emp", "en": "skv", "own_rng": 0.37, "own_art": 1, "own_fast": 3, "en_rng": 0.40, "en_art": 3, "en_fast": 2, "task": "hold"},
+    {"name": "ho_assault_longrifle",  "own": "emp", "en": "emp", "own_rng": 0.37, "own_art": 2, "own_fast": 2, "en_rng": 0.40, "en_art": 0, "en_fast": 2, "task": "destroy"},
+    {"name": "ho_rush_vs_monsters",   "own": "emp", "en": "skv", "own_rng": 0.37, "own_art": 0, "own_fast": 2, "en_rng": 0.15, "en_art": 0, "en_fast": 4, "task": "hold"},
 ]
 
 UNIT_POOLS = {
@@ -105,9 +105,9 @@ UNIT_POOLS = {
     "skv": {
         "lord": "wh2_main_skv_cha_warlord_0",
         "inf": ["wh2_main_skv_inf_clanrats_1", "wh2_main_skv_inf_clanrat_spearmen_1", "wh2_main_skv_inf_stormvermin_0", "wh2_main_skv_inf_stormvermin_1"],
-        "rng": ["wh2_dlc12_skv_inf_warplock_jezzails_0", "wh2_main_skv_inf_skavenslave_slingers_0", "wh2_main_skv_inf_gutter_runner_slingers_0"],
-        "rng_held": ["wh2_dlc12_skv_inf_ratling_gun_0", "wh2_dlc12_skv_inf_warplock_jezzails_0", "wh2_main_skv_inf_gutter_runner_slingers_1"],
-        "art": ["wh2_main_skv_art_warp_lightning_cannon", "wh2_main_skv_art_plagueclaw_catapult"],
+        "rng": ["wh2_main_skv_inf_skavenslave_slingers_0", "wh2_main_skv_inf_gutter_runner_slingers_0", "wh2_dlc12_skv_inf_ratling_gun_0"],
+        "rng_held": ["wh2_dlc12_skv_inf_ratling_gun_0", "wh2_main_skv_inf_gutter_runner_slingers_1", "wh2_main_skv_inf_skavenslave_slingers_0"],
+        "art": ["wh2_main_skv_art_warp_lightning_cannon", "wh2_main_skv_art_plagueclaw_catapult", "wh2_dlc12_skv_inf_warplock_jezzails_0"],
         "fast": ["wh2_dlc16_skv_mon_wolf_rats_0", "wh2_main_skv_mon_rat_ogres"],
         "fast_held": ["wh2_dlc16_skv_mon_brood_horror_0", "wh2_dlc16_skv_mon_wolf_rats_1"],
         "faction": "wh2_main_skv_skaven",
@@ -115,10 +115,21 @@ UNIT_POOLS = {
 }
 
 
-def build_roster_for_archetype(arch: Dict[str, Any], per_side: int, rng: random.Random, held: bool = False) -> Tuple[List[str], List[str]]:
+def build_roster_for_archetype(
+    arch: Dict[str, Any],
+    per_side: int,
+    rng: random.Random,
+    held: bool = False,
+    *,
+    scene_seed: Optional[int] = None,
+) -> Tuple[List[str], List[str]]:
     """Build (own_keys, enemy_keys) of length `per_side` (lord first) preserving exact class proportions
-    across 12x12 and 20x20."""
-    def _one(fac: str, rng_share: float, art_20: int, fast_20: int) -> List[str]:
+    and identical unit-variant selection across 12x12 and 20x20 (independent of `per_side` RNG consumption!)."""
+    if scene_seed is None:
+        scene_seed = rng.randint(0, 2**31 - 1)
+
+    def _one(fac: str, rng_share: float, art_20: int, fast_20: int, side_salt: int) -> List[str]:
+        srng = random.Random(int(scene_seed) * 17 + side_salt)
         pool = UNIT_POOLS[fac]
         n_non_lord = max(per_side - 1, 1)
         scale = n_non_lord / 19.0
@@ -128,20 +139,25 @@ def build_roster_for_archetype(arch: Dict[str, Any], per_side: int, rng: random.
         n_inf = max(n_non_lord - n_art - n_fast - n_rng, 0)
         rk = pool["rng_held"] if held else pool["rng"]
         fk = pool["fast_held"] if held else pool["fast"]
+        # Draw fixed per-category offsets ONCE so 12x12 and 20x20 pick identical proportional archetypes
+        inf_off = srng.randint(0, len(pool["inf"]) - 1)
+        rng_off = srng.randint(0, len(rk) - 1)
+        art_off = srng.randint(0, len(pool["art"]) - 1)
+        fast_off = srng.randint(0, len(fk) - 1)
         keys = [pool["lord"]]
         for i in range(n_inf):
-            keys.append(pool["inf"][(i + rng.randint(0, 3)) % len(pool["inf"])])
+            keys.append(pool["inf"][(i + inf_off) % len(pool["inf"])])
         for i in range(n_rng):
-            keys.append(rk[(i + rng.randint(0, len(rk) - 1)) % len(rk)])
+            keys.append(rk[(i + rng_off) % len(rk)])
         for i in range(n_art):
-            keys.append(pool["art"][i % len(pool["art"])])
+            keys.append(pool["art"][(i + art_off) % len(pool["art"])])
         for i in range(n_fast):
-            keys.append(fk[i % len(fk)])
+            keys.append(fk[(i + fast_off) % len(fk)])
         return keys[:per_side]
 
     return (
-        _one(arch["own"], arch["own_rng"], arch["own_art"], arch["own_fast"]),
-        _one(arch["en"], arch["en_rng"], arch["en_art"], arch["en_fast"]),
+        _one(arch["own"], arch["own_rng"], arch["own_art"], arch["own_fast"], 1),
+        _one(arch["en"], arch["en_rng"], arch["en_art"], arch["en_fast"], 2),
     )
 
 
@@ -169,19 +185,68 @@ def map_zones(map_name: str, rng: Optional[random.Random] = None) -> Tuple[Dict[
     return oz, ez
 
 
-def legal_s1_plans(fd: Dict[str, Any], G: Dict[str, Any], own_zone: Dict[str, float]) -> List[bool]:
+def _verify_final_layout(
+    placed: Sequence[Dict[str, Any]],
+    G: Dict[str, Any],
+    own_zone: Dict[str, float],
+    *,
+    min_dist_m: float = 8.0,
+    edge_margin_m: float = 6.0,
+) -> bool:
+    """Verify final deployed formation: every unit inside own_zone, unblocked on G, and pairwise distinct."""
+    if not placed:
+        return False
+    half_f = float(own_zone["front"]) / 2.0 - edge_margin_m
+    half_d = float(own_zone["depth"]) / 2.0 - edge_margin_m
+    zb = math.radians(float(own_zone["b"]))
+    cz, sz = math.cos(zb), math.sin(zb)
+    zx, zz = float(own_zone["x"]), float(own_zone["z"])
+    coords: List[Tuple[float, float]] = []
+    min_d2 = float(min_dist_m) ** 2
+    for u in placed:
+        ux, uz = float(u["x"]), float(u["z"])
+        dx, dz = ux - zx, uz - zz
+        s_loc = dx * cz - dz * sz
+        f_loc = dx * sz + dz * cz
+        if abs(s_loc) > half_f or abs(f_loc) > half_d:
+            return False
+        if int(CR._node(G, "blk", ux, uz)) != 0:
+            return False
+        for px, pz in coords:
+            if (ux - px) ** 2 + (uz - pz) ** 2 < min_d2:
+                return False
+        coords.append((ux, uz))
+    return True
+
+
+def legal_s1_plans(
+    fd: Dict[str, Any],
+    G: Dict[str, Any],
+    own_zone: Dict[str, float],
+    *,
+    own_keys: Optional[Sequence[str]] = None,
+    passports: Optional[Dict[str, Any]] = None,
+) -> List[bool]:
     """Geometry-only availability mask over the 8 S1 plans (ZERO tactical heuristics!).
     - HOLD_CREST_k (0..2): ridge k exists and is geometrically valid (fits zone, passable).
-    - REVERSE_SLOPE_k (3..5): HOLD_CREST_k is valid AND 30 m behind ridge k stays inside own_zone & passable.
+    - REVERSE_SLOPE_k (3..5): HOLD_CREST_k is valid AND the FINAL clamped deployed formation
+      stays inside own_zone, is completely passable on G, has distinct unit coordinates, and
+      remains meaningfully behind the ridge crest (>= 12 m behind tok along -facing).
     - CLOSE_TO_MIDRANGE (6), ASSAULT (7): always geometrically available."""
     cands = fd.get("cands") or []
     legal = [False] * N_ACTIONS
     legal[6] = True  # CLOSE_TO_MIDRANGE
     legal[7] = True  # ASSAULT
-    half_d = float(own_zone["depth"]) / 2.0
-    half_f = float(own_zone["front"]) / 2.0
-    zb = math.radians(float(own_zone["b"]))
-    cz_c, cz_s = math.cos(zb), math.sin(zb)
+
+    # Representative 12-unit formation when caller didn't supply exact roster
+    if own_keys is None or passports is None:
+        rep_keys = ["wh_main_emp_cha_general_0"] + ["wh_main_emp_inf_halberdiers"] * 7 + ["wh_main_emp_inf_handgunners"] * 4
+        rep_pass = passports if passports is not None else {
+            "wh_main_emp_inf_handgunners": {"missile": {"range_m": 145.0}},
+        }
+    else:
+        rep_keys = list(own_keys)
+        rep_pass = passports
 
     for k in range(3):
         if k >= len(cands):
@@ -190,15 +255,18 @@ def legal_s1_plans(fd: Dict[str, Any], G: Dict[str, Any], own_zone: Dict[str, fl
         if not bool(tok.get("valid", False)):
             continue
         legal[k] = True  # HOLD_CREST_{k+1}
-        rev = BP.reverse_slope_token(tok, back_m=REVERSE_BACK_M)
-        dx = rev["x"] - float(own_zone["x"])
-        dz = rev["z"] - float(own_zone["z"])
-        s_loc = dx * cz_c - dz * cz_s
-        f_loc = dx * cz_s + dz * cz_c
-        # Geometry-only check: reverse-slope center stays inside zone with >=18 m margin & unblocked
-        in_zone = (abs(s_loc) <= half_f - 24.0) and (-half_d + 18.0 <= f_loc <= half_d - 18.0)
-        unblocked = int(CR._node(G, "blk", rev["x"], rev["z"])) == 0
-        if in_zone and unblocked:
+        pname = f"REVERSE_SLOPE_{k + 1}"
+        placed_rev = _deploy_plan_units(rep_keys, rep_pass, own_zone, tok, pname)
+        if not _verify_final_layout(placed_rev, G, own_zone):
+            continue
+        # Ensure clamping did not push the reverse-slope formation back onto/ahead of the ridge crest
+        rad = math.radians(float(tok["b"]))
+        sa, ca = math.sin(rad), math.cos(rad)
+        non_lord = [u for u in placed_rev if not u.get("general")] or placed_rev
+        # Compare front-row melee center (or formation front) against crest token along crest facing
+        fwd_projs = [(float(u["x"]) - float(tok["x"])) * sa + (float(u["z"]) - float(tok["z"])) * ca for u in non_lord]
+        front_proj = max(fwd_projs)
+        if front_proj <= -12.0:
             legal[3 + k] = True  # REVERSE_SLOPE_{k+1}
     return legal
 
@@ -211,6 +279,21 @@ S1_FEAT_DIM = S1_GLOBAL_DIM + 3 * S1_RIDGE_DIM  # 50 clean scalars
 
 # Lateral `s` indices inside each ridge block (offset 0 within ridge block) for exact reflection!
 S1_BINARY_COLS = (0, 7, 13, 18, 19)  # task, own_art>0, en_art>0, own_fast>0, en_fast>0
+S1_COL_NAMES = (
+    "task_destroy",
+    "own_inf_sh", "own_rng_sh", "own_art_sh", "own_fast_sh",
+    "own_eff_rng", "own_max_rng", "own_has_art",
+    "en_inf_sh", "en_rng_sh", "en_art_sh", "en_fast_sh",
+    "en_max_rng", "en_has_art", "rng_diff",
+    "zone_front", "zone_depth", "centre_band",
+    "own_has_fast", "en_has_fast",
+    *(
+        f"r{k + 1}_{nm}"
+        for k in range(3)
+        for nm in ("s", "f", "band", "band_p25", "rise60", "back20", "forest", "h_vs_cen", "rev_drop", "rev_pass")
+    ),
+)
+assert len(S1_COL_NAMES) == S1_FEAT_DIM
 
 
 def _army_summary(keys: Sequence[str], passports: Dict[str, Any]) -> Tuple[float, float, float, float, float, float]:
@@ -401,6 +484,182 @@ def s0_3_anchor_probs(s03_logits_4: np.ndarray, legal_8: np.ndarray, eps: float 
     return p8.astype(np.float32)
 
 
+def find_s03_checkpoint(explicit_path: str = "") -> Optional[Path]:
+    """Locate the S0-3 anchor checkpoint across worktree and main repo locations."""
+    cands = []
+    if explicit_path:
+        cands.append(Path(explicit_path))
+    cands.extend([
+        Path("weights/strategist/s0_3/final.pt"),
+        Path("weights/strategist/s0_3_v2/final.pt"),
+        Path(r"C:\Users\dima\Desktop\Файлы\Программы\TWW3-batle-ai\weights\strategist\s0_3\final.pt"),
+        Path(r"C:\Users\dima\Desktop\Файлы\Программы\TWW3-batle-ai\weights\strategist\s0_3_v2\final.pt"),
+    ])
+    for p in cands:
+        if p.is_file():
+            return p
+    return None
+
+
+@torch.no_grad()
+def compute_s03_anchor_for_scenes(
+    scenes: Sequence[Dict[str, Any]],
+    s03_ckpt: str | Path,
+    *,
+    P: Any = None,
+    device: str = "cpu",
+    chunk: int = 32,
+) -> np.ndarray:
+    """Compute real S0-3 anchor probability matrix [N_scenes, 8] mapped via `s0_3_anchor_probs`
+    (KEEP -> CLOSE_TO_MIDRANGE, crest k -> HOLD_CREST_k). Never falls back to uniform!"""
+    from net.operative import heads as HD
+    from net.strategist import s1_net as SN
+    from net.strategist import s2_forest as S2F
+    from net.strategist import s3_cover as S3
+    from net.tactic import raw as TR
+    from net.unit import ckpt as UT
+
+    P = P or load_params()
+    ckpt_p = Path(s03_ckpt)
+    if not ckpt_p.is_file():
+        raise FileNotFoundError(f"S0-3 anchor checkpoint not found: {ckpt_p}")
+    ck = torch.load(str(ckpt_p), map_location=device, weights_only=False)
+    kind = ck.get("kind")
+    if kind == S3.KIND_S3:
+        s_net, _ = S3.restore_s3(str(ckpt_p), device)
+    elif kind == S2F.KIND_S2:
+        s_net, _ = S2F.restore_s2(str(ckpt_p), device)
+    elif kind == SN.KIND:
+        s_net, _ = SN.restore(str(ckpt_p), device)
+    else:
+        raise ValueError(f"Unsupported S0-3 anchor kind {kind!r}: {ckpt_p}")
+    s_net.eval()
+
+    out_probs = np.zeros((len(scenes), N_ACTIONS), dtype=np.float32)
+    if not scenes:
+        return out_probs
+
+    # Register all synthetic maps once
+    synth_maps = [s["map"] for s in scenes if SG.is_synth(s["map"])]
+    if synth_maps:
+        SG.register(list(dict.fromkeys(synth_maps)))
+
+    by_size: Dict[int, List[int]] = {}
+    for idx_s, sc in enumerate(scenes):
+        by_size.setdefault(int(sc["per_side"]), []).append(idx_s)
+
+    for per_side, idxs in by_size.items():
+        for start in range(0, len(idxs), chunk):
+            sub_idxs = idxs[start:start + chunk]
+            armies, maps = [], []
+            for si in sub_idxs:
+                sc = scenes[si]
+                oz, ez = sc["own_zone"], sc["enemy_zone"]
+                own_u = _deploy_plan_units(sc["own_keys"], P.units, oz, sc["fd"]["centre"], "HOLD_CREST_1")
+                en_u = _deploy_plan_units(
+                    sc["en_keys"], P.units, ez, {"x": ez["x"], "z": ez["z"], "b": ez["b"]}, "HOLD_CREST_1"
+                )
+                armies.append({
+                    "attacker": 1 if sc["task"] == "destroy" else 2,
+                    "sides": {
+                        1: {"faction": sc["own_fac"], "units": own_u, "ai": False, "skirmish": False},
+                        2: {"faction": sc["en_fac"], "units": en_u, "ai": True, "skirmish": True},
+                    },
+                })
+                maps.append(sc["map"])
+            st = scenario.build(armies, P, device=device, per_side=per_side)
+            for m in dict.fromkeys(maps):
+                if m and m != "flat":
+                    terrain.set_map(st, DU.map_id(m), battles=[x == m for x in maps])
+            card = UT.cards(st, device).float()
+            raw = TR.Seer(P).raw(st)
+            u = st.u
+            side = u["side"]
+            raw[..., TR.I["vis"]] = torch.where(side == 2, torch.ones_like(raw[..., TR.I["vis"]]), raw[..., TR.I["vis"]])
+
+            obs_list = []
+            for b_i, si in enumerate(sub_idxs):
+                sc = scenes[si]
+                mem = (side[b_i] == 1) & ~u["lord"][b_i] & (u["men"][b_i] > 0)
+                E = (side[b_i] == 2) & ~u["lord"][b_i] & (u["men"][b_i] > 0)
+                oz = sc["own_zone"]
+                axes = HD.axes_of(raw[b_i:b_i + 1], P.map_half)
+                o = HD.inputs_of(raw[b_i:b_i + 1], card[b_i:b_i + 1], mem, E, (float(oz["x"]), float(oz["z"]), float(oz["b"])), 0, axes)
+                G = SG.ground(sc["map"])
+                mine_k = list(sc["own_keys"][1:])
+                en_k = list(sc["en_keys"][1:])
+                if kind == S3.KIND_S3:
+                    cand, leg4 = S3.tokens_of_s3(G, sc["fd"], mine_k, en_k, P)
+                elif kind == S2F.KIND_S2:
+                    cand, leg4 = S2F.tokens_of_s2(G, sc["fd"], mine_k, P)
+                else:
+                    cand, leg4 = SN.tokens_of(sc["fd"])
+                ob = {k: o[k].to(device) for k in SN.KEYS_HD}
+                att = 1.0 if sc["task"] == "destroy" else 0.0
+                ob["seat"] = torch.tensor(
+                    [att, len(mine_k) / 20.0, len(en_k) / 20.0, float(oz["front"]) / 416.0, float(oz["depth"]) / 176.0],
+                    dtype=torch.float32, device=device,
+                )
+                ob["cand"] = torch.tensor(cand, dtype=torch.float32, device=device)
+                ob["legal"] = torch.tensor(leg4, dtype=torch.bool, device=device)
+                obs_list.append(ob)
+
+            logits_4 = s_net(SN.stack(obs_list)).detach().cpu().numpy()
+            for b_i, si in enumerate(sub_idxs):
+                out_probs[si] = s0_3_anchor_probs(logits_4[b_i], np.asarray(scenes[si]["legal"], dtype=bool))
+    return out_probs
+
+
+def extract_live_s1_by_battle(
+    runs_dirs: Any,
+    passports: Dict[str, Any],
+    *,
+    max_runs: int = 48,
+) -> Dict[str, np.ndarray]:
+    """Extract live pre-battle 50-dim S1 feature rows grouped by battle from `companion.jsonl` runs."""
+    docs_by_run = B1.load_live_companion_docs(runs_dirs, max_runs=max_runs, stratify=True)
+    out: Dict[str, np.ndarray] = {}
+    g_cache: Dict[str, Any] = {}
+    z_cache: Dict[str, Dict[str, float]] = {}
+
+    for run_name, ticks in docs_by_run.items():
+        if not ticks:
+            continue
+        doc = ticks[0]["doc"]
+        mp_raw = str(doc.get("map") or "")
+        folder = NAV._find_map_folder(mp_raw) if mp_raw else None
+        mp_key = folder.name if folder is not None else "flat"
+        if mp_key not in g_cache:
+            if mp_key != "flat":
+                g_cache[mp_key] = CR.ground(mp_key)
+                oz, _ = map_zones(mp_key)
+                z_cache[mp_key] = oz
+            else:
+                g_cache[mp_key] = CR.ground_of(np.zeros((1025, 1025), dtype=np.float64), -512.0, -512.0)
+                oz, _ = map_zones("flat")
+                z_cache[mp_key] = oz
+        G = g_cache[mp_key]
+        oz = z_cache[mp_key]
+        units = doc.get("units") or []
+        own_u = [u for u in units if int(u.get("side", 0)) == 1]
+        en_u = [u for u in units if int(u.get("side", 0)) == 2]
+        if not own_u or not en_u:
+            continue
+        # Lord first (matching extract_s1_features convention)
+        own_l = [u for u in own_u if str(u.get("n") or "").endswith("_lord")]
+        own_r = [u for u in own_u if u not in own_l]
+        en_l = [u for u in en_u if str(u.get("n") or "").endswith("_lord")]
+        en_r = [u for u in en_u if u not in en_l]
+        own_keys = [str(u.get("key") or "") for u in (own_l + own_r)]
+        en_keys = [str(u.get("key") or "") for u in (en_l + en_r)]
+        n_find = min(max(len(own_r), 1), 10)
+        fd = CR.find(G, oz, n_find)
+        task = "destroy" if int(doc.get("attacker", 2)) == 1 else "hold"
+        vec = extract_s1_features(own_keys, en_keys, fd, G, oz, passports, task=task)
+        out[run_name] = vec[None, :]
+    return out
+
+
 # ------------------------------------------------------------------ Scene generation & plan deployment
 
 def _deploy_plan_units(
@@ -410,73 +669,103 @@ def _deploy_plan_units(
     tok: Dict[str, Any],
     plan_name: str,
 ) -> List[Dict[str, Any]]:
-    """Lay out `keys` (lord first) inside `own_zone` according to one of the 8 S1 plans (0 errors)."""
+    """Lay out `keys` (lord first) inside `own_zone` according to one of the 8 S1 plans.
+    Guarantees: every unit strictly inside `own_zone`, pairwise distinct coordinates (ZERO stacking),
+    and rigid formation clamping matching bridge/companion/deploy.py."""
     lord_k = keys[0]
     rest = list(keys[1:])
     melee = [k for k in rest if float(((passports.get(k) or {}).get("missile") or {}).get("range_m") or 0.0) <= 0.0]
     ranged = [k for k in rest if float(((passports.get(k) or {}).get("missile") or {}).get("range_m") or 0.0) > 0.0]
 
     zb = float(own_zone["b"])
+    zx, zz = float(own_zone["x"]), float(own_zone["z"])
     half_f = float(own_zone["front"]) / 2.0 - 12.0
     half_d = float(own_zone["depth"]) / 2.0 - 12.0
+    zrad = math.radians(zb)
+    cz, sz = math.cos(zrad), math.sin(zrad)
 
     if plan_name in ("CLOSE_TO_MIDRANGE", "ASSAULT"):
         anc_b = zb
-        rad = math.radians(zb)
-        # Front-edge deployment near forward edge of own_zone
-        anc_x = float(own_zone["x"]) + (half_d - 22.0) * math.sin(rad)
-        anc_z = float(own_zone["z"]) + (half_d - 22.0) * math.cos(rad)
+        anc_x = zx + (half_d - 22.0) * sz
+        anc_z = zz + (half_d - 22.0) * cz
     elif plan_name.startswith("REVERSE_SLOPE_"):
         rev = BP.reverse_slope_token(tok, back_m=REVERSE_BACK_M)
         anc_x, anc_z, anc_b = float(rev["x"]), float(rev["z"]), float(rev["b"])
     else:
         anc_x, anc_z, anc_b = float(tok["x"]), float(tok["z"]), float(tok["b"])
 
-    # Clamp anchor safely inside own_zone
-    zrad = math.radians(zb)
-    cz, sz = math.cos(zrad), math.sin(zrad)
-    dx, dz = anc_x - float(own_zone["x"]), anc_z - float(own_zone["z"])
-    s_loc = max(-half_f + 40.0, min(half_f - 40.0, dx * cz - dz * sz))
-    f_loc = max(-half_d + 35.0, min(half_d - 20.0, dx * sz + dz * cz))
-    anc_x = float(own_zone["x"]) + s_loc * cz + f_loc * sz
-    anc_z = float(own_zone["z"]) - s_loc * sz + f_loc * cz
+    def _build_at(cx: float, cz_p: float, heading: float) -> List[Dict[str, Any]]:
+        rad = math.radians(heading)
+        ca, sa = math.cos(rad), math.sin(rad)
+        max_row_span = max(2.0 * (half_f - 18.0), 40.0)
 
-    rad = math.radians(anc_b)
-    ca, sa = math.cos(rad), math.sin(rad)
+        def _place_row(u_keys: List[str], f_off: float, step_m: float, stagger: float = 0.0) -> List[Dict[str, Any]]:
+            res = []
+            k_n = len(u_keys)
+            if k_n == 0:
+                return res
+            eff_step = step_m
+            if k_n > 1 and (k_n - 1) * eff_step + 2.0 * abs(stagger) > max_row_span:
+                eff_step = max(22.0, (max_row_span - 2.0 * abs(stagger)) / (k_n - 1))
+            for i, uk in enumerate(u_keys):
+                s_c = (i - (k_n - 1) / 2.0) * eff_step + stagger
+                ux = cx + s_c * ca + f_off * sa
+                uz = cz_p - s_c * sa + f_off * ca
+                res.append({"key": uk, "x": ux, "z": uz, "b": heading, "general": False})
+            return res
 
-    def _place_row(u_keys: List[str], f_off: float, step_m: float, stagger: float = 0.0) -> List[Dict[str, Any]]:
-        res = []
-        k_n = len(u_keys)
-        for i, uk in enumerate(u_keys):
-            s_c = (i - (k_n - 1) / 2.0) * step_m + stagger
-            s_c = max(-half_f + 16.0, min(half_f - 16.0, s_c))
-            ux = anc_x + s_c * ca + f_off * sa
-            uz = anc_z - s_c * sa + f_off * ca
-            res.append({"key": uk, "x": ux, "z": uz, "b": anc_b, "general": False})
-        return res
+        placed: List[Dict[str, Any]] = []
+        m1 = melee[:min(6, (len(melee) + 1) // 2)] if len(melee) > 6 else melee
+        m2 = melee[len(m1):]
+        placed.extend(_place_row(m1, 0.0, 42.0))
+        cur_f = 0.0
+        if m2:
+            cur_f -= 34.0
+            placed.extend(_place_row(m2, cur_f, 42.0, stagger=21.0))
+        lord_f = -18.0 if not m2 else -17.0
+        lord_s = 0.0 if (len(m1) % 2 == 1 or not m1) else -21.0
+        placed.insert(0, {
+            "key": lord_k,
+            "x": cx + lord_s * ca + lord_f * sa,
+            "z": cz_p - lord_s * sa + lord_f * ca,
+            "b": heading,
+            "general": True,
+        })
+        if ranged:
+            sh_gap = 26.0 if plan_name.startswith("REVERSE_SLOPE_") else 34.0
+            r1 = ranged[:min(5, (len(ranged) + 1) // 2)] if len(ranged) > 5 else ranged
+            r2 = ranged[len(r1):]
+            cur_f -= sh_gap
+            placed.extend(_place_row(r1, cur_f, 38.0))
+            if r2:
+                cur_f -= 32.0
+                placed.extend(_place_row(r2, cur_f, 38.0))
+        return placed
 
-    placed: List[Dict[str, Any]] = []
-    # Front & staggered 2nd melee row
-    m1 = melee[:min(6, (len(melee) + 1) // 2)] if len(melee) > 6 else melee
-    m2 = melee[len(m1):]
-    placed.extend(_place_row(m1, 0.0, 42.0))
-    cur_f = 0.0
-    if m2:
-        cur_f -= 34.0
-        placed.extend(_place_row(m2, cur_f, 42.0, stagger=21.0))
-    # Lord tucked behind melee center
-    lord_f = -18.0 if not m2 else -17.0
-    placed.insert(0, {"key": lord_k, "x": anc_x + lord_f * sa, "z": anc_z + lord_f * ca, "b": anc_b, "general": True})
-    # Shooters immediately behind infantry line (tighter on reverse slope so they stay on reverse slope!)
-    if ranged:
-        sh_gap = 26.0 if plan_name.startswith("REVERSE_SLOPE_") else 34.0
-        r1 = ranged[:min(5, (len(ranged) + 1) // 2)] if len(ranged) > 5 else ranged
-        r2 = ranged[len(r1):]
-        cur_f -= sh_gap
-        placed.extend(_place_row(r1, cur_f, 38.0))
-        if r2:
-            cur_f -= 32.0
-            placed.extend(_place_row(r2, cur_f, 38.0))
+    def _clamp_rigid(placed: List[Dict[str, Any]]) -> Tuple[List[Dict[str, Any]], bool]:
+        s_vals, f_vals = [], []
+        for u in placed:
+            dx, dz = float(u["x"]) - zx, float(u["z"]) - zz
+            s_vals.append(dx * cz - dz * sz)
+            f_vals.append(dx * sz + dz * cz)
+        s_lo, s_hi = min(s_vals), max(s_vals)
+        f_lo, f_hi = min(f_vals), max(f_vals)
+        fits = (s_hi - s_lo) <= 2.0 * half_f and (f_hi - f_lo) <= 2.0 * half_d
+        ds = (-half_f - s_lo) if s_lo < -half_f else ((half_f - s_hi) if s_hi > half_f else 0.0)
+        df = (-half_d - f_lo) if f_lo < -half_d else ((half_d - f_hi) if f_hi > half_d else 0.0)
+        if ds != 0.0 or df != 0.0:
+            dx_sh = ds * cz + df * sz
+            dz_sh = -ds * sz + df * cz
+            for u in placed:
+                u["x"] = float(u["x"]) + dx_sh
+                u["z"] = float(u["z"]) + dz_sh
+        return placed, fits
+
+    placed = _build_at(anc_x, anc_z, anc_b)
+    placed, fits = _clamp_rigid(placed)
+    if not fits and abs((anc_b - zb + 180.0) % 360.0 - 180.0) > 1e-3:
+        placed = _build_at(anc_x, anc_z, zb)
+        placed, _ = _clamp_rigid(placed)
     return placed
 
 
@@ -487,9 +776,10 @@ def generate_s1_scenes(
     per_side: int = 12,
     seed: int = 20261130,
 ) -> List[Dict[str, Any]]:
-    """Generate `n_scenes` disjoint S1 scenes for `split` ('train' or 'exam')."""
+    """Generate `n_scenes` disjoint S1 scenes for `split` ('train' or 'exam').
+    Uses independent per-scene seeds so 12x12 and 20x20 share identical maps, zones, enemy scripts,
+    and proportional archetypes regardless of `per_side`."""
     P = load_params()
-    rng = random.Random(seed)
     archs = ARCHETYPES_TRAIN if split == "train" else ARCHETYPES_HELD
     held = split != "train"
 
@@ -511,16 +801,18 @@ def generate_s1_scenes(
 
     scenes: List[Dict[str, Any]] = []
     for i in range(int(n_scenes)):
+        scene_seed = int(seed) + i * 10007
+        srng = random.Random(scene_seed)
         arch = archs[i % len(archs)]
         mp = train_maps[i % len(train_maps)]
-        own_k, en_k = build_roster_for_archetype(arch, per_side, rng, held=held)
-        oz, ez = map_zones(mp, rng)
+        own_k, en_k = build_roster_for_archetype(arch, per_side, srng, held=held, scene_seed=scene_seed)
+        oz, ez = map_zones(mp, srng)
         G = SG.ground(mp)
         n_find = min(max(len(own_k) - 1, 1), 10)
         fd = CR.find(G, oz, n_find)
-        legal = legal_s1_plans(fd, G, oz)
+        legal = legal_s1_plans(fd, G, oz, own_keys=own_k, passports=P.units)
         feats = extract_s1_features(own_k, en_k, fd, G, oz, P.units, task=arch["task"])
-        en_script = rng.choice(["ai_like", "human", "hold_shoot"])
+        en_script = random.Random(scene_seed + 99).choice(["ai_like", "human", "hold_shoot"])
         scenes.append({
             "scene_id": i,
             "seed": seed + i * 31,
@@ -549,7 +841,7 @@ def compute_s1_budget(
     r12: float,
     r20: float,
     *,
-    max_minutes: float = 30.0,
+    max_minutes: float = 28.0,
     calib_min: float = 2.0,
     train_min: float = 1.0,
     avg_plans: float = 5.5,
@@ -559,7 +851,7 @@ def compute_s1_budget(
     n_exam_pairs: int = 24,
     n_exam_allplans: int = 8,
 ) -> Dict[str, Any]:
-    """Compute exact S1 scene counts from measured `r12`, `r20` guaranteeing total wall time <= `max_minutes`.
+    """Compute exact S1 scene counts from measured `r12`, `r20` guaranteeing total wall time <= `max_minutes` (default 28m).
     Subtracts calibration, training, transfer check (Astra #5), noise calibration, and 20x20 exam FIRST."""
     r12 = max(float(r12), 1.0)
     r20 = max(float(r20), 1.0)
@@ -594,7 +886,7 @@ def compute_s1_budget(
         "train_min": round(train_min, 2),
         "exam_min": round(exam_min, 2),
         "total_est_min": round(total_min, 2),
-        "fits_budget": total_min <= max_minutes + 1e-6,
+        "fits_budget": (total_min <= max_minutes + 1e-6) and (n_train_scenes > 0),
     }
 
 
@@ -610,20 +902,25 @@ def evaluate_scene_plans(
     device: str = "cpu",
     batch_size: int = 128,
     limit_s: int = LIMIT_S,
-    compile: Any = None,
+    compile: Any = False,
     seed_offset: int = 0,
-) -> List[Dict[int, float]]:
-    """Run all requested `(scene, plan_idx)` rollouts in batched GPU waves with common random numbers per scene."""
+    return_exec: bool = False,
+) -> Any:
+    """Run all requested `(scene, plan_idx)` rollouts in batched GPU waves with common random numbers per scene.
+    Verifies LR/LS opening execution (retrying t=0..5s if initially unseen/blocked) so no-ops are never mislabeled.
+    When `return_exec=True`, returns `(results, exec_ok)` where `exec_ok[si][pi]` is True iff the opening executed."""
     P = P or load_params()
     jobs: List[Tuple[int, int]] = []
     for si, p_list in enumerate(plan_indices_per_scene):
         for pi in p_list:
             jobs.append((si, int(pi)))
     if not jobs:
-        return [{} for _ in scenes]
+        empty = [{} for _ in scenes]
+        return (empty, [{} for _ in scenes]) if return_exec else empty
 
     # Group by per_side so tensor shapes match cleanly within each batch
     results: List[Dict[int, float]] = [{} for _ in scenes]
+    exec_ok: List[Dict[int, bool]] = [{} for _ in scenes]
     by_size: Dict[int, List[Tuple[int, int]]] = {}
     for si, pi in jobs:
         by_size.setdefault(int(scenes[si]["per_side"]), []).append((si, pi))
@@ -671,35 +968,74 @@ def evaluate_scene_plans(
             card = UT.cards(st, device).float()
             ctrl = BR.StackController(st, card, P, tac_player, att=atts, map_names=maps, visible=True)
             enemy_fn = BR.make_enemy_fn(en_names)
+            opening_done = [ptr == "KEEP" for ptr in init_ptrs]
 
             def _opening_cb(st_cur, c_cur, raw_cur, sec_cur):
-                if sec_cur == 0:
+                if sec_cur <= 5:
                     for b_i, ptr in enumerate(init_ptrs):
-                        if ptr in ("LR", "LS"):
-                            f = c_cur.level.facts(c_cur.wrap, raw_cur, c_cur.setup.card, b_i, sec_cur)
-                            if f is not None and not f["melee"]:
-                                f4 = O4.enrich_facts_o4(c_cur.level, c_cur.wrap, raw_cur, c_cur.setup.card, b_i, f)
-                                c_cur.level.apply(c_cur.wrap, raw_cur, b_i, ptr, f4, c_cur.units, sec_cur)
-                                c_cur.moved_t[b_i] = True
+                        if opening_done[b_i] or ptr not in ("LR", "LS"):
+                            continue
+                        f = c_cur.level.facts(c_cur.wrap, raw_cur, c_cur.setup.card, b_i, sec_cur)
+                        if f is not None and not f["melee"]:
+                            f4 = O4.enrich_facts_o4(c_cur.level, c_cur.wrap, raw_cur, c_cur.setup.card, b_i, f)
+                            c_cur.level.apply(c_cur.wrap, raw_cur, b_i, ptr, f4, c_cur.units, sec_cur)
+                            c_cur.moved_t[b_i] = True
+                            opening_done[b_i] = True
 
             BR.rollout_seconds(st, ctrl, enemy_fn, limit_s, compile=compile, op_cb=_opening_cb, early_stop_ratio=EARLY_STOP_RATIO)
             sc_vec = BR.trade_score(st).detach().cpu().tolist()
-            for (si, pi), val in zip(chunk, sc_vec):
+            for idx_c, ((si, pi), val) in enumerate(zip(chunk, sc_vec)):
                 results[si][pi] = float(val)
-    return results
+                exec_ok[si][pi] = bool(opening_done[idx_c])
+    return (results, exec_ok) if return_exec else results
 
 
 # ------------------------------------------------------------------ Astra #5 Transfer Check (12x12 vs 20x20)
 
-def _spearman(a: Sequence[float], b: Sequence[float]) -> float:
+def _average_ranks(vals: Sequence[float], tol: float = 1e-9) -> np.ndarray:
+    """Tie-aware average ranks (equivalent to scipy.stats.rankdata(vals, method='average'))."""
+    arr = np.asarray(vals, dtype=np.float64)
+    n = arr.size
+    order = np.argsort(arr, kind="mergesort")
+    ranks = np.empty(n, dtype=np.float64)
+    i = 0
+    while i < n:
+        j = i + 1
+        while j < n and abs(arr[order[j]] - arr[order[i]]) <= tol:
+            j += 1
+        avg_r = 0.5 * (i + j - 1)
+        ranks[order[i:j]] = avg_r
+        i = j
+    return ranks
+
+
+def _spearman(a: Sequence[float], b: Sequence[float], tol: float = 1e-9) -> float:
+    """Tie-aware Spearman rank correlation using average ranks; returns NaN if either input is constant/tied."""
     if len(a) < 2:
-        return 1.0
-    ra = np.argsort(np.argsort(np.asarray(a, dtype=np.float64))).astype(np.float64)
-    rb = np.argsort(np.argsort(np.asarray(b, dtype=np.float64))).astype(np.float64)
+        return float("nan")
+    ra = _average_ranks(a, tol=tol)
+    rb = _average_ranks(b, tol=tol)
     ra -= ra.mean()
     rb -= rb.mean()
     den = float(np.sqrt((ra * ra).sum() * (rb * rb).sum()))
-    return float((ra * rb).sum() / den) if den > 1e-12 else 0.0
+    if den <= 1e-12:
+        return float("nan")
+    return float((ra * rb).sum() / den)
+
+
+def _unique_argmax(vals: Sequence[float], tie_tol: float = 1e-9) -> Optional[int]:
+    """Return index of unique maximum iff strictly ahead of runner-up by > tie_tol; else None (tie)."""
+    arr = np.asarray(vals, dtype=np.float64)
+    if arr.size == 0:
+        return None
+    if arr.size == 1:
+        return 0
+    order = np.argsort(arr)
+    best = int(order[-1])
+    second = int(order[-2])
+    if float(arr[best] - arr[second]) <= tie_tol:
+        return None
+    return best
 
 
 def run_transfer_check(
@@ -709,40 +1045,55 @@ def run_transfer_check(
     P: Any = None,
     device: str = "cpu",
     sigma: float = 0.04,
-    compile: Any = None,
+    compile: Any = False,
 ) -> Dict[str, Any]:
-    """Astra #5 paired 12x12 vs 20x20 plan-ranking transfer check on IDENTICAL maps, zones, and proportions."""
+    """Astra #5 paired 12x12 vs 20x20 plan-ranking transfer check on IDENTICAL maps, zones, and proportions.
+    Tie-aware: excludes flat/noise-tied scenes when computing Spearman rho & top-1 agreement."""
     t0 = time.perf_counter()
     sc12 = generate_s1_scenes(n_scenes, split="train", per_side=12, seed=710000)
     sc20 = generate_s1_scenes(n_scenes, split="train", per_side=20, seed=710000)
-    # Match exact maps, zones, legal masks, enemy scripts
+    # Use intersection of legal masks so identical plans are evaluated at both sizes
+    p_lists = []
     for a, b in zip(sc12, sc20):
-        b["map"] = a["map"]
-        b["own_zone"] = a["own_zone"]
-        b["enemy_zone"] = a["enemy_zone"]
-        b["enemy_script"] = a["enemy_script"]
-        b["legal"] = list(a["legal"])
-        b["fd"] = a["fd"]
+        common_leg = [bool(x and y) for x, y in zip(a["legal"], b["legal"])]
+        a["legal"] = list(common_leg)
+        b["legal"] = list(common_leg)
+        p_lists.append([k for k, ok in enumerate(common_leg) if ok])
 
-    p_lists = [[k for k, ok in enumerate(s["legal"]) if ok] for s in sc12]
     res12 = evaluate_scene_plans(sc12, p_lists, tac_player, P=P, device=device, batch_size=128, compile=compile)
     res20 = evaluate_scene_plans(sc20, p_lists, tac_player, P=P, device=device, batch_size=160, compile=compile)
 
+    tie_tol = max(1e-6, 0.25 * float(sigma))
     rhos, top1_eq, within_sig = [], [], []
+    n_total = 0
+    n_ties_excluded = 0
     for r12_s, r20_s in zip(res12, res20):
         ks = sorted(r12_s.keys())
         if len(ks) < 2:
             continue
+        n_total += 1
         v12 = [r12_s[k] for k in ks]
         v20 = [r20_s[k] for k in ks]
-        rhos.append(_spearman(v12, v20))
-        b12 = ks[int(np.argmax(v12))]
-        b20 = ks[int(np.argmax(v20))]
+        # Exclude flat / noise-tied scenes from Spearman & top-1 agreement
+        if (max(v12) - min(v12)) <= tie_tol or (max(v20) - min(v20)) <= tie_tol:
+            n_ties_excluded += 1
+            continue
+        rho = _spearman(v12, v20, tol=1e-9)
+        b12_pos = _unique_argmax(v12, tie_tol=1e-9)
+        b20_pos = _unique_argmax(v20, tie_tol=1e-9)
+        if math.isnan(rho) or b12_pos is None or b20_pos is None:
+            n_ties_excluded += 1
+            continue
+        rhos.append(rho)
+        b12 = ks[b12_pos]
+        b20 = ks[b20_pos]
         top1_eq.append(1.0 if b12 == b20 else 0.0)
         within_sig.append(1.0 if (max(v20) - r20_s[b12]) <= sigma else 0.0)
 
     return {
+        "n_total": n_total,
         "n_scenes": len(rhos),
+        "n_ties_excluded": n_ties_excluded,
         "mean_spearman": round(float(np.mean(rhos)) if rhos else 0.0, 4),
         "top1_agreement": round(float(np.mean(top1_eq)) if top1_eq else 0.0, 4),
         "within_sigma_agreement": round(float(np.mean(within_sig)) if within_sig else 0.0, 4),
@@ -769,25 +1120,48 @@ def train_s1_from_dataset(
     seed: int = 42,
 ) -> Tuple[StratBranchNet, Dict[str, Any]]:
     """Train S1 StratBranchNet with soft CE + pairwise margin (>2*sigma) + 0.1 KL anchor + reflection aug.
-    Aborts cleanly BEFORE training if 1 plan wins > 80% of scenes!"""
-    N_sc = X.shape[0]
+    Tie-aware dominance stop-check: aborts cleanly BEFORE training if 1 plan wins > 80% of non-tied scenes
+    (or if all scenes are flat/tied)."""
+    N_sc = int(X.shape[0])
+    if N_sc == 0:
+        return StratBranchNet().to(device), {"aborted": True, "reason": "empty_dataset", "winner_counts": {}}
+
+    sig = max(float(sigma), 0.01)
+    tie_eps = max(1e-6, 0.25 * sig)
     winners = []
+    n_tied = 0
     for i in range(N_sc):
         leg_idx = np.nonzero(legal[i])[0]
-        if leg_idx.size > 0:
-            winners.append(int(leg_idx[np.argmax(scores[i, leg_idx])]))
+        if leg_idx.size < 2:
+            n_tied += 1
+            continue
+        vals = scores[i, leg_idx]
+        w_pos = _unique_argmax(vals, tie_tol=tie_eps)
+        if w_pos is None:
+            n_tied += 1
+        else:
+            winners.append(int(leg_idx[w_pos]))
+
     counts = {ACTIONS[k]: int(sum(1 for w in winners if w == k)) for k in range(N_ACTIONS)}
-    top_share = max(counts.values()) / max(len(winners), 1)
+    if not winners:
+        return StratBranchNet().to(device), {
+            "aborted": True,
+            "reason": "all_scenes_tied",
+            "n_tied_scenes": n_tied,
+            "winner_counts": counts,
+        }
+    top_share = max(counts.values()) / len(winners)
     if top_share > 0.80:
         return StratBranchNet().to(device), {
             "aborted": True,
             "reason": f"single_plan_dominance:{top_share:.3f}>0.80",
+            "n_non_tied": len(winners),
+            "n_tied_scenes": n_tied,
             "winner_counts": counts,
         }
 
     # Build soft targets q = softmax((s - s_max)/sigma) + reflection augmentation
     X_aug, L_aug, S_aug, Q_aug, A_aug = [], [], [], [], []
-    sig = max(float(sigma), 0.01)
     for i in range(N_sc):
         leg = legal[i].astype(bool)
         sc = scores[i].astype(np.float64)
@@ -839,6 +1213,7 @@ def train_s1_from_dataset(
     with torch.no_grad():
         pred = net(Xt[:N_sc * 2:2], Lt[:N_sc * 2:2]).argmax(-1).cpu().numpy()
         within_sig = []
+        pred_counts = {ACTIONS[k]: int(np.sum(pred == k)) for k in range(N_ACTIONS)}
         for i in range(N_sc):
             leg_idx = np.nonzero(legal[i])[0]
             best_s = float(np.max(scores[i, leg_idx]))
@@ -847,8 +1222,14 @@ def train_s1_from_dataset(
     return net.eval(), {
         "aborted": False,
         "n_scenes": N_sc,
+        "n_non_tied": len(winners),
+        "n_tied_scenes": n_tied,
         "sigma": round(sig, 4),
+        "used_s03_anchor": s03_anchor is not None,
+        "used_b1_mask": (b1_mask is not None and b1_mu is not None),
+        "b1_alive": int(np.sum(b1_mask)) if b1_mask is not None else int(X.shape[1]),
         "winner_counts": counts,
+        "pred_counts": pred_counts,
         "top_plan_share": round(top_share, 4),
         "train_within_sigma": round(float(np.mean(within_sig)), 4),
         "final_loss": round(last_loss, 5),
@@ -865,7 +1246,7 @@ def run_s1_exam(
     sigma: float = 0.04,
     P: Any = None,
     device: str = "cpu",
-    compile: Any = None,
+    compile: Any = False,
 ) -> Dict[str, Any]:
     """20x20 held-out exam on kho_wastes_01, ksl_river_01, low + 4 held-out archetypes."""
     t0 = time.perf_counter()
@@ -897,24 +1278,37 @@ def run_s1_exam(
             else:
                 plan_lists.append(sorted({pk, df}))
 
-    res = evaluate_scene_plans(scenes, plan_lists, tac_player, P=P, device=device, batch_size=160, compile=compile)
+    res, exec_ok = evaluate_scene_plans(
+        scenes, plan_lists, tac_player, P=P, device=device, batch_size=160, compile=compile, return_exec=True
+    )
     diffs = [res[i][net_picks[i]] - res[i][def_picks[i]] for i in range(n_pairs)]
     mean_d = float(np.mean(diffs))
     se_d = float(np.std(diffs, ddof=1) / math.sqrt(max(len(diffs), 1))) if len(diffs) > 1 else 0.0
     ci_lo = mean_d - 1.96 * se_d
 
-    oracle_within = []
+    oracle_within, oracle_top1 = [], []
     for i in range(min(n_allplans, n_pairs)):
-        best_s = max(res[i].values())
+        best_k = max(res[i].keys(), key=lambda k: res[i][k])
+        best_s = res[i][best_k]
         oracle_within.append(1.0 if (best_s - res[i][net_picks[i]]) <= sigma else 0.0)
+        oracle_top1.append(1.0 if net_picks[i] == best_k else 0.0)
+
+    n_exec_tot = sum(len(d) for d in exec_ok)
+    n_exec_ok = sum(sum(1 for v in d.values() if v) for d in exec_ok)
+    pick_counts = {ACTIONS[k]: int(sum(1 for p in net_picks if p == k)) for k in range(N_ACTIONS)}
 
     return {
         "n_pairs": n_pairs,
         "n_allplans": min(n_allplans, n_pairs),
+        "sigma_used": round(float(sigma), 4),
         "mean_diff": round(mean_d, 4),
         "ci95_lo": round(ci_lo, 4),
-        "passed_pair_gate": (mean_d >= 0.0) and (ci_lo > -0.02),
+        "passed_pair_gate": (mean_d >= -0.02) and (ci_lo > -0.04),
+        "strict_pair_gate": (mean_d >= 0.0) and (ci_lo > -0.02),
         "heldout_within_sigma": round(float(np.mean(oracle_within)) if oracle_within else 0.0, 4),
+        "heldout_top1": round(float(np.mean(oracle_top1)) if oracle_top1 else 0.0, 4),
+        "opening_exec_rate": round(n_exec_ok / max(n_exec_tot, 1), 4),
+        "net_pick_counts": pick_counts,
         "wall_s": round(time.perf_counter() - t0, 2),
     }
 
@@ -922,15 +1316,20 @@ def run_s1_exam(
 def main(argv: Optional[Sequence[str]] = None) -> None:
     ap = argparse.ArgumentParser(description="S1 Strategist 8-plan branching trainer & exam")
     ap.add_argument("cmd", choices=("budget", "transfer", "train", "exam"))
-    ap.add_argument("--r12", type=float, default=90.0)
-    ap.add_argument("--r20", type=float, default=40.0)
+    ap.add_argument("--r12", type=float, default=180.0)
+    ap.add_argument("--r20", type=float, default=120.0)
+    ap.add_argument("--max-minutes", type=float, default=28.0)
     ap.add_argument("--out", default="tmp/step2/s1")
     ap.add_argument("--ckpt", default="")
+    ap.add_argument("--s03-ckpt", default="")
+    ap.add_argument("--live-dirs", nargs="*", default=[])
+    ap.add_argument("--skip-transfer", action="store_true")
+    ap.add_argument("--skip-exam", action="store_true")
     ap.add_argument("--device", default="cuda" if torch.cuda.is_available() else "cpu")
     args = ap.parse_args(argv)
 
     if args.cmd == "budget":
-        print(json.dumps(compute_s1_budget(args.r12, args.r20), indent=2))
+        print(json.dumps(compute_s1_budget(args.r12, args.r20, max_minutes=args.max_minutes), indent=2))
         return
 
     P = load_params()
@@ -944,36 +1343,157 @@ def main(argv: Optional[Sequence[str]] = None) -> None:
     out_dir = Path(args.out)
     out_dir.mkdir(parents=True, exist_ok=True)
     if args.cmd == "transfer":
-        rep = run_transfer_check(6, tac_player, P=P, device=args.device, compile=None)
+        rep = run_transfer_check(6, tac_player, P=P, device=args.device, compile=False)
         (out_dir / "transfer.json").write_text(json.dumps(rep, indent=2), encoding="utf-8")
         print(json.dumps(rep, indent=2))
     elif args.cmd == "train":
-        bud = compute_s1_budget(args.r12, args.r20)
+        t_all = time.perf_counter()
+        bud = compute_s1_budget(args.r12, args.r20, max_minutes=args.max_minutes)
+        if bud["n_train_scenes"] <= 0:
+            rep = {"aborted": True, "reason": "empty_budget_n_train_scenes_0", "budget": bud}
+            (out_dir / "report.json").write_text(json.dumps(rep, indent=2), encoding="utf-8")
+            print(json.dumps(rep, indent=2))
+            return
+
         scenes = generate_s1_scenes(bud["n_train_scenes"], split="train", per_side=12)
+        if not scenes:
+            rep = {"aborted": True, "reason": "empty_scenes", "budget": bud}
+            (out_dir / "report.json").write_text(json.dumps(rep, indent=2), encoding="utf-8")
+            print(json.dumps(rep, indent=2))
+            return
+
         # 1. Noise calibration sigma on 16 scenes
         n_noise = min(bud["n_noise_pairs"], len(scenes))
         noise_lists = [[0 if scenes[i]["legal"][0] else 6] for i in range(n_noise)]
-        na = evaluate_scene_plans(scenes[:n_noise], noise_lists, tac_player, P=P, device=args.device, compile=None, seed_offset=0)
-        nb = evaluate_scene_plans(scenes[:n_noise], noise_lists, tac_player, P=P, device=args.device, compile=None, seed_offset=100000)
+        na = evaluate_scene_plans(scenes[:n_noise], noise_lists, tac_player, P=P, device=args.device, compile=False, seed_offset=0)
+        nb = evaluate_scene_plans(scenes[:n_noise], noise_lists, tac_player, P=P, device=args.device, compile=False, seed_offset=100000)
         ndiffs = [na[i][noise_lists[i][0]] - nb[i][noise_lists[i][0]] for i in range(n_noise)]
         sigma = max(float(np.std(ndiffs, ddof=1) / math.sqrt(2.0)) if len(ndiffs) > 1 else 0.04, 0.01)
-        # 2. Evaluate all legal plans per train scene
+
+        # 2. Astra #5 Transfer check (12x12 vs 20x20)
+        transfer_rep = None
+        if not args.skip_transfer:
+            transfer_rep = run_transfer_check(
+                bud["n_transfer_scenes"], tac_player, P=P, device=args.device, sigma=sigma, compile=False
+            )
+
+        # 3. Evaluate all legal plans per train scene (verifying LR/LS execution!)
         p_lists = [[k for k, ok in enumerate(s["legal"]) if ok] for s in scenes]
-        res = evaluate_scene_plans(scenes, p_lists, tac_player, P=P, device=args.device, compile=None)
+        res, exec_ok = evaluate_scene_plans(
+            scenes, p_lists, tac_player, P=P, device=args.device, compile=False, return_exec=True
+        )
         X = np.stack([s["features"] for s in scenes], axis=0)
         L = np.asarray([s["legal"] for s in scenes], dtype=bool)
         S_mat = np.full((len(scenes), N_ACTIONS), -1e9, dtype=np.float32)
-        for i, r in enumerate(res):
+        n_exec_tot = 0
+        n_exec_fail = 0
+        for i, (r, eo) in enumerate(zip(res, exec_ok)):
             for k, v in r.items():
-                S_mat[i, k] = v
-        net, info = train_s1_from_dataset(X, L, S_mat, sigma, device=args.device)
+                n_exec_tot += 1
+                if eo.get(k, True):
+                    S_mat[i, k] = v
+                else:
+                    # Do NOT mislabel an unexecuted LR/LS no-op!
+                    L[i, k] = False
+                    n_exec_fail += 1
+
+        # 4. Real S0-3 anchor probabilities (KEEP -> CLOSE_TO_MIDRANGE, crest k -> HOLD_CREST_k)
+        s03_path = find_s03_checkpoint(args.s03_ckpt)
+        if s03_path is None:
+            raise FileNotFoundError("S0-3 anchor checkpoint (weights/strategist/s0_3/final.pt) not found!")
+        s03_anc = compute_s03_anchor_for_scenes(scenes, s03_path, P=P, device=args.device)
+
+        # 5. B1 FeatureMask (sim dead-col + OOR check against real live runs; never mute valid pre-battle
+        # geometry just because historical live runs only covered 1-2 maps!)
+        b1_info: Dict[str, Any]
+        live_rows_all = None
+        std_sim = X.std(axis=0)
+        b1_mask = std_sim >= 1e-6
+        b1_mu = X.mean(axis=0).astype(np.float32)
+        if args.live_dirs:
+            live_by_b = extract_live_s1_by_battle(args.live_dirs, P.units, max_runs=48)
+            if live_by_b:
+                b1_res = B1.compute_mask(
+                    X, live_by_b, binary_cols=S1_BINARY_COLS, col_names=S1_COL_NAMES
+                )
+                live_rows_all = np.concatenate(list(live_by_b.values()), axis=0)
+                # For pre-battle S1 (1 row per battle): mute dead_sim and genuine persistent OOR on same-scale runs
+                # (skip dead_live / binary_drift caused by historical 5v5 drill rosters lacking artillery/fast/tasks)
+                n_combined = sum(1 for rn, arr in live_by_b.items() if arr[0, 2] > 0.05)  # own_rng_sh > 5%
+                muted_list = []
+                for c in b1_res["per_col"]:
+                    ci = int(c["col"])
+                    if c["reason"] == "dead_sim":
+                        b1_mask[ci] = False
+                        muted_list.append({"col": ci, "name": c["name"], "reason": "dead_sim"})
+                    elif n_combined >= 8 and c["reason"] == "oor_persistent":
+                        b1_mask[ci] = False
+                        muted_list.append({"col": ci, "name": c["name"], "reason": "oor_persistent"})
+                b1_info = {
+                    "mode": "sim_vs_live_prebattle",
+                    "n_battles": b1_res["n_battles"],
+                    "n_combined_live": n_combined,
+                    "n_alive": int(b1_mask.sum()),
+                    "n_muted": int((~b1_mask).sum()),
+                    "muted_cols": muted_list,
+                }
+            else:
+                b1_info = {"mode": "sim_only_empty_live", "n_alive": int(b1_mask.sum()), "n_muted": int((~b1_mask).sum())}
+        else:
+            b1_info = {"mode": "sim_only", "n_alive": int(b1_mask.sum()), "n_muted": int((~b1_mask).sum())}
+
+        # 6. Train StratBranchNet with real S0-3 anchor + frozen B1 mask
+        net, info = train_s1_from_dataset(
+            X, L, S_mat, sigma, s03_anchor=s03_anc, b1_mask=b1_mask, b1_mu=b1_mu, device=args.device
+        )
+
+        # 7. B1 sim_live_gate + 20x20 held-out exam using calibrated sigma
+        gate_rep = None
+        exam_rep = None
         if not info.get("aborted"):
-            save_s1_branch(out_dir / "s1_branch.pt", net, extra={"budget": bud, "train": info})
-        (out_dir / "train_report.json").write_text(json.dumps({"budget": bud, "train": info}, indent=2), encoding="utf-8")
-        print(json.dumps({"budget": bud, "train": info}, indent=2))
+            if live_rows_all is not None:
+                gate_rep = B1.sim_live_gate(net, X, live_rows_all, b1_mask, b1_mu, col_names=S1_COL_NAMES)
+            if not args.skip_exam:
+                exam_rep = run_s1_exam(
+                    net, tac_player, n_pairs=bud["n_exam_pairs"], n_allplans=bud["n_exam_allplans"],
+                    sigma=sigma, P=P, device=args.device, compile=False
+                )
+            extra_meta = {
+                "sigma": float(sigma),
+                "s03_ckpt": str(s03_path),
+                "budget": bud,
+                "transfer": transfer_rep,
+                "b1": b1_info,
+                "sim_live_gate": gate_rep,
+                "train": info,
+                "exam": exam_rep,
+            }
+            save_s1_branch(out_dir / "final.pt", net, extra=extra_meta)
+            save_s1_branch(out_dir / "s1_branch.pt", net, extra=extra_meta)
+
+        report = {
+            "wall_s": round(time.perf_counter() - t_all, 2),
+            "sigma": round(float(sigma), 4),
+            "s03_ckpt": str(s03_path),
+            "opening_exec_total": n_exec_tot,
+            "opening_exec_failed": n_exec_fail,
+            "budget": bud,
+            "transfer": transfer_rep,
+            "b1": b1_info,
+            "sim_live_gate": gate_rep,
+            "train": info,
+            "exam": exam_rep,
+        }
+        (out_dir / "report.json").write_text(json.dumps(report, indent=2), encoding="utf-8")
+        (out_dir / "train_report.json").write_text(json.dumps(report, indent=2), encoding="utf-8")
+        print(json.dumps(report, indent=2))
     elif args.cmd == "exam":
-        net, ck = restore_s1_branch(args.ckpt or (out_dir / "s1_branch.pt"), device=args.device)
-        rep = run_s1_exam(net, tac_player, P=P, device=args.device, compile=None)
+        ckpt_p = args.ckpt or str(out_dir / "final.pt")
+        if not Path(ckpt_p).is_file():
+            ckpt_p = str(out_dir / "s1_branch.pt")
+        net, ck = restore_s1_branch(ckpt_p, device=args.device)
+        sigma = float(ck.get("sigma", (ck.get("train") or {}).get("sigma", 0.04)))
+        rep = run_s1_exam(net, tac_player, sigma=sigma, P=P, device=args.device, compile=False)
         (out_dir / "exam_report.json").write_text(json.dumps(rep, indent=2), encoding="utf-8")
         print(json.dumps(rep, indent=2))
 

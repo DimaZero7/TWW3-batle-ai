@@ -138,6 +138,8 @@ class TacticChain:
         self.plans = plans if plans is not None else {}
         self.op_level, self.op_axes, self.op_next_s, self.op_notes = None, None, None, []
         self.battle_plan, self._plan_opening_ptr = None, None
+        self.o1_tracker, self.o1_crest_xy, self.o1_last_m, self.o1_last_m_t = None, None, 0, 0.0
+        self._last_doc = None
         self.last_seen, self.forest_mem = {}, {}
         self.forest_mem_hits, self.forest_mem_events = 0, 0
         # the lord line's lane instrument (lord_script.py; BAI_LORD_SCRIPT=T, watch.ps1 -LordScript T): our lord by fixed
@@ -227,11 +229,24 @@ class TacticChain:
         if self.op_net is not None:
             from net.operative import lines as LN
             from net.operative import nav as NAV
+            from net.operative import o1_branch as O1B
             att = 1 if self.op_task == "destroy" else 0
             nav_map = NAV.load_nav_map(doc.get("map"))
             self.op_level = LN.Level(1, [att], blocked=[OPS.blocked_of(doc.get("map"))], visible=True, nav=[nav_map])
             init_ptr = (self.battle_plan or {}).get("initial_op_ptr", "KEEP")
-            if init_ptr in ("LR", "LS", "LM"):
+            if self.op_kind == O1B.KIND_O1_BRANCH:
+                self.o1_tracker = O1B.O1Tracker()
+                self.o1_last_m = 0
+                self.o1_last_m_t = 0.0
+                cxy_bp = (self.battle_plan or {}).get("crest_xy")
+                if isinstance(cxy_bp, (list, tuple)) and len(cxy_bp) >= 2:
+                    self.o1_crest_xy = (float(cxy_bp[0]), float(cxy_bp[1]))
+                else:
+                    self.o1_crest_xy = O1B.find_best_crest_xy(doc.get("map"), n_units=max(len(self.members), 1))
+                self.op_next_s = 0 if init_ptr in ("LR", "LS", "LM") else 10
+                self._plan_opening_ptr = str(init_ptr) if init_ptr in ("LR", "LS", "LM") else None
+                self.start_info["crest_xy"] = list(self.o1_crest_xy) if self.o1_crest_xy is not None else None
+            elif init_ptr in ("LR", "LS", "LM"):
                 # BattlePlan t=0 coherence: execute opening phase immediately at t=0..5s (0s AFK!)
                 self.op_next_s = 0
                 self._plan_opening_ptr = str(init_ptr)
@@ -354,12 +369,233 @@ class TacticChain:
         return intended, inside
 
     @torch.no_grad()
+    def _step_op_o1(self, r, sec):
+        """Step 2 O1 compact 82-dim Operative (`operative_o1_branch_v1`):
+        O1 network makes ALL maneuver decisions directly with ZERO `outranged_override` or script overrides!
+        Only pure physical safety hygiene applies: melee lock, map-bounds clamp (inside opside._apply),
+        and no-backwards-drag on forward maneuvers (ADVANCE_MIDRANGE / ASSAULT_FRONT / PRESS_BATTERY)."""
+        import math as _math
+        from net.operative import o1_branch as O1B
+        from net.operative import o4_outranged as O4
+        from net.strategist import deploy as SDP
+        from net.common import battle_plan as BP
+
+        t_op = time.perf_counter()
+        plan_doctrine = (self.battle_plan or {}).get("doctrine") or "HOLD_CREST"
+        crest_xy = self.o1_crest_xy
+        opening_pending = self._plan_opening_ptr is not None and sec <= 10.0
+        f = self.op_level.facts(self.side, r, self.card, 0, sec)
+        if f is None:
+            if opening_pending and sec < 10.0:
+                self.op_next_s = int(sec) + 1
+            else:
+                self._plan_opening_ptr = None
+                while self.op_next_s <= sec:
+                    self.op_next_s += 10
+            self.times["op_ms"] = (time.perf_counter() - t_op) * 1000
+            self.op_notes.append({
+                "sec": float(sec), "kind": self.op_kind, "net_ptr": "KEEP", "exec_ptr": "KEEP", "ptr": "KEEP",
+                "o1_maneuver": "KEEP", "o1_net_maneuver": "KEEP", "plan_doctrine": plan_doctrine,
+                "crest_xy": list(crest_xy) if crest_xy is not None else None,
+                "reason": "unseen", "outr_override": False,
+            })
+            return {}
+        while self.op_next_s <= sec:
+            self.op_next_s += 10
+
+        had_contact = bool(getattr(self.op_level, "had_contact", [False])[0])
+        nav_map = self.op_level.nav[0] if hasattr(self.op_level, "nav") else None
+        if self._last_doc is not None:
+            vec, facts = O1B.extract_o1_from_live_doc(
+                self._last_doc,
+                self.P.units,
+                sec=float(sec),
+                doctrine=plan_doctrine,
+                maneuver_age=max(0.0, float(sec) - float(self.o1_last_m_t)),
+                had_contact=had_contact,
+                crest_xy=crest_xy,
+                nav_map=nav_map,
+                tracker=self.o1_tracker,
+            )
+        else:
+            # Fallback if step() is invoked directly without decide()
+            I = TR.I
+            S0 = r[0]
+            syn_units = []
+            for i in range(S0.shape[0]):
+                sd = int(round(float(S0[i, I["side"]].item())))
+                if sd not in (1, 2):
+                    continue
+                syn_units.append({
+                    "n": self.names[i], "side": sd, "key": self.keys[i],
+                    "x": float(S0[i, I["x"]].item()), "z": float(S0[i, I["z"]].item()),
+                    "vx": float(S0[i, I["vx"]].item()), "vz": float(S0[i, I["vz"]].item()),
+                    "men": float(S0[i, I["men"]].item()) * 100.0 if float(S0[i, I["alive"]].item()) > 0 else 0.0,
+                    "hp": float(S0[i, I["hp"]].item()), "mp": float(S0[i, I["mp"]].item()),
+                    "r": float(S0[i, I["r"]].item()) > 0, "m": float(S0[i, I["m"]].item()) > 0,
+                    "fire": float(S0[i, I["fire"]].item()) > 0, "v": float(S0[i, I["vis"]].item()) > 0,
+                    "a": float(S0[i, I["ammo"]].item()) * max(O1B._passport_total_ammo(self.P.units.get(self.keys[i]) or {}), 1.0),
+                })
+            vec, facts = O1B.extract_o1_from_live_doc(
+                {"t": sec * 1000.0, "units": syn_units},
+                self.P.units,
+                sec=float(sec),
+                doctrine=plan_doctrine,
+                maneuver_age=max(0.0, float(sec) - float(self.o1_last_m_t)),
+                had_contact=had_contact,
+                crest_xy=crest_xy,
+                nav_map=nav_map,
+                tracker=self.o1_tracker,
+            )
+
+        leg = O1B.legal_o1_maneuvers(facts)
+        xt = torch.tensor(vec[None], dtype=torch.float32, device=self.device)
+        lt = torch.tensor([leg], dtype=torch.bool, device=self.device)
+        act = int(self.op_net(xt, lt)[0].argmax().item())
+        net_man = O1B.MANEUVERS[act]
+
+        _man_to_ptr = {
+            "KEEP": "KEEP",
+            "HOLD_CREST": "LS",
+            "ADVANCE_MIDRANGE": "LR",
+            "ASSAULT_FRONT": "LM",
+            "STOP_BRACE": "L0",
+            "PRESS_BATTERY": "LR",
+            "RETIRE_REVERSE": "LS",
+        }
+        net_ptr = _man_to_ptr[net_man]
+        exec_man = net_man
+        op_reason = "o1_net"
+
+        # BattlePlan t=0 opening phase (from Strategist S1 plan; NEVER overrides O1 after t=10s!)
+        f4 = O4.enrich_facts_o4(self.op_level, self.side, r, self.card, 0, f)
+        g = self.op_level.geo
+        g.blocked = self.op_level.blocked[0]
+        g.nav = nav_map
+        fc = f4["fc"]
+
+        ptr = None if exec_man == "KEEP" else _man_to_ptr[exec_man]
+        if opening_pending:
+            init_ptr = self._plan_opening_ptr
+            self._plan_opening_ptr = None
+            if init_ptr == "LR":
+                exec_man = "ADVANCE_MIDRANGE"
+                ptr = "LR"
+                op_reason = f"battle_plan:{plan_doctrine}"
+            elif init_ptr == "LS":
+                exec_man = "ASSAULT_FRONT"
+                ptr = "LM"
+                op_reason = f"battle_plan:{plan_doctrine}"
+            elif init_ptr == "LM":
+                exec_man = "ASSAULT_FRONT"
+                ptr = "LM"
+                op_reason = f"battle_plan:{plan_doctrine}"
+
+        # Pure physical safety hygiene ONLY: melee lock + no-backwards-drag on forward maneuvers
+        masked = (ptr is not None) and bool(f["melee"])
+        if masked:
+            ptr = None
+            exec_man = "KEEP"
+            op_reason = "melee_masked"
+
+        if ptr is not None:
+            # Compute target zone matching o1_branch.apply_o1_maneuver bit-for-bit
+            z_target = None
+            if exec_man == "ADVANCE_MIDRANGE":
+                own_rng = float(facts.get("own_eff_rng", 145.0)) or 145.0
+                gap_m = max(45.0, own_rng - 40.0)
+                z_target = g._line(self.side, fc, 0, gap_m, mode="LR", own_rng=own_rng)
+                f4["lr"] = z_target
+            elif exec_man == "ASSAULT_FRONT":
+                f4.pop("lm", None)
+                z_target = g._line(self.side, fc, 0, 0.0, mode="LM")
+                f4["lm"] = z_target
+            elif exec_man == "PRESS_BATTERY":
+                bpos = facts.get("battery_pos")
+                if bpos is None:
+                    ptr = None
+                    exec_man = "KEEP"
+                    op_reason = "no_battery"
+                else:
+                    fc_bat = O1B._battery_fc(fc, bpos)
+                    own_rng = float(facts.get("own_eff_rng", 0.0))
+                    z_target = g._line(self.side, fc_bat, 0, 30.0, mode="LR", own_rng=own_rng)
+                    f4["lr"] = z_target
+            elif exec_man == "HOLD_CREST":
+                if crest_xy is None:
+                    ptr = None
+                    exec_man = "KEEP"
+                    op_reason = "no_crest"
+                else:
+                    h_deg = _math.degrees(_math.atan2(facts["ex"] - crest_xy[0], facts["ez"] - crest_xy[1])) % 360.0
+                    f4["ls"] = (float(crest_xy[0]), float(crest_xy[1]), h_deg)
+            elif exec_man == "RETIRE_REVERSE":
+                if crest_xy is None:
+                    ptr = None
+                    exec_man = "KEEP"
+                    op_reason = "no_crest"
+                else:
+                    h_deg = _math.degrees(_math.atan2(facts["ex"] - crest_xy[0], facts["ez"] - crest_xy[1])) % 360.0
+                    rx, rz = SDP.reverse_slope_shift(crest_xy[0], crest_xy[1], h_deg, back_m=BP.REVERSE_SLOPE_BACK_M)
+                    f4["ls"] = (float(rx), float(rz), h_deg)
+
+            # Physical safety: no-backwards-drag on forward maneuvers (never blocks HOLD_CREST / RETIRE_REVERSE / STOP_BRACE)
+            if ptr is not None and exec_man in ("ADVANCE_MIDRANGE", "ASSAULT_FRONT", "PRESS_BATTERY") and z_target is not None:
+                _ec = facts["battery_pos"] if (exec_man == "PRESS_BATTERY" and facts.get("battery_pos") is not None) else fc["Ec"]
+                _c0 = fc["C"]
+                _d_now = _math.hypot(float(_c0[0]) - float(_ec[0]), float(_c0[1]) - float(_ec[1]))
+                _d_zt = _math.hypot(float(z_target[0]) - float(_ec[0]), float(z_target[1]) - float(_ec[1]))
+                if _d_zt > _d_now + 10.0:
+                    ptr = None
+                    exec_man = "KEEP"
+                    op_reason = "backwards_cancel"
+
+        if ptr is not None:
+            self.op_level.apply(self.side, r, 0, ptr, f4, self.units, sec)
+            self.o1_last_m = O1B.MANEUVERS.index(exec_man)
+            self.o1_last_m_t = float(sec)
+
+        ranged_followed = False
+        cur_ord = self.op_level.order[0]
+        if cur_ord is not None and cur_ord.get("ptr") == "LM":
+            ranged_followed = self.op_level.geo.follow_ranged_on_lm(
+                self.side, r, self.card, 0, self.units,
+                own_rng=float(facts.get("own_eff_rng", 0.0)),
+                visible=self.op_level.visible,
+            )
+
+        lord = {}
+        if not (self.lord_script is not None and self.lord_mode == "group"):
+            lp = self.op_level.lord(self.side, r, 0, f4)
+            if lp is not None and lp[0] == "move":
+                lord[0] = (lp[1], lp[2], lp[3])
+
+        op_ms = (time.perf_counter() - t_op) * 1000
+        self.times["op_ms"] = op_ms
+        cur = self.op_level.order[0]
+        self.op_notes.append({
+            "sec": float(sec), "kind": self.op_kind,
+            "net_ptr": net_ptr, "exec_ptr": ptr or "KEEP", "ptr": ptr or "KEEP",
+            "o1_maneuver": exec_man, "o1_net_maneuver": net_man,
+            "plan_doctrine": plan_doctrine,
+            "crest_xy": [round(float(crest_xy[0]), 1), round(float(crest_xy[1]), 1)] if crest_xy is not None else None,
+            "reason": op_reason, "masked": masked,
+            "outr_override": False, "ranged_follow": ranged_followed,
+            "gap": round(float(facts["front_gap"]), 1),
+            "outranged": bool(facts["outranged"]),
+            "has_battery": bool(facts["has_battery"]),
+            "zone": [round(float(v), 1) for v in cur["zone"]],
+            "op_ms": round(op_ms, 2),
+        })
+        return lord
+
+    @torch.no_grad()
     def _step_op_net(self, r, sec):
-        """Trained operative O0-1 / O0-2 / O0-3 / O0-4 step (every 15 s from start_s=30 s, or t=0..5s under
-        BattlePlan opening doctrine): runs lines.Level.facts + enrich_facts_o{2,3,4} + observe_o{1,2,3,4} ->
-        op_net argmax -> applies LS / LM / LR to self.side (and self.units), logging BOTH net_ptr and exec_ptr."""
+        """Trained operative O0-1 / O0-2 / O0-3 / O0-4 / O1-branch step."""
         if self.op_level is None or self.op_next_s is None or sec < self.op_next_s:
             return {}
+        if self.op_kind == "operative_o1_branch_v1":
+            return self._step_op_o1(r, sec)
         t_op = time.perf_counter()
         c = self.op_level.c
         plan_doctrine = (self.battle_plan or {}).get("doctrine")
@@ -591,6 +827,7 @@ class TacticChain:
         """-> (orders list, think ms, abilities []) for one state document (loop.Seat's decide)."""
         t0 = time.perf_counter()
         self.times = {}
+        self._last_doc = doc
         r = self.seer.raw(doc)
         new = doc["batch"] != self.batch
         if new:

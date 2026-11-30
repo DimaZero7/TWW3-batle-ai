@@ -91,21 +91,46 @@ def _slice_rg_tensor(t: torch.Tensor, B_src: int, G: int, idx: torch.Tensor) -> 
     return t.view(B_src, G, *rest)[idx.to(t.device)].reshape(B_dst * G, *rest).clone()
 
 
-def _clone_player_state(player: Any, idx_list: Sequence[int]) -> Any:
-    """Clone a tactic player preserving shared nn.Modules while remapping per-battle dicts if any."""
+def _deep_clone_value(v: Any) -> Any:
+    """Deep-clone nested Python containers AND torch.Tensors (never sharing storage or nn.Modules)."""
+    if isinstance(v, torch.nn.Module):
+        return v
+    if torch.is_tensor(v):
+        return v.clone()
+    if isinstance(v, dict):
+        return {kk: _deep_clone_value(vv) for kk, vv in v.items()}
+    if isinstance(v, list):
+        return [_deep_clone_value(x) for x in v]
+    if isinstance(v, tuple):
+        return tuple(_deep_clone_value(x) for x in v)
+    if isinstance(v, set):
+        return {_deep_clone_value(x) for x in v}
+    return copy.deepcopy(v)
+
+
+def _clone_player_state(player: Any, idx_list: Sequence[int], B_src: Optional[int] = None) -> Any:
+    """Clone a tactic player preserving shared nn.Modules while deep-cloning tensor fields and remapping per-battle dicts."""
     if player is None:
         return None
     if isinstance(player, PN.NetPlayer):
         return PN.NetPlayer(player.net, greedy=player.greedy)
-    # Stateless or simple teacher players: shallow copy + remap dict memories keyed by battle index
+    # Shallow copy container + deep-clone tensors & remap per-battle dicts/lists/tensors
     p_new = copy.copy(player)
     for k, v in list(getattr(player, "__dict__", {}).items()):
         if isinstance(v, torch.nn.Module):
             continue
-        if isinstance(v, dict) and v and all(isinstance(kk, int) for kk in v.keys()):
-            setattr(p_new, k, {nb: copy.deepcopy(v[ob]) for nb, ob in enumerate(idx_list) if ob in v})
-        elif isinstance(v, (list, dict, set)):
-            setattr(p_new, k, copy.deepcopy(v))
+        if torch.is_tensor(v):
+            if B_src is not None and v.dim() >= 1 and v.shape[0] == B_src:
+                idx_t = torch.tensor(list(idx_list), dtype=torch.long, device=v.device)
+                setattr(p_new, k, v[idx_t].clone())
+            else:
+                setattr(p_new, k, v.clone())
+        elif isinstance(v, dict) and v and all(isinstance(kk, int) for kk in v.keys()):
+            setattr(p_new, k, {nb: _deep_clone_value(v[ob]) for nb, ob in enumerate(idx_list) if ob in v})
+        elif isinstance(v, list) and B_src is not None and len(v) == B_src:
+            setattr(p_new, k, [_deep_clone_value(v[ob]) for ob in idx_list])
+        elif isinstance(v, (list, dict, set, tuple)):
+            setattr(p_new, k, _deep_clone_value(v))
     return p_new
 
 
@@ -328,7 +353,7 @@ class BranchSnapshot:
         # --- TS.Side ---
         w_src = src.wrap
         w = TS.Side.__new__(TS.Side)
-        w.player = _clone_player_state(w_src.player, idx_list)
+        w.player = _clone_player_state(w_src.player, idx_list, B_src=B_src)
         w.hygiene = w_src.hygiene
         w.device = dev
         w.group = w_src.group
@@ -337,8 +362,8 @@ class BranchSnapshot:
         w.shooter_reeval = w_src.shooter_reeval
         w.enemy_lord = w_src.enemy_lord
         w.post_leash_m = w_src.post_leash_m
-        w.gplayer = _clone_player_state(w_src.gplayer, idx_list)
-        w.rplayer = _clone_player_state(w_src.rplayer, idx_list)
+        w.gplayer = _clone_player_state(w_src.gplayer, idx_list, B_src=B_src)
+        w.rplayer = _clone_player_state(w_src.rplayer, idx_list, B_src=B_src)
         w.g_rng = None if w_src.g_rng is None else tuple(t.clone() if torch.is_tensor(t) else t for t in w_src.g_rng)
         w.r_rng = None if w_src.r_rng is None else tuple(t.clone() if torch.is_tensor(t) else t for t in w_src.r_rng)
 
@@ -476,11 +501,16 @@ class BranchSnapshot:
             if attr_k in lv.__dict__:
                 continue
             if isinstance(attr_v, list) and len(attr_v) == B_src:
-                setattr(lv, attr_k, [copy.deepcopy(attr_v[i]) for i in idx_list])
-            elif torch.is_tensor(attr_v) and attr_v.dim() >= 1 and attr_v.shape[0] == B_src:
-                setattr(lv, attr_k, attr_v[idx].clone())
+                setattr(lv, attr_k, [_deep_clone_value(attr_v[i]) for i in idx_list])
+            elif isinstance(attr_v, dict) and attr_v and all(isinstance(kk, int) for kk in attr_v.keys()):
+                setattr(lv, attr_k, {nb: _deep_clone_value(attr_v[ob]) for nb, ob in enumerate(idx_list) if ob in attr_v})
+            elif torch.is_tensor(attr_v):
+                if attr_v.dim() >= 1 and attr_v.shape[0] == B_src:
+                    setattr(lv, attr_k, attr_v[idx.to(attr_v.device)].clone())
+                else:
+                    setattr(lv, attr_k, attr_v.clone())
             else:
-                setattr(lv, attr_k, copy.deepcopy(attr_v))
+                setattr(lv, attr_k, _deep_clone_value(attr_v))
         dst.level = lv
 
         dst.sec = src.sec

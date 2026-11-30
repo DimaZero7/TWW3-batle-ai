@@ -251,6 +251,7 @@ def load_chain(op="formula", tactic="formula", unit=None, greedy=False, plans=No
             op_net, op_kind, op_desc = None, None, "no operative"
             if op != "formula":
                 import torch
+                from net.operative import o1_branch as O1B
                 from net.operative import o2_assault as O2
                 from net.operative import o3_standoff as O3
                 from net.operative import o4_outranged as O4
@@ -258,7 +259,9 @@ def load_chain(op="formula", tactic="formula", unit=None, greedy=False, plans=No
                 op_full = str(_path(op_path))
                 op_ck = torch.load(op_full, map_location=device, weights_only=False)
                 op_kind = op_ck.get("kind")
-                if op_kind == O4.KIND_O4:
+                if op_kind == O1B.KIND_O1_BRANCH:
+                    op_net, _ = O1B.restore_o1_branch(op_full, device)
+                elif op_kind == O4.KIND_O4:
                     op_net, _ = O4.restore_o4(op_full, device)
                 elif op_kind == O3.KIND_O3:
                     op_net, _ = O3.restore_o3(op_full, device)
@@ -267,8 +270,8 @@ def load_chain(op="formula", tactic="formula", unit=None, greedy=False, plans=No
                 elif op_kind == OC.KIND_O1:
                     op_net, _ = OC.restore_o1(op_full, device)
                 else:
-                    raise ValueError("a tactic_v2 / tactic_v3 checkpoint only accepts an O0-1/O0-2/O0-3/O0-4 operative "
-                                     f"checkpoint (or --chain-op formula), got kind={op_kind!r}: {op_path}")
+                    raise ValueError("a tactic_v2 / tactic_v3 checkpoint only accepts an O0-1/O0-2/O0-3/O0-4/O1-branch "
+                                     f"operative checkpoint (or --chain-op formula), got kind={op_kind!r}: {op_path}")
                 op_net.eval()
                 op_desc = f"operative {op_kind} ({op_path}, task={task})"
             tac_net.eval()

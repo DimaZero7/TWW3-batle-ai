@@ -916,6 +916,17 @@ class StrategistS3:
         battle_plan = BP.assess_battle_plan(
             own_all_units, enemy_all_units, self.P.units, task=self.task, escort_names=escort_names
         )
+        # Attach best ridge crest_xy to BattlePlan so O1 can use HOLD_CREST / RETIRE_REVERSE in live WH3
+        cands_fd = fd.get("cands") or []
+        best_crest = None
+        if pick > 0 and (pick - 1) < len(cands_fd) and bool(cands_fd[pick - 1].get("valid", False)):
+            best_crest = [round(float(cands_fd[pick - 1]["x"]), 2), round(float(cands_fd[pick - 1]["z"]), 2)]
+        else:
+            for c_tok in cands_fd:
+                if bool(c_tok.get("valid", False)):
+                    best_crest = [round(float(c_tok["x"]), 2), round(float(c_tok["z"]), 2)]
+                    break
+        battle_plan.crest_xy = best_crest
         self.chain_plan = battle_plan.to_dict()
         self.plans[doc["batch"]] = self.chain_plan
         st, own_st, index = state_with(laid, places, self.P, self.device)
@@ -960,9 +971,142 @@ class StrategistS3:
         return plan_text(doc["batch"], rows, think_ms), record
 
 
+class StrategistS1Branch(StrategistS3):
+    """Step 2 S1 8-plan Strategist (`strategist_s1_branch_v1`, StratBranchNet with frozen B1 FeatureMask):
+    evaluates the 8 BattlePlans (HOLD_CREST_1..3, REVERSE_SLOPE_1..3, CLOSE_TO_MIDRANGE, ASSAULT),
+    lays out all own units with 0 deployment errors, and passes BattlePlan + crest_xy into TacticChain."""
+
+    KIND = "strategist_s1_branch_v1"
+
+    def __init__(self, path, task="hold", device="cpu", params=None, map_root=UI.MAPS, allow_flat=True):
+        assert task in TASKS, task
+        from net.strategist import s1_branch as S1B
+        self.seer = SI.StrategistSeer(map_root, device, params, allow_flat)
+        self.P, self.device, self.task, self.who = self.seer.P, device, task, str(path)
+        self.plans = {}
+        self.net, self.ckpt_meta = S1B.restore_s1_branch(self.who, device)
+        self.kind = self.KIND
+        self.net.eval()
+
+    @torch.no_grad()
+    def decide(self, doc):
+        from net.common import battle_plan as BP
+        from net.operative import nav as NAV
+        from net.strategist import crest as CR
+        from net.strategist import s1_branch as S1B
+        from net.tactic import side as TS
+        from sim import geometry
+
+        t0 = time.perf_counter()
+        laid = SI.laid_out(doc, self.P, self.device)
+        raw = self.seer.tactic.raw(laid)
+        card = self.seer.tactic.card
+        self.seer.raw = raw
+
+        own_all_units = [u for u in laid["units"] if int(u["side"]) == 1]
+        enemy_all_units = [u for u in laid["units"] if int(u["side"]) == 2]
+        by_name = torch.tensor([[u["n"].endswith("_lord") for u in laid["units"]]], device=self.device)
+        is_lord = (card[..., TS.LORD_CARD] > 0.5) | by_name
+
+        # Put lord first (matching S1B.extract_s1_features convention)
+        own_lords = [u for i, u in enumerate(laid["units"]) if int(u["side"]) == 1 and bool(is_lord[0, i])]
+        own_rest = [u for i, u in enumerate(laid["units"]) if int(u["side"]) == 1 and not bool(is_lord[0, i])]
+        en_lords = [u for i, u in enumerate(laid["units"]) if int(u["side"]) == 2 and bool(is_lord[0, i])]
+        en_rest = [u for i, u in enumerate(laid["units"]) if int(u["side"]) == 2 and not bool(is_lord[0, i])]
+        own_keys = [str(u.get("key") or "") for u in (own_lords + own_rest)]
+        en_keys = [str(u.get("key") or "") for u in (en_lords + en_rest)]
+
+        mz = {k: float(doc["zones"]["own"][k]) for k in SI.KEYS}
+        G = self._ground(doc)
+        n_find = min(max(len(own_rest), 1), 10)
+        fd = CR.find(G, mz, n_find)
+        legal = S1B.legal_s1_plans(fd, G, mz, own_keys=own_keys, passports=self.P.units)
+        feat = S1B.extract_s1_features(own_keys, en_keys, fd, G, mz, self.P.units, task=self.task)
+
+        xt = torch.tensor(feat[None], dtype=torch.float32, device=self.device)
+        lt = torch.tensor([legal], dtype=torch.bool, device=self.device)
+        logits = self.net(xt, lt)[0]
+        pick = int(logits.argmax().item())
+        plan_name = S1B.ACTIONS[pick]
+
+        cands = fd.get("cands") or []
+        pre_plan = BP.plan_from_s1_action(plan_name, own_all_units, enemy_all_units, self.P.units, task=self.task)
+        if pre_plan.ridge_idx >= 0 and pre_plan.ridge_idx < len(cands):
+            tok = cands[pre_plan.ridge_idx]
+        else:
+            tok = fd["centre"]
+
+        nav_map = NAV.load_nav_map(doc.get("map"))
+        places = self._layout_points(
+            tok,
+            mz,
+            laid,
+            deploy_front_edge=pre_plan.deploy_front_edge,
+            nav_map=nav_map,
+            reverse_slope_back_m=pre_plan.reverse_slope_back_m,
+        )
+        escort_names = list(getattr(self, "_last_escort", []) or [])
+        battle_plan = BP.plan_from_s1_action(
+            plan_name, own_all_units, enemy_all_units, self.P.units, task=self.task, escort_names=escort_names
+        )
+        best_crest = None
+        if pre_plan.ridge_idx >= 0 and pre_plan.ridge_idx < len(cands) and bool(cands[pre_plan.ridge_idx].get("valid", False)):
+            best_crest = [round(float(cands[pre_plan.ridge_idx]["x"]), 2), round(float(cands[pre_plan.ridge_idx]["z"]), 2)]
+        else:
+            for c_tok in cands:
+                if bool(c_tok.get("valid", False)):
+                    best_crest = [round(float(c_tok["x"]), 2), round(float(c_tok["z"]), 2)]
+                    break
+        battle_plan.crest_xy = best_crest
+        self.chain_plan = battle_plan.to_dict()
+        self.plans[doc["batch"]] = self.chain_plan
+
+        st, own_st, index = state_with(laid, places, self.P, self.device)
+        names = [u["n"] for u in laid["units"]]
+        member = torch.full(own_st.shape, -1, dtype=torch.long, device=self.device)
+        for i, nm in enumerate(names):
+            if nm in places:
+                member[0, index[i]] = 0
+        zone = SI.zone_of(doc["zones"]["own"], self.device)
+        spacing = self.P.sim["formation"]["spacing_m"]
+        errors = int(DP.errors(st, own_st, member, zone, spacing).sum())
+        _, depth = geometry.dims(st.u, spacing)
+        sent = {}
+        for i, nm in enumerate(names):
+            if nm in places:
+                k = index[i]
+                x, z, b, _ = places[nm]
+                px, pz = teleport_point(x, z, b, depth[0, k], st.u["men0"][0, k])
+                sent[nm] = (float(px), float(pz))
+
+        think_ms = (time.perf_counter() - t0) * 1000
+        rows = [(nm, *sent[nm], p[2], p[3], p[0], p[1]) for nm, p in places.items()]
+        record = {
+            "batch": doc["batch"], "who": f"{self.kind}:{self.who}", "task": self.task,
+            "think_ms": round(think_ms, 1), "errors": errors,
+            "pick": pick, "plan_name": plan_name, "candidate": battle_plan.doctrine,
+            "logits": [round(float(v), 3) for v in logits.tolist()],
+            "crest_xy": best_crest,
+            "line": {"x": round(float(tok["x"]), 2), "z": round(float(tok["z"]), 2),
+                     "b": round(float(tok["b"]), 2), "band": round(float(tok.get("band", 0.0)), 4),
+                     "forest": round(float(tok.get("forest", 0.0)), 3)},
+            "groups": [{"units": [nm for nm in places if not nm.endswith("_lord")],
+                        "cx": round(float(tok["x"]), 1), "cz": round(float(tok["z"]), 1),
+                        "heading": round(float(tok["b"]), 2), "line": True}],
+            "escort": escort_names,
+            "battle_plan": self.chain_plan,
+            "verb": self.task, "pace": "any",
+            "places": {nm: [round(p[0], 2), round(p[1], 2), round(p[2], 4), round(p[3], 2)] for nm, p in places.items()},
+            "sent": {nm: [round(v, 2) for v in xz] for nm, xz in sent.items()},
+            "own": sum(1 for u in doc["units"] if int(u["side"]) == 1),
+            "enemy": sum(1 for u in doc["units"] if int(u["side"]) == 2),
+        }
+        return plan_text(doc["batch"], rows, think_ms), record
+
+
 def make(who="default", task="hold", device="cpu"):
     """The deployment's answerer of companion --strategist: a .json - the place switch (LinePlace); a strategist_s1/s2/s3
-    checkpoint - StrategistS3; else Strategist."""
+    or strategist_s1_branch_v1 checkpoint - StrategistS3 / StrategistS1Branch; else Strategist."""
     if str(who).endswith(".json"):
         from bridge.config import resolve as _path
         return LinePlace(str(_path(who)), device)
@@ -970,6 +1114,8 @@ def make(who="default", task="hold", device="cpu"):
         from bridge.config import resolve as _path
         p = str(_path(who))
         ck = torch.load(p, map_location="cpu", weights_only=False)
+        if ck.get("kind") == StrategistS1Branch.KIND:
+            return StrategistS1Branch(p, task=task, device=device)
         if ck.get("kind") in StrategistS3.KINDS:
             return StrategistS3(p, task=task, device=device, kind=ck["kind"])
     return Strategist(who, task, device)

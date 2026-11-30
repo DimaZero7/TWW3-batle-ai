@@ -352,15 +352,41 @@ class NavMap:
         return best_res
 
 
+def _find_map_folder(terrain_path: Optional[str]) -> Optional[Any]:
+    """Pure-Python (torch-free) map folder resolver matching bridge.companion.unit_input.map_folder."""
+    import json
+    from pathlib import Path
+    from sim.maps import MAPS
+
+    want = str(terrain_path or "").replace("/", "\\").strip("\\").lower()
+    root = Path(MAPS)
+    if not want or not root.exists():
+        return None
+    for meta in sorted(root.glob("*/meta.json")):
+        try:
+            m = json.loads(meta.read_text(encoding="utf-8")).get("map") or ""
+        except Exception:
+            continue
+        if m.replace("/", "\\").strip("\\").lower() == want:
+            return meta.parent
+    folder = root / want.split("\\")[-1]
+    if (folder / "heights.npz").exists() or (folder / "passable.npz").exists():
+        return folder
+    # Fallback: match trailing map token like wh3_main_macro_ksl_plains_01 -> ksl_plains_01
+    tail = want.split("\\")[-1]
+    for sub in sorted(root.iterdir()):
+        if sub.is_dir() and sub.name.lower() in tail and ((sub / "heights.npz").exists() or (sub / "passable.npz").exists()):
+            return sub
+    return None
+
+
 @lru_cache(maxsize=16)
 def load_nav_map(terrain_path: Optional[str]) -> Optional[NavMap]:
     """Load and cache NavMap(passable.npz + heights.npz) for a terrain path or map name. Returns None on flat maps."""
     if not terrain_path:
         return None
     try:
-        from bridge.companion import unit_input as UI
-
-        folder = UI.map_folder(terrain_path)
+        folder = _find_map_folder(terrain_path)
         if folder is None:
             return None
         blocked = None

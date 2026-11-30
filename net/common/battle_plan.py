@@ -48,6 +48,7 @@ class BattlePlan:
     ridge_idx: int = -1
     reverse_slope_back_m: float = 0.0
     plan_name: str = ""
+    crest_xy: Optional[List[float]] = None
 
     def to_dict(self) -> Dict[str, Any]:
         return asdict(self)
@@ -59,6 +60,8 @@ class BattlePlan:
             k: list(groups_raw.get(k) or [])
             for k in ("infantry", "ranged", "escort", "lord")
         }
+        cxy_raw = data.get("crest_xy")
+        cxy = [float(cxy_raw[0]), float(cxy_raw[1])] if (isinstance(cxy_raw, (list, tuple)) and len(cxy_raw) >= 2) else None
         return cls(
             doctrine=str(data.get("doctrine", "HOLD_CREST")),
             initial_op_ptr=str(data.get("initial_op_ptr", "KEEP")),
@@ -74,6 +77,7 @@ class BattlePlan:
             ridge_idx=int(data.get("ridge_idx", -1)),
             reverse_slope_back_m=float(data.get("reverse_slope_back_m", 0.0)),
             plan_name=str(data.get("plan_name", "")),
+            crest_xy=cxy,
         )
 
 

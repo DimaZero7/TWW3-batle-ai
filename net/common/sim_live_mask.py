@@ -149,7 +149,11 @@ def compute_mask(
             frac_over = float(np.mean([d > binary_diff_thresh for d in b_diffs]))
             max_metric = float(np.max(b_diffs))
             pooled_oor = abs(float(live_all[:, c].mean()) - sim_rate)
-            persistent = (med_metric > binary_diff_thresh) or (frac_over >= persist_battle_frac)
+            # Require pooled domain shift > thresh as well, so battle-level indicators (constant 0 or 1 within
+            # each battle, e.g. has_battery/has_crest) with matching sim/live mix are NOT falsely muted!
+            persistent = (pooled_oor > binary_diff_thresh) and (
+                (med_metric > binary_diff_thresh) or (frac_over >= persist_battle_frac)
+            )
         else:
             lo_c, hi_c = float(q_lo[c]), float(q_hi[c])
             b_oors = [float(np.mean((a[:, c] < lo_c) | (a[:, c] > hi_c))) for _, a in battles]
@@ -354,10 +358,13 @@ def load_live_companion_docs(
     *,
     run_names: Optional[Sequence[str]] = None,
     max_runs: Optional[int] = None,
+    stratify: bool = False,
 ) -> Dict[str, List[Dict[str, Any]]]:
     """Load per-battle `chain.doc` + `chain.dump` ticks from `companion.jsonl` files.
 
-    Returns `{run_name: [{"sec": float, "doc": dict, "dump": dict|None, "op": list|None}, ...]}`.
+    When `stratify=True` and `max_runs` is set, selects runs evenly across the sorted history
+    plus the newest runs so B1 sees diverse maps, army sizes, and tasks.
+    Returns `{run_name: [{"sec": float, "doc": dict, "dump": dict|None, "op": list|None, "start": dict|None}, ...]}`.
     """
     dirs = [Path(runs_dirs)] if isinstance(runs_dirs, (str, Path)) else [Path(p) for p in runs_dirs]
     candidates: List[Path] = []
@@ -373,7 +380,20 @@ def load_live_companion_docs(
                     continue
                 candidates.append(sub)
     if max_runs is not None and len(candidates) > max_runs:
-        candidates = candidates[-int(max_runs):]
+        if stratify:
+            k_tot = int(max_runs)
+            n_tail = min(max(4, k_tot // 3), k_tot)
+            tail = candidates[-n_tail:]
+            head_pool = candidates[:-n_tail]
+            n_head = k_tot - len(tail)
+            if n_head > 0 and head_pool:
+                idxs = np.linspace(0, len(head_pool) - 1, min(n_head, len(head_pool)), dtype=int).tolist()
+                head = [head_pool[i] for i in dict.fromkeys(idxs)]
+            else:
+                head = []
+            candidates = head + tail
+        else:
+            candidates = candidates[-int(max_runs):]
 
     out: Dict[str, List[Dict[str, Any]]] = {}
     for run_dir in candidates:
@@ -399,6 +419,7 @@ def load_live_companion_docs(
                     "doc": doc,
                     "dump": ch.get("dump"),
                     "op": ch.get("op"),
+                    "start": ch.get("start"),
                 })
         if ticks:
             out[run_dir.name] = ticks
