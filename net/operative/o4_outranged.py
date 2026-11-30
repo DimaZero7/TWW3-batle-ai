@@ -237,7 +237,15 @@ def outranged_override(f, order=None, c=None, legal=None):
             if (not lm_same) and ok_lm:
                 return "LM"
             return None
-        if (not lr_same) and (d_bat > own_rng) and ok_lr:
+        # Only re-issue LR mid-march if our CURRENT LR zone no longer reaches the enemy battery (prevents
+        # sideways zig-zag ping-pong while marching cohesively to an already-valid LR zone!).
+        cur_zone_reaches_bat = False
+        if order is not None and "zone" in order and f.get("battery_pos") is not None and own_rng > 0.0:
+            _bx, _bz = f["battery_pos"]
+            _d_zbat = math.hypot(float(order["zone"][0]) - float(_bx), float(order["zone"][1]) - float(_bz))
+            if _d_zbat <= own_rng + 20.0:
+                cur_zone_reaches_bat = True
+        if (not lr_same) and (not cur_zone_reaches_bat) and (d_bat > own_rng) and ok_lr:
             return "LR"
         if arrived_lr and stalled_at_range and e_still and lr_same and (d_bat <= OUTRANGED_COMMIT_BAT_M) and (not lm_same) and ok_lm:
             return "LM"

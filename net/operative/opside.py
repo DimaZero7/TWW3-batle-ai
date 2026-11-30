@@ -466,8 +466,10 @@ class OpScript:
             rz = float(g.cz[b, 2].item()) - old_cz
             s_rel = rx * c0 - rz * s0
             f_rel = rx * s0 + rz * c0
-            if f_rel > -30.0:
-                f_rel = -55.0
+            # Keep Group 2 shooters centered directly behind Group 0 infantry (s_rel = 0.0) so repeated heading
+            # adjustments or terrain nudges NEVER accumulate lateral drift leaving shooters outside the melee shield!
+            s_rel = 0.0
+            f_rel = max(-75.0, min(-48.0, f_rel))
             new_h0_deg = float(zone[2])
             new_h0 = new_h0_deg * TR.DEG
             c1, s1 = math.cos(new_h0), math.sin(new_h0)
