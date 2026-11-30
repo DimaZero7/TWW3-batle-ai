@@ -462,9 +462,15 @@ if torch is not None:
 
         en_total = int(en_all.sum().item())
         en_is_ranged_type = en_rng_col > 0.0
+        # Honest fog-of-war denominator: enemies that duck behind a ridge or into a forest (alive=1, vis=0)
+        # have NOT been killed/routed! Count all alive non-lord enemies unless visibly routing/shattered so
+        # hidden melee ambushes can never inflate enemy_ranged_share_all and trigger a premature LM charge!
+        en_all_unseen_safe = enemy_army_mask(raw, card, b, fc, visible=False)
+        en_honest_alive = en_all_unseen_safe & ~((S[:, I["vis"]] > 0) & ((S[:, I["r"]] > 0) | (S[:, I["s"]] > 0)))
+        en_denom = max(en_total, int(en_honest_alive.sum().item()))
         own_melee_count = int((mem & (S[:, I["m"]].float() > 0.0)).sum().item())
-        enemy_melee_count = int((en_all & ~en_is_ranged_type).sum().item())
-        en_rs_all = float(en_ranged_mask.sum().item()) / float(en_total) if en_total > 0 else 0.0
+        enemy_melee_count = int((en_honest_alive & ~en_is_ranged_type).sum().item())
+        en_rs_all = float(en_ranged_mask.sum().item()) / float(en_denom) if en_denom > 0 else 0.0
         if bool(en_ranged_mask.any()):
             d_any_ranged = min(
                 math.hypot(float(x[j].item()) - ref_x, float(z[j].item()) - ref_z)

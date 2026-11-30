@@ -460,6 +460,18 @@ def test_fix_bugs_a_b_c_rigid_lr_endgame_lm_and_monster_escort(monkeypatch):
     ch.step(r_chg, 60)
     assert ch.op_notes[-1]["ptr"] != "L0", f"L0 mid-march halt must not fire: {ch.op_notes[-1]}"
 
+    # Fog-of-war ridge/forest ambush guard: if 12 enemy melee duck behind a ridge (vis=0, alive=1),
+    # enemy_rs MUST stay low (~0.26, NOT 0.71!) and en_m_n MUST stay 14 so we NEVER charge blindly into ambush!
+    r_ambush = r0.clone()
+    for idx, nm in enumerate(ch.names):
+        if nm.startswith("enemy_") and not any(k in nm for k in ("jezzail", "wlc", "slinger", "lord", "clan_1")):
+            r_ambush[0, idx, I["vis"]] = 0.0
+    ch.step(r_ambush, 195)
+    note195 = ch.op_notes[-1]
+    assert note195["enemy_rs"] < 0.35, f"Hidden melee inflated enemy_rs: {note195}"
+    assert note195["en_m_n"] >= 10, f"Hidden melee vanished from en_m_n: {note195}"
+    assert note195["ptr"] != "LM", f"Must not LM-charge into hidden melee ambush: {note195}"
+
     # Bug C: Endgame ranged-only breakout with 1 own G0 unit in melee vs 1 enemy melee -> o0_4b fires LM (NOT masked!)
     ch.op_level.had_contact = [True]
     r_end = r0.clone()
