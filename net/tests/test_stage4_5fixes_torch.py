@@ -364,3 +364,135 @@ def test_fix4_o4b_battery_facts_endgame_breakout_and_kite_reissue(monkeypatch):
     # Case C: Quiet twin — enemy closing fast (e_close_max=2.0) -> KEEP
     f4_come = dict(f4, e_close_max=2.0)
     assert O4.teach_o4(f4_come, lvl.order[0], lvl.c)[0] is None
+
+
+def test_fix_bugs_a_b_c_rigid_lr_endgame_lm_and_monster_escort(monkeypatch):
+    """Regression test for Bugs A, B, C:
+      - Bug A: No L0 mid-march line split + opening LR deferred when enemy recently moved (< 25s quiet).
+      - Bug B: Rigid G2 shooter LR translation on ksl_plains_01 clears blocked terrain (0 blocked shooters,
+               >= 22m pairwise shooter spacing, G3 escort corners rigidly synced).
+      - Bug C: Endgame ranged-only LM fires with o0_4b even when 1 own G0 unit touches 1 melee enemy,
+               enemy_rs reflects enemy_army_mask, and G3 escort intercepts monstrous flankers (Rat Ogres).
+    """
+    from bridge.companion import deploy as DP
+    from bridge.companion.tactic_chain import TacticChain
+    from net.operative import o4_outranged as O4
+    from net.operative import opside as OPS
+    from net.tactic import ckpt as TC
+    from net.tactic import raw as TR
+    from net.unit import scripts as SC
+
+    monkeypatch.setenv("BAI_RANGED_GROUP", "1")
+    s3_ckpt = Path("weights/strategist/s0_3_v2/final.pt")
+    tac_ckpt = Path("weights/tactic/s4_c1_v2/final.pt")
+    op_ckpt = Path("weights/operative/o0_4b/final.pt")
+    if not (s3_ckpt.is_file() and tac_ckpt.is_file() and op_ckpt.is_file()):
+        pytest.skip("checkpoints missing")
+
+    doc = _make_20v20_showcase_doc(t_ms=0, move=0)
+    strat = DP.StrategistS3(str(s3_ckpt), task="hold", device="cpu", allow_flat=True)
+    _, rec = strat.decide(doc)
+    for u in doc["units"]:
+        if u["n"] in rec["places"]:
+            px, pz, pb, pw = rec["places"][u["n"]]
+            u["x"], u["z"], u["b"], u["ow"] = px, pz, pb, pw
+        elif u["n"].startswith("enemy_"):
+            u["z"] = float(u["z"]) - 110.0
+
+    tac_net, _, _ = TC.restore(str(tac_ckpt), "cpu")
+    op_net, _ = O4.restore_o4(str(op_ckpt), "cpu")
+    ch = TacticChain(tac_net.eval(), greedy=True, device="cpu", allow_flat=True,
+                     op_net=op_net.eval(), op_kind=O4.KIND_O4, op_task="hold", plans=strat.plans)
+    r0 = ch.seer.raw(doc)
+    I = TR.I
+    ch.start(doc, r0)
+    ch.step(r0, 0)
+
+    # Bug A: Enemy moving at t=20s defers opening LR at t=30s (only 10s quiet < 25s)
+    r_mv = r0.clone()
+    en_inf = ch.names.index("enemy_clan_1")
+    r_mv[0, en_inf, I["vz"]] = -3.5
+    ch.step(r_mv, 20)
+    assert ch.op_last_enemy_move_s == 20.0
+    ch.step(r0, 30)
+    note30 = ch.op_notes[-1]
+    assert note30["ptr"] == "KEEP" and note30["defer_open"] is True, f"Expected opening LR deferred, got {note30}"
+
+    # Bug B: At t=45s (25s continuous stillness), LR fires -> ALL shooters clear of blocked terrain AND well spaced!
+    ch.step(r0, 45)
+    note45 = ch.op_notes[-1]
+    assert note45["ptr"] == "LR", f"Expected LR after 25s stillness, got {note45}"
+    blk = OPS.blocked_of("ksl_plains_01")
+    sh_slots = ch.side.ranged[0].nonzero()[:, 0].tolist()
+    sh_pts = [(float(ch.units.area["x"][0, i]), float(ch.units.area["z"][0, i])) for i in sh_slots]
+    if blk is not None:
+        ch.op_level.geo.blocked = blk
+        for si, (sx, sz) in zip(sh_slots, sh_pts):
+            assert not ch.op_level.geo._pt_blocked_or_oob(sx, sz), f"Shooter {ch.names[si]} landed on blocked ({sx:.1f}, {sz:.1f})!"
+    # Also directly verify the exact 175431 blocked-cliff case ((-0.6, 34.0) blocked=1 on ksl_plains_01):
+    # _clear_ranged_zone must move ALL shooters off blocked ground while keeping >= 22m separation!
+    if blk is not None:
+        g_test = OPS.OpScript("D", B=1, blocked=blk)
+        s_map = {0: -80.0, 1: -32.0, 2: 16.0, 3: 64.0, 4: -48.0, 5: 0.0, 6: 48.0, 7: 96.0}
+        f_map = {0: 24.0, 1: 24.0, 2: 24.0, 3: 24.0, 4: -24.0, 5: -24.0, 6: -24.0, 7: -24.0}
+        # Center near the ksl_plains_01 central cliff so slot 5 lands directly on (-0.6, 34.0) blocked=1
+        cx2_c, cz2_c, ov = g_test._clear_ranged_zone(23.4, 34.0, 90.0, list(s_map.keys()), s_map, f_map)
+        hr = math.radians(90.0)
+        c90, s90 = math.cos(hr), math.sin(hr)
+        pts_c = []
+        for k_i in s_map:
+            sk, fk = ov.get(k_i, (s_map[k_i], f_map[k_i]))
+            wx, wz = cx2_c + sk * c90 + fk * s90, cz2_c - sk * s90 + fk * c90
+            assert not g_test._pt_blocked_or_oob(wx, wz), f"Slot {k_i} still blocked at ({wx:.1f}, {wz:.1f})"
+            pts_c.append((wx, wz))
+        for a in range(len(pts_c)):
+            for b_i in range(a + 1, len(pts_c)):
+                assert math.hypot(pts_c[a][0] - pts_c[b_i][0], pts_c[a][1] - pts_c[b_i][1]) >= 20.0
+
+    # Verify pairwise shooter frame separation >= 20m (never clumped!)
+    for a in range(len(sh_pts)):
+        for b_i in range(a + 1, len(sh_pts)):
+            d_ab = math.hypot(sh_pts[a][0] - sh_pts[b_i][0], sh_pts[a][1] - sh_pts[b_i][1])
+            assert d_ab >= 20.0, f"Shooters clumped: {d_ab:.1f}m between {ch.names[sh_slots[a]]} and {ch.names[sh_slots[b_i]]}"
+    # Verify NO L0 mid-march halt when enemy starts charging at t=60s during LR!
+    r_chg = r0.clone()
+    r_chg[0, en_inf, I["vz"]] = -4.0
+    ch.step(r_chg, 60)
+    assert ch.op_notes[-1]["ptr"] != "L0", f"L0 mid-march halt must not fire: {ch.op_notes[-1]}"
+
+    # Bug C: Endgame ranged-only breakout with 1 own G0 unit in melee vs 1 enemy melee -> o0_4b fires LM (NOT masked!)
+    ch.op_level.had_contact = [True]
+    r_end = r0.clone()
+    for idx, nm in enumerate(ch.names):
+        if nm.startswith("enemy_") and not any(k in nm for k in ("jezzail", "wlc", "slinger", "lord", "clan_1")):
+            r_end[0, idx, I["alive"]] = 0.0
+        elif any(k in nm for k in ("jezzail", "slinger")):
+            r_end[0, idx, I["x"]] = 0.0
+            r_end[0, idx, I["z"]] = 150.0
+        elif "wlc" in nm:
+            r_end[0, idx, I["x"]] = 0.0
+            r_end[0, idx, I["z"]] = 190.0
+    g0_0 = ch.side.mine[0].nonzero()[0, 0].item()
+    r_end[0, g0_0, I["m"]] = 1.0
+    r_end[0, en_inf, I["m"]] = 1.0
+    r_end[0, en_inf, I["x"]] = float(r_end[0, g0_0, I["x"]])
+    r_end[0, en_inf, I["z"]] = float(r_end[0, g0_0, I["z"]]) + 5.0
+    ch.step(r_end, 420)
+    note420 = ch.op_notes[-1]
+    assert note420["endgame_ro"] is True, note420
+    assert note420["enemy_rs"] >= 0.65, f"enemy_rs must use enemy_army_mask, got {note420}"
+    assert note420["masked"] is False, f"1-unit melee endgame LM must not be masked: {note420}"
+    assert note420["ptr"] == "LM", f"Expected endgame LM breakout, got {note420}"
+
+    # Escort monster intercept: flanking Rat Ogre (speed < 65, monstrous_infantry) within 60m of shooters -> G3 intercepts!
+    r_ogre = r0.clone()
+    ogre_idx = ch.names.index("enemy_ogre_1")
+    for fnm in ("enemy_wolf_1", "enemy_wolf_2", "enemy_brood_1"):
+        r_ogre[0, ch.names.index(fnm), I["alive"]] = 0.0
+    left_sh = min(sh_slots, key=lambda i: float(r0[0, i, I["x"]]))
+    r_ogre[0, ogre_idx, I["x"]] = float(r0[0, left_sh, I["x"]]) - 45.0
+    r_ogre[0, ogre_idx, I["z"]] = float(r0[0, left_sh, I["z"]]) + 10.0
+    ch.step(r_ogre, 421)
+    assert ch.side._escort_state[0]["released"] is False, "G3 must stay guarding while monstrous flanker is <=85m from shooters!"
+    e_slots = ch.side.escort[0].nonzero()[:, 0].tolist()
+    assert any(int(ch.side.tac.skill[3, ei]) == SC.ATTACK and int(ch.side.tac.tgt[3, ei]) == ogre_idx for ei in e_slots)

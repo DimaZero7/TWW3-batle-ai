@@ -227,6 +227,32 @@ class OpScript:
         self.last_L = L
         return cx, cz, fc["h"]
 
+    def _map_bounds_xy(self, margin=28.0):
+        """Playable (x_min, x_max, z_min, z_max) derived from passable.npz grid if loaded, else None."""
+        if self.blocked is None:
+            return None
+        B, x0, z0, st = self.blocked
+        return (
+            x0 + margin,
+            x0 + (B.shape[1] - 1) * st - margin,
+            z0 + margin,
+            z0 + (B.shape[0] - 1) * st - margin,
+        )
+
+    def _pt_blocked_or_oob(self, x, z, margin=28.0):
+        """True if world point (x, z) lies outside safe map bounds or within blocked_r_m of impassable terrain."""
+        if self.blocked is None:
+            return False
+        B, x0, z0, st = self.blocked
+        xb0, xb1, zb0, zb1 = self._map_bounds_xy(margin)
+        if x < xb0 or x > xb1 or z < zb0 or z > zb1:
+            return True
+        r = int(math.ceil(float(self.c["blocked_r_m"]) / st))
+        ix, iz = int(round((x - x0) / st)), int(round((z - z0) / st))
+        if not (0 <= ix < B.shape[1] and 0 <= iz < B.shape[0]):
+            return True
+        return bool(B[max(iz - r, 0):iz + r + 1, max(ix - r, 0):ix + r + 1].max() > 0)
+
     def _on_blocked(self, cx, cz, c, sn, s_, f_):
         """Any frame centre (s_, f_ in the zone (cx, cz) turned c, sn) within blocked_r_m of 'cannot stand' ground."""
         if self.blocked is None:
@@ -236,9 +262,113 @@ class OpScript:
         for s1, f1 in zip(s_.tolist(), f_.tolist()):
             x, z = cx + s1 * c + f1 * sn, cz - s1 * sn + f1 * c
             ix, iz = int(round((x - x0) / st)), int(round((z - z0) / st))
-            if 0 <= ix < B.shape[1] and 0 <= iz < B.shape[0] and                     B[max(iz - r, 0):iz + r + 1, max(ix - r, 0):ix + r + 1].max() > 0:
+            if 0 <= ix < B.shape[1] and 0 <= iz < B.shape[0] and \
+                    B[max(iz - r, 0):iz + r + 1, max(ix - r, 0):ix + r + 1].max() > 0:
                 return True
         return False
+
+    def _clear_ranged_zone(self, cx2, cz2, h2_deg, sh_slots, s_map, f_map, hz2=None, dz2=None,
+                           hw_map=None, hd_map=None, max_fwd_off=20.0):
+        """Ensure rigidly-translated Group 2 shooter frames never land out-of-bounds or on impassable terrain
+        (preventing WH3 silent MOVE drops like frozen xbow_2 AND preventing shooter clumping).
+        1. Clamp (cx2, cz2) so all shooter frames stay inside playable map bounds.
+        2. Search small rigid zone shifts (preserving exact 2-row & lateral formation spacing!) to clear blocked ground.
+        3. If isolated boulders still touch 1-2 individual slots, nudge ONLY those slots to the nearest passable
+           point inside Group 2's zone while keeping >= 22 m separation from every other shooter frame.
+        Returns (cx2_new, cz2_new, per_slot_sf_overrides {slot: (s_new, f_new)})."""
+        if self.blocked is None or not sh_slots:
+            return cx2, cz2, {}
+        hr = h2_deg * TR.DEG
+        c, sn = math.cos(hr), math.sin(hr)
+        xb0, xb1, zb0, zb1 = self._map_bounds_xy(28.0)
+
+        # Step 1: rigid map-bounds clamp so entire formation stays inside playable area
+        xs = [cx2 + s_map[i] * c + f_map[i] * sn for i in sh_slots]
+        zs = [cz2 - s_map[i] * sn + f_map[i] * c for i in sh_slots]
+        if min(xs) < xb0:
+            cx2 += (xb0 - min(xs))
+        elif max(xs) > xb1:
+            cx2 -= (max(xs) - xb1)
+        if min(zs) < zb0:
+            cz2 += (zb0 - min(zs))
+        elif max(zs) > zb1:
+            cz2 -= (max(zs) - zb1)
+
+        def _blocked_slots(cx_t, cz_t):
+            bad = []
+            for i in sh_slots:
+                wx = cx_t + s_map[i] * c + f_map[i] * sn
+                wz = cz_t - s_map[i] * sn + f_map[i] * c
+                if self._pt_blocked_or_oob(wx, wz):
+                    bad.append(i)
+            return bad
+
+        if not _blocked_slots(cx2, cz2):
+            return cx2, cz2, {}
+
+        # Step 2: try small rigid formation shifts (prefer smallest shift, never pushing past max_fwd_off)
+        df_cands = [df for df in (0.0, -12.0, -24.0, -36.0, -48.0, 12.0, 20.0) if df <= max_fwd_off]
+        ds_cands = (0.0, -16.0, 16.0, -32.0, 32.0, -48.0, 48.0)
+        shifts = sorted(((ds * ds + df * df, ds, df) for ds in ds_cands for df in df_cands), key=lambda t: t[0])
+        best_cx, best_cz, best_bad = cx2, cz2, _blocked_slots(cx2, cz2)
+        for _, ds, df in shifts:
+            tx = cx2 + ds * c + df * sn
+            tz = cz2 - ds * sn + df * c
+            bad = _blocked_slots(tx, tz)
+            if len(bad) < len(best_bad):
+                best_cx, best_cz, best_bad = tx, tz, bad
+                if not bad:
+                    return best_cx, best_cz, {}
+
+        # Step 3: per-slot passable nudge for any remaining blocked slot, keeping >= 22 m min separation
+        cx2, cz2 = best_cx, best_cz
+        placed = {i: (s_map[i], f_map[i]) for i in sh_slots if i not in best_bad}
+        overrides = {}
+        min_sep_sq = 22.0 * 22.0
+        nudge_steps = sorted(
+            ((ds * ds + df * df, ds, df)
+             for df in (0.0, -10.0, 10.0, -20.0, 20.0, -30.0, 30.0, -40.0, -50.0)
+             for ds in (0.0, -12.0, 12.0, -24.0, 24.0, -36.0, 36.0, -48.0, 48.0)
+             if not (ds == 0.0 and df == 0.0)),
+            key=lambda t: t[0],
+        )
+        for i in best_bad:
+            s0, f0 = s_map[i], f_map[i]
+            hw_i = hw_map[i] if hw_map is not None else 24.0
+            hd_i = hd_map[i] if hd_map is not None else 24.0
+            chosen = None
+            for _, ds, df in nudge_steps:
+                ns, nf = s0 + ds, f0 + df
+                if hz2 is not None and (ns - hw_i < -hz2 or ns + hw_i > hz2):
+                    continue
+                if dz2 is not None and (nf - hd_i < -dz2 or nf + hd_i > dz2):
+                    continue
+                wx = cx2 + ns * c + nf * sn
+                wz = cz2 - ns * sn + nf * c
+                if self._pt_blocked_or_oob(wx, wz):
+                    continue
+                if any((ns - ps) ** 2 + (nf - pf) ** 2 < min_sep_sq for (ps, pf) in placed.values()):
+                    continue
+                chosen = (ns, nf)
+                break
+            if chosen is None:
+                # Fallback without zone-box clamp (still requires passable + >= 22m separation)
+                for _, ds, df in nudge_steps:
+                    ns, nf = s0 + ds, f0 + df
+                    wx = cx2 + ns * c + nf * sn
+                    wz = cz2 - ns * sn + nf * c
+                    if self._pt_blocked_or_oob(wx, wz):
+                        continue
+                    if any((ns - ps) ** 2 + (nf - pf) ** 2 < min_sep_sq for (ps, pf) in placed.values()):
+                        continue
+                    chosen = (ns, nf)
+                    break
+            if chosen is not None:
+                overrides[i] = chosen
+                placed[i] = chosen
+            else:
+                placed[i] = (s0, f0)
+        return cx2, cz2, overrides
 
     def _stop(self, side, fc, b):
         """(cx, cz, heading) of the HALT's zone and the members' frames {slot: (s, f)} where they stand: the zone
@@ -290,17 +420,50 @@ class OpScript:
         g.cx, g.cz, g.heading = (tac.cx.view(B, tac.G).clone(), tac.cz.view(B, tac.G).clone(),
                                  tac.heading.view(B, tac.G).clone())
         old_cx, old_cz = float(g.cx[b, 0].item()), float(g.cz[b, 0].item())
+        old_h0_deg = float(g.heading[b, 0].item())
         if verb is not None:
             g.verb[b, 0] = int(verb)
         task = torch.zeros((B, tac.G), dtype=torch.bool, device=tac.dev)
         g.cx[b, 0], g.cz[b, 0], g.heading[b, 0] = zone
         task[b, 0] = True
+        r0 = b * tac.G
+        r2_overrides = {}
         if tac.G >= 3 and bool(g.on[b, 2]):
-            # Combined-arms ranged group: rigid shift with infantry group 0, always verb='hold'
-            dx_z, dz_z = float(zone[0]) - old_cx, float(zone[1]) - old_cz
-            g.cx[b, 2] = g.cx[b, 2] + dx_z
-            g.cz[b, 2] = g.cz[b, 2] + dz_z
-            g.heading[b, 2] = float(zone[2])
+            # Combined-arms ranged group: rigid translation + rotation behind infantry group 0, always verb='hold'.
+            # Rotating the offset (old_cx2 - old_cx0, old_cz2 - old_cz0) keeps shooters rigidly BEHIND G0 even when
+            # heading swings 90+ deg in endgame, and _clear_ranged_zone keeps every shooter off blocked ground / OOB!
+            r2 = r0 + 2
+            old_h0 = old_h0_deg * TR.DEG
+            c0, s0 = math.cos(old_h0), math.sin(old_h0)
+            rx = float(g.cx[b, 2].item()) - old_cx
+            rz = float(g.cz[b, 2].item()) - old_cz
+            s_rel = rx * c0 - rz * s0
+            f_rel = rx * s0 + rz * c0
+            if f_rel > -30.0:
+                f_rel = -55.0
+            new_h0_deg = float(zone[2])
+            new_h0 = new_h0_deg * TR.DEG
+            c1, s1 = math.cos(new_h0), math.sin(new_h0)
+            cx2 = float(zone[0]) + s_rel * c1 + f_rel * s1
+            cz2 = float(zone[1]) - s_rel * s1 + f_rel * c1
+            S_b = raw[b]
+            ok_b = (S_b[:, TR.I["alive"]] > 0) & ~(S_b[:, TR.I["r"]] > 0)
+            sh_sl = (tac.mine[r2] & ok_b & tac.fr_on[r2]).nonzero()[:, 0].tolist()
+            if sh_sl:
+                tile = float(tcfg()["tile_m"])
+                hz2 = float(tac.cols[r2]) * tile / 2
+                dz2 = float(tac.rows[r2]) * tile / 2
+                s_map = {i: float(tac.fr["s"][r2, i].item()) for i in sh_sl}
+                f_map = {i: float(tac.fr["f"][r2, i].item()) for i in sh_sl}
+                hw_map = {i: float(tac.fr["hw"][r2, i].item()) for i in sh_sl}
+                hd_map = {i: float(tac.fr["hd"][r2, i].item()) for i in sh_sl}
+                cx2, cz2, r2_overrides = self._clear_ranged_zone(
+                    cx2, cz2, new_h0_deg, sh_sl, s_map, f_map,
+                    hz2=hz2, dz2=dz2, hw_map=hw_map, hd_map=hd_map, max_fwd_off=15.0,
+                )
+            g.cx[b, 2] = cx2
+            g.cz[b, 2] = cz2
+            g.heading[b, 2] = new_h0_deg
             g.verb[b, 2] = DC.VERBS.index("hold")
             task[b, 2] = True
             side.groups0.cx[b, 2] = g.cx[b, 2]
@@ -308,7 +471,12 @@ class OpScript:
             side.groups0.heading[b, 2] = g.heading[b, 2]
         task = task & g.on
         tac.apply(g, task, task.clone(), side.hidden(raw))
-        r0 = b * tac.G
+        if r2_overrides:
+            r2 = r0 + 2
+            for i, (ns, nf) in r2_overrides.items():
+                tac.fr["s"][r2, i] = ns
+                tac.fr["f"][r2, i] = nf
+                tac.fr_on[r2, i] = True
         if frames:
             tile = float(tcfg()["tile_m"])
             hz, dz_ = float(tac.cols[r0]) * tile / 2, float(tac.rows[r0]) * tile / 2
@@ -317,13 +485,27 @@ class OpScript:
                 tac.fr["s"][r0, i] = max(-hz + hw, min(hz - hw, s))           # (kept inside the zone)
                 tac.fr["f"][r0, i] = max(-dz_ + hd, min(dz_ - hd, f))
                 tac.fr_on[r0, i] = True
+        # Sync G3 escort corners rigidly with translated G2 zone so escorts move in lockstep with shooters
+        if getattr(side, "escort_group", False) and getattr(side, "escort", None) is not None and tac.G >= 4 and bool(task[b, 2]):
+            from net.tactic import escort as ESC
+            ESC.sync_escort_to_ranged_zone(side, raw, b)
         if units is None:
             return
         units.write(tac)
+        if getattr(side, "escort_group", False) and getattr(side, "escort", None) is not None and tac.G >= 4:
+            from net.tactic import escort as ESC
+            ESC.apply_escort_facing(side, units)
         S = raw[b]
         ok = (S[:, TR.I["alive"]] > 0) & ~(S[:, TR.I["r"]] > 0)
+        not_m = ~(S[:, TR.I["m"]] > 0)
         mem = tac.mine[r0] & ok
-        mem_reset = mem | (tac.mine[r0 + 2] & ok) if (tac.G >= 3 and bool(g.on[b, 2])) else mem
+        mem_reset = (mem & not_m)
+        if tac.G >= 3 and bool(g.on[b, 2]):
+            mem_reset = mem_reset | (tac.mine[r0 + 2] & ok & not_m)
+        if getattr(side, "escort_group", False) and getattr(side, "escort", None) is not None and tac.G >= 4:
+            st_e = (getattr(side, "_escort_state", None) or {}).get(b)
+            if st_e is None or not st_e.get("released", False):
+                mem_reset = mem_reset | (tac.mine[r0 + 3] & ok & not_m)
         kind = O.HOLD if frames else O.KEEP
         units.intended.kind[b] = torch.where(mem_reset, torch.full_like(units.intended.kind[b], kind), units.intended.kind[b])
         if bool(mem.any()):
@@ -405,16 +587,24 @@ class OpScript:
         fx_new, fz_new = inf_cx + cen_along * ux, inf_cz + cen_along * uz
         cx2 = fx_new - (ms2 * c_h + mf2 * s_h)
         cz2 = fz_new - (-ms2 * s_h + mf2 * c_h)
-        # Back off if any shooter frame would land on blocked terrain
-        for _ in range(int(self.c["blocked_steps"]) + 1):
-            if not self._on_blocked(cx2, cz2, c_h, s_h, s2, f2):
-                break
-            cen_along -= float(self.c["blocked_step_m"])
-            fx_new, fz_new = inf_cx + cen_along * ux, inf_cz + cen_along * uz
-            cx2 = fx_new - (ms2 * c_h + mf2 * s_h)
-            cz2 = fz_new - (-ms2 * s_h + mf2 * c_h)
+        # Clear blocked terrain & map bounds rigidly (with per-slot passable fallback) for Group 2
+        from net.tactic import cfg as tcfg
+        sh_sl = (sh_ok & tac.fr_on[r2]).nonzero()[:, 0].tolist()
+        r2_overrides = {}
+        if sh_sl:
+            tile = float(tcfg()["tile_m"])
+            hz2 = float(tac.cols[r2]) * tile / 2
+            dz2 = float(tac.rows[r2]) * tile / 2
+            s_map = {i: float(tac.fr["s"][r2, i].item()) for i in sh_sl}
+            f_map = {i: float(tac.fr["f"][r2, i].item()) for i in sh_sl}
+            hw_map = {i: float(tac.fr["hw"][r2, i].item()) for i in sh_sl}
+            hd_map = {i: float(tac.fr["hd"][r2, i].item()) for i in sh_sl}
+            cx2, cz2, r2_overrides = self._clear_ranged_zone(
+                cx2, cz2, h_deg, sh_sl, s_map, f_map,
+                hz2=hz2, dz2=dz2, hw_map=hw_map, hd_map=hd_map, max_fwd_off=15.0,
+            )
 
-        if math.hypot(cx2 - cur_cx2, cz2 - cur_cz2) < 15.0:
+        if math.hypot(cx2 - cur_cx2, cz2 - cur_cz2) < 15.0 and not r2_overrides:
             return False
 
         B = tac.B
@@ -431,10 +621,25 @@ class OpScript:
         task[b, 2] = True
         task = task & g.on
         tac.apply(g, task, task.clone(), side.hidden(raw))
+        if r2_overrides:
+            for i, (ns, nf) in r2_overrides.items():
+                tac.fr["s"][r2, i] = ns
+                tac.fr["f"][r2, i] = nf
+                tac.fr_on[r2, i] = True
+        if getattr(side, "escort_group", False) and getattr(side, "escort", None) is not None and tac.G >= 4:
+            from net.tactic import escort as ESC
+            ESC.sync_escort_to_ranged_zone(side, raw, b)
         if units is not None:
             units.write(tac)
-            # Only reset shooters not already in melee so they jog smoothly into the advanced firing line
+            if getattr(side, "escort_group", False) and getattr(side, "escort", None) is not None and tac.G >= 4:
+                from net.tactic import escort as ESC
+                ESC.apply_escort_facing(side, units)
+            # Only reset shooters (and unreleased escorts) not already in melee so they jog smoothly into the advanced line
             sh_reset = tac.mine[r2] & ok & ~(S[:, I["m"]] > 0)
+            if getattr(side, "escort_group", False) and getattr(side, "escort", None) is not None and tac.G >= 4:
+                st_e = (getattr(side, "_escort_state", None) or {}).get(b)
+                if st_e is None or not st_e.get("released", False):
+                    sh_reset = sh_reset | (tac.mine[r0 + 3] & ok & ~(S[:, I["m"]] > 0))
             units.intended.kind[b] = torch.where(
                 sh_reset, torch.full_like(units.intended.kind[b], O.KEEP), units.intended.kind[b]
             )

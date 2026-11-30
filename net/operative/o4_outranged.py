@@ -127,19 +127,20 @@ def is_outranged(f):
 
 def lm_locked_o4(f, order=None, c=None):
     """O0-4 LM lock: matches O2.lm_locked identically on all O0-1..O0-3 and opening scenes, but unlocks cleanly
-    when an active LM order is stale (>= 30s), out of melee, enemy kited > 50m from the LM zone, and either
-    endgame_ranged_only or (is_outranged & d_battery > 80m) holds."""
+    when an active LM order is stale (>= 30s), out of melee (or <= 1 unit in melee during endgame_ranged_only),
+    enemy kited > 50m from the LM zone, and either endgame_ranged_only or (is_outranged & d_battery > 80m) holds."""
     if not O2.lm_locked(f, order, c):
         return False
     ptr = str(order["ptr"]) if order is not None else str(f.get("ptr", ""))
-    if ptr != "LM" or bool(f.get("melee", False)):
+    endgame = bool(f.get("endgame_ranged_only", False))
+    single_melee_eg = endgame and int(f.get("own_melee_count", 99)) <= 1 and int(f.get("enemy_melee_count", 99)) <= 1
+    if ptr != "LM" or (bool(f.get("melee", False)) and not single_melee_eg):
         return True
     sec = float(f.get("sec", 0.0))
     born = float(order["born"]) if order is not None else float(f.get("born", 0.0))
     order_age = float(f["order_age"]) if "order_age" in f else (sec - born)
     d_zone_lm = float(f.get("d_zone_lm", 0.0))
     eff_gap = float(f.get("effective_gap", f.get("gap", 0.0)))
-    endgame = bool(f.get("endgame_ranged_only", False))
     bat_far = is_outranged(f) and (eff_gap > LM_REISSUE_GAP_M)
     if order_age >= LM_REISSUE_AGE_S and d_zone_lm > LM_REISSUE_MOVE_M and (endgame or bat_far):
         return False
@@ -460,6 +461,9 @@ if torch is not None:
             d_bat, bat_rng, bat_slot, is_outr_bat, bat_pos = float("inf"), 0.0, -1, False, None
 
         en_total = int(en_all.sum().item())
+        en_is_ranged_type = en_rng_col > 0.0
+        own_melee_count = int((mem & (S[:, I["m"]].float() > 0.0)).sum().item())
+        enemy_melee_count = int((en_all & ~en_is_ranged_type).sum().item())
         en_rs_all = float(en_ranged_mask.sum().item()) / float(en_total) if en_total > 0 else 0.0
         if bool(en_ranged_mask.any()):
             d_any_ranged = min(
@@ -470,9 +474,10 @@ if torch is not None:
             d_any_ranged = float("inf")
 
         endgame_thr = max(float(own_rng) - 10.0, ENDGAME_MIN_DIST_M) if float(own_rng) >= O3.LR_MIN_RANGE_M else ENDGAME_MIN_DIST_M
+        endgame_melee_ok = (not bool(fc["melee"])) or (own_melee_count <= 1 and enemy_melee_count <= 1)
         endgame_ro = (
             bool(had_contact)
-            and (not bool(fc["melee"]))
+            and endgame_melee_ok
             and (en_rs_all >= ENDGAME_EN_RS_MIN)
             and bool(en_ranged_mask.any())
             and (d_any_ranged > endgame_thr)
@@ -486,6 +491,8 @@ if torch is not None:
             "is_outranged_battery": is_outr_bat,
             "d_any_ranged": d_any_ranged,
             "enemy_ranged_share_all": en_rs_all,
+            "own_melee_count": own_melee_count,
+            "enemy_melee_count": enemy_melee_count,
             "endgame_ranged_only": endgame_ro,
             "effective_gap": eff_gap,
             "en_all": en_all,
@@ -508,6 +515,9 @@ if torch is not None:
 
         bf = battery_facts(side, raw, card, b, fc, visible=vis, had_contact=had_contact, own_rng=f4["own_max_range"])
         f4.update({k: v for k, v in bf.items() if k not in ("en_all", "en_ranged_mask")})
+        f4["_en_ranged_mask"] = bf["en_ranged_mask"]
+        if bool(bf["en_all"].any()):
+            f4["enemy_ranged_share"] = float(bf["enemy_ranged_share_all"])
 
         # Compute clean battery/endgame-targeted zones when stray-unit negative gap or endgame breakout applies
         o = level.order[b]
@@ -537,11 +547,23 @@ if torch is not None:
 
 
     def observe_o4(raw1, card1, f4, order, sec, axes):
-        """Build OpNet4 observation dict from enriched O0-4 facts `f4`."""
+        """Build OpNet4 observation dict from enriched O0-4 facts `f4`.
+        On endgame_ranged_only (enemy melee wiped <= 1, >= 65% ranged), pass the FREE standing G0 infantry and the
+        surviving ranged enemy cluster so 1 stray melee contact does not trigger OpNet4's melee-hold reflex."""
         from net.operative import heads as HD
+        from net.tactic import raw as TR
         fc = f4["fc"]
         C = (float(fc["C"][0]), float(fc["C"][1]))
-        o = HD.inputs_of(raw1, card1, fc["mem"], fc["E"], order["zone"], sec, axes)
+        mem_obs = fc["mem"]
+        e_obs = fc["E"]
+        if bool(f4.get("endgame_ranged_only", False)):
+            free_mem = mem_obs & ~(raw1[0, :, TR.I["m"]] > 0)
+            if bool(free_mem.any()):
+                mem_obs = free_mem
+            er = f4.get("_en_ranged_mask")
+            if er is not None and bool(er.any()):
+                e_obs = er
+        o = HD.inputs_of(raw1, card1, mem_obs, e_obs, order["zone"], sec, axes)
         dev = raw1.device
         o["order"] = torch.tensor(O3.order_feats_o3(order, C, f4["ls"], sec), dtype=torch.float32, device=dev)
         o["mission"] = torch.tensor(mission_feats_o4(f4, sec), dtype=torch.float32, device=dev)

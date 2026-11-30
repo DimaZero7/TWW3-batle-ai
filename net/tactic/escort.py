@@ -42,6 +42,12 @@ FAST_RUN_MS = 6.5            # WH3 displayed speed >= 65 (card col 5 >= 0.65)
 FAST_CARD_COL = 5            # net/cards/passport.py: speed["run"] / 10.0
 BVL_CARD_COL = 12            # net/cards/passport.py: melee["bonus_v_large"] / 50.0
 SHIELD_CARD_COL = 17         # net/cards/passport.py: shield["missile_block_chance"] / 100.0
+RANGED_CARD_COL = 28         # net/cards/passport.py: float(bool(missile))
+LORD_CARD_COL = 36           # net/cards/passport.py: CASTES.index('lord') = 0 -> 36
+WARMACHINE_CARD_COL = 47     # net/cards/passport.py: CASTES.index('warmachine') = 11 -> 47
+# Monstrous / large flanker passport cols: monstrous_infantry(42), monstrous_cavalry(43),
+# monster(44), war_beast(45), chariot(46), size large(51), size very_large(52)
+LARGE_MONSTER_COLS = (42, 43, 44, 45, 46, 51, 52)
 BVL_MIN = 6.0
 MIN_SHOOTERS = 2
 MIN_MELEE = 6
@@ -173,6 +179,61 @@ def _local_to_world(ls, lf, cx, cz, h_deg):
     return cx + ls * c + lf * s, cz - ls * s + lf * c
 
 
+def _is_large_melee_card(card_b, j):
+    """True iff enemy slot j is a non-ranged, non-warmachine, non-lord monstrous or large unit
+    (e.g. Rat Ogres, Brood Horror, Monsters, Cavalry, Chariots, War Beasts — 100% passport-driven)."""
+    if float(card_b[j, RANGED_CARD_COL].item()) > 0.5:
+        return False
+    if float(card_b[j, WARMACHINE_CARD_COL].item()) > 0.5 or float(card_b[j, LORD_CARD_COL].item()) > 0.5:
+        return False
+    return any(float(card_b[j, col].item()) > 0.5 for col in LARGE_MONSTER_COLS)
+
+
+def sync_escort_to_ranged_zone(side, raw, b):
+    """Immediately translate G3 escort corner frames rigidly to match Group 2's newly shifted zone
+    (called right after Operative LR/LM shifts Group 2 so escorts march in lockstep with shooters)."""
+    tac = side.tac
+    if tac is None or tac.G < 4 or getattr(side, "escort", None) is None:
+        return
+    st = (getattr(side, "_escort_state", None) or {}).get(b)
+    if st is None or st.get("released", False):
+        return
+    r2 = b * tac.G + 2
+    r3 = b * tac.G + 3
+    S = raw[b]
+    alive = S[:, TR.I["alive"]] > 0
+    routing = (S[:, TR.I["r"]] > 0) | (S[:, TR.I["s"]] > 0)
+    sh_mask = side.ranged[b] if getattr(side, "ranged", None) is not None else torch.zeros_like(alive)
+    sh_sl = (sh_mask & alive & ~routing & tac.fr_on[r2]).nonzero()[:, 0].tolist()
+    if not sh_sl:
+        return
+    h2 = float(tac.heading[r2].item())
+    cx2, cz2 = float(tac.cx[r2].item()), float(tac.cz[r2].item())
+    s_vals = [float(tac.fr["s"][r2, si].item()) for si in sh_sl]
+    f_vals = [float(tac.fr["f"][r2, si].item()) for si in sh_sl]
+    s_min, s_max = min(s_vals), max(s_vals)
+    f_med = sorted(f_vals)[len(f_vals) // 2]
+    s_left = max(-190.0, s_min - CORNER_MARGIN_M - 15.0)
+    s_right = min(190.0, s_max + CORNER_MARGIN_M + 15.0)
+
+    tac.cx[r3] = cx2
+    tac.cz[r3] = cz2
+    tac.heading[r3] = h2
+    if getattr(side, "escort_face", None) is None or side.escort_face.shape != (tac.B, tac.N):
+        side.escort_face = torch.full((tac.B, tac.N), -1.0, dtype=torch.float32, device=tac.dev)
+    for wi, ei in enumerate(st["wings"]):
+        sgn = -1.0 if wi == 0 else 1.0
+        ps = s_left if wi == 0 else s_right
+        wx, wz = _local_to_world(ps, f_med, cx2, cz2, h2)
+        st["post_xy"][ei] = (wx, wz)
+        side.escort_face[b, ei] = (h2 + sgn * OUTWARD_DEG) % 360.0
+        tac.fr["s"][r3, ei] = ps
+        tac.fr["f"][r3, ei] = f_med
+        tac.fr["hw"][r3, ei] = FRAME_HALF_M
+        tac.fr["hd"][r3, ei] = FRAME_HALF_M
+        tac.fr_on[r3, ei] = bool(alive[ei].item())
+
+
 def tick_escort(side, raw, card, now=0.0):
     """Deterministic Group 3 escort controller (run after Group 2 ranged pass, and on fast-threat 1s checks).
     Updates Group 3 frames (moving shooter corner posts) and orders (split-sector intercept + anti-bait leash +
@@ -248,16 +309,28 @@ def tick_escort(side, raw, card, now=0.0):
         foe_vis = en_all & stand & vis
         foe_slots = foe_vis.nonzero()[:, 0].tolist()
 
-        if active_fast and has_shooters:
+        # Also check if any visible large/monstrous melee flanker (e.g. Rat Ogres, Monsters) is within <= 85m
+        # of our standing shooters so G3 never releases while monsters are attacking our shooters!
+        sh_idx = sh_ok.nonzero()[:, 0].tolist() if has_shooters else []
+        flanking_monster_near = False
+        if has_shooters and foe_slots:
+            for j in foe_slots:
+                if _is_large_melee_card(card[b], j):
+                    jx, jz = float(x[j].item()), float(z[j].item())
+                    d_sh_j = min(math.hypot(jx - float(x[si].item()), jz - float(z[si].item())) for si in sh_idx)
+                    if d_sh_j <= INTERCEPT_SHOOTER_M:
+                        flanking_monster_near = True
+                        break
+
+        if (active_fast or flanking_monster_near) and has_shooters:
             st["released"] = False
-            # Live shooter box center & heading
+            # Live shooter box center (median — outlier-proof if 1 shooter routes/lags) & heading
             h2 = float(tac.heading[r2].item())
-            sh_idx = sh_ok.nonzero()[:, 0].tolist()
-            sh_cx = float(x[sh_ok].mean().item())
-            sh_cz = float(z[sh_ok].mean().item())
+            sh_cx = float(x[sh_ok].median().item())
+            sh_cz = float(z[sh_ok].median().item())
             sh_loc = [_world_to_local(float(x[si].item()), float(z[si].item()), sh_cx, sh_cz, h2) for si in sh_idx]
-            s_min = min(p[0] for p in sh_loc)
-            s_max = max(p[0] for p in sh_loc)
+            s_min = max(-160.0, min(p[0] for p in sh_loc))
+            s_max = min(160.0, max(p[0] for p in sh_loc))
             f_med = sorted(p[1] for p in sh_loc)[len(sh_loc) // 2]
 
             s_left = max(-190.0, s_min - CORNER_MARGIN_M - 15.0)
@@ -294,15 +367,15 @@ def tick_escort(side, raw, card, now=0.0):
             # Precompute enemy distances to nearest standing shooter & lateral wing offset
             d_sh_map = {}
             s_en_map = {}
-            fast_en_set = set()
+            fast_or_monster_set = set()
             ranged_en_set = set()
             for j in foe_slots:
                 jx, jz = float(x[j].item()), float(z[j].item())
                 d_sh_map[j] = min(math.hypot(jx - float(x[si].item()), jz - float(z[si].item())) for si in sh_idx)
                 s_en_map[j] = _world_to_local(jx, jz, sh_cx, sh_cz, h2)[0]
-                if float(card[b, j, FAST_CARD_COL].item()) >= (FAST_RUN_MS / 10.0) - 1e-4:
-                    fast_en_set.add(j)
-                if float(card[b, j, 28].item()) > 0.5:
+                if float(card[b, j, FAST_CARD_COL].item()) >= (FAST_RUN_MS / 10.0) - 1e-4 or _is_large_melee_card(card[b], j):
+                    fast_or_monster_set.add(j)
+                if float(card[b, j, RANGED_CARD_COL].item()) > 0.5:
                     ranged_en_set.add(j)
 
             # Split-sector intercept + anti-bait chase leash per escort
@@ -313,7 +386,8 @@ def tick_escort(side, raw, card, now=0.0):
                     continue
                 sgn = wing_info[ei][0]
                 other_ei = wings[1 - wi] if len(wings) == 2 else None
-                other_ok = other_ei is not None and bool(stand[other_ei].item())
+                # Opposite escort covers its wing only if standing AND NOT already pinned in melee
+                other_ok = other_ei is not None and bool(stand[other_ei].item()) and not bool(melee[other_ei].item())
                 ex, ez = float(x[ei].item()), float(z[ei].item())
                 ox, oz = (float(x[other_ei].item()), float(z[other_ei].item())) if other_ok else (0.0, 0.0)
 
@@ -338,21 +412,21 @@ def tick_escort(side, raw, card, now=0.0):
                     d_self = math.hypot(float(x[j].item()) - ex, float(z[j].item()) - ez)
                     if not (d_sh <= INTERCEPT_SHOOTER_M or d_self <= INTERCEPT_SELF_M):
                         continue
-                    # Split-sector anti-exploit: do not cross to opposite wing when opposite escort is standing & closer
+                    # Split-sector anti-exploit: do not cross to opposite wing when opposite escort is free & closer
                     if other_ok and (sgn * s_en_map[j] < -WING_SPLIT_M):
                         d_other = math.hypot(float(x[j].item()) - ox, float(z[j].item()) - oz)
                         if d_other + 5.0 < d_self:
                             continue
-                    # Priority: 0 = fast unit, 1 = melee non-ranged threat, 2 = other threat
-                    prio = 0 if j in fast_en_set else (1 if j not in ranged_en_set else 2)
+                    # Priority: 0 = fast unit or monstrous/large melee flanker, 1 = other melee threat, 2 = ranged threat
+                    prio = 0 if j in fast_or_monster_set else (1 if j not in ranged_en_set else 2)
                     cands.append((prio, d_sh, d_self, j))
 
                 if cands:
                     cands.sort(key=lambda t: (t[0], t[1], t[2], t[3]))
                     best_j = cands[0][3]
-                    # Keep current valid fast target unless a much closer fast threat (< d_sh - 15m) appears
+                    # Keep current valid fast/monster target unless a much closer priority threat (< d_sh - 15m) appears
                     if cur_t >= 0 and cur_t in d_sh_map and any(c[3] == cur_t for c in cands):
-                        cur_prio = 0 if cur_t in fast_en_set else (1 if cur_t not in ranged_en_set else 2)
+                        cur_prio = 0 if cur_t in fast_or_monster_set else (1 if cur_t not in ranged_en_set else 2)
                         if cur_prio <= cands[0][0] and d_sh_map[cur_t] <= cands[0][1] + 15.0:
                             best_j = cur_t
                     if int(tac.skill[r3, ei].item()) != SC.ATTACK or int(tac.tgt[r3, ei].item()) != best_j:
