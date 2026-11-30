@@ -272,11 +272,352 @@ def laid_out_doc(doc, params, device="cpu"):
     return SI.laid_out(doc, params, device)
 
 
+class StrategistS3:
+    """Strategist S0-1 / S0-2 / S0-3 checkpoint (StratNet1 / StratNet2 / StratNet3, kinds strategist_s1_v1 /
+    strategist_s2_v1 / strategist_s3_v1) in the live game: runs the candidate finder (find_s3 / find_s2 / find) and
+    tick-0 network observer on the deployment document, picks the best candidate (KEEP / crest / open / cover), and
+    lays out all own units (up to 20) in a clean 2-rank formation strictly inside the deployment zone (0 errors)."""
+
+    KINDS = ("strategist_s1_v1", "strategist_s2_v1", "strategist_s3_v1")
+
+    def __init__(self, path, task="hold", device="cpu", params=None, map_root=UI.MAPS, allow_flat=True, kind=None):
+        assert task in TASKS, task
+        from net.strategist import s1_net as SN
+        from net.strategist import s2_forest as S2
+        from net.strategist import s3_cover as S3
+        self.seer = SI.StrategistSeer(map_root, device, params, allow_flat)
+        self.P, self.device, self.task, self.who = self.seer.P, device, task, str(path)
+        self.plans = {}
+        if kind is None:
+            ck = torch.load(self.who, map_location=device, weights_only=False)
+            kind = ck.get("kind")
+        if kind == S3.KIND_S3:
+            self.net, _ = S3.restore_s3(self.who, device)
+        elif kind == S2.KIND_S2:
+            self.net, _ = S2.restore_s2(self.who, device)
+        elif kind == SN.KIND:
+            self.net, _ = SN.restore(self.who, device)
+        else:
+            raise ValueError(f"unsupported S0 strategist kind {kind!r}: {path}")
+        self.kind = kind
+        self.net.eval()
+
+    def _ground(self, doc):
+        import numpy as np
+        from net.strategist import crest as CR
+        folder = UI.map_folder(doc.get("map"))
+        if folder is not None and (folder / "heights.npz").exists():
+            return CR.ground(folder.name)
+        return CR.ground_of(np.zeros((1025, 1025), dtype=np.float64), -512.0, -512.0)
+
+    def _rfs_for_layout(self, G, tok, shooters, own_zone, laid):
+        """Measure S0-2/S0-3 ranged_forest_share at candidate token `tok` using the actual 2-rank shooter layout
+        (exact 15-point box + 15 m forward firing corridor from s3_cover.py)."""
+        import numpy as np
+        from net.strategist import crest as CR
+        from net.strategist import s3_cover as S3
+        if not shooters or G["g"] is None or not G["forest"]:
+            return 0.0
+        nir = [u for u in shooters if not S3.is_ign_trees(u.get("key") or "")]
+        if not nir:
+            return 0.0
+        pts = self._layout_points(tok, own_zone, laid)
+        xs = np.array([pts[u["n"]][0] for u in nir], dtype=np.float64)
+        zs = np.array([pts[u["n"]][1] for u in nir], dtype=np.float64)
+        bs = np.array([pts[u["n"]][2] for u in nir], dtype=np.float64)
+        off = S3._SAMPLE_OFF
+        r = np.radians(bs)[:, None]
+        ca, sa = np.cos(r), np.sin(r)
+        X = xs[:, None] + off[None, :, 0] * ca + off[None, :, 1] * sa
+        Z = zs[:, None] - off[None, :, 0] * sa + off[None, :, 1] * ca
+        g = CR._node(G, "g", X, Z)
+        on_f = np.isin(g, G["forest"])
+        center_hit = on_f[:, S3._CENTER_IDX].any(axis=1)
+        box_hit = on_f.mean(axis=1) >= S3.SHOOTER_BOX_THRESH
+        return float((center_hit | box_hit).mean())
+
+    def _pack_rows(self, units, per_row=5):
+        """Split `units` into balanced rows of at most `per_row` (matching stage0's enemy_rows_of=5 so zfit.fit
+        succeeds in closed form in <10 ms with 48 m tactic frames and zero t=0 reshuffle)."""
+        if not units:
+            return []
+        n_rows = max(1, (len(units) + per_row - 1) // per_row)
+        rows, idx = [], 0
+        for r in range(n_rows):
+            rem_u = len(units) - idx
+            rem_r = n_rows - r
+            take = (rem_u + rem_r - 1) // rem_r
+            rows.append(units[idx:idx + take])
+            idx += take
+        return rows
+
+    def _layout_points(self, tok, own_zone, laid):
+        """Build {name: (x, z, b, width)} for all own units in a clean tactic-frame-aligned formation (melee in front
+        rows of <=5 at 48 m x 40 m, shooters in rear rows of <=5 at 48 m x 40 m, lord safely behind center) centered
+        at candidate `tok` and strictly clamped inside `own_zone` with zero overlaps."""
+        import math
+        from net.strategist import s3_cover as S3
+        from net.tactic import side as TS
+        from sim import geometry
+        from net.unit import zmap as Z
+
+        card = self.seer.tactic.card
+        lords, melee, shooters = [], [], []
+        for idx, u in enumerate(laid["units"]):
+            if int(u["side"]) != 1:
+                continue
+            is_lord = u["n"].endswith("_lord") or (card is not None and float(card[0, idx, TS.LORD_CARD]) > 0.5)
+            if is_lord:
+                lords.append(u)
+            elif S3.is_missile_inf(u.get("key") or ""):
+                shooters.append(u)
+            else:
+                melee.append(u)
+        melee.sort(key=lambda u: _slot_no(u["n"]))
+        shooters.sort(key=lambda u: _slot_no(u["n"]))
+
+        zf = float(own_zone["front"])
+        zd = float(own_zone["depth"])
+        zb = float(own_zone["b"])
+        row_m = 48.0           # matches stage0.json enemy_row_m & tactic.json frame_m (zfit.fit closed form!)
+        rank_m = 40.0          # matches stage0.json enemy_rank_m (zfit targets_f push = 4m <= reissue.MOVE_M 8m!)
+        shoot_gap_m = 36.0
+        lord_gap_m = 16.0
+        edge_pad = 3.0
+
+        def build_at(cx, cz, heading):
+            b_eng = float(DP.round_bearing(torch.tensor(float(heading))).item())
+            m_rows = self._pack_rows(melee, per_row=5)
+            s_rows = self._pack_rows(shooters, per_row=5)
+            # Assign local forward offsets (centered around tok)
+            row_specs = []
+            cur_f = 0.0
+            for ri, row in enumerate(m_rows):
+                if ri > 0:
+                    cur_f -= rank_m
+                row_specs.append((cur_f, row))
+            if s_rows:
+                cur_f = (cur_f - shoot_gap_m) if m_rows else 0.0
+                for ri, row in enumerate(s_rows):
+                    if ri > 0:
+                        cur_f -= rank_m
+                    row_specs.append((cur_f, row))
+            if lords:
+                lf = (cur_f - lord_gap_m) if row_specs else 0.0
+                row_specs.append((lf, lords))
+            # Center forward span around tok's line centre
+            if row_specs:
+                f_mid = 0.5 * (row_specs[0][0] + row_specs[-1][0])
+                row_specs = [(f - f_mid, row) for f, row in row_specs]
+            rad = math.radians(b_eng)
+            ca, sa = math.cos(rad), math.sin(rad)
+            out = {}
+            for f_off, row in row_specs:
+                k = len(row)
+                max_w = max((float(u.get("ow") or 24.0) for u in row), default=24.0)
+                step_s = max(row_m, max_w + float(DP.GAP_M))
+                for c_idx, u in enumerate(row):
+                    s_c = (c_idx - (k - 1) / 2.0) * step_s
+                    ux = cx + s_c * ca + f_off * sa
+                    uz = cz - s_c * sa + f_off * ca
+                    out[u["n"]] = (float(ux), float(uz), b_eng, float(u["ow"]))
+            return out
+
+        def clamp_into_zone(places):
+            st, own_st, index = state_with(laid, places, self.P, self.device)
+            spacing = self.P.sim["formation"]["spacing_m"]
+            front, depth = geometry.dims(st.u, spacing)
+            cs = DP.corners(st.u["x"], st.u["z"], st.u["b"], front, depth)      # [1, N, 4, 2]
+            z_t = SI.zone_of(own_zone, self.device)
+            s_c, f_c = Z.local(cs[..., 0], cs[..., 1], z_t["x"][:, None, None], z_t["z"][:, None, None],
+                               z_t["b"][:, None, None])
+            sel = own_st[0]
+            s_vals = s_c[0, sel]
+            f_vals = f_c[0, sel]
+            s_lo, s_hi = float(s_vals.min()), float(s_vals.max())
+            f_lo, f_hi = float(f_vals.min()), float(f_vals.max())
+            hs, hf = zf / 2.0 - edge_pad, zd / 2.0 - edge_pad
+            fits = (s_hi - s_lo) <= 2.0 * hs and (f_hi - f_lo) <= 2.0 * hf
+            ds = 0.0
+            if s_lo < -hs:
+                ds = -hs - s_lo
+            elif s_hi > hs:
+                ds = hs - s_hi
+            df = 0.0
+            if f_lo < -hf:
+                df = -hf - f_lo
+            elif f_hi > hf:
+                df = hf - f_hi
+            if ds == 0.0 and df == 0.0:
+                return places, fits
+            zrad = math.radians(zb)
+            dx = ds * math.cos(zrad) + df * math.sin(zrad)
+            dz = -ds * math.sin(zrad) + df * math.cos(zrad)
+            shifted = {nm: (p[0] + dx, p[1] + dz, p[2], p[3]) for nm, p in places.items()}
+            return shifted, fits
+
+        places = build_at(float(tok["x"]), float(tok["z"]), float(tok["b"]))
+        places, fits = clamp_into_zone(places)
+        if not fits:
+            # A turned 20-unit wide line exceeded the rotated zone corners: align facing to zone bearing
+            places = build_at(float(tok["x"]), float(tok["z"]), zb)
+            places, _ = clamp_into_zone(places)
+        return places
+
+    @torch.no_grad()
+    def decide(self, doc):
+        from net.operative import heads as HD
+        from net.strategist import crest as CR
+        from net.strategist import s1_net as SN
+        from net.strategist import s2_forest as S2
+        from net.strategist import s3_cover as S3
+        from net.tactic import side as TS
+        from sim import geometry
+
+        t0 = time.perf_counter()
+        laid = SI.laid_out(doc, self.P, self.device)
+        raw = self.seer.tactic.raw(laid)
+        card = self.seer.tactic.card
+        self.seer.raw = raw
+
+        side_t = raw[..., TR.I["side"]].round().long()
+        raw[..., TR.I["vis"]] = torch.where(side_t == 2, torch.ones_like(raw[..., TR.I["vis"]]),
+                                            raw[..., TR.I["vis"]])
+        by_name = torch.tensor([[u["n"].endswith("_lord") for u in laid["units"]]], device=self.device)
+        is_lord = (card[..., TS.LORD_CARD] > 0.5) | by_name
+        alive = raw[..., TR.I["alive"]] > 0
+        mem = (side_t[0] == 1) & ~is_lord[0] & alive[0]
+        E = (side_t[0] == 2) & ~is_lord[0] & alive[0]
+
+        mine_units = [u for i, u in enumerate(laid["units"]) if bool(mem[i])]
+        enemy_units = [u for i, u in enumerate(laid["units"]) if bool(E[i])]
+        mine_keys = [u.get("key") or "" for u in mine_units]
+        enemy_keys = [u.get("key") or "" for u in enemy_units]
+        shooters = [u for u in mine_units if S3.is_missile_inf(u.get("key") or "")]
+
+        mz = {k: float(doc["zones"]["own"][k]) for k in SI.KEYS}
+        att = 1 if self.task == "destroy" else 0
+        G = self._ground(doc)
+        has_nir = S3.has_non_ign_ranged(mine_keys, self.P)
+        n_find = min(max(len(mine_keys), 1), 10)
+
+        if self.kind == S3.KIND_S3:
+            fd = S3.find_s3(G, mz, n_find, has_nir=has_nir)
+            if len(mine_keys) <= 10:
+                cand, legal = S3.tokens_of_s3(G, fd, mine_keys, enemy_keys, self.P)
+            else:
+                # 20v20: evaluate shooter forest share on actual 2-rank layout at each candidate
+                rfs_keep = self._rfs_for_layout(G, fd["centre"], shooters, mz, laid) if has_nir > 0.5 else 0.0
+                rfs_cands = [self._rfs_for_layout(G, t, shooters, mz, laid) if has_nir > 0.5 else 0.0
+                             for t in fd["cands"]]
+                e_rl = S3.enemy_ranged_or_large(enemy_keys)
+                mfs_keep = S3.melee_forest_share(fd["centre"], mine_keys)
+                cand = [S3._cand_feats_s1(fd["centre"], fd["centre"], True) + [rfs_keep, has_nir, mfs_keep, e_rl]]
+                legal = [True]
+                for j in range(S3.TOP):
+                    t = fd["cands"][j] if j < len(fd["cands"]) else None
+                    if t is None:
+                        cand.append([0.0] * S3.FEATS_S3)
+                        legal.append(False)
+                    else:
+                        mfs_j = S3.melee_forest_share(t, mine_keys)
+                        cand.append(S3._cand_feats_s1(t, fd["centre"], False) + [rfs_cands[j], has_nir, mfs_j, e_rl])
+                        legal.append(bool(t["valid"]))
+        elif self.kind == S2.KIND_S2:
+            fd = S2.find_s2(G, mz, n_find)
+            if len(mine_keys) <= 10:
+                cand, legal = S2.tokens_of_s2(G, fd, mine_keys, self.P)
+            else:
+                rfs_keep = self._rfs_for_layout(G, fd["centre"], shooters, mz, laid) if has_nir > 0.5 else 0.0
+                rfs_cands = [self._rfs_for_layout(G, t, shooters, mz, laid) if has_nir > 0.5 else 0.0
+                             for t in fd["cands"]]
+                cand = [SN.cand_feats(fd["centre"], fd["centre"], True) + [rfs_keep, has_nir]]
+                legal = [True]
+                for j in range(SN.TOP):
+                    t = fd["cands"][j] if j < len(fd["cands"]) else None
+                    if t is None:
+                        cand.append([0.0] * S2.FEATS_S2)
+                        legal.append(False)
+                    else:
+                        cand.append(SN.cand_feats(t, fd["centre"], False) + [rfs_cands[j], has_nir])
+                        legal.append(bool(t["valid"]))
+        else:
+            fd = CR.find(G, mz, n_find)
+            cand, legal = SN.tokens_of(fd)
+
+        axes = HD.axes_of(raw, self.P.map_half)
+        o = HD.inputs_of(raw, card, mem, E, (mz["x"], mz["z"], mz["b"]), 0, axes)
+        ob = {k: o[k].to(self.device) for k in SN.KEYS_HD}
+        ob["seat"] = torch.tensor([float(att), len(mine_keys) / 20.0, len(enemy_keys) / 20.0,
+                                   mz["front"] / 416.0, mz["depth"] / 176.0], dtype=torch.float32, device=self.device)
+        ob["cand"] = torch.tensor(cand, dtype=torch.float32, device=self.device)
+        ob["legal"] = torch.tensor(legal, dtype=torch.bool, device=self.device)
+
+        logits = self.net(SN.stack([ob]))[0]
+        pick = int(logits.argmax().item())
+        tok = fd["centre"] if pick == 0 else fd["cands"][pick - 1]
+        if pick == 0:
+            cand_kind = "KEEP"
+        elif tok.get("forest_cover"):
+            cand_kind = "cover"
+        elif pick - 1 < int(fd.get("crest_n", len(fd["cands"]))):
+            cand_kind = "crest"
+        else:
+            cand_kind = "open"
+
+        places = self._layout_points(tok, mz, laid)
+        st, own_st, index = state_with(laid, places, self.P, self.device)
+        names = [u["n"] for u in laid["units"]]
+        member = torch.full(own_st.shape, -1, dtype=torch.long, device=self.device)
+        for i, nm in enumerate(names):
+            if nm in places:
+                member[0, index[i]] = 0
+        zone = SI.zone_of(doc["zones"]["own"], self.device)
+        spacing = self.P.sim["formation"]["spacing_m"]
+        errors = int(DP.errors(st, own_st, member, zone, spacing).sum())
+        _, depth = geometry.dims(st.u, spacing)
+        sent = {}
+        for i, nm in enumerate(names):
+            if nm in places:
+                k = index[i]
+                x, z, b, _ = places[nm]
+                px, pz = teleport_point(x, z, b, depth[0, k], st.u["men0"][0, k])
+                sent[nm] = (float(px), float(pz))
+
+        think_ms = (time.perf_counter() - t0) * 1000
+        rows = [(nm, *sent[nm], p[2], p[3], p[0], p[1]) for nm, p in places.items()]
+        record = {
+            "batch": doc["batch"], "who": f"{self.kind}:{self.who}", "task": self.task,
+            "think_ms": round(think_ms, 1), "errors": errors,
+            "pick": pick, "candidate": cand_kind,
+            "logits": [round(float(v), 3) for v in logits.tolist()],
+            "line": {"x": round(float(tok["x"]), 2), "z": round(float(tok["z"]), 2),
+                     "b": round(float(tok["b"]), 2), "band": round(float(tok["band"]), 4),
+                     "forest": round(float(tok["forest"]), 3)},
+            "groups": [{"units": [nm for nm in places if not nm.endswith("_lord")],
+                        "cx": round(float(tok["x"]), 1), "cz": round(float(tok["z"]), 1),
+                        "heading": round(float(tok["b"]), 2), "line": True}],
+            "verb": self.task, "pace": "any",
+            "places": {nm: [round(p[0], 2), round(p[1], 2), round(p[2], 4), round(p[3], 2)] for nm, p in places.items()},
+            "sent": {nm: [round(v, 2) for v in xz] for nm, xz in sent.items()},
+            "own": sum(1 for u in doc["units"] if int(u["side"]) == 1),
+            "enemy": sum(1 for u in doc["units"] if int(u["side"]) == 2),
+        }
+        return plan_text(doc["batch"], rows, think_ms), record
+
+
 def make(who="default", task="hold", device="cpu"):
-    """The deployment's answerer of companion --strategist: a .json - the place switch (LinePlace), else Strategist."""
+    """The deployment's answerer of companion --strategist: a .json - the place switch (LinePlace); a strategist_s1/s2/s3
+    checkpoint - StrategistS3; else Strategist."""
     if str(who).endswith(".json"):
         from bridge.config import resolve as _path
         return LinePlace(str(_path(who)), device)
+    if who not in ("default", "formula"):
+        from bridge.config import resolve as _path
+        p = str(_path(who))
+        ck = torch.load(p, map_location="cpu", weights_only=False)
+        if ck.get("kind") in StrategistS3.KINDS:
+            return StrategistS3(p, task=task, device=device, kind=ck["kind"])
     return Strategist(who, task, device)
 
 

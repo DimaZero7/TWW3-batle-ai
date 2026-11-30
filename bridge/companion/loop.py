@@ -243,15 +243,34 @@ def load_chain(op="formula", tactic="formula", unit=None, greedy=False, plans=No
         path = scfg()["tactic_ckpt"] if tactic == "net" else tactic
         tac_net, _, ck = TC.restore(str(_path(path)), device)
         if ck.get("kind") in (TC.KIND2, TC.KIND3):
-            # the chain 'tactic_v2 only' (bridge/companion/tactic_chain.py): the trained tactic level, the unit's
-            # script, the operative and the strategist's groups not used (one group for the whole army)
+            # the chain 'tactic_v2 / tactic_v3' (bridge/companion/tactic_chain.py): the trained tactic level, the unit's
+            # script, and an optional O0-1/O0-2/O0-3 trained operative network (--chain-op <o1/o2/o3 ckpt>)
             from bridge.companion.tactic_chain import TacticChain
-            if op != "formula" or unit is not None:
-                raise ValueError("a tactic_v2 / tactic_v3 checkpoint runs without an operative network and a unit network "
-                                 "(--chain-op formula, no --chain-unit)")
+            if unit is not None:
+                raise ValueError("a tactic_v2 / tactic_v3 checkpoint runs with the unit script (no --chain-unit)")
+            op_net, op_kind, op_desc = None, None, "no operative"
+            if op != "formula":
+                import torch
+                from net.operative import o2_assault as O2
+                from net.operative import o3_standoff as O3
+                op_path = scfg()["operative_ckpt"] if op == "net" else op
+                op_full = str(_path(op_path))
+                op_ck = torch.load(op_full, map_location=device, weights_only=False)
+                op_kind = op_ck.get("kind")
+                if op_kind == O3.KIND_O3:
+                    op_net, _ = O3.restore_o3(op_full, device)
+                elif op_kind == O2.KIND_O2:
+                    op_net, _ = O2.restore_o2(op_full, device)
+                elif op_kind == OC.KIND_O1:
+                    op_net, _ = OC.restore_o1(op_full, device)
+                else:
+                    raise ValueError("a tactic_v2 / tactic_v3 checkpoint only accepts an O0-1/O0-2/O0-3 operative "
+                                     f"checkpoint (or --chain-op formula), got kind={op_kind!r}: {op_path}")
+                op_net.eval()
+                op_desc = f"operative {op_kind} ({op_path}, task={task})"
             tac_net.eval()
-            return TacticChain(tac_net, greedy=True, device=device), (
-                f"{ck.get('kind')} only: tactic {path} (NetPlayer greedy, one group), unit script, no operative")
+            return TacticChain(tac_net, greedy=True, device=device, op_net=op_net, op_kind=op_kind, op_task=task), (
+                f"{ck.get('kind')}: tactic {path} (NetPlayer greedy), unit script, {op_desc}")
     unit_net = unit_network(unit, device)
     op_net, op_what = None, "formula"
     if op != "formula":

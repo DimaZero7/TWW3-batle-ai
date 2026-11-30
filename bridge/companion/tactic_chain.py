@@ -121,7 +121,8 @@ class TacticChain:
     MODE = "chain"             # the answer's 'mode chain' (exchange.orders_text): the bridge's chain rules
 
     def __init__(self, net, greedy=True, params=None, device="cpu", map_root=UI.MAPS, allow_flat=True, own=1,
-                 hygiene=True, bounds="map_half", dump_ticks=DUMP_TICKS, tick_ms=None):
+                 hygiene=True, bounds="map_half", dump_ticks=DUMP_TICKS, tick_ms=None,
+                 op_net=None, op_kind=None, op_task="hold"):
         assert own == 1, "the chain commands side 1"
         self.seer = TI.TacticSeer(map_root, device, own, params, allow_flat)
         self.P = self.seer.P
@@ -133,6 +134,8 @@ class TacticChain:
         env = tick_ms if tick_ms is not None else os.environ.get("BAI_TICK_MS")
         self.tick_ms = int(env) if env not in (None, "") else None
         self.op_arm, self.op = OPS.parse(os.environ.get("BAI_OP_SCRIPT")), None     # (off: None - no hook runs)
+        self.op_net, self.op_kind, self.op_task = op_net, op_kind, op_task
+        self.op_level, self.op_axes, self.op_next_s, self.op_notes = None, None, None, []
         # the lord line's lane instrument (lord_script.py; BAI_LORD_SCRIPT=T, watch.ps1 -LordScript T): our lord by fixed
         # rules; unset or empty - off, and lord_script is never imported
         arm = os.environ.get("BAI_LORD_SCRIPT") or None
@@ -186,9 +189,17 @@ class TacticChain:
         men = float((r[..., TR.I["men"]] * (r[..., TR.I["alive"]] > 0)).sum())
         self.start_info = {"men": round(men), "mine": [n for i, n in enumerate(self.names) if bool(mine[0, i])],
                            "lord": [n for i, n in enumerate(self.names) if bool(hide[0, i])], "tick_ms": self.tick_ms}
-        self.op = None if self.op_arm is None else OPS.OpScript(self.op_arm, self.names, blocked=OPS.blocked_of(doc.get("map")))
+        self.op = None if (self.op_arm is None or self.op_net is not None) else OPS.OpScript(
+            self.op_arm, self.names, blocked=OPS.blocked_of(doc.get("map")))
         if self.op is not None:
             self.start_info["op"] = "holder:" + self.op_arm
+        self.op_level, self.op_axes, self.op_next_s, self.op_notes = None, None, None, []
+        if self.op_net is not None:
+            from net.operative import lines as LN
+            att = 1 if self.op_task == "destroy" else 0
+            self.op_level = LN.Level(1, [att], blocked=[OPS.blocked_of(doc.get("map"))], visible=True)
+            self.op_next_s = int(self.op_level.c["start_s"])
+            self.start_info["op"] = f"{self.op_kind}:task={self.op_task}"
         if doc.get("lords"):
             self.start_info["lords"] = doc.get("lords")
         self.lord_script = None
@@ -222,6 +233,67 @@ class TacticChain:
         return intended, inside
 
     @torch.no_grad()
+    def _step_op_net(self, r, sec):
+        """Trained operative O0-1 / O0-2 / O0-3 step (every 15 s from start_s=30 s, exact parity with O3Side):
+        runs lines.Level.facts + enrich_facts_o{2,3} + observe_o{1,2,3} -> op_net argmax -> applies LS / LM / LR
+        to self.side (and self.units), returning optional lord MOVE dict when not in lord group mode."""
+        if self.op_level is None or self.op_next_s is None or sec < self.op_next_s:
+            return {}
+        t_op = time.perf_counter()
+        c = self.op_level.c
+        while self.op_next_s <= sec:
+            self.op_next_s += int(c["decide_s"])
+        f = self.op_level.facts(self.side, r, self.card, 0, sec)
+        if f is None:
+            self.times["op_ms"] = (time.perf_counter() - t_op) * 1000
+            self.op_notes.append({"sec": float(sec), "kind": self.op_kind, "ptr": None, "reason": "unseen"})
+            return {}
+        from net.operative import heads as HD
+        from net.operative import o2_assault as O2
+        from net.operative import o3_standoff as O3
+        if self.op_axes is None:
+            self.op_axes = HD.axes_of(r, self.bounds)
+        order = self.op_level.order[0]
+        if self.op_kind == O3.KIND_O3:
+            f_en = O3.enrich_facts_o3(self.op_level, self.side, r, self.card, 0, f)
+            obs = O3.observe_o3(r, self.card, f_en, order, sec, self.op_axes)
+            cands = O3.CANDIDATES_O3
+        elif self.op_kind == O2.KIND_O2:
+            f_en = O2.enrich_facts_o2(self.op_level, self.side, r, self.card, 0, f)
+            obs = O2.observe_o2(r, self.card, f_en, order, sec, self.op_axes)
+            cands = O2.CANDIDATES_O2
+        else:
+            f_en = f
+            obs = HD.observe(r, self.card, f_en, order, sec, self.op_axes)
+            cands = HD.CANDIDATES
+        lg = self.op_net(HD.stack([obs]))[0]
+        k = int(lg.argmax().item())
+        ptr = None if k == 0 else cands[k]
+        masked = (ptr is not None) and bool(f_en["melee"])
+        if masked:
+            ptr = None
+        if ptr is not None:
+            self.op_level.apply(self.side, r, 0, ptr, f_en, self.units, sec)
+        lord = {}
+        if not (self.lord_script is not None and self.lord_mode == "group"):
+            lp = self.op_level.lord(self.side, r, 0, f_en)
+            if lp is not None and lp[0] == "move":
+                lord[0] = (lp[1], lp[2], lp[3])
+        op_ms = (time.perf_counter() - t_op) * 1000
+        self.times["op_ms"] = op_ms
+        cur = self.op_level.order[0]
+        self.op_notes.append({
+            "sec": float(sec), "kind": self.op_kind, "ptr": ptr or "KEEP", "masked": masked,
+            "gap": round(float(f_en["gap"]), 1), "e_close_max": round(float(f_en["e_close_max"]), 2),
+            "own_rs": round(float(f_en.get("own_ranged_share", 0.0)), 3),
+            "enemy_rs": round(float(f_en.get("enemy_ranged_share", 0.0)), 3),
+            "own_rng": round(float(f_en.get("own_max_range", 0.0)), 1),
+            "zone": [round(float(v), 1) for v in cur["zone"]],
+            "op_ms": round(op_ms, 2),
+        })
+        return lord
+
+    @torch.no_grad()
     def step(self, r, sec):
         """One second on the raw state r [1, N, RAW] at battle second sec -> (the orders to the game, the script's gated
         orders, the tick's record or None)."""
@@ -238,7 +310,11 @@ class TacticChain:
                 self.next_tac += self.t_every
         t3 = time.perf_counter()
         self.times["tac_ms"] = (t3 - t2) * 1000
-        lord = self.op.step(self.side, r, self.card, float(sec), self.units) if self.op is not None else {}
+        if self.op_net is not None:
+            lord = self._step_op_net(r, float(sec))
+        else:
+            lord = self.op.step(self.side, r, self.card, float(sec), self.units) if self.op is not None else {}
+        t4 = time.perf_counter()
         raw_u = r[..., :TR.BASE].clone()
         raw_u[..., V.I["leash"]] = 0.0                  # (no leash under the script)
         intended, inside = self.script_second(raw_u, float(sec))
@@ -248,14 +324,14 @@ class TacticChain:
         later = self.hide & self.lord_held
         out.kind = torch.where(later, torch.full_like(out.kind, O.KEEP), out.kind)
         self.lord_held = self.lord_held | self.hide
-        if lord and not self.parked:                    # (plan `holder`: the lord's MOVE behind the moved zone)
-            out = self.op.lord_orders(out, self.hide, lord)
+        if lord and not self.parked:                    # (plan `holder` / op_net: the lord's MOVE behind the moved zone)
+            out = OPS.OpScript.lord_orders(out, self.hide, lord)
         if self.side.ranged_group and self.side.ranged is not None and bool(self.side.ranged.any()):
             from net.tactic import shootgrp as SG
             own_all = self.side.mine | self.side.ranged | self.hide
             out = SG.apply_blast_stop(out, r, self.card, self.side.ranged, own_all, tac=self.side.tac)
         self.inside, self.sec, self.raw_u = inside, sec, raw_u
-        self.times["unit_ms"] = (time.perf_counter() - t3) * 1000
+        self.times["unit_ms"] = (time.perf_counter() - t4) * 1000
         return out, intended, rec
 
     @torch.no_grad()
@@ -335,7 +411,9 @@ class TacticChain:
         row = {"sec": self.sec, "tick_ms": self.tick_ms, "ms": {k: round(v, 2) for k, v in self.times.items()}}
         if new:
             row["start"] = self.start_info
-        if getattr(self, "op", None) is not None and self.op.notes:
+        if getattr(self, "op_notes", None):
+            row["op"], self.op_notes = self.op_notes, []
+        elif getattr(self, "op", None) is not None and self.op.notes:
             row["op"] = self.op.pop_notes()
         if self.n_ticks <= self.dump_ticks:
             row["doc"] = doc               # (every second's: the replay's velocities need the documents between ticks)
@@ -364,10 +442,16 @@ class TacticChain:
     def describe_extra(row):
         """The console line of a decision's tactic fields (loop.answer)."""
         ms = row["ms"]
-        line = (f"  tactic sec {row['sec']}: raw {ms.get('raw_ms', 0):.0f} tac {ms.get('tac_ms', 0):.0f} "
+        op_part = f" op {ms['op_ms']:.0f}" if "op_ms" in ms else ""
+        line = (f"  tactic sec {row['sec']}: raw {ms.get('raw_ms', 0):.0f}{op_part} tac {ms.get('tac_ms', 0):.0f} "
                 f"unit {ms.get('unit_ms', 0):.0f} ms, tick_ms {row['tick_ms'] or 'engine'}")
         t = row.get("tactic")
         if t is not None:
             line += (f" | tick {t['tick']} head-free {len(t['head_free'])}, attacks "
                      + (", ".join(f"{a} -> {b}" for a, b in t["attacks"]) or "none"))
+        ops = row.get("op")
+        if ops:
+            last = ops[-1]
+            if "ptr" in last:
+                line += f" | op {last['kind']} -> {last['ptr']} (gap {last.get('gap', '?')}m)"
         return line
