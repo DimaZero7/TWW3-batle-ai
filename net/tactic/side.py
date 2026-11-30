@@ -148,10 +148,16 @@ def group_copy(p):
 class Side:
     """(module doc)"""
 
-    def __init__(self, player, hygiene=True, device="cpu", group=False, group_player=None, ranged_group=False):
+    def __init__(self, player, hygiene=True, device="cpu", group=False, group_player=None, ranged_group=False,
+                 escort_group=False):
         self.player, self.hygiene, self.device = player, hygiene, device
         self.group = bool(group)
         self.ranged_group = bool(ranged_group)
+        self.escort_group = bool(escort_group)
+        self.escort = None
+        self.escort_order = None
+        self.escort_face = None
+        self._escort_state = None
         # (group mode: the lord's group's own player - its own driver state and recorder, the same network weights;
         # None: group_copy(player). With ranged_group, group_player may be a 2-tuple (lord_player, ranged_player).
         # Its sampling draws from its own random stream: _own_rng / _own_rng_ranged)
@@ -178,7 +184,7 @@ class Side:
         self.post_leash_m = float(lg.get("post_leash_m", 0.0))
         self.tac = None
 
-    def start(self, x, z, b, mine, hide, zones=None, ranged=None):
+    def start(self, x, z, b, mine, hide, zones=None, ranged=None, escort=None, escort_order=None):
         from net.operative import groups as GR
         from net.operative import lower as LW
         from net.tactic import decide as DC
@@ -186,13 +192,25 @@ class Side:
         dev = self.device
         if self.ranged_group and ranged is not None:
             self.ranged = ranged.to(dev)
-            self.mine = (mine & ~ranged).to(dev)
+            if self.escort_group and escort is not None and bool(escort.any()):
+                self.escort = (escort & mine & ~ranged).to(dev)
+                self.escort_order = escort_order
+                self.mine = (mine & ~ranged & ~self.escort).to(dev)
+            else:
+                self.escort = None
+                self.escort_order = None
+                self.mine = (mine & ~ranged).to(dev)
         else:
             self.ranged = None
+            self.escort = None
+            self.escort_order = None
             self.mine = mine.to(dev)
+        self.escort_face = None
+        self._escort_state = None
         self.hide = hide.to(dev)
         g = GR.stage0(self.mine, self.hide if self.group else None, DC.VERBS.index("hold"),
-                      ranged=self.ranged if self.ranged_group else None)
+                      ranged=self.ranged if self.ranged_group else None,
+                      escort=self.escort if (self.escort_group and self.escort is not None) else None)
         G = g.G
         self.tac = LW.Tacticians(B, N, G, dev, player=self.player, hygiene=self.hygiene)
         # (group mode: the players' View.idx is the battle - the infantry's memories keyed as with one group; View.row
@@ -226,7 +244,7 @@ class Side:
             # (every chunk carries every drop count: the aggregation over chunks reads each name in each)
             for n in DROPS:
                 self.tac.lcnt["lord_drop_" + n] = torch.zeros(B, device=dev)
-        if self.ranged_group and G == 3:
+        if self.ranged_group and G >= 3:
             r_rows, r_cols = [], []
             for k in range(B):
                 r_sl = self.ranged[k].nonzero()[:, 0].tolist() if self.ranged is not None else []
@@ -243,8 +261,19 @@ class Side:
                     r_rows.append(1)
                     r_cols.append(1)
             ones = torch.ones_like(rows)
-            rows = torch.stack([rows, ones, torch.tensor(r_rows)], 1).reshape(-1)
-            cols = torch.stack([cols, ones, torch.tensor(r_cols)], 1).reshape(-1)
+            if G == 4:
+                e_rows, e_cols = [], []
+                for k in range(B):
+                    e_sl = self.escort[k].nonzero()[:, 0].tolist() if self.escort is not None else []
+                    g.cx[k, 3], g.cz[k, 3], g.heading[k, 3], g.line[k, 3] = (
+                        g.cx[k, 2], g.cz[k, 2], g.heading[k, 2], True)
+                    e_rows.append(1)
+                    e_cols.append(max(len(e_sl), 1))
+                rows = torch.stack([rows, ones, torch.tensor(r_rows), torch.tensor(e_rows)], 1).reshape(-1)
+                cols = torch.stack([cols, ones, torch.tensor(r_cols), torch.tensor(e_cols)], 1).reshape(-1)
+            else:
+                rows = torch.stack([rows, ones, torch.tensor(r_rows)], 1).reshape(-1)
+                cols = torch.stack([cols, ones, torch.tensor(r_cols)], 1).reshape(-1)
             self.tac.ranged_row = self._rows(2)
         elif self.group:
             rows = torch.stack([rows, torch.ones_like(rows)], 1).reshape(-1)
@@ -427,8 +456,10 @@ class Side:
                 self.tac.player = self.player
         if self.ranged_group and self.ranged is not None and bool(self.ranged.any()):
             from net.tactic import shootgrp as SG
-            # Always include own Lord (self.hide) in own_all so blast FF mask protects our Lord even when group=False
+            # Always include own Lord (self.hide) and Escort (self.escort) in own_all for FF / LOS protection
             own_all = self.mine | self.ranged | self.hide
+            if self.escort is not None:
+                own_all = own_all | self.escort
             u_leg, g_mask = SG.legal_ranged(full_raw, card, self.ranged, own_all)
             g2 = g.clone() if g is not None else self.groups0.clone()
             alive = full_raw[..., TR.I["alive"]] > 0
@@ -448,6 +479,9 @@ class Side:
                     self.tac.tick(full_raw, card, bounds, now=now, sim=sim, rows=self._rows(2), unit_legal=u_leg)
             finally:
                 self.tac.player = self.player
+        if self.escort_group and self.escort is not None and bool(self.escort.any()):
+            from net.tactic import escort as ESC
+            ESC.tick_escort(self, full_raw, card, now=now)
         return self.tac
 
     @contextlib.contextmanager

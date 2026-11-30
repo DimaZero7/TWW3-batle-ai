@@ -76,14 +76,19 @@ def ranged_share_card(card1, mask, raw1=None):
 
 
 def own_army_mask(side, raw, b, fc):
-    """All standing non-lord friendly units (grp 0 melee + grp 2 ranged when `side.ranged` is active)."""
+    """All standing non-lord friendly units (grp 0 melee + grp 2 ranged + grp 3 escort when active)."""
     mem = fc["mem"]
-    if getattr(side, "ranged", None) is not None:
+    has_r = getattr(side, "ranged", None) is not None
+    has_e = getattr(side, "escort", None) is not None
+    if has_r or has_e:
         from net.tactic import raw as TR
         I = TR.I
         S = raw[b]
         ok = (S[:, I["alive"]] > 0) & ~(S[:, I["r"]] > 0)
-        mem = mem | (side.ranged[b] & ok)
+        if has_r:
+            mem = mem | (side.ranged[b] & ok)
+        if has_e:
+            mem = mem | (side.escort[b] & ok)
     return mem
 
 

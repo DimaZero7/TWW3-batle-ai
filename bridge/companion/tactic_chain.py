@@ -122,7 +122,7 @@ class TacticChain:
 
     def __init__(self, net, greedy=True, params=None, device="cpu", map_root=UI.MAPS, allow_flat=True, own=1,
                  hygiene=True, bounds="map_half", dump_ticks=DUMP_TICKS, tick_ms=None,
-                 op_net=None, op_kind=None, op_task="hold"):
+                 op_net=None, op_kind=None, op_task="hold", plans=None):
         assert own == 1, "the chain commands side 1"
         self.seer = TI.TacticSeer(map_root, device, own, params, allow_flat)
         self.P = self.seer.P
@@ -135,7 +135,10 @@ class TacticChain:
         self.tick_ms = int(env) if env not in (None, "") else None
         self.op_arm, self.op = OPS.parse(os.environ.get("BAI_OP_SCRIPT")), None     # (off: None - no hook runs)
         self.op_net, self.op_kind, self.op_task = op_net, op_kind, op_task
+        self.plans = plans if plans is not None else {}
         self.op_level, self.op_axes, self.op_next_s, self.op_notes = None, None, None, []
+        self.last_seen, self.forest_mem = {}, {}
+        self.forest_mem_hits, self.forest_mem_events = 0, 0
         # the lord line's lane instrument (lord_script.py; BAI_LORD_SCRIPT=T, watch.ps1 -LordScript T): our lord by fixed
         # rules; unset or empty - off, and lord_script is never imported
         arm = os.environ.get("BAI_LORD_SCRIPT") or None
@@ -167,28 +170,49 @@ class TacticChain:
         mine = mine & ~hide
         grp = self.lord_arm is not None and self.lord_mode == "group"
         from net.stage0 import cfg as scfg
+        from net.tactic import escort as ESC
         from net.tactic import shootgrp as SG
         ranged = mine & SG.is_missile_infantry(self.card)
         env_rg = os.environ.get("BAI_RANGED_GROUP")
         rg_on = bool(scfg().get("ranged_group", False)) if env_rg in (None, "") else (env_rg != "0")
         rg = bool(ranged.any()) and rg_on
+        env_eg = os.environ.get("BAI_ESCORT_GROUP")
+        eg_on = True if env_eg in (None, "") else (env_eg != "0")
+        escort_mask, esc_order = None, None
+        eg = False
+        if rg and eg_on:
+            en_side = (r[..., TR.I["side"]].round().long() != self.own) & (r[..., TR.I["side"]] > 0) & (r[..., TR.I["alive"]] > 0)
+            plan_b = self.plans.get(self.batch) if isinstance(self.plans, dict) else None
+            plan_esc = plan_b.get("escort") if isinstance(plan_b, dict) else None
+            r_sl0 = ranged[0].nonzero()[:, 0].tolist()
+            h0 = torch.tensor([float(b[0, r_sl0[0]]) if r_sl0 else 0.0], device=r.device)
+            escort_mask, esc_order = ESC.select_escort_mask(
+                mine, ranged, en_side, self.card, names=self.names, plan_escort=plan_esc, x=x, z=z, heading=h0
+            )
+            eg = bool(escort_mask.any())
         self.side = TS.Side(PN.NetPlayer(self.net, greedy=self.greedy), self.hygiene, dev,
-                            group=grp, ranged_group=rg).start(x, z, b, mine, hide, ranged=ranged if rg else None)
-        inf_m = (mine & ~ranged) if rg else mine
+                            group=grp, ranged_group=rg, escort_group=eg).start(
+                                x, z, b, mine, hide, ranged=ranged if rg else None,
+                                escort=escort_mask if eg else None, escort_order=esc_order if eg else None)
+        inf_m = (mine & ~ranged & ~escort_mask) if (rg and eg) else ((mine & ~ranged) if rg else mine)
         self.members = [n for i, n in enumerate(self.names) if bool(inf_m[0, i])]
         N = r.shape[1]
-        self.units = GameUnits(r[..., :TR.BASE], self.keys, self.card, self.P, SC.Unit(), targets=False, still=True,
-                               aim=True, lords=hide)
+        self.units = GameUnits(r[..., :TR.BASE], self.keys, self.card, self.P, SC.Unit(idle_face_infantry=True),
+                               targets=False, still=True, aim=True, lords=hide)
         self.units.gate = reissue.Gate(1, N, dev)
         _frame0(self.units, self.units.setup.own)
         self.hide, self.lord_held = hide, torch.zeros_like(hide)
+        self.last_seen, self.forest_mem = {}, {}
+        self.forest_mem_hits, self.forest_mem_events = 0, 0
         # (bridge.build --park-lords: the lords held by the game's script; 'park_enemy' - only the enemy's, ours in play)
         self.parked = doc.get("lords") == "park"
         self.next_tac = None
         self.n_ticks = 0
         men = float((r[..., TR.I["men"]] * (r[..., TR.I["alive"]] > 0)).sum())
+        esc_names = [self.names[i] for i in esc_order[0]] if (eg and esc_order and 0 in esc_order) else []
         self.start_info = {"men": round(men), "mine": [n for i, n in enumerate(self.names) if bool(mine[0, i])],
-                           "lord": [n for i, n in enumerate(self.names) if bool(hide[0, i])], "tick_ms": self.tick_ms}
+                           "lord": [n for i, n in enumerate(self.names) if bool(hide[0, i])],
+                           "escort": esc_names, "tick_ms": self.tick_ms}
         self.op = None if (self.op_arm is None or self.op_net is not None) else OPS.OpScript(
             self.op_arm, self.names, blocked=OPS.blocked_of(doc.get("map")))
         if self.op is not None:
@@ -214,7 +238,87 @@ class TacticChain:
             self.start_info["lord_script"] = {"arm": self.lord_arm, "lord": self.lord_script.lord,
                                               "press": self.lord_script.press, "mode": self.lord_mode}
 
-    def script_second(self, raw_u, sec=0.0):
+    FOREST_MEM_S = 25.0
+    FOREST_FACE_M = 160.0
+
+    def _update_forest_memory(self, r, sec):
+        """Honest observer-side last-seen memory for enemies entering forest (vis: 1 -> 0).
+        NEVER reads live hidden (x, z), NEVER sets vis=1, and expires cleanly after 25 s."""
+        I = TR.I
+        S = r[0]
+        sec = float(sec)
+        N = S.shape[0]
+        for i in range(N):
+            sd = int(round(float(S[i, I["side"]].item())))
+            if sd <= 0 or sd == self.own:
+                continue
+            vis = float(S[i, I["vis"]].item()) > 0.0
+            alive = float(S[i, I["alive"]].item()) > 0.0
+            routing = float(S[i, I["r"]].item()) > 0.0
+            if vis:
+                self.forest_mem.pop(i, None)
+                if alive and not routing:
+                    self.last_seen[i] = (float(S[i, I["x"]].item()), float(S[i, I["z"]].item()), sec)
+                else:
+                    self.last_seen.pop(i, None)
+            else:
+                # Never inspect live hidden coordinates: only freeze the last VISIBLE (x, z, t_seen)!
+                if i in self.last_seen and i not in self.forest_mem:
+                    self.forest_mem[i] = self.last_seen[i]
+                    self.forest_mem_events += 1
+                if i in self.forest_mem:
+                    dt = sec - self.forest_mem[i][2]
+                    if max(0.0, 1.0 - dt / self.FOREST_MEM_S) <= 0.0:
+                        self.forest_mem.pop(i, None)
+                        self.last_seen.pop(i, None)
+
+    def _forest_face(self, r, sec):
+        """[1, N] float bearing (deg, -1.0 when none) toward nearest active last-seen forest-entry point
+        within 160 m for eligible flank infantry & G3 escort units."""
+        import math
+        N = r.shape[1]
+        ff = torch.full((1, N), -1.0, dtype=torch.float32, device=r.device)
+        if not self.forest_mem:
+            return ff
+        I = TR.I
+        S = r[0]
+        sec = float(sec)
+        pts = [(fx, fz, t0) for (fx, fz, t0) in self.forest_mem.values()
+               if max(0.0, 1.0 - (sec - t0) / self.FOREST_MEM_S) > 0.0]
+        if not pts:
+            return ff
+        # Eligible flankers: G3 escort units + outermost left/right G0 infantry units (up to 2 per wing)
+        elig = set()
+        if getattr(self.side, "escort", None) is not None:
+            elig.update(self.side.escort[0].nonzero()[:, 0].tolist())
+        inf_sl = [i for i in self.side.mine[0].nonzero()[:, 0].tolist()
+                  if float(S[i, I["alive"]].item()) > 0.0 and not (float(S[i, I["r"]].item()) > 0.0)]
+        if inf_sl:
+            tac = self.side.tac
+            if tac is not None and bool(tac.fr_on[0].any()):
+                inf_sl.sort(key=lambda i: float(tac.fr["s"][0, i].item()))
+            else:
+                inf_sl.sort(key=lambda i: float(S[i, I["x"]].item()))
+            elig.update(inf_sl[:2])
+            elig.update(inf_sl[-2:])
+        hit_any = False
+        for i in elig:
+            if float(S[i, I["alive"]].item()) <= 0.0 or float(S[i, I["r"]].item()) > 0.0 or float(S[i, I["m"]].item()) > 0.0:
+                continue
+            ux, uz = float(S[i, I["x"]].item()), float(S[i, I["z"]].item())
+            best_d, best_p = self.FOREST_FACE_M + 1.0, None
+            for fx, fz, _ in pts:
+                d = math.hypot(fx - ux, fz - uz)
+                if d < best_d:
+                    best_d, best_p = d, (fx, fz)
+            if best_p is not None and best_d <= self.FOREST_FACE_M:
+                ff[0, i] = math.degrees(math.atan2(best_p[0] - ux, best_p[1] - uz)) % 360.0
+                hit_any = True
+        if hit_any:
+            self.forest_mem_hits += 1
+        return ff
+
+    def script_second(self, raw_u, sec=0.0, forest_face=None):
         """lower.Units.second's script branch on the unit level's raw [1, N, RAW] at battle second sec -> (the gated
         orders, inside)."""
         I = V.I
@@ -226,7 +330,10 @@ class TacticChain:
         live = own & (raw_u[..., I["alive"]] > 0) & ~(raw_u[..., I["r"]] > 0)
         # (lower.Units.second's script order and MOVE clock - one code: Units.script_order / note_sent)
         now = torch.full_like(u.born, float(sec))
-        intended = u.net.intend(raw_u, u.script_order(raw_u, ar, now), live)
+        ord_u = u.script_order(raw_u, ar, now)
+        if forest_face is not None:
+            ord_u["forest_face"] = forest_face
+        intended = u.net.intend(raw_u, ord_u, live)
         u.note_sent(intended, live, now)
         intended = u.gate.apply(intended, live)
         u.intended = intended
@@ -297,15 +404,20 @@ class TacticChain:
         op_ms = (time.perf_counter() - t_op) * 1000
         self.times["op_ms"] = op_ms
         cur = self.op_level.order[0]
+        d_bat = f_en.get("d_battery", float("inf"))
         self.op_notes.append({
             "sec": float(sec), "kind": self.op_kind, "ptr": ptr or "KEEP", "masked": masked,
             "ranged_follow": ranged_followed,
             "gap": round(float(f_en["gap"]), 1), "e_close_max": round(float(f_en["e_close_max"]), 2),
             "own_rs": round(float(f_en.get("own_ranged_share", 0.0)), 3),
             "enemy_rs": round(float(f_en.get("enemy_ranged_share", 0.0)), 3),
+            "enemy_rs_all": round(float(f_en.get("enemy_ranged_share_all", f_en.get("enemy_ranged_share", 0.0))), 3),
             "own_rng": round(float(f_en.get("own_max_range", 0.0)), 1),
             "en_rng": round(float(f_en.get("enemy_max_range", 0.0)), 1),
+            "d_battery": None if (d_bat is None or d_bat == float("inf")) else round(float(d_bat), 1),
             "outranged": bool(O4.is_outranged(f_en)),
+            "endgame_ro": bool(f_en.get("endgame_ranged_only", False)),
+            "d_zone_lm": round(float(f_en.get("d_zone_lm", 0.0)), 1),
             "zone": [round(float(v), 1) for v in cur["zone"]],
             "op_ms": round(op_ms, 2),
         })
@@ -315,17 +427,33 @@ class TacticChain:
     def step(self, r, sec):
         """One second on the raw state r [1, N, RAW] at battle second sec -> (the orders to the game, the script's gated
         orders, the tick's record or None)."""
+        from net.tactic import escort as ESC
         t2 = time.perf_counter()
+        # Honest observer-side forest memory update BEFORE any row hiding
+        self._update_forest_memory(r, sec)
+        # Latch main-line (G0) melee contact on every 1s step for endgame breakout detection
+        if self.op_level is not None:
+            if not hasattr(self.op_level, "had_contact"):
+                self.op_level.had_contact = [False]
+            g0_m = self.side.mine[0] & (r[0, :, TR.I["alive"]] > 0) & ~(r[0, :, TR.I["r"]] > 0) & (r[0, :, TR.I["m"]] > 0)
+            if bool(g0_m.any()):
+                self.op_level.had_contact[0] = True
         rec = None
         if self.next_tac is None:
             self.next_tac = sec
         if sec >= self.next_tac:
             tac = self.side.tick(r, self.card, self.bounds, now=float(sec))
             self.units.write(tac)
+            ESC.apply_escort_facing(self.side, self.units)
             rec = tick_record(tac)
             self.n_ticks += 1
             while self.next_tac <= sec:
                 self.next_tac += self.t_every
+        elif self.side.escort_group and self.side.escort is not None and self.side.applied:
+            # 1s fast-threat reaction for G3 escort (reissue.Gate prevents order spam)
+            ESC.tick_escort(self.side, r, self.card, now=float(sec))
+            self.units.write(self.side.tac)
+            ESC.apply_escort_facing(self.side, self.units)
         t3 = time.perf_counter()
         self.times["tac_ms"] = (t3 - t2) * 1000
         if self.op_net is not None:
@@ -335,7 +463,8 @@ class TacticChain:
         t4 = time.perf_counter()
         raw_u = r[..., :TR.BASE].clone()
         raw_u[..., V.I["leash"]] = 0.0                  # (no leash under the script)
-        intended, inside = self.script_second(raw_u, float(sec))
+        ff = self._forest_face(r, sec)
+        intended, inside = self.script_second(raw_u, float(sec), forest_face=ff)
         # the lord: hold once, then keep (the simulator merges a hold over the hidden lord every step)
         first = self.hide & ~self.lord_held
         out = O.merge(intended, O.hold(1, r.shape[1], r.device), first)
@@ -347,6 +476,8 @@ class TacticChain:
         if self.side.ranged_group and self.side.ranged is not None and bool(self.side.ranged.any()):
             from net.tactic import shootgrp as SG
             own_all = self.side.mine | self.side.ranged | self.hide
+            if getattr(self.side, "escort", None) is not None:
+                own_all = own_all | self.side.escort
             out = SG.apply_blast_stop(out, r, self.card, self.side.ranged, own_all, tac=self.side.tac)
         self.inside, self.sec, self.raw_u = inside, sec, raw_u
         self.times["unit_ms"] = (time.perf_counter() - t4) * 1000
@@ -429,6 +560,9 @@ class TacticChain:
         row = {"sec": self.sec, "tick_ms": self.tick_ms, "ms": {k: round(v, 2) for k, v in self.times.items()}}
         if new:
             row["start"] = self.start_info
+        if self.forest_mem or self.forest_mem_hits:
+            row["forest_mem"] = {"active": len(self.forest_mem), "hits": self.forest_mem_hits,
+                                 "events": self.forest_mem_events}
         if getattr(self, "op_notes", None):
             row["op"], self.op_notes = self.op_notes, []
         elif getattr(self, "op", None) is not None and self.op.notes:

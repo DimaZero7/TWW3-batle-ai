@@ -17,6 +17,10 @@ from pathlib import Path
 
 try:
     import torch
+    try:
+        torch._inductor.config.max_fusion_size = 16
+    except Exception:
+        pass
 except ImportError:
     torch = None
 

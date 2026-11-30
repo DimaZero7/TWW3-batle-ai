@@ -226,9 +226,10 @@ class Unit:
     the enemy: stop' (both on)."""
     name = "unit"
 
-    def __init__(self, turn=True, taken=True):
+    def __init__(self, turn=True, taken=True, idle_face_infantry=False):
         self.turn = turn
         self.taken = taken
+        self.idle_face_infantry = bool(idle_face_infantry)
         self.trace = None
         self.comer = None
 
@@ -352,6 +353,25 @@ class Unit:
                          & ~(_c(raw, "fire") > 0) & ~(_c(raw, "mv") > 0)
                          & (n_s >= 0) & (f.off_front(n_s) >= 30.0))
             o = _set(o, idle_turn, O.HOLD, x=x, z=z, run=False, face=f.bearing(n_s))
+        # Stage 4 idle infantry facing (default off for bit-exact T0-1/T0-2/V3 parity): turn stationary in-frame HOLD
+        # infantry toward nearest seen enemy (>= 45 deg off-front), or toward honest last-seen forest-entry bearing
+        # (forest_face) when no closer visible enemy (<= 120m) demands facing. Yields to turn reflex & contact ATTACK.
+        if self.idle_face_infantry:
+            inf_cand = (own & ~is_rng & (skill == HOLD) & in_frame & ~f.melee
+                        & (o.kind == O.HOLD) & (o.face < 0) & ~(_c(raw, "mv") > 0) & (j < 0))
+            if bool(inf_cand.any()):
+                n_s = f.nearest(f.foe)
+                closing_near = (n_s >= 0) & f.coming(n_s) & (f.gap_to(n_s) <= f.reach(n_s, TURN_S))
+                can_turn = inf_cand & ~closing_near
+                ff = order.get("forest_face")
+                ff_turn = torch.zeros_like(can_turn)
+                if ff is not None:
+                    no_close_vis = (n_s < 0) | (f.gap_to(n_s) > 120.0)
+                    ff_off = (torch.remainder(ff - _c(raw, "b") + 180.0, 360.0) - 180.0).abs()
+                    ff_turn = can_turn & (ff >= 0.0) & no_close_vis & (ff_off >= FRONT_DEG)
+                    o = _set(o, ff_turn, O.HOLD, x=x, z=z, run=False, face=torch.remainder(ff, 360.0))
+                vis_turn = can_turn & ~ff_turn & (n_s >= 0) & (f.off_front(n_s) >= FRONT_DEG)
+                o = _set(o, vis_turn, O.HOLD, x=x, z=z, run=False, face=f.bearing(n_s))
         busy = (att & main_ok & ~is_rng) | wd
         hit = own & (j >= 0) & ~busy & (~is_rng | f.melee)
         o = _set(o, hit, O.ATTACK, target=j, run=True, face=-1.0)

@@ -495,13 +495,17 @@ class StrategistS3:
         frontage; lord tucked safely behind melee center) strictly clamped inside `own_zone` with zero overlaps."""
         import math
         from net.strategist import s3_cover as S3
+        from net.tactic import escort as ESC
         from net.tactic import side as TS
         from sim import geometry
         from net.unit import zmap as Z
 
         card = self.seer.tactic.card
-        lords, melee, shooters = [], [], []
+        lords, melee, shooters, enemy_roster = [], [], [], []
         for idx, u in enumerate(laid["units"]):
+            if int(u["side"]) == 2:
+                enemy_roster.append(u)
+                continue
             if int(u["side"]) != 1:
                 continue
             is_lord = u["n"].endswith("_lord") or (card is not None and float(card[0, idx, TS.LORD_CARD]) > 0.5)
@@ -513,6 +517,10 @@ class StrategistS3:
                 melee.append(u)
         melee.sort(key=lambda u: _slot_no(u["n"]))
         shooters.sort(key=lambda u: _slot_no(u["n"]))
+        escort = ESC.pick_escort_passports(melee, shooters, enemy_roster, self.P.units)
+        escort_set = {u["n"] for u in escort}
+        front_melee = [u for u in melee if u["n"] not in escort_set]
+        self._last_escort = [u["n"] for u in escort]
 
         zf = float(own_zone["front"])
         zd = float(own_zone["depth"])
@@ -527,7 +535,7 @@ class StrategistS3:
 
         def build_at(cx, cz, heading):
             b_eng = float(DP.round_bearing(torch.tensor(float(heading))).item())
-            m_rows = self._role_split_melee(melee)
+            m_rows = self._role_split_melee(front_melee)
             s_rows = self._role_split_shooters(shooters)
 
             # Compute per-row lateral positions; widen front melee step gently if needed so shooters never stick out
@@ -566,6 +574,7 @@ class StrategistS3:
                 l_xs = [l_s + (i - (len(lords) - 1) / 2.0) * 12.0 for i in range(len(lords))]
                 placed_rows.append((lord_f, lords, l_xs))
 
+            s_f_vals = []
             if s_rows:
                 m_back_push = push_m if len(m_rows) > 1 else 0.0
                 s_front_push = push_m if len(s_rows) > 1 else 0.0
@@ -574,14 +583,31 @@ class StrategistS3:
                 for ri, (row, (xs, _)) in enumerate(zip(s_rows, s_coords)):
                     if ri > 0:
                         cur_f -= rank_m
+                    s_f_vals.append(cur_f)
                     placed_rows.append((cur_f, row, xs))
 
+            escort_spec = []   # [(f_off, u, s_c, b_u)]
+            if len(escort) == 2 and s_f_vals:
+                max_esc_w = max(float(u.get("ow") or 30.0) for u in escort)
+                esc_s = max_sh_half + max(18.0, 0.5 * max_esc_w + gap_m + 5.0)
+                f_esc = 0.5 * (s_f_vals[0] + s_f_vals[-1])
+                max_zone_s = zf / 2.0 - edge_pad - 0.5 * max_esc_w - 4.0
+                if esc_s > max_zone_s:
+                    esc_s = max(0.0, min(max_sh_half, max_zone_s))
+                    f_esc = s_f_vals[-1] - 24.0
+                escort_spec = [
+                    (f_esc, escort[0], -esc_s, (b_eng - ESC.OUTWARD_DEG) % 360.0),
+                    (f_esc, escort[1], +esc_s, (b_eng + ESC.OUTWARD_DEG) % 360.0),
+                ]
+
             # Center forward span around tok's line centre
-            if placed_rows:
-                f_hi = max(f for f, _, _ in placed_rows)
-                f_lo = min(f for f, _, _ in placed_rows)
+            all_f = [f for f, _, _ in placed_rows] + [f for f, _, _, _ in escort_spec]
+            if all_f:
+                f_hi = max(all_f)
+                f_lo = min(all_f)
                 f_mid = 0.5 * (f_hi + f_lo)
                 placed_rows = [(f - f_mid, row, xs) for f, row, xs in placed_rows]
+                escort_spec = [(f - f_mid, u, s_c, b_u) for f, u, s_c, b_u in escort_spec]
 
             rad = math.radians(b_eng)
             ca, sa = math.cos(rad), math.sin(rad)
@@ -591,6 +617,10 @@ class StrategistS3:
                     ux = cx + s_c * ca + f_off * sa
                     uz = cz - s_c * sa + f_off * ca
                     out[u["n"]] = (float(ux), float(uz), b_eng, float(u["ow"]))
+            for f_off, u, s_c, b_u in escort_spec:
+                ux = cx + s_c * ca + f_off * sa
+                uz = cz - s_c * sa + f_off * ca
+                out[u["n"]] = (float(ux), float(uz), float(b_u), float(u["ow"]))
             return out
 
         def clamp_into_zone(places):
@@ -736,6 +766,9 @@ class StrategistS3:
             cand_kind = "open"
 
         places = self._layout_points(tok, mz, laid)
+        escort_names = list(getattr(self, "_last_escort", []) or [])
+        self.chain_plan = {"escort": escort_names}
+        self.plans[doc["batch"]] = self.chain_plan
         st, own_st, index = state_with(laid, places, self.P, self.device)
         names = [u["n"] for u in laid["units"]]
         member = torch.full(own_st.shape, -1, dtype=torch.long, device=self.device)
@@ -767,6 +800,7 @@ class StrategistS3:
             "groups": [{"units": [nm for nm in places if not nm.endswith("_lord")],
                         "cx": round(float(tok["x"]), 1), "cz": round(float(tok["z"]), 1),
                         "heading": round(float(tok["b"]), 2), "line": True}],
+            "escort": escort_names,
             "verb": self.task, "pace": "any",
             "places": {nm: [round(p[0], 2), round(p[1], 2), round(p[2], 4), round(p[3], 2)] for nm, p in places.items()},
             "sent": {nm: [round(v, 2) for v in xz] for nm, xz in sent.items()},

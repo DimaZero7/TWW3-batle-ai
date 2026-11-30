@@ -39,8 +39,17 @@ PLACE_M = O3.PLACE_M
 OUTRANGED_EN_MIN_M = 200.0
 OUTRANGED_DIFF_M = 40.0
 OUTRANGED_MARGIN_M = 60.0
+OUTRANGED_BAT_MARGIN_M = 50.0
 OUTRANGED_MIN_GAP_M = 100.0
+OUTRANGED_BAT_MIN_M = 85.0
 OUTRANGED_OWN_RS_MIN = 0.25
+
+# Endgame ranged-only breakout & LM kite-reissue thresholds
+ENDGAME_EN_RS_MIN = 0.65
+ENDGAME_MIN_DIST_M = 60.0
+LM_REISSUE_AGE_S = 30.0
+LM_REISSUE_MOVE_M = 50.0
+LM_REISSUE_GAP_M = 80.0
 
 # Secondary artillery pressure exit from LR
 ART_PRESSURE_AGE_S = 20.0
@@ -100,8 +109,11 @@ def enemy_army_mask(raw, card, b, fc, visible=False):
 
 def is_outranged(f):
     """True iff enemy has long-range (>=200m) ammo-bearing firepower exceeding our effective range by >=40m,
-    and current front-to-front gap puts us inside enemy fire envelope (<= en_rng + 60m) while outside our own
-    return-fire range (> max(own_rng, 100m))."""
+    and enemy battery reaches our main group while our shooters cannot answer.
+    Uses robust `is_outranged_battery` (immune to stray-unit negative gap) when populated by `battery_facts`,
+    falling back identically to scalar `gap` formula for pure-Python / legacy scene dicts."""
+    if "is_outranged_battery" in f:
+        return bool(f["is_outranged_battery"])
     en_rng = float(f.get("enemy_max_range", 0.0))
     own_rng = float(f.get("own_max_range", 0.0))
     gap = float(f.get("gap", 0.0))
@@ -113,24 +125,47 @@ def is_outranged(f):
     )
 
 
+def lm_locked_o4(f, order=None, c=None):
+    """O0-4 LM lock: matches O2.lm_locked identically on all O0-1..O0-3 and opening scenes, but unlocks cleanly
+    when an active LM order is stale (>= 30s), out of melee, enemy kited > 50m from the LM zone, and either
+    endgame_ranged_only or (is_outranged & d_battery > 80m) holds."""
+    if not O2.lm_locked(f, order, c):
+        return False
+    ptr = str(order["ptr"]) if order is not None else str(f.get("ptr", ""))
+    if ptr != "LM" or bool(f.get("melee", False)):
+        return True
+    sec = float(f.get("sec", 0.0))
+    born = float(order["born"]) if order is not None else float(f.get("born", 0.0))
+    order_age = float(f["order_age"]) if "order_age" in f else (sec - born)
+    d_zone_lm = float(f.get("d_zone_lm", 0.0))
+    eff_gap = float(f.get("effective_gap", f.get("gap", 0.0)))
+    endgame = bool(f.get("endgame_ranged_only", False))
+    bat_far = is_outranged(f) and (eff_gap > LM_REISSUE_GAP_M)
+    if order_age >= LM_REISSUE_AGE_S and d_zone_lm > LM_REISSUE_MOVE_M and (endgame or bat_far):
+        return False
+    return True
+
+
 # ------------------------------------------------------------------ stateless teacher teach_o4
 
 def teach_o4(f, order=None, c=None):
     """Stateless O0-4 operative teacher (exact 0% conflict with O0-1/O0-2/O0-3 on all non-outranged states):
-      1. Common live gates: sec >= start_s, ~melee, ~comer, e_close_max < comes_ms, ~lm_locked.
-      2. O0-4 outranged counter-advance (BEFORE att != 1 check — works in BOTH defend & attack!):
+      1. Common live gates: sec >= start_s, ~melee, ~comer, e_close_max < comes_ms, ~lm_locked_o4.
+      2. Secondary O0-4 artillery pressure exit from LR (checked BEFORE LR keep so arrived LR vs rear WLC exits to LM):
+           - if ptr == 'LR' & order_age >= 20s & en_rng >= 280m & en_rng >= own_rng + 80m & gap <= 140m & ~lm_same:
+               'LM' ('outranged_art_assault')
+      3. O0-4 outranged counter-advance (BEFORE att != 1 check — works in BOTH defend & attack!):
            - if is_outranged(f):
-               * if own_rs >= 0.25 and own_rng >= 70m and gap > 0.85 * own_rng:
+               * if own_rs >= 0.25 and own_rng >= 70m and eff_gap > 0.85 * own_rng:
                    'LR' ('outranged_lr') if ~lr_same else KEEP (hold active LR march)
-               * elif gap > 140m:
+               * elif eff_gap > 140m:
                    'LS' ('outranged_ls') if ~ls_same else KEEP (hold active LS march)
                * elif ~lm_same:
                    'LM' ('outranged_lm')
                * else: KEEP
-      3. Secondary O0-4 artillery pressure exit from LR:
-           - if ptr == 'LR' & order_age >= 20s & en_rng >= 280m & en_rng >= own_rng + 80m & gap <= 140m & ~lm_same:
-               'LM' ('outranged_art_assault')
-      4. Fallback: delegate identically to O3.teach_o3(f, order, c).
+      4. Endgame ranged-only breakout (post-contact, ~melee, enemy_ranged_share_all >= 0.65, enemy ranged outside our fire):
+           - if endgame_ranged_only and ~lm_same -> 'LM' ('outranged_lm')
+      5. Fallback: delegate identically to O3.teach_o3(f, order, c).
     Returns (pointer | None, reason_str).
     """
     start_s = float(c["start_s"]) if c and "start_s" in c else O2.START_S
@@ -145,10 +180,11 @@ def teach_o4(f, order=None, c=None):
         return None, "comer"
     if float(f["e_close_max"]) >= comes_ms:
         return None, "comes"
-    if O2.lm_locked(f, order, c):
+    if lm_locked_o4(f, order, c):
         return None, "keep"
 
     gap = float(f["gap"])
+    eff_gap = float(f.get("effective_gap", gap))
     ptr = str(order["ptr"]) if order is not None else str(f.get("ptr", "deploy"))
     born = float(order["born"]) if order is not None else float(f.get("born", 0.0))
     order_age = float(f["order_age"]) if "order_age" in f else (sec - born)
@@ -160,21 +196,7 @@ def teach_o4(f, order=None, c=None):
     lm_same = bool(f.get("lm_same", False))
     lr_same = bool(f.get("lr_same", False))
 
-    # Primary O0-4 override: counter-advance under unanswered long-range fire (both att=0 and att=1)
-    if is_outranged(f):
-        if (own_rs >= OUTRANGED_OWN_RS_MIN) and (own_rng >= O3.LR_MIN_RANGE_M) and (gap > O3.LR_RANGE_FRAC * own_rng):
-            if not lr_same:
-                return "LR", "outranged_lr"
-            return None, "keep"
-        if gap > O2.ASSAULT_RNG_GAP_M:
-            if not ls_same:
-                return "LS", "outranged_ls"
-            return None, "keep"
-        if not lm_same:
-            return "LM", "outranged_lm"
-        return None, "keep"
-
-    # Secondary O0-4 artillery pressure exit from LR: don't camp on LR trading HP vs 400m+ artillery forever
+    # Secondary O0-4 artillery pressure exit from LR: don't camp on LR trading HP vs 280m+ artillery forever
     if (
         ptr == "LR"
         and order_age >= ART_PRESSURE_AGE_S
@@ -184,6 +206,26 @@ def teach_o4(f, order=None, c=None):
         and not lm_same
     ):
         return "LM", "outranged_art_assault"
+
+    # Endgame ranged-only breakout: main-line melee ended, enemy melee wiped (>=65% ranged), enemy outside our fire
+    if bool(f.get("endgame_ranged_only", False)):
+        if not lm_same:
+            return "LM", "outranged_lm"
+        return None, "keep"
+
+    # Primary O0-4 override: counter-advance under unanswered long-range fire (both att=0 and att=1)
+    if is_outranged(f):
+        if (own_rs >= OUTRANGED_OWN_RS_MIN) and (own_rng >= O3.LR_MIN_RANGE_M) and (eff_gap > O3.LR_RANGE_FRAC * own_rng):
+            if not lr_same:
+                return "LR", "outranged_lr"
+            return None, "keep"
+        if eff_gap > O2.ASSAULT_RNG_GAP_M:
+            if not ls_same:
+                return "LS", "outranged_ls"
+            return None, "keep"
+        if not lm_same:
+            return "LM", "outranged_lm"
+        return None, "keep"
 
     return O3.teach_o3(f, order, c)
 
@@ -196,16 +238,23 @@ def label_idx_o4(ptr):
 
 def mission_feats_o4(f, sec):
     """[7]: cols 0:5 match mission_feats_o3 bit-for-bit;
-    col 5 = min(enemy_max_range / 500.0, 2.0), col 6 = 1.0 iff is_outranged(f) else 0.0."""
-    return O3.mission_feats_o3(f, sec) + [
-        min(float(f.get("enemy_max_range", 0.0)) / 500.0, 2.0),
-        1.0 if is_outranged(f) else 0.0,
+    col 5 = min(enemy_max_range / 500.0, 2.0), col 6 = 1.0 iff (is_outranged(f) or endgame_ranged_only) else 0.0."""
+    base = O3.mission_feats_o3(f, sec)
+    if "enemy_ranged_share_all" in f:
+        base[3] = max(base[3], float(f["enemy_ranged_share_all"]))
+    outr = is_outranged(f) or bool(f.get("endgame_ranged_only", False))
+    en_r = float(f.get("enemy_max_range", 0.0))
+    if bool(f.get("endgame_ranged_only", False)) and en_r < 200.0:
+        en_r = max(en_r, 250.0)
+    return base + [
+        min(en_r / 500.0, 2.0),
+        1.0 if outr else 0.0,
     ]
 
 
 def legal_o4(f, order=None, c=None):
     """[4] bool: KEEP, LS, LM, LR legality matching O3.legal_o3 and teach_o4."""
-    locked = O2.lm_locked(f, order, c)
+    locked = lm_locked_o4(f, order, c)
     has_rng = float(f.get("own_max_range", 0.0)) >= O3.LR_MIN_RANGE_M
     return [
         True,
@@ -304,12 +353,183 @@ def table_o4():
 
 if torch is not None:
 
+    def _fc_for_target(raw, b, fc, E_mask):
+        """Build an outlier-proof facts dict `fc_bat` using median G0 position -> target cluster `E_mask`
+        for computing clean LM/LR/LS zones when a stray unit corrupted `fc['gap']` or enemy battery kited."""
+        from net.operative import opside as OPS
+        from net.tactic import raw as TR
+        I = TR.I
+        S = raw[b]
+        mem = fc["mem"]
+        if not bool(mem.any()) or not bool(E_mask.any()):
+            return fc
+        x, z = S[:, I["x"]].float(), S[:, I["z"]].float()
+        C_med = torch.stack([x[mem].median(), z[mem].median()])
+        Ec = torch.stack([x[E_mask].median(), z[E_mask].median()])
+        d = Ec - C_med
+        dist = max(float(torch.sqrt((d ** 2).sum()).item()), 1e-6)
+        ux, uz = float(d[0].item()) / dist, float(d[1].item()) / dist
+        h = math.degrees(math.atan2(ux, uz)) % 360.0
+        along = (x - C_med[0]) * ux + (z - C_med[1]) * uz
+        fr, dp, bb = S[:, I["front"]].float(), S[:, I["depth"]].float(), S[:, I["b"]].float()
+        ext = OPS.extent(fr, dp, bb, ux, uz)
+        a_E = (x - Ec[0]) * ux + (z - Ec[1]) * uz
+        e_front = float((along - ext)[E_mask].min().item())
+        e_cmin = float(along[E_mask].min().item())
+        our_front = float((along + ext)[mem].max().item())
+        out = dict(fc)
+        out.update(
+            C=C_med, u=(ux, uz), h=h, E=E_mask,
+            e_front=e_front, e_cmin=e_cmin, gap=e_front - our_front,
+            Ec=(float(Ec[0].item()), float(Ec[1].item())),
+            e_front_E=float((a_E - ext)[E_mask].min().item()),
+            e_cmin_E=float(a_E[E_mask].min().item()),
+            along=along,
+        )
+        return out
+
+
+    def battery_facts(side, raw, card, b, fc, visible=False, had_contact=False, own_rng=0.0):
+        """Robust battery-distance & endgame ranged-only breakout facts (immune to negative stray-unit `fc['gap']`):
+          - `d_battery`: Euclidean distance from median of standing ammo-bearing shooters (or median G0 infantry)
+            to the nearest actively outranging visible ammo-bearing enemy battery (`en_rng >= 200m`).
+          - `is_outranged_battery`: True iff an enemy battery reaches our main group (`min(d_inf, d_ref) <= r_j + margin`)
+            while exceeding `own_rng + 40m` and sitting beyond our return-fire range (`d_ref > ret_thr`).
+          - `endgame_ranged_only`: True iff main line has already experienced contact (`had_contact`), is now out of
+            melee, visible standing enemies are `>= 65%` ammo-bearing ranged, and enemy ranged sits beyond return-fire
+            range (`> max(own_rng - 10m, 60m)`).
+        """
+        from net.tactic import raw as TR
+        I = TR.I
+        S = raw[b]
+        mem = fc["mem"]
+        x, z = S[:, I["x"]].float(), S[:, I["z"]].float()
+        ok = (S[:, I["alive"]] > 0) & ~(S[:, I["r"]] > 0)
+        en_all = enemy_army_mask(raw, card, b, fc, visible=visible)
+        en_rng_col = card[b, :, 29].float() * 500.0
+        en_ammo = S[:, I["ammo"]].float() > 0.0
+        en_ranged_mask = en_all & (en_rng_col > 0.0) & en_ammo
+        en_long_mask = en_all & (en_rng_col >= OUTRANGED_EN_MIN_M) & en_ammo
+
+        g0_x = float(x[mem].median().item()) if bool(mem.any()) else float(fc["C"][0])
+        g0_z = float(z[mem].median().item()) if bool(mem.any()) else float(fc["C"][1])
+        has_ranged_grp = getattr(side, "ranged", None) is not None
+        if has_ranged_grp:
+            sh_ok = side.ranged[b] & ok & (S[:, I["ammo"]].float() > 0.0)
+        else:
+            sh_ok = mem & (card[b, :, 29].float() > 0.0) & (S[:, I["ammo"]].float() > 0.0)
+        if bool(sh_ok.any()):
+            ref_x = float(x[sh_ok].median().item())
+            ref_z = float(z[sh_ok].median().item())
+        else:
+            ref_x, ref_z = g0_x, g0_z
+
+        ret_thr = max(float(own_rng) - 10.0, OUTRANGED_BAT_MIN_M) if has_ranged_grp else max(float(own_rng), OUTRANGED_MIN_GAP_M)
+        env_margin = OUTRANGED_BAT_MARGIN_M if has_ranged_grp else OUTRANGED_MARGIN_M
+
+        outr_cands = []
+        all_long = []
+        for j in en_long_mask.nonzero()[:, 0].tolist():
+            r_j = float(en_rng_col[j].item())
+            jx, jz = float(x[j].item()), float(z[j].item())
+            d_ref = math.hypot(jx - ref_x, jz - ref_z)
+            d_inf = math.hypot(jx - g0_x, jz - g0_z)
+            all_long.append((d_ref, r_j, j, jx, jz))
+            if (
+                r_j >= OUTRANGED_EN_MIN_M
+                and r_j >= float(own_rng) + OUTRANGED_DIFF_M
+                and min(d_inf, d_ref) <= r_j + env_margin
+                and d_ref > ret_thr
+            ):
+                outr_cands.append((d_ref, r_j, j, jx, jz))
+
+        if outr_cands:
+            outr_cands.sort(key=lambda t: t[0])
+            d_bat, bat_rng, bat_slot, bx, bz = outr_cands[0]
+            is_outr_bat = True
+            bat_pos = (bx, bz)
+        elif all_long:
+            all_long.sort(key=lambda t: t[0])
+            d_bat, bat_rng, bat_slot, bx, bz = all_long[0]
+            is_outr_bat = False
+            bat_pos = (bx, bz)
+        else:
+            d_bat, bat_rng, bat_slot, is_outr_bat, bat_pos = float("inf"), 0.0, -1, False, None
+
+        en_total = int(en_all.sum().item())
+        en_rs_all = float(en_ranged_mask.sum().item()) / float(en_total) if en_total > 0 else 0.0
+        if bool(en_ranged_mask.any()):
+            d_any_ranged = min(
+                math.hypot(float(x[j].item()) - ref_x, float(z[j].item()) - ref_z)
+                for j in en_ranged_mask.nonzero()[:, 0].tolist()
+            )
+        else:
+            d_any_ranged = float("inf")
+
+        endgame_thr = max(float(own_rng) - 10.0, ENDGAME_MIN_DIST_M) if float(own_rng) >= O3.LR_MIN_RANGE_M else ENDGAME_MIN_DIST_M
+        endgame_ro = (
+            bool(had_contact)
+            and (not bool(fc["melee"]))
+            and (en_rs_all >= ENDGAME_EN_RS_MIN)
+            and bool(en_ranged_mask.any())
+            and (d_any_ranged > endgame_thr)
+        )
+        eff_gap = d_bat if is_outr_bat else (d_any_ranged if endgame_ro else float(fc["gap"]))
+        return {
+            "d_battery": d_bat,
+            "battery_range": bat_rng,
+            "battery_slot": bat_slot,
+            "battery_pos": bat_pos,
+            "is_outranged_battery": is_outr_bat,
+            "d_any_ranged": d_any_ranged,
+            "enemy_ranged_share_all": en_rs_all,
+            "endgame_ranged_only": endgame_ro,
+            "effective_gap": eff_gap,
+            "en_all": en_all,
+            "en_ranged_mask": en_ranged_mask,
+        }
+
+
     def enrich_facts_o4(level, side, raw, card, b, f):
-        """Enrich lines.Level.facts dict `f` with O0-2 + O0-3 + O0-4 fields (enemy_max_range)."""
+        """Enrich lines.Level.facts dict `f` with O0-2 + O0-3 + O0-4 + robust battery/endgame breakout fields."""
         f4 = O3.enrich_facts_o3(level, side, raw, card, b, f)
         fc = f4["fc"]
-        en_mask = enemy_army_mask(raw, card, b, fc, visible=getattr(level, "visible", False))
+        vis = getattr(level, "visible", False)
+        if not hasattr(level, "had_contact"):
+            level.had_contact = [False] * int(getattr(level, "B", b + 1))
+        if bool(fc["melee"]):
+            level.had_contact[b] = True
+        had_contact = bool(level.had_contact[b]) or bool(getattr(level, "contact", [False] * (b + 1))[b])
+        en_mask = enemy_army_mask(raw, card, b, fc, visible=vis)
         f4["enemy_max_range"] = enemy_max_range_card(card[b:b + 1], en_mask, raw1=raw[b:b + 1])
+
+        bf = battery_facts(side, raw, card, b, fc, visible=vis, had_contact=had_contact, own_rng=f4["own_max_range"])
+        f4.update({k: v for k, v in bf.items() if k not in ("en_all", "en_ranged_mask")})
+
+        # Compute clean battery/endgame-targeted zones when stray-unit negative gap or endgame breakout applies
+        o = level.order[b]
+        same_m = float(level.c.get("same_line_m", O2.SAME_LINE_M))
+        need_retarget = bf["endgame_ranged_only"] or (
+            bf["is_outranged_battery"]
+            and (float(fc["gap"]) < 40.0 or (had_contact and bf["battery_slot"] >= 0 and not bool(fc["E"][bf["battery_slot"]])))
+        )
+        if need_retarget:
+            e_tgt = bf["en_ranged_mask"] if (bf["endgame_ranged_only"] and bool(bf["en_ranged_mask"].any())) else bf["en_all"]
+            if bool(e_tgt.any()):
+                fc_bat = _fc_for_target(raw, b, fc, e_tgt)
+                g = level.geo
+                g.blocked = level.blocked[b]
+                lm_b = g._line(side, fc_bat, b, 0.0)
+                ls_b = g._line(side, fc_bat, b, float(level.c["standoff_m"]))
+                lr_b = g._line(side, fc_bat, b, float(f4["lr_gap"]))
+                f4["lm"] = lm_b
+                f4["ls"] = ls_b
+                f4["lr"] = lr_b
+                f4["lm_same"] = (o["ptr"] == "LM") and (math.hypot(o["zone"][0] - lm_b[0], o["zone"][1] - lm_b[1]) <= same_m)
+                f4["ls_same"] = (o["ptr"] == "LS") and (math.hypot(o["zone"][0] - ls_b[0], o["zone"][1] - ls_b[1]) <= same_m)
+                f4["lr_same"] = (o["ptr"] == "LR") and (math.hypot(o["zone"][0] - lr_b[0], o["zone"][1] - lr_b[1]) <= same_m)
+
+        f4["d_zone_lm"] = math.hypot(o["zone"][0] - f4["lm"][0], o["zone"][1] - f4["lm"][1])
         return f4
 
 

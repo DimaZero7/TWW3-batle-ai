@@ -272,7 +272,8 @@ def load_chain(op="formula", tactic="formula", unit=None, greedy=False, plans=No
                 op_net.eval()
                 op_desc = f"operative {op_kind} ({op_path}, task={task})"
             tac_net.eval()
-            return TacticChain(tac_net, greedy=True, device=device, op_net=op_net, op_kind=op_kind, op_task=task), (
+            return TacticChain(tac_net, greedy=True, device=device, op_net=op_net, op_kind=op_kind, op_task=task,
+                               plans=plans), (
                 f"{ck.get('kind')}: tactic {path} (NetPlayer greedy), unit script, {op_desc}")
     unit_net = unit_network(unit, device)
     op_net, op_what = None, "formula"

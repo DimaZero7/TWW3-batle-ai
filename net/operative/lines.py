@@ -147,7 +147,7 @@ class Level:
             verb = DC.VERBS.index("hold")
             skill = SKILLS.index("hold")
         elif ptr == "LM":
-            zone = g._line(side, fc, b, 0.0)
+            zone = f["lm"] if "lm" in f else g._line(side, fc, b, 0.0)
             verb = DC.VERBS.index("destroy")
             skill = SKILLS.index("attack")
         elif ptr == "L0":

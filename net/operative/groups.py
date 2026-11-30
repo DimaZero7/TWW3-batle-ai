@@ -142,10 +142,11 @@ class Groups:
                 "on": self.on}
 
 
-def stage0(mine, lord=None, hold=0, ranged=None):
+def stage0(mine, lord=None, hold=0, ranged=None, escort=None):
     """(module doc) Groups [B, N, G] of stage 0: G 1 without lord/ranged, 2 with lord, 3 with ranged (grp 0 infantry,
-    grp 1 lord anchored to 0, grp 2 ranged anchored to 0); mine [B, N] my units but the lord, lord [B, N] (at most
-    one a battle), ranged [B, N] own missile_infantry. hold: the verb's index (decide.VERBS 'hold')."""
+    grp 1 lord anchored to 0, grp 2 ranged anchored to 0), 4 with escort (grp 3 escort anchored to 2); mine [B, N] my
+    units but the lord, lord [B, N] (at most one a battle), ranged [B, N] own missile_infantry, escort [B, N] own
+    shooter flank escort. hold: the verb's index (decide.VERBS 'hold')."""
     B, N = mine.shape
     if ranged is None:
         G = 1 if lord is None else 2
@@ -162,7 +163,10 @@ def stage0(mine, lord=None, hold=0, ranged=None):
             g.anchor[:, 1] = torch.where(lord.any(1), torch.zeros_like(g.anchor[:, 1]), g.anchor[:, 1])
         return g
     inf = mine & ~ranged
-    g = Groups.empty(B, N, 3, mine.device)
+    if escort is not None:
+        inf = inf & ~escort
+    G = 4 if escort is not None else 3
+    g = Groups.empty(B, N, G, mine.device)
     g.member = torch.where(inf, torch.zeros_like(g.member), g.member)
     g.on[:, 0] = inf.any(1)
     g.n0[:, 0] = inf.sum(1)
@@ -177,6 +181,11 @@ def stage0(mine, lord=None, hold=0, ranged=None):
     g.on[:, 2] = ranged.any(1)
     g.n0[:, 2] = ranged.sum(1)
     g.anchor[:, 2] = torch.where(ranged.any(1), torch.zeros_like(g.anchor[:, 2]), g.anchor[:, 2])
+    if escort is not None:
+        g.member = torch.where(escort, torch.full_like(g.member, 3), g.member)
+        g.on[:, 3] = escort.any(1)
+        g.n0[:, 3] = escort.sum(1)
+        g.anchor[:, 3] = torch.where(escort.any(1), torch.full_like(g.anchor[:, 3], 2), g.anchor[:, 3])
     return g
 
 

@@ -31,7 +31,7 @@
 #                                          bridge/config/memreader.json; with -NoBuild the build must be a no-draw one,
 #                                          and a no-draw build without -NoDraw is refused)
 param(
-    [ValidateSet(1, 3, 10, 20)][int]$Speed = 1,
+    [ValidateSet(1, 3, 4, 10, 20)][int]$Speed = 1,
     [int]$DecideMs = 1000,
     [int]$TimeoutModelSeconds = 600,
     [ValidateSet('', 'game', 'off')][string]$Skirmish = '',
