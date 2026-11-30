@@ -242,7 +242,17 @@ def outranged_override(f, order=None, c=None, legal=None):
         if arrived_lr and stalled_at_range and e_still and lr_same and (d_bat <= OUTRANGED_COMMIT_BAT_M) and (not lm_same) and ok_lm:
             return "LM"
 
-    # Primary outranged counter-advance: close into mid-range firing box (LR) or standoff/assault (LS/LM)
+    # Primary outranged counter-advance: close into mid-range firing box (LR) or standoff/assault (LS/LM).
+    # From deploy, avoid jumping blindly off high ground on the very first tick when enemy artillery is still beyond
+    # effective range (`d_bat > en_rng - 40m` & no unanswered fire pressure yet): wait 1 tick (15s) to confirm enemy
+    # is actually camping (`unanswered_fire_pressure`) rather than marching full-speed into our prepared plateau!
+    if (
+        ptr == "deploy"
+        and (not bool(f.get("unanswered_fire_pressure", False)))
+        and math.isfinite(d_bat)
+        and (d_bat > max(en_rng - 40.0, OUTRANGED_EN_MIN_M))
+    ):
+        return None
     if (own_rs >= OUTRANGED_OWN_RS_MIN) and (own_rng >= O3.LR_MIN_RANGE_M) and (eff_gap > O3.LR_RANGE_FRAC * own_rng):
         if (not lr_same) and ok_lr:
             return "LR"
