@@ -1,0 +1,616 @@
+"""Operative O0-4 'Outranged Counter-Advance Under Unanswered Long-Range Fire':
+stateless teacher (teach_o4), enemy_max_range / is_outranged helpers, mission/order/cand feature builders,
+O4Side (extending O3Side with enemy_max_range & outranged_flag observations), and OpNet4 (extending OpNet3
+with 2 zero-init mission cols + zero-init O4 residual head -> exact zero_diff == 0.0 from o0_3_v3/final.pt).
+
+Pure-Python teacher and feature helpers are importable without torch for CPU host verification.
+"""
+import math
+
+try:
+    import torch
+    import torch.nn as nn
+    import torch.nn.functional as F
+except ImportError:
+    torch = None
+    nn = None
+    F = None
+
+from net.operative import o2_assault as O2
+from net.operative import o3_standoff as O3
+
+KIND_O4 = "operative_o4_v1"
+CANDIDATES_O4 = O3.CANDIDATES_O3                # ("KEEP", "LS", "LM", "LR")
+POINTERS_O4 = O3.POINTERS_O3                    # ("deploy", "L0", "LS", "LM", "LR")
+ORDER_O2 = O3.ORDER_O2                          # 8
+ORDER_O3 = O3.ORDER_O3                          # 9
+ORDER_O4 = O3.ORDER_O3                          # 9
+MISSION_O1 = O3.MISSION_O1                      # 2
+MISSION_O2 = O3.MISSION_O2                      # 4
+MISSION_O3 = O3.MISSION_O3                      # 5
+MISSION_O4 = 7                                  # [...o3(5), enemy_max_range/500, outranged_flag]
+CAND_O1 = O3.CAND_O1                            # 4
+CAND_O2 = O3.CAND_O2                            # 5
+CAND_O3 = O3.CAND_O3                            # 6
+CAND_O4 = O3.CAND_O3                            # 6
+PLACE_M = O3.PLACE_M
+
+# O0-4 outranged thresholds
+OUTRANGED_EN_MIN_M = 200.0
+OUTRANGED_DIFF_M = 40.0
+OUTRANGED_MARGIN_M = 60.0
+OUTRANGED_MIN_GAP_M = 100.0
+OUTRANGED_OWN_RS_MIN = 0.25
+
+# Secondary artillery pressure exit from LR
+ART_PRESSURE_AGE_S = 20.0
+ART_PRESSURE_EN_MIN_M = 280.0
+ART_PRESSURE_DIFF_M = 80.0
+
+REASONS_O4 = O3.REASONS_O3 + (
+    "outranged_lr",
+    "outranged_ls",
+    "outranged_lm",
+    "outranged_art_assault",
+)
+
+
+# ------------------------------------------------------------------ torch-free range & predicate helpers
+
+def enemy_max_range_keys(unit_keys):
+    """MAX missile range (m) across enemy `unit_keys` (0.0 if enemy has no ranged/artillery units)."""
+    rngs = [O3.unit_range_m(k) for k in unit_keys if O3.unit_range_m(k) > 0.0]
+    return max(rngs) if rngs else 0.0
+
+
+def enemy_max_range_card(card1, mask, raw1=None):
+    """MAX missile range (m) across standing AMMO-BEARING enemy units in `mask` [N]
+    using card col 29 (range_m / 500) and raw ammo (`ammo > 0` when `raw1` is given). Returns 0.0 if none."""
+    if int(mask.sum().item()) <= 0:
+        return 0.0
+    rng_m = mask & (card1[0, :, 29] > 0.0)
+    if raw1 is not None:
+        from net.tactic import raw as TR
+        rng_m = rng_m & (raw1[0, :, TR.I["ammo"]] > 0.0)
+    if int(rng_m.sum().item()) <= 0:
+        return 0.0
+    return float(card1[0, rng_m, 29].max().item()) * 500.0
+
+
+def enemy_army_mask(raw, card, b, fc, visible=False):
+    """Standing non-lord enemy units (superset of fc['E'] so rear-line artillery split into another piece
+    is still detected in 20v20 live battles, while remaining identical to fc['E'] on single-cluster scenes)."""
+    from net.tactic import raw as TR
+    from net.tactic import side as TS
+    I = TR.I
+    S = raw[b]
+    mem = fc["mem"]
+    if not bool(mem.any()):
+        return fc["E"]
+    own = int(round(float(S[mem.nonzero()[0, 0], I["side"]])))
+    ok = (S[:, I["alive"]] > 0) & ~(S[:, I["r"]] > 0)
+    foe = ok & (S[:, I["side"]].round().long() != own) & (S[:, I["side"]] > 0)
+    if visible:
+        foe = foe & (S[:, I["vis"]] > 0)
+    lord = card[b, :, TS.LORD_CARD] > 0.5 if card is not None else torch.zeros_like(foe)
+    return fc["E"] | (foe & ~lord)
+
+
+def is_outranged(f):
+    """True iff enemy has long-range (>=200m) ammo-bearing firepower exceeding our effective range by >=40m,
+    and current front-to-front gap puts us inside enemy fire envelope (<= en_rng + 60m) while outside our own
+    return-fire range (> max(own_rng, 100m))."""
+    en_rng = float(f.get("enemy_max_range", 0.0))
+    own_rng = float(f.get("own_max_range", 0.0))
+    gap = float(f.get("gap", 0.0))
+    return (
+        en_rng >= OUTRANGED_EN_MIN_M
+        and en_rng >= own_rng + OUTRANGED_DIFF_M
+        and gap <= en_rng + OUTRANGED_MARGIN_M
+        and gap > max(own_rng, OUTRANGED_MIN_GAP_M)
+    )
+
+
+# ------------------------------------------------------------------ stateless teacher teach_o4
+
+def teach_o4(f, order=None, c=None):
+    """Stateless O0-4 operative teacher (exact 0% conflict with O0-1/O0-2/O0-3 on all non-outranged states):
+      1. Common live gates: sec >= start_s, ~melee, ~comer, e_close_max < comes_ms, ~lm_locked.
+      2. O0-4 outranged counter-advance (BEFORE att != 1 check — works in BOTH defend & attack!):
+           - if is_outranged(f):
+               * if own_rs >= 0.25 and own_rng >= 70m and gap > 0.85 * own_rng:
+                   'LR' ('outranged_lr') if ~lr_same else KEEP (hold active LR march)
+               * elif gap > 140m:
+                   'LS' ('outranged_ls') if ~ls_same else KEEP (hold active LS march)
+               * elif ~lm_same:
+                   'LM' ('outranged_lm')
+               * else: KEEP
+      3. Secondary O0-4 artillery pressure exit from LR:
+           - if ptr == 'LR' & order_age >= 20s & en_rng >= 280m & en_rng >= own_rng + 80m & gap <= 140m & ~lm_same:
+               'LM' ('outranged_art_assault')
+      4. Fallback: delegate identically to O3.teach_o3(f, order, c).
+    Returns (pointer | None, reason_str).
+    """
+    start_s = float(c["start_s"]) if c and "start_s" in c else O2.START_S
+    comes_ms = float(c["comes_ms"]) if c and "comes_ms" in c else O2.COMES_MS
+
+    sec = float(f["sec"])
+    if sec < start_s:
+        return None, "early"
+    if bool(f["melee"]):
+        return None, "melee"
+    if bool(f["comer"]):
+        return None, "comer"
+    if float(f["e_close_max"]) >= comes_ms:
+        return None, "comes"
+    if O2.lm_locked(f, order, c):
+        return None, "keep"
+
+    gap = float(f["gap"])
+    ptr = str(order["ptr"]) if order is not None else str(f.get("ptr", "deploy"))
+    born = float(order["born"]) if order is not None else float(f.get("born", 0.0))
+    order_age = float(f["order_age"]) if "order_age" in f else (sec - born)
+
+    own_rs = float(f.get("own_ranged_share", 0.0))
+    own_rng = float(f.get("own_max_range", 0.0))
+    en_rng = float(f.get("enemy_max_range", 0.0))
+    ls_same = bool(f.get("ls_same", False))
+    lm_same = bool(f.get("lm_same", False))
+    lr_same = bool(f.get("lr_same", False))
+
+    # Primary O0-4 override: counter-advance under unanswered long-range fire (both att=0 and att=1)
+    if is_outranged(f):
+        if (own_rs >= OUTRANGED_OWN_RS_MIN) and (own_rng >= O3.LR_MIN_RANGE_M) and (gap > O3.LR_RANGE_FRAC * own_rng):
+            if not lr_same:
+                return "LR", "outranged_lr"
+            return None, "keep"
+        if gap > O2.ASSAULT_RNG_GAP_M:
+            if not ls_same:
+                return "LS", "outranged_ls"
+            return None, "keep"
+        if not lm_same:
+            return "LM", "outranged_lm"
+        return None, "keep"
+
+    # Secondary O0-4 artillery pressure exit from LR: don't camp on LR trading HP vs 400m+ artillery forever
+    if (
+        ptr == "LR"
+        and order_age >= ART_PRESSURE_AGE_S
+        and en_rng >= ART_PRESSURE_EN_MIN_M
+        and en_rng >= own_rng + ART_PRESSURE_DIFF_M
+        and gap <= O2.ASSAULT_RNG_GAP_M
+        and not lm_same
+    ):
+        return "LM", "outranged_art_assault"
+
+    return O3.teach_o3(f, order, c)
+
+
+def label_idx_o4(ptr):
+    if ptr is None:
+        return 0
+    return CANDIDATES_O4.index(ptr)
+
+
+def mission_feats_o4(f, sec):
+    """[7]: cols 0:5 match mission_feats_o3 bit-for-bit;
+    col 5 = min(enemy_max_range / 500.0, 2.0), col 6 = 1.0 iff is_outranged(f) else 0.0."""
+    return O3.mission_feats_o3(f, sec) + [
+        min(float(f.get("enemy_max_range", 0.0)) / 500.0, 2.0),
+        1.0 if is_outranged(f) else 0.0,
+    ]
+
+
+def legal_o4(f, order=None, c=None):
+    """[4] bool: KEEP, LS, LM, LR legality matching O3.legal_o3 and teach_o4."""
+    locked = O2.lm_locked(f, order, c)
+    has_rng = float(f.get("own_max_range", 0.0)) >= O3.LR_MIN_RANGE_M
+    return [
+        True,
+        (not bool(f.get("ls_same", False))) and (not locked),
+        (not bool(f.get("lm_same", False))) and (not locked),
+        has_rng and (not bool(f.get("lr_same", False))) and (not locked),
+    ]
+
+
+def table_o4():
+    """Unit-test table for teach_o4 (O0-1/O0-2/O0-3 parity + all O0-4 causes, twins, and edge cases)."""
+    base_f = {
+        "att": 0, "sec": 60.0, "melee": False, "comer": False, "e_close_max": 0.0,
+        "gap": 250.0, "ls_same": False, "lm_same": False, "lr_same": False,
+        "own_ranged_share": 0.0, "enemy_ranged_share": 0.0,
+        "own_max_range": 0.0, "enemy_max_range": 0.0,
+    }
+    dep = {"ptr": "deploy", "born": 0.0}
+    ls_old = {"ptr": "LS", "born": 30.0}
+    lr_old = {"ptr": "LR", "born": 30.0}
+    lr_fresh = {"ptr": "LR", "born": 50.0}
+    lm_ord = {"ptr": "LM", "born": 45.0}
+
+    cases = [
+        # O0-1 / O0-2 / O0-3 parity (enemy_max_range == 0 or <= 160m)
+        ("O0-1 parity: att=1 far gap -> LS", {"att": 1}, dep, "LS"),
+        ("O0-1 parity: att=0 no art -> KEEP", {"att": 0, "enemy_max_range": 145.0}, dep, None),
+        ("O0-2a parity: att=1 hold after LS -> LM", {"att": 1, "gap": 55.0}, ls_old, "LM"),
+        ("O0-2b parity: att=1 enemy rng sup <=140m -> LM",
+         {"att": 1, "gap": 115.0, "enemy_ranged_share": 0.5, "enemy_max_range": 145.0}, dep, "LM"),
+        ("O0-3 parity: att=1 own rng sup -> LR",
+         {"att": 1, "gap": 220.0, "own_ranged_share": 0.5, "own_max_range": 145.0}, dep, "LR"),
+        # O0-4 causes
+        ("O4_DEF_LR: att=0 Empire mixed (0.4, 145m) vs Skaven WLC (430m) at 260m -> LR",
+         {"att": 0, "gap": 260.0, "own_ranged_share": 0.4, "own_max_range": 145.0, "enemy_max_range": 430.0},
+         dep, "LR"),
+        ("O4_DEF_LR active march: already on LR (lr_same=True) at 210m -> KEEP (no LS flip-flop!)",
+         {"att": 0, "gap": 210.0, "own_ranged_share": 0.4, "own_max_range": 145.0, "enemy_max_range": 430.0,
+          "lr_same": True}, lr_old, None),
+        ("O4_DEF_LS: att=0 pure melee vs Jezzails (275m) at 240m -> LS",
+         {"att": 0, "gap": 240.0, "own_ranged_share": 0.0, "own_max_range": 0.0, "enemy_max_range": 275.0},
+         dep, "LS"),
+        ("O4_DEF_LS active march: already on LS (ls_same=True) at 200m -> KEEP",
+         {"att": 0, "gap": 200.0, "own_ranged_share": 0.0, "own_max_range": 0.0, "enemy_max_range": 275.0,
+          "ls_same": True}, ls_old, None),
+        ("O4_DEF_LM: att=0 pure melee vs WLC (430m) at 125m -> LM",
+         {"att": 0, "gap": 125.0, "own_ranged_share": 0.0, "own_max_range": 0.0, "enemy_max_range": 430.0},
+         dep, "LM"),
+        ("O4_ATT_LR: att=1 mixed (0.35, 145m) vs WLC (430m) at 280m -> LR",
+         {"att": 1, "gap": 280.0, "own_ranged_share": 0.35, "enemy_ranged_share": 0.35,
+          "own_max_range": 145.0, "enemy_max_range": 430.0}, dep, "LR"),
+        ("O4_LR_ART_LM: att=0 on LR >=20s at 120m vs WLC (430m) -> LM",
+         {"att": 0, "gap": 120.0, "own_ranged_share": 0.4, "own_max_range": 145.0, "enemy_max_range": 430.0},
+         lr_old, "LM"),
+        ("O4_LR_ART_LM fresh LR (<20s) at 120m -> KEEP",
+         {"att": 0, "gap": 120.0, "own_ranged_share": 0.4, "own_max_range": 145.0, "enemy_max_range": 430.0},
+         lr_fresh, None),
+        # O0-4 quiet twins
+        ("O4N_DEF_NO_ART: att=0 enemy crossbowmen (160m) at 240m -> KEEP",
+         {"att": 0, "gap": 240.0, "own_ranged_share": 0.3, "own_max_range": 145.0, "enemy_max_range": 160.0},
+         dep, None),
+        ("O4N_DEF_EMPTY_AMMO: att=0 enemy WLC ammo==0 (en_rng=0) -> KEEP",
+         {"att": 0, "gap": 260.0, "own_ranged_share": 0.3, "own_max_range": 145.0, "enemy_max_range": 0.0},
+         dep, None),
+        ("O4N_DEF_OUT_OF_RANGE: att=0 enemy Jezzails (275m) at 380m (> 335m) -> KEEP",
+         {"att": 0, "gap": 380.0, "own_ranged_share": 0.3, "own_max_range": 145.0, "enemy_max_range": 275.0},
+         dep, None),
+        ("O4N_COME: att=0 enemy WLC (430m) but enemy closing (2.2 m/s) -> KEEP",
+         {"att": 0, "gap": 240.0, "e_close_max": 2.2, "own_ranged_share": 0.3, "own_max_range": 145.0,
+          "enemy_max_range": 430.0}, dep, None),
+        ("O4N_IN_OWN_RNG: att=0 already at 120m <= own_rng (145m) in deploy -> KEEP",
+         {"att": 0, "gap": 120.0, "own_ranged_share": 0.4, "own_max_range": 145.0, "enemy_max_range": 430.0},
+         dep, None),
+        ("O4N_MATCHED_RNG: att=0 both have Jezzails (275m vs 275m) -> KEEP",
+         {"att": 0, "gap": 290.0, "own_ranged_share": 0.3, "own_max_range": 275.0, "enemy_max_range": 275.0},
+         dep, None),
+        ("O4N_LM_LOCKED: already on LM at 80m -> KEEP",
+         {"att": 0, "gap": 80.0, "enemy_max_range": 430.0, "lm_same": True}, lm_ord, None),
+        ("O4N_EARLY: t=15s -> KEEP",
+         {"att": 0, "sec": 15.0, "gap": 240.0, "enemy_max_range": 430.0}, dep, None),
+        ("O4N_MELEE: already in melee -> KEEP",
+         {"att": 0, "melee": True, "gap": 240.0, "enemy_max_range": 430.0}, dep, None),
+    ]
+    out = []
+    for name, df, od, want in cases:
+        f = {**base_f, **df, "ptr": od["ptr"]}
+        got, why = teach_o4(f, od)
+        assert got == want, f"{name}: got={got} ({why}), want={want}"
+        leg = legal_o4(f, od)
+        assert leg[label_idx_o4(got)], f"{name}: teacher {got} illegal under legal_o4={leg}!"
+        out.append((name, want, got, why))
+    return out
+
+
+# ------------------------------------------------------------------ PyTorch network & live observer
+
+if torch is not None:
+
+    def enrich_facts_o4(level, side, raw, card, b, f):
+        """Enrich lines.Level.facts dict `f` with O0-2 + O0-3 + O0-4 fields (enemy_max_range)."""
+        f4 = O3.enrich_facts_o3(level, side, raw, card, b, f)
+        fc = f4["fc"]
+        en_mask = enemy_army_mask(raw, card, b, fc, visible=getattr(level, "visible", False))
+        f4["enemy_max_range"] = enemy_max_range_card(card[b:b + 1], en_mask, raw1=raw[b:b + 1])
+        return f4
+
+
+    def observe_o4(raw1, card1, f4, order, sec, axes):
+        """Build OpNet4 observation dict from enriched O0-4 facts `f4`."""
+        from net.operative import heads as HD
+        fc = f4["fc"]
+        C = (float(fc["C"][0]), float(fc["C"][1]))
+        o = HD.inputs_of(raw1, card1, fc["mem"], fc["E"], order["zone"], sec, axes)
+        dev = raw1.device
+        o["order"] = torch.tensor(O3.order_feats_o3(order, C, f4["ls"], sec), dtype=torch.float32, device=dev)
+        o["mission"] = torch.tensor(mission_feats_o4(f4, sec), dtype=torch.float32, device=dev)
+        o["cand"] = torch.tensor(O3.cand_feats_o3(order, C, f4["ls"], f4["lm"], f4["lr"]), dtype=torch.float32, device=dev)
+        o["legal"] = torch.tensor(legal_o4(f4, order), dtype=torch.bool, device=dev)
+        return o
+
+
+    class OpNet4(nn.Module):
+        """Extends OpNet3 with 2 zero-init mission inputs (enemy_max_range/500, outranged_flag)
+        and a zero-init outranged residual MLP (o4_1/o4_2) scoring all 4 candidates (KEEP/LS/LM/LR).
+        Loads bit-for-bit identically (max_diff == 0.0) from weights/operative/o0_3_v3/final.pt!
+        """
+
+        def __init__(self, card=True):
+            super().__init__()
+            from net.operative import cfg
+            from net.operative import gframe as GF
+            from net.operative import groups as GR
+            from net.operative import heads as HD
+            from net.tactic import cfg as tcfg
+            from net.tactic import decide as DC
+            from net.tactic import net as NT
+
+            W = HD._w()
+            self.W = W
+            c = cfg()["council_extra"]
+            self.analysis = NT.UnitAnalysis()
+            A = int(tcfg()["analysis"]["out"])
+            self.record = nn.Linear(A + 3 + len(GF.COLS), W)
+            self.group = nn.Linear(W + GR.NUMBERS, W)
+            self.enemy = nn.Linear(W, W)
+            self.order = nn.Linear(ORDER_O4, W)
+            self.mission = nn.Linear(MISSION_O4, W)
+            self.council = DC.Council()
+            h = int(c["hidden"])
+            self.s1 = nn.Linear(2 * W + CAND_O4, h)
+            self.s2 = nn.Linear(h, 1)
+            self.use_pick = True
+            self.pick = nn.Linear(2 * W, 4)
+            res_in = 2 * W + ORDER_O4 + MISSION_O4 + CAND_O4
+            self.lm1 = nn.Linear(res_in, h)
+            self.lm2 = nn.Linear(h, 1)
+            self.lr1 = nn.Linear(res_in, h)
+            self.lr2 = nn.Linear(h, 1)
+            self.o4_1 = nn.Linear(res_in, h)
+            self.o4_2 = nn.Linear(h, 1)
+            with torch.no_grad():
+                for m in (self.s2, self.pick, self.lm2, self.lr2, self.o4_2):
+                    m.weight.zero_()
+                    m.bias.zero_()
+            self.keep_bias = nn.Parameter(torch.tensor(float(c["keep_bias"])))
+            if card:
+                ck = torch.load(DC.CARD_CKPT, map_location="cpu", weights_only=False)
+                self.analysis.load_state_dict(ck["analysis"])
+            for p in self.analysis.parameters():
+                p.requires_grad_(False)
+
+        @torch.no_grad()
+        def load_from_o3(self, o3_net):
+            """Copy OpNet3 weights bit-for-bit; exact zero on mission cols 5:7 and o4_2 readout."""
+            self.analysis.load_state_dict(o3_net.analysis.state_dict())
+            self.record.load_state_dict(o3_net.record.state_dict())
+            self.group.load_state_dict(o3_net.group.state_dict())
+            self.enemy.load_state_dict(o3_net.enemy.state_dict())
+            self.order.load_state_dict(o3_net.order.state_dict())
+            self.council.load_state_dict(o3_net.council.state_dict())
+            self.s1.load_state_dict(o3_net.s1.state_dict())
+            self.s2.load_state_dict(o3_net.s2.state_dict())
+            self.pick.load_state_dict(o3_net.pick.state_dict())
+            self.keep_bias.copy_(o3_net.keep_bias)
+
+            self.mission.weight[:, :MISSION_O3].copy_(o3_net.mission.weight)
+            self.mission.weight[:, MISSION_O3:].zero_()
+            self.mission.bias.copy_(o3_net.mission.bias)
+
+            # Copy lm1 & lr1 slice-by-slice matching [2*W | order(9) | mission(5+2) | cand(6)]
+            W2 = 2 * self.W
+            m_off = W2 + ORDER_O4
+            c_off_old = m_off + MISSION_O3
+            c_off_new = m_off + MISSION_O4
+            for dst, src in ((self.lm1, o3_net.lm1), (self.lr1, o3_net.lr1)):
+                dst.weight.zero_()
+                dst.weight[:, :m_off + MISSION_O3].copy_(src.weight[:, :m_off + MISSION_O3])
+                dst.weight[:, c_off_new:c_off_new + CAND_O4].copy_(src.weight[:, c_off_old:c_off_old + CAND_O3])
+                dst.bias.copy_(src.bias)
+            self.lm2.load_state_dict(o3_net.lm2.state_dict())
+            self.lr2.load_state_dict(o3_net.lr2.state_dict())
+
+            self.o4_2.weight.zero_()
+            self.o4_2.bias.zero_()
+            for p in self.analysis.parameters():
+                p.requires_grad_(False)
+            return self
+
+        @classmethod
+        def from_parent_ckpt(cls, path, device="cpu"):
+            ck = torch.load(path, map_location="cpu", weights_only=False)
+            kind = ck.get("kind")
+            if kind == KIND_O4:
+                return restore_o4(path, device=device)
+            if kind == O3.KIND_O3:
+                o3_net, ck = O3.restore_o3(path, device="cpu")
+                return cls(card=False).load_from_o3(o3_net).to(device), ck
+            o3_net, ck = O3.OpNet3.from_parent_ckpt(path, device="cpu")
+            return cls(card=False).load_from_o3(o3_net).to(device), ck
+
+        def forward(self, x):
+            from net.unit.net import NEG
+            mask = x["mask"]
+            zero = torch.zeros((), device=mask.device)
+            cards = self.analysis(x["rows"], mask)
+            rec = torch.where(mask[..., None], F.relu(self.record(torch.cat([cards, x["place"], x["gframe"]], -1))), zero)
+
+            def mean(sel):
+                w = (sel & mask).float()
+                return (rec * w[..., None]).sum(1) / w.sum(1, keepdim=True).clamp(min=1)
+
+            g = F.relu(self.group(torch.cat([mean(x["members"]), x["tokens"]], -1)))
+            e = F.relu(self.enemy(mean(x["targets"])))
+            o_lin = (
+                F.linear(x["order"][:, :ORDER_O2].contiguous(), self.order.weight[:, :ORDER_O2].contiguous(), self.order.bias)
+                + F.linear(x["order"][:, ORDER_O2:].contiguous(), self.order.weight[:, ORDER_O2:].contiguous())
+            )
+            o = F.relu(o_lin)
+            s = (
+                F.linear(x["mission"][:, :MISSION_O1].contiguous(), self.mission.weight[:, :MISSION_O1].contiguous(), self.mission.bias)
+                + F.linear(x["mission"][:, MISSION_O1:MISSION_O2].contiguous(), self.mission.weight[:, MISSION_O1:MISSION_O2].contiguous())
+                + F.linear(x["mission"][:, MISSION_O2:MISSION_O3].contiguous(), self.mission.weight[:, MISSION_O2:MISSION_O3].contiguous())
+                + F.linear(x["mission"][:, MISSION_O3:].contiguous(), self.mission.weight[:, MISSION_O3:].contiguous())
+            )
+            M = mask.shape[0]
+            seq = torch.cat([rec, g[:, None], e[:, None], o[:, None]], 1)
+            mm = torch.cat([mask, torch.ones((M, 3), dtype=torch.bool, device=mask.device)], 1)
+            after, sm = self.council(seq, s, mm)
+            oa = after[:, -1]
+            cand = x["cand"]
+            Cn = cand.shape[1]
+            sm_e = sm[:, None].expand(M, Cn, sm.shape[-1])
+            oa_e = oa[:, None].expand(M, Cn, oa.shape[-1])
+            o1_in = 2 * self.W + CAND_O1
+            o2_in = 2 * self.W + CAND_O2
+            z_o1 = torch.cat([sm_e, oa_e, cand[..., :CAND_O1]], -1)
+            h_s1 = (
+                F.linear(z_o1, self.s1.weight[:, :o1_in].contiguous(), self.s1.bias)
+                + F.linear(cand[..., CAND_O1:CAND_O2].contiguous(), self.s1.weight[:, o1_in:o2_in].contiguous())
+                + F.linear(cand[..., CAND_O2:].contiguous(), self.s1.weight[:, o2_in:].contiguous())
+            )
+            logit = self.s2(F.relu(h_s1))[..., 0]
+            type_oh = torch.stack([cand[..., 0], cand[..., 1], cand[..., 4], cand[..., 5]], -1)
+            sm_oa = torch.cat([sm, oa], -1)
+            pk = torch.cat([
+                F.linear(sm_oa, self.pick.weight[:2].contiguous(), self.pick.bias[:2].contiguous()),
+                F.linear(sm_oa, self.pick.weight[2:3].contiguous(), self.pick.bias[2:3].contiguous()),
+                F.linear(sm_oa, self.pick.weight[3:4].contiguous(), self.pick.bias[3:4].contiguous()),
+            ], -1)
+            logit = logit + (pk[:, None, :] * type_oh).sum(-1)
+
+            W2 = 2 * self.W
+            o_e = x["order"][:, None].expand(M, Cn, ORDER_O4)
+            m_e = x["mission"][:, None].expand(M, Cn, MISSION_O4)
+            m_off = W2 + ORDER_O4
+            c_off = m_off + MISSION_O4
+
+            # Exact O3-parity split for lm1
+            res_lm_o2 = torch.cat([sm_e, oa_e, o_e[..., :ORDER_O2], m_e[..., :MISSION_O2], cand[..., :CAND_O2]], -1)
+            res_lm_o3 = torch.cat([o_e[..., ORDER_O2:], m_e[..., MISSION_O2:MISSION_O3], cand[..., CAND_O2:]], -1)
+            res_m_o4 = m_e[..., MISSION_O3:]
+            w_lm_o2 = torch.cat([
+                self.lm1.weight[:, :W2 + ORDER_O2],
+                self.lm1.weight[:, m_off:m_off + MISSION_O2],
+                self.lm1.weight[:, c_off:c_off + CAND_O2],
+            ], -1)
+            w_lm_o3 = torch.cat([
+                self.lm1.weight[:, W2 + ORDER_O2:m_off],
+                self.lm1.weight[:, m_off + MISSION_O2:m_off + MISSION_O3],
+                self.lm1.weight[:, c_off + CAND_O2:],
+            ], -1)
+            w_lm_o4 = self.lm1.weight[:, m_off + MISSION_O3:c_off]
+            h_lm = (
+                F.linear(res_lm_o2, w_lm_o2, self.lm1.bias)
+                + F.linear(res_lm_o3, w_lm_o3)
+                + F.linear(res_m_o4, w_lm_o4)
+            )
+            logit = logit + self.lm2(F.relu(h_lm))[..., 0] * cand[..., 4]
+
+            # Exact O3-parity split for lr1
+            res_lr_o3 = torch.cat([sm_e, oa_e, o_e, m_e[..., :MISSION_O3], cand], -1)
+            w_lr_o3 = torch.cat([
+                self.lr1.weight[:, :m_off + MISSION_O3],
+                self.lr1.weight[:, c_off:],
+            ], -1)
+            w_lr_o4 = self.lr1.weight[:, m_off + MISSION_O3:c_off]
+            h_lr = F.linear(res_lr_o3, w_lr_o3, self.lr1.bias) + F.linear(res_m_o4, w_lr_o4)
+            logit = logit + self.lr2(F.relu(h_lr))[..., 0] * cand[..., 5]
+
+            # Dedicated O0-4 residual across all 4 candidates (zero-init o4_2 -> 0.0 at init)
+            res_full = torch.cat([sm_e, oa_e, o_e, m_e, cand], -1)
+            logit = logit + self.o4_2(F.relu(self.o4_1(res_full)))[..., 0]
+
+            logit = logit + F.one_hot(torch.zeros((), dtype=torch.long, device=mask.device), Cn).float() * self.keep_bias
+            return torch.where(x["legal"], logit, torch.full_like(logit, NEG))
+
+
+    class NetPlayerO4:
+        """Greedy operative player on OpNet4; returns None (KEEP), 'LS', 'LM', or 'LR'."""
+        name = "NET_O4"
+        wants_view = True
+
+        def __init__(self, net):
+            self.net = net.eval()
+
+        def __call__(self, f, order, c=None, obs=None, b=None):
+            from net.operative import heads as HD
+            with torch.no_grad():
+                lg = self.net(HD.stack([obs]))[0]
+            k = int(lg.argmax())
+            return None if k == 0 else CANDIDATES_O4[k]
+
+
+    class TeachO4Player:
+        name = "TEACH_O4"
+        wants_view = False
+
+        def __call__(self, f, order, c=None):
+            return teach_o4(f, order, c)[0]
+
+
+    from net.operative import exam_o1 as _EX1
+
+    class O4Side(O3.O3Side):
+        """Live operative side for O0-4 (supports KEEP, LS, LM, LR + enemy_max_range & outranged counter-advance)."""
+
+        def tick(self, st, raw):
+            from net.operative import heads as HD
+            super(_EX1.O1Side, self).tick(st, raw)
+            live = ~st.done
+            if not bool(live.any()):
+                return
+            sec = int(round(float(st.t.float()[live].max())))
+            c = self.c
+            if sec < int(c["start_s"]) or (sec - int(c["start_s"])) % int(c["decide_s"]) or sec >= int(c["limit_s"]):
+                return
+            card = self.setup.card
+            for b in range(st.B):
+                if bool(st.done[b]):
+                    continue
+                f = self.level.facts(self.wrap, raw, card, b, sec)
+                if f is None:
+                    continue
+                f4 = enrich_facts_o4(self.level, self.wrap, raw, card, b, f)
+                order = self.level.order[b]
+                lab, why = teach_o4(f4, order, c)
+                obs = None
+                if self.view:
+                    if b not in self.axes_b:
+                        self.axes_b[b] = HD.axes_of(raw[b:b + 1], self.bounds)
+                    obs = observe_o4(raw[b:b + 1], card[b:b + 1], f4, order, sec, self.axes_b[b])
+                ptr = self.op(f4, order, c, obs=obs, b=b) if getattr(self.op, "wants_view", False) else self.op(f4, order, c)
+                masked = ptr is not None and f4["melee"]
+                if masked:
+                    ptr = None
+                    self.n_masked[b] += 1
+                if ptr is not None:
+                    self.level.apply(self.wrap, raw, b, ptr, f4, self.units, sec)
+                    self.n_change[b] += 1
+                    self.moved_t[b] = True
+                if self.lord_mode != "group":
+                    lp = self.level.lord(self.wrap, raw, b, f4)
+                    if lp is not None:
+                        self.lord_new[b] = lp
+                self.ticks.append([b, sec, int(lab is not None), -1 if ptr is None else POINTERS_O4.index(ptr),
+                                   REASONS_O4.index(why), int(masked), round(f4["gap"], 2), round(f4["e_close_max"], 3)]
+                                  + [round(float(x), 4) for x in f["row"]])
+
+
+    def save_o4(path, net, extra=None):
+        import os
+        from pathlib import Path
+        Path(path).parent.mkdir(parents=True, exist_ok=True)
+        tmp = str(path) + ".part"
+        with open(tmp, "wb") as fh:
+            torch.save({"kind": KIND_O4, "net": net.state_dict(), **(extra or {})}, fh)
+            fh.flush()
+            os.fsync(fh.fileno())
+        os.replace(tmp, path)
+
+
+    def restore_o4(path, device="cpu"):
+        ck = torch.load(path, map_location=device, weights_only=False)
+        if ck.get("kind") != KIND_O4:
+            raise ValueError(f"not a {KIND_O4} checkpoint: {path}")
+        net = OpNet4(card=False).to(device)
+        net.load_state_dict(ck["net"])
+        for p in net.analysis.parameters():
+            p.requires_grad_(False)
+        return net, ck

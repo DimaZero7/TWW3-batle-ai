@@ -234,8 +234,8 @@ class TacticChain:
 
     @torch.no_grad()
     def _step_op_net(self, r, sec):
-        """Trained operative O0-1 / O0-2 / O0-3 step (every 15 s from start_s=30 s, exact parity with O3Side):
-        runs lines.Level.facts + enrich_facts_o{2,3} + observe_o{1,2,3} -> op_net argmax -> applies LS / LM / LR
+        """Trained operative O0-1 / O0-2 / O0-3 / O0-4 step (every 15 s from start_s=30 s, exact parity with O4Side):
+        runs lines.Level.facts + enrich_facts_o{2,3,4} + observe_o{1,2,3,4} -> op_net argmax -> applies LS / LM / LR
         to self.side (and self.units), returning optional lord MOVE dict when not in lord group mode."""
         if self.op_level is None or self.op_next_s is None or sec < self.op_next_s:
             return {}
@@ -251,10 +251,15 @@ class TacticChain:
         from net.operative import heads as HD
         from net.operative import o2_assault as O2
         from net.operative import o3_standoff as O3
+        from net.operative import o4_outranged as O4
         if self.op_axes is None:
             self.op_axes = HD.axes_of(r, self.bounds)
         order = self.op_level.order[0]
-        if self.op_kind == O3.KIND_O3:
+        if self.op_kind == O4.KIND_O4:
+            f_en = O4.enrich_facts_o4(self.op_level, self.side, r, self.card, 0, f)
+            obs = O4.observe_o4(r, self.card, f_en, order, sec, self.op_axes)
+            cands = O4.CANDIDATES_O4
+        elif self.op_kind == O3.KIND_O3:
             f_en = O3.enrich_facts_o3(self.op_level, self.side, r, self.card, 0, f)
             obs = O3.observe_o3(r, self.card, f_en, order, sec, self.op_axes)
             cands = O3.CANDIDATES_O3
@@ -288,6 +293,8 @@ class TacticChain:
             "own_rs": round(float(f_en.get("own_ranged_share", 0.0)), 3),
             "enemy_rs": round(float(f_en.get("enemy_ranged_share", 0.0)), 3),
             "own_rng": round(float(f_en.get("own_max_range", 0.0)), 1),
+            "en_rng": round(float(f_en.get("enemy_max_range", 0.0)), 1),
+            "outranged": bool(O4.is_outranged(f_en)),
             "zone": [round(float(v), 1) for v in cur["zone"]],
             "op_ms": round(op_ms, 2),
         })
