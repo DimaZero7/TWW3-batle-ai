@@ -368,27 +368,44 @@ def main():
 
     n_s4 = a.n_s4 if a.n_s4 > 0 else (640 if a.pack == 1 else 384)
 
-    def _s4_group_weights(rows, m_sel, meta, recipe_prefix, base_w, att_share, keep_share):
-        """Re-balance Stage 4 pack attack vs quiet-twin KEEP mass (strong quiet-twin discipline
-        learned from Wave 1 9a6866f7 -> keeps TI-1N / TL-2N / TS-5N / TS-6N / TS-8N QUIET_TWINS <= 0.03!)."""
+    def _bayes_grp(rows, m_sel, att_mul=1.0):
+        """Pure Bayes-calibrated per-slot weights on rows[m_sel]: att_mul for ATTACK, 1.0 for KEEP."""
+        bm = TS.batch_of(TS_TR._sub(rows, m_sel))
+        mkm = MK.of("tactic_pointer", bm)
+        labm = bm.teacher.long() - 1
+        elm = mkm.eligible & (bm.status == 1)
+        return torch.where(
+            elm & (labm >= 0),
+            torch.full(elm.shape, float(att_mul)),
+            torch.where(elm & (labm < 0), torch.ones(elm.shape), torch.zeros(elm.shape)),
+        )
+
+    def _s4_capped_weights(rows, m_sel, meta, recipe_prefix, base_w, att_mul=2.5, keep_mul=1.0, s4_mass=0.25):
+        """Mix old-drill `base_w` (mass 1 - s4_mass) with Stage 4 `recipe_prefix` rows (mass s4_mass)
+        using a BOUNDED per-slot ATTACK/KEEP ratio (`att_mul / keep_mul`, NEVER 12x+ inverse-count blowup!).
+        On non-S4 rows preserves exact `base_w`; on S4 rows uses explicit bounded per-slot weights."""
         sub = TS_TR._sub(rows, m_sel)
         bm = TS.batch_of(sub)
         mkm = MK.of("tactic_pointer", bm)
         labm = bm.teacher.long() - 1
         elm = mkm.eligible & (bm.status == 1)
         is_s4_b = torch.tensor([str(m.get("recipe", "")).startswith(recipe_prefix) for m in meta], dtype=torch.bool)[bm.b]
-        s4_att = elm & (labm >= 0) & is_s4_b[:, None]
-        s4_keep = elm & (labm < 0) & is_s4_b[:, None]
-        s_base = float(base_w.sum())
-        s_att = float(s4_att.float().sum())
-        s_keep = float(s4_keep.float().sum())
-        if s_base > 0 and s_att > 0 and s_keep > 0:
-            rem = max(1.0 - att_share - keep_share, 0.1)
-            w_out = (
-                rem * (base_w / s_base)
-                + att_share * (s4_att.float() / s_att)
-                + keep_share * (s4_keep.float() / s_keep)
-            ) * s_base
+        is_s4_m = is_s4_b[:, None]
+        s4_att = elm & (labm >= 0) & is_s4_m
+        s4_keep = elm & (labm < 0) & is_s4_m
+        w_s4 = torch.where(
+            s4_att,
+            torch.full(elm.shape, float(att_mul)),
+            torch.where(s4_keep, torch.full(elm.shape, float(keep_mul)), torch.zeros(elm.shape)),
+        )
+        w_old = torch.where(is_s4_m, torch.zeros_like(base_w), base_w)
+        s_old = float(w_old.sum())
+        s_s4 = float(w_s4.sum())
+        if s_old > 0 and s_s4 > 0:
+            rem = max(1.0 - float(s4_mass), 0.1)
+            w_out = (rem * (w_old / s_old) + float(s4_mass) * (w_s4 / s_s4)) * (s_old + s_s4)
+        elif s_s4 > 0:
+            w_out = w_s4
         else:
             w_out = base_w
         return w_out, int(s4_att.sum()), int(s4_keep.sum())
@@ -459,16 +476,29 @@ def main():
         grp = rows["grp"].long()
         m0, m1, m2 = grp == 0, grp == 1, grp == 2
         w0_base, _ = TS.weights(TS_TR._sub(rows, m0), meta)
-        w0_s4, n_ti_att, n_ti_keep = _s4_group_weights(rows, m0, meta, "S4.TI", w0_base, att_share=0.04, keep_share=0.22)
+        # Main-pass bounded per-slot weights: NEVER apply 7-12x attack blowup to already-calibrated groups!
+        ti_att_mul = 3.0 if a.pack == 1 else 1.5
+        w0_s4, n_ti_att, n_ti_keep = _s4_capped_weights(
+            rows, m0, meta, "S4.TI", w0_base, att_mul=ti_att_mul, keep_mul=1.0, s4_mass=0.30 if a.pack == 1 else 0.22
+        )
         if float(w0_s4.sum()) > 0 and float(w[m0].sum()) > 0:
             w[m0] = w0_s4 * (float(w[m0].sum()) / float(w0_s4.sum()))
-        w1_base, _ = TS_TR._balanced_group_weights(rows, m1)
-        w1_s4, n_tl_att, n_tl_keep = _s4_group_weights(rows, m1, meta, "S4.TL", w1_base, att_share=0.10, keep_share=0.22)
+
+        w1_base = _bayes_grp(rows, m1, att_mul=1.0) if a.pack == 1 else TS_TR._balanced_group_weights(rows, m1)[0]
+        w1_s4, n_tl_att, n_tl_keep = _s4_capped_weights(
+            rows, m1, meta, "S4.TL", w1_base, att_mul=2.0 if a.pack == 2 else 1.5, keep_mul=1.0, s4_mass=0.35
+        )
         if float(w1_s4.sum()) > 0 and float(w[m1].sum()) > 0:
             w[m1] = w1_s4 * (float(w[m1].sum()) / float(w1_s4.sum()))
-        w2_s4, n_ts_att, n_ts_keep = _s4_group_weights(rows, m2, meta, "S4.TS", w[m2], att_share=0.08, keep_share=0.22)
+
+        # Packs 1-2 train zero new shooter drills -> keep s3a's shooter head 100% Bayes-calibrated (1.0/1.0)!
+        w2_base = _bayes_grp(rows, m2, att_mul=1.0 if a.pack < 3 else 1.5)
+        w2_s4, n_ts_att, n_ts_keep = _s4_capped_weights(
+            rows, m2, meta, "S4.TS", w2_base, att_mul=2.5, keep_mul=1.0, s4_mass=0.35
+        )
         if float(w2_s4.sum()) > 0 and float(w[m2].sum()) > 0:
             w[m2] = w2_s4 * (float(w[m2].sum()) / float(w2_s4.sum()))
+
         log({"pack": a.pack, "round": r + 1, "rows_total": int(rows["b"].shape[0]),
              "ti_slots": [n_ti_att, n_ti_keep], "tl_slots": [n_tl_att, n_tl_keep],
              "ts_slots": [n_ts_att, n_ts_keep], "weights": winfo})
@@ -483,25 +513,17 @@ def main():
         if a.cal_passes > 0 and r + 1 >= 2:
             precal_sd = copy.deepcopy({k: v.detach().cpu() for k, v in net.state_dict().items()})
 
-            def _cal_grp(m_sel, mul):
-                bm = TS.batch_of(TS_TR._sub(rows, m_sel))
-                mkm = MK.of("tactic_pointer", bm)
-                labm = bm.teacher.long() - 1
-                elm = mkm.eligible & (bm.status == 1)
-                return torch.where(elm & (labm >= 0), torch.full(elm.shape, float(mul)),
-                                   torch.where(elm & (labm < 0), torch.ones(elm.shape), torch.zeros(elm.shape)))
-
             for mul in cal_muls:
                 net.load_state_dict({k: v.to(dev) for k, v in precal_sd.items()})
                 wc = w.clone()
                 wc.zero_()
-                # Preserve T0-1 & TL-1 balanced weight structures while gently calibrating KEEP margin!
-                w0c_raw = _scale_att_weights(rows, m0, w0_base, mul)
-                w0c, _, _ = _s4_group_weights(rows, m0, meta, "S4.TI", w0c_raw, att_share=0.02, keep_share=0.25)
-                w1c_raw = _scale_att_weights(rows, m1, w1_base, 0.90)
-                w1c, _, _ = _s4_group_weights(rows, m1, meta, "S4.TL", w1c_raw, att_share=0.06, keep_share=0.24)
-                w2c_raw = _cal_grp(m2, float(mul))
-                w2c, _, _ = _s4_group_weights(rows, m2, meta, "S4.TS", w2c_raw, att_share=0.05, keep_share=0.25)
+                # Pure Bayes calibration (NO inverse-count attack boost on S4.* -> strips cavalry/shield/chaff false bias!)
+                w0c_old = _scale_att_weights(rows, m0, w0_base, mul)
+                w0c, _, _ = _s4_capped_weights(
+                    rows, m0, meta, "S4.TI", w0c_old, att_mul=float(mul), keep_mul=1.0, s4_mass=0.25
+                )
+                w1c = _bayes_grp(rows, m1, att_mul=min(float(mul), 0.90))
+                w2c = _bayes_grp(rows, m2, att_mul=float(mul))
                 for mask, wi, target in ((m0, w0c, m_inf), (m1, w1c, m_ld), (m2, w2c, m_sh)):
                     si = float(wi.sum())
                     if si > 0:
