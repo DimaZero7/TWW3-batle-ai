@@ -132,6 +132,11 @@ def _assault_fill(fx, skill, tgt, side, command, exempt=None):
     w = Walk(fx, skill=out.clone(), t_row=t_row_init, side=sd_init)
     gs = fx.s.gather(1, fx.g_row)  # [R, G]
 
+    RANGED_E_COLS = (RW.RI["p28"], RW.RI["p39"], RW.RI["p41"], RW.RI["p47"])
+    e_is_ranged = torch.zeros_like(fx.mask)
+    for col in RANGED_E_COLS:
+        e_is_ranged = e_is_ranged | (x[..., col] > 0.5)
+
     for r in destroy.nonzero()[:, 0].tolist():
         u_list = elig[r].nonzero()[:, 0].tolist()
         if not u_list:
@@ -139,9 +144,26 @@ def _assault_fill(fx, skill, tgt, side, command, exempt=None):
         e_valid = fx.valid[r].nonzero()[:, 0].tolist()
         if not e_valid:
             continue
+        # Restrict LM assault targets to front-band enemies (fx.f points toward the enemy, so smaller fx.f is closer
+        # to our line!) to prevent center infantry sprinting through the enemy frontline toward rear archers/artillery.
+        frontmost_f = min(float(fx.f[r, k].item()) for k in e_valid)
+        e_front = [k for k in e_valid if float(fx.f[r, k].item()) <= frontmost_f + 45.0] or e_valid
+        e_front_melee = [k for k in e_front if not bool(e_is_ranged[r, k].item())]
+        e_front_rng = [k for k in e_front if bool(e_is_ranged[r, k].item())]
+        if e_front_melee and (
+            not e_front_rng
+            or min(float(fx.f[r, k].item()) for k in e_front_melee)
+            <= min(float(fx.f[r, k].item()) for k in e_front_rng) + 15.0
+        ):
+            e_pool = e_front_melee
+        else:
+            e_pool = e_front
+        pool_mask = torch.zeros_like(fx.valid[r])
+        pool_mask[e_pool] = True
+
         # Across-the-front rank pairing (left-to-right in zone s axis, matching Human.attack)
         u_sorted = sorted(u_list, key=lambda g: float(gs[r, g].item()))
-        e_sorted = sorted(e_valid, key=lambda k: float(fx.s[r, k].item()))
+        e_sorted = sorted(e_pool, key=lambda k: float(fx.s[r, k].item()))
         nu = len(u_sorted)
         ne = len(e_sorted)
         for rank_i, g in enumerate(u_sorted):
@@ -152,6 +174,9 @@ def _assault_fill(fx, skill, tgt, side, command, exempt=None):
             pref_k = e_sorted[min(max(pref_idx, 0), ne - 1)]
             if bool(op_r[pref_k].item()):
                 chosen_k = pref_k
+            elif bool((op_r & pool_mask).any()):
+                d_r = torch.where(op_r & pool_mask, fx.g_dist[r, g], torch.full_like(fx.g_dist[r, g], INF))
+                chosen_k = int(d_r.argmin().item())
             else:
                 d_r = torch.where(op_r, fx.g_dist[r, g], torch.full_like(fx.g_dist[r, g], INF))
                 chosen_k = int(d_r.argmin().item())

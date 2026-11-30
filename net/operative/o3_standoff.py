@@ -288,19 +288,34 @@ def table_o3():
 if torch is not None:
 
     def enrich_facts_o3(level, side, raw, card, b, f):
-        """Enrich lines.Level.facts dict `f` with O0-2 + O0-3 fields (lm, lr, ammo-bearing own_eff_range, ranged shares)."""
+        """Enrich lines.Level.facts dict `f` with O0-2 + O0-3 fields (lm, lr, ammo-bearing own_eff_range, ranged shares).
+        When combined-arms ranged group 2 (`side.ranged`) is active, subtracts the actual infantry-front-to-shooters-median
+        offset (clamped to [0, 70] m) from `LR_RANGE_FRAC * own_rng` (floor standoff_m=45m) so our SHOOTERS actually
+        arrive inside firing range instead of halting 70-100m out of range behind the infantry line."""
+        from net.tactic import raw as TR
         f3 = O2.enrich_facts_o2(level, side, raw, card, b, f)
         fc = f["fc"]
         g = level.geo
         g.blocked = level.blocked[b]
         own_all = O2.own_army_mask(side, raw, b, fc)
         own_rng = own_eff_range_card(card[b:b + 1], own_all, raw1=raw[b:b + 1])
-        lr_gap = max(LR_RANGE_FRAC * own_rng, float(level.c["standoff_m"])) if own_rng >= LR_MIN_RANGE_M else float(level.c["standoff_m"])
+        standoff_m = float(level.c["standoff_m"])
+        shooter_offset_m = 0.0
+        if getattr(side, "ranged", None) is not None and own_rng >= LR_MIN_RANGE_M:
+            I = TR.I
+            S = raw[b]
+            sh_ok = side.ranged[b] & (S[:, I["alive"]] > 0) & ~(S[:, I["r"]] > 0) & (S[:, I["ammo"]] > 0)
+            if bool(sh_ok.any()) and bool(fc["mem"].any()):
+                our_front = float(fc["e_front"] - fc["gap"])
+                sh_med = float(fc["along"][sh_ok].median().item())
+                shooter_offset_m = max(0.0, min(70.0, our_front - sh_med))
+        lr_gap = max(LR_RANGE_FRAC * own_rng - shooter_offset_m, standoff_m) if own_rng >= LR_MIN_RANGE_M else standoff_m
         lr = g._line(side, fc, b, lr_gap)
         o = level.order[b]
         d_olr = math.hypot(o["zone"][0] - lr[0], o["zone"][1] - lr[1])
         same_m = float(level.c.get("same_line_m", O2.SAME_LINE_M))
         f3["own_max_range"] = own_rng
+        f3["shooter_offset_m"] = shooter_offset_m
         f3["lr_gap"] = lr_gap
         f3["lr"] = lr
         f3["lr_same"] = (o["ptr"] == "LR") and (d_olr <= same_m)

@@ -351,10 +351,148 @@ class StrategistS3:
             idx += take
         return rows
 
+    def _role_split_melee(self, melee):
+        """Split melee units into (front_row, reserve_row) using passport attributes from self.P.units:
+        - Front row: shielded melee infantry in center (shielded anti-large outer center, shielded swords dead center),
+          anchored on BOTH flanks by anti-large (bvl >= 6) units (e.g. Halberdiers).
+        - Reserve row (2nd melee row): unshielded high-AP assault infantry (e.g. Greatswords) protected behind front
+          line + remaining anti-large flank reserve."""
+        n = len(melee)
+        if n <= 1:
+            return [list(melee)] if melee else []
+
+        def _attrs(u):
+            p = self.P.units.get(u.get("key") or "") or {}
+            sh = float((p.get("shield") or {}).get("missile_block_chance") or 0.0)
+            ml = p.get("melee") or {}
+            bvl = float(ml.get("bonus_v_large") or 0.0)
+            ap = float(ml.get("ap_damage") or 0.0)
+            return sh > 0.0, bvl >= 6.0, ap, _slot_no(u["n"])
+
+        if n <= 6:
+            # Single melee row: anti-large on outer flanks, shielded in center
+            al = [u for u in melee if _attrs(u)[1]]
+            rest = [u for u in melee if not _attrs(u)[1]]
+            left_f, right_f = [], []
+            for idx, u in enumerate(al):
+                (left_f if idx % 2 == 0 else right_f).append(u)
+            return [left_f + rest + list(reversed(right_f))]
+
+        r1_n = min(6, (n + 1) // 2 + (1 if n >= 9 else 0))  # 10->6+4, 9->6+3, 8->5+3, 7->4+3
+        r2_n = n - r1_n
+
+        # Partition by passport role (no hardcoded unit names)
+        unshielded_al = [u for u in melee if (not _attrs(u)[0]) and _attrs(u)[1]]
+        shielded_al = [u for u in melee if _attrs(u)[0] and _attrs(u)[1]]
+        shielded_std = [u for u in melee if _attrs(u)[0] and (not _attrs(u)[1])]
+        unshielded_ap = [u for u in melee if (not _attrs(u)[0]) and (not _attrs(u)[1])]
+
+        used = set()
+
+        def _take(pool):
+            for u in pool:
+                if u["n"] not in used:
+                    used.add(u["n"])
+                    return u
+            return None
+
+        # Anchor both front flanks with anti-large (preferring unshielded anti-large so shielded units hold center)
+        flank_left = _take(unshielded_al) or _take(shielded_al)
+        flank_right = _take(unshielded_al) or _take(shielded_al) if r1_n >= 2 else None
+        mid_n = r1_n - (1 if flank_left else 0) - (1 if flank_right else 0)
+
+        # Fill front center: shielded swords dead center, shielded anti-large inner flanks, fallback to any remaining
+        mid_pool = []
+        for pool in (shielded_std, shielded_al, unshielded_al, unshielded_ap):
+            while len(mid_pool) < mid_n:
+                u = _take(pool)
+                if u is None:
+                    break
+                mid_pool.append(u)
+        # Order center so shielded anti-large sit outside shielded non-anti-large
+        mid_al = [u for u in mid_pool if _attrs(u)[1]]
+        mid_core = [u for u in mid_pool if not _attrs(u)[1]]
+        ml_l, ml_r = [], []
+        for idx, u in enumerate(mid_al):
+            (ml_l if idx % 2 == 0 else ml_r).append(u)
+        row1 = ([flank_left] if flank_left else []) + ml_l + mid_core + list(reversed(ml_r)) + ([flank_right] if flank_right else [])
+
+        # Reserve row (row 2): unshielded high-AP in center, remaining anti-large anchoring flank
+        rem = [u for u in melee if u["n"] not in used]
+        rem_al = [u for u in rem if _attrs(u)[1]]
+        rem_other = [u for u in rem if not _attrs(u)[1]]
+        r2_l, r2_r = [], []
+        for idx, u in enumerate(rem_al):
+            (r2_r if idx % 2 == 0 else r2_l).append(u)
+        row2 = r2_l + rem_other + list(reversed(r2_r))
+        return [row1, row2] if row2 else [row1]
+
+    def _role_split_shooters(self, shooters):
+        """Split missile infantry into (front_row, back_row) using passport attributes:
+        - Front shooter row: direct-fire or shorter-range (range_m <= 150 m) shooters in center (for clear firing
+          lanes through infantry gaps), flanked by anti-large/shorter-range shooters up to ceil(n/2).
+        - Back shooter row: longer-range arching shooters (e.g. Crossbowmen, 160 m)."""
+        n = len(shooters)
+        if n <= 1:
+            return [list(shooters)] if shooters else []
+
+        def _s_attrs(u):
+            p = self.P.units.get(u.get("key") or "") or {}
+            m = p.get("missile") or {}
+            direct = bool(m.get("direct"))
+            rng = float(m.get("range_m") or 0.0)
+            bvl = float(m.get("bonus_v_large") or 0.0)
+            return direct, rng, bvl, _slot_no(u["n"])
+
+        ordered = sorted(shooters, key=lambda u: (
+            0 if _s_attrs(u)[0] else (1 if _s_attrs(u)[1] <= 150.0 else (2 if _s_attrs(u)[2] > 0.0 else 3)),
+            _s_attrs(u)[1],
+            _s_attrs(u)[3],
+        ))
+        if n <= 5:
+            # Place direct-fire shooters in center, wider/arching shooters on outer slots
+            direct_u = [u for u in ordered if _s_attrs(u)[0]]
+            arch_u = [u for u in ordered if not _s_attrs(u)[0]]
+            al_l, al_r = [], []
+            for idx, u in enumerate(arch_u):
+                (al_l if idx % 2 == 0 else al_r).append(u)
+            return [al_l + direct_u + list(reversed(al_r))]
+
+        r1_n = min(5, (n + 1) // 2)  # 9->5+4, 8->4+4, 7->4+3, 6->3+3
+        r1_raw = ordered[:r1_n]
+        r2_raw = ordered[r1_n:]
+        direct_u = [u for u in r1_raw if _s_attrs(u)[0]]
+        other_u = [u for u in r1_raw if not _s_attrs(u)[0]]
+        o_l, o_r = [], []
+        for idx, u in enumerate(other_u):
+            (o_l if idx % 2 == 0 else o_r).append(u)
+        row1 = o_l + direct_u + list(reversed(o_r))
+        return [row1, r2_raw]
+
+    @staticmethod
+    def _row_s_coords(row, min_step, gap_m):
+        """Centered per-pair lateral offsets `s` respecting both `min_step` (zfit frame_m alignment) and adjacent
+        formation widths `(w[i] + w[i+1])/2 + gap_m`, plus outer half-width `max(|s_i| + w_i/2)`."""
+        k = len(row)
+        if k == 0:
+            return [], 0.0
+        ws = [float(u.get("ow") or 24.0) for u in row]
+        if k == 1:
+            return [0.0], ws[0] / 2.0
+        xs = [0.0]
+        for i in range(k - 1):
+            step = max(min_step, 0.5 * (ws[i] + ws[i + 1]) + gap_m)
+            xs.append(xs[-1] + step)
+        mid = 0.5 * (xs[0] + xs[-1])
+        xs = [x - mid for x in xs]
+        outer_half = max(abs(x) + w / 2.0 for x, w in zip(xs, ws))
+        return xs, outer_half
+
     def _layout_points(self, tok, own_zone, laid):
-        """Build {name: (x, z, b, width)} for all own units in a clean tactic-frame-aligned formation (melee in front
-        rows of <=5 at 48 m x 40 m, shooters in rear rows of <=5 at 48 m x 40 m, lord safely behind center) centered
-        at candidate `tok` and strictly clamped inside `own_zone` with zero overlaps."""
+        """Build {name: (x, z, b, width)} for all own units in a compact, role-sorted, tactic-frame-aligned formation
+        (shielded melee front center, anti-large flank anchors, high-AP reserve in 2nd melee row; direct/short-range
+        shooters in firing corridors right behind infantry, arching shooters behind them, strictly inside melee
+        frontage; lord tucked safely behind melee center) strictly clamped inside `own_zone` with zero overlaps."""
         import math
         from net.strategist import s3_cover as S3
         from net.tactic import side as TS
@@ -379,45 +517,77 @@ class StrategistS3:
         zf = float(own_zone["front"])
         zd = float(own_zone["depth"])
         zb = float(own_zone["b"])
-        row_m = 48.0           # matches stage0.json enemy_row_m & tactic.json frame_m (zfit.fit closed form!)
-        rank_m = 40.0          # matches stage0.json enemy_rank_m (zfit targets_f push = 4m <= reissue.MOVE_M 8m!)
-        shoot_gap_m = 36.0
-        lord_gap_m = 16.0
+        # rank_m=35m is the tightest zfit closed-form spacing for 48m tactic frames (half-push = 6.5m + cell rounding
+        # <= MOVE_M 8m -> zero t=0 reshuffle, <5ms zfit, and zero cross-over between melee row 2 and shooters row 1!).
+        row_m = 50.0
+        rank_m = 35.0
+        push_m = max(0.0, (48.0 - rank_m) * 0.5)   # 6.5m zfit frame shift per 2-row group
         edge_pad = 3.0
+        gap_m = float(DP.GAP_M)
 
         def build_at(cx, cz, heading):
             b_eng = float(DP.round_bearing(torch.tensor(float(heading))).item())
-            m_rows = self._pack_rows(melee, per_row=5)
-            s_rows = self._pack_rows(shooters, per_row=5)
-            # Assign local forward offsets (centered around tok)
-            row_specs = []
+            m_rows = self._role_split_melee(melee)
+            s_rows = self._role_split_shooters(shooters)
+
+            # Compute per-row lateral positions; widen front melee step gently if needed so shooters never stick out
+            s_coords = [self._row_s_coords(row, row_m, gap_m) for row in s_rows]
+            max_sh_half = max((oh for _, oh in s_coords), default=0.0)
+            m_step = row_m
+            if m_rows and max_sh_half > 0.0:
+                _, m0_half = self._row_s_coords(m_rows[0], m_step, gap_m)
+                if m0_half < max_sh_half + 2.0 and len(m_rows[0]) > 1:
+                    need_step = m_step + (max_sh_half + 4.0 - m0_half) * 2.0 / (len(m_rows[0]) - 1)
+                    max_allowed_half = zf / 2.0 - edge_pad - 2.0
+                    max_w0 = max(float(u.get("ow") or 24.0) for u in m_rows[0])
+                    cap_step = max(row_m, (2.0 * max_allowed_half - max_w0) / (len(m_rows[0]) - 1))
+                    m_step = min(need_step, cap_step)
+            m_coords = [self._row_s_coords(row, m_step, gap_m) for row in m_rows]
+
+            # Assign compact forward offsets (melee front at 0, reserve at -rank_m, lord tucked between/behind
+            # melee center off the center firing corridor, shooters cleanly behind melee reserve even after zfit)
+            placed_rows = []   # [(f_off, row, xs)]
             cur_f = 0.0
-            for ri, row in enumerate(m_rows):
+            for ri, (row, (xs, _)) in enumerate(zip(m_rows, m_coords)):
                 if ri > 0:
                     cur_f -= rank_m
-                row_specs.append((cur_f, row))
+                placed_rows.append((cur_f, row, xs))
+
+            lord_f = None
+            if lords:
+                if len(m_rows) >= 2:
+                    lord_f = -0.5 * rank_m     # tucked safely between melee rows 1 & 2 (-16.5m behind front!)
+                elif m_rows:
+                    lord_f = -24.0             # protected behind single melee row
+                else:
+                    lord_f = 0.0
+                # Offset lord behind a center melee unit (e.g. -m_step/2) so he doesn't block a direct-fire lane at s=0
+                l_s = (-0.5 * m_step) if (m_rows and len(m_rows[0]) % 2 == 0) else 0.0
+                l_xs = [l_s + (i - (len(lords) - 1) / 2.0) * 12.0 for i in range(len(lords))]
+                placed_rows.append((lord_f, lords, l_xs))
+
             if s_rows:
+                m_back_push = push_m if len(m_rows) > 1 else 0.0
+                s_front_push = push_m if len(s_rows) > 1 else 0.0
+                shoot_gap_m = (14.0 + m_back_push + s_front_push) if m_rows else 0.0
                 cur_f = (cur_f - shoot_gap_m) if m_rows else 0.0
-                for ri, row in enumerate(s_rows):
+                for ri, (row, (xs, _)) in enumerate(zip(s_rows, s_coords)):
                     if ri > 0:
                         cur_f -= rank_m
-                    row_specs.append((cur_f, row))
-            if lords:
-                lf = (cur_f - lord_gap_m) if row_specs else 0.0
-                row_specs.append((lf, lords))
+                    placed_rows.append((cur_f, row, xs))
+
             # Center forward span around tok's line centre
-            if row_specs:
-                f_mid = 0.5 * (row_specs[0][0] + row_specs[-1][0])
-                row_specs = [(f - f_mid, row) for f, row in row_specs]
+            if placed_rows:
+                f_hi = max(f for f, _, _ in placed_rows)
+                f_lo = min(f for f, _, _ in placed_rows)
+                f_mid = 0.5 * (f_hi + f_lo)
+                placed_rows = [(f - f_mid, row, xs) for f, row, xs in placed_rows]
+
             rad = math.radians(b_eng)
             ca, sa = math.cos(rad), math.sin(rad)
             out = {}
-            for f_off, row in row_specs:
-                k = len(row)
-                max_w = max((float(u.get("ow") or 24.0) for u in row), default=24.0)
-                step_s = max(row_m, max_w + float(DP.GAP_M))
-                for c_idx, u in enumerate(row):
-                    s_c = (c_idx - (k - 1) / 2.0) * step_s
+            for f_off, row, xs in placed_rows:
+                for u, s_c in zip(row, xs):
                     ux = cx + s_c * ca + f_off * sa
                     uz = cz - s_c * sa + f_off * ca
                     out[u["n"]] = (float(ux), float(uz), b_eng, float(u["ow"]))

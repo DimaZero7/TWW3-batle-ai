@@ -322,16 +322,28 @@ class Unit:
             standing_in = base & (skill != COUNTER) & in_frame & ~f.melee & (n >= 0)
             side_on = standing_in & f.coming(n) & (f.gap_to(n) <= f.reach(n, TURN_S)) & (f.off_front(n) > FRONT_DEG)
             o = _set(o, side_on, O.HOLD, x=x, z=z, run=False, face=f.bearing(n))
-        # retreat reflex ('Укрыться') for loaded shooters out of melee when an enemy approaches within 45 m
+        # retreat reflex ('Укрыться') for loaded shooters out of melee:
+        # - only FREE (not already engaged in melee) enemies threaten shooters (pinned melee enemies don't trigger retreat)
+        # - hysteresis: enter <= 38m (while closing), stay withdrawing until nearest unpinned threat >= 48m, reusing
+        #   last withdraw point while > MOVE_M away to eliminate 1s withdraw<->attack ping-pong thrashing!
         if bool((own & is_rng & ammo_ok & ~f.melee).any()):
-            n_r = f.nearest(f.foe)
-            threat = (own & is_rng & ammo_ok & ~f.melee & (n_r >= 0)
-                      & f.coming(n_r) & (f.gap_to(n_r) > TOUCH_M) & (f.gap_to(n_r) <= 45.0))
+            foe_free = f.foe & ~f.melee[:, None, :]
+            n_r = f.nearest(foe_free)
+            can_wd = own & is_rng & ammo_ok & ~f.melee & (n_r >= 0) & (f.gap_to(n_r) > TOUCH_M)
+            enter_wd = can_wd & f.coming(n_r) & (f.gap_to(n_r) <= 38.0)
+            was_wd = (last.kind == O.WITHDRAW) if last is not None else torch.zeros_like(own)
+            stay_wd = can_wd & was_wd & (f.gap_to(n_r) < 48.0)
+            threat = enter_wd | stay_wd
             if bool(threat.any()):
                 nc = n_r.clamp(min=0)
                 wx, wz = x - x.gather(1, nc), z - z.gather(1, nc)
                 wn = torch.sqrt(wx * wx + wz * wz).clamp(min=1e-6)
-                o = _set(o, threat, O.WITHDRAW, x=x + wx / wn * 35.0, z=z + wz / wn * 35.0, run=True, face=-1.0)
+                dst_x, dst_z = x + wx / wn * 35.0, z + wz / wn * 35.0
+                if last is not None:
+                    keep_pt = stay_wd & ((last.x - x) ** 2 + (last.z - z) ** 2 > reissue.MOVE_M ** 2)
+                    dst_x = torch.where(keep_pt, last.x, dst_x)
+                    dst_z = torch.where(keep_pt, last.z, dst_z)
+                o = _set(o, threat, O.WITHDRAW, x=dst_x, z=dst_z, run=True, face=-1.0)
         # idle ranged facing reflex: after WITHDRAW / target loss, turn stationary non-firing shooter on HOLD
         # toward the nearest live seen enemy whenever off-front >= 30 deg (above reissue.FACE_DEG=22.5 -> no order spam)
         if bool((own & is_rng & ~f.melee & (o.kind == O.HOLD) & (o.face < 0)).any()):

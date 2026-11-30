@@ -279,6 +279,16 @@ class TacticChain:
             ptr = None
         if ptr is not None:
             self.op_level.apply(self.side, r, 0, ptr, f_en, self.units, sec)
+        # Combined-arms LM shooter escort: advance Group 2 shooters behind infantry (including during melee!)
+        ranged_followed = False
+        cur_ord = self.op_level.order[0]
+        if cur_ord is not None and cur_ord.get("ptr") == "LM":
+            self.op_level.geo.blocked = self.op_level.blocked[0]
+            ranged_followed = self.op_level.geo.follow_ranged_on_lm(
+                self.side, r, self.card, 0, self.units,
+                own_rng=float(f_en.get("own_max_range", 0.0)),
+                visible=self.op_level.visible,
+            )
         lord = {}
         if not (self.lord_script is not None and self.lord_mode == "group"):
             lp = self.op_level.lord(self.side, r, 0, f_en)
@@ -289,6 +299,7 @@ class TacticChain:
         cur = self.op_level.order[0]
         self.op_notes.append({
             "sec": float(sec), "kind": self.op_kind, "ptr": ptr or "KEEP", "masked": masked,
+            "ranged_follow": ranged_followed,
             "gap": round(float(f_en["gap"]), 1), "e_close_max": round(float(f_en["e_close_max"]), 2),
             "own_rs": round(float(f_en.get("own_ranged_share", 0.0)), 3),
             "enemy_rs": round(float(f_en.get("enemy_ranged_share", 0.0)), 3),

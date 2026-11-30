@@ -586,6 +586,15 @@ if torch is not None:
                     self.level.apply(self.wrap, raw, b, ptr, f4, self.units, sec)
                     self.n_change[b] += 1
                     self.moved_t[b] = True
+                # Combined-arms LM shooter escort: keep Group 2 shooters advancing behind infantry even during melee!
+                cur_ord = self.level.order[b]
+                if cur_ord is not None and cur_ord.get("ptr") == "LM":
+                    self.level.geo.blocked = self.level.blocked[b]
+                    self.level.geo.follow_ranged_on_lm(
+                        self.wrap, raw, card, b, self.units,
+                        own_rng=float(f4.get("own_max_range", 0.0)),
+                        visible=self.level.visible,
+                    )
                 if self.lord_mode != "group":
                     lp = self.level.lord(self.wrap, raw, b, f4)
                     if lp is not None:

@@ -329,6 +329,117 @@ class OpScript:
         if bool(mem.any()):
             self.goal[b] = torch.stack([units.area["x"][b][mem].mean(), units.area["z"][b][mem].mean()])
 
+    def follow_ranged_on_lm(self, side, raw, card, b, units, own_rng=0.0, visible=False):
+        """Combined-arms LM shooter escort (G >= 3, ranged_group active): advances Group 2's zone forward behind
+        advancing/fighting infantry so shooters stay ~45-55m behind infantry (inside ~0.70 * own_rng of the enemy
+        front, never ahead of infantry and never closer than 55m to the enemy front), preventing the 170-200m
+        infantry/shooter split during LM assaults. Returns True if Group 2's zone was updated."""
+        from net.tactic import decide as DC
+        from net.tactic import side as TS
+        from sim import orders as O
+        tac = side.tac
+        if not getattr(side, "ranged_group", False) or tac.G < 3 or getattr(side, "ranged", None) is None:
+            return False
+        if not bool(side.groups0.on[b, 2]):
+            return False
+        I = TR.I
+        S = raw[b]
+        ok = (S[:, I["alive"]] > 0) & ~(S[:, I["r"]] > 0)
+        r0 = b * tac.G
+        r2 = r0 + 2
+        inf_ok = tac.mine[r0] & ok
+        sh_ok = side.ranged[b] & ok & (S[:, I["ammo"]] > 0)
+        if not bool(inf_ok.any()) or not bool(sh_ok.any()):
+            return False
+        own_side = int(round(float(S[inf_ok.nonzero()[0, 0], I["side"]])))
+        lord = card[b, :, TS.LORD_CARD] > 0.5 if card is not None else torch.zeros_like(ok)
+        en_ok = ok & (S[:, I["side"]].round().long() != own_side) & (S[:, I["side"]] > 0) & ~lord
+        if visible:
+            en_ok = en_ok & (S[:, I["vis"]] > 0)
+        if not bool(en_ok.any()):
+            return False
+
+        x, z = S[:, I["x"]].float(), S[:, I["z"]].float()
+        inf_cx, inf_cz = float(x[inf_ok].mean()), float(z[inf_ok].mean())
+        en_cx, en_cz = float(x[en_ok].mean()), float(z[en_ok].mean())
+        dx, dz = en_cx - inf_cx, en_cz - inf_cz
+        dist_ie = math.hypot(dx, dz)
+        if dist_ie < 1e-3:
+            return False
+        ux, uz = dx / dist_ie, dz / dist_ie
+        h_deg = math.degrees(math.atan2(ux, uz)) % 360.0
+
+        along = (x - inf_cx) * ux + (z - inf_cz) * uz
+        fr, dp, bb = S[:, I["front"]].float(), S[:, I["depth"]].float(), S[:, I["b"]].float()
+        ext = extent(fr, dp, bb, ux, uz)
+        en_front = float((along - ext)[en_ok].min())
+        inf_rear = float(torch.quantile(along[inf_ok], 0.25).item())
+        sh_front_cur = float(along[sh_ok].max())
+
+        # Already comfortably in range (front shooter row <= 95m from enemy front, back row <= 143m): don't disrupt fire!
+        eff_rng = float(own_rng) if own_rng > 0.0 else 145.0
+        comfort_m = min(0.70 * eff_rng, 95.0)
+        if (en_front - sh_front_cur) <= comfort_m:
+            return False
+
+        # Target front shooter row: ~45m behind infantry centroid, strictly behind rearmost infantry (-20m),
+        # and never closer than 55m to the enemy front!
+        target_front = min(-45.0, inf_rear - 20.0, en_front - 55.0)
+        # Compare against BOTH actual shooter front AND current Group 2 assigned frames' front so we NEVER
+        # pull shooters backwards if LR/LM already placed their frames ahead!
+        s2, f2 = tac.fr["s"][r2][sh_ok], tac.fr["f"][r2][sh_ok]
+        cur_cx2, cur_cz2, cur_h2 = float(tac.cx[r2].item()), float(tac.cz[r2].item()), float(tac.heading[r2].item()) * TR.DEG
+        cc2, cs2 = math.cos(cur_h2), math.sin(cur_h2)
+        cur_fx = cur_cx2 + s2 * cc2 + f2 * cs2
+        cur_fz = cur_cz2 - s2 * cs2 + f2 * cc2
+        cur_frame_front = float(((cur_fx - inf_cx) * ux + (cur_fz - inf_cz) * uz).max().item())
+        if (target_front - sh_front_cur) < 18.0 or (target_front - cur_frame_front) < 15.0:
+            return False
+
+        ms2, mf2 = float(s2.mean()), float(f2.mean())
+        sh_front_off = float((f2 - mf2).max())
+        # Place Group 2's frames centroid so its front row sits at target_front along u
+        cen_along = target_front - sh_front_off
+        h_rad = h_deg * TR.DEG
+        c_h, s_h = math.cos(h_rad), math.sin(h_rad)
+        fx_new, fz_new = inf_cx + cen_along * ux, inf_cz + cen_along * uz
+        cx2 = fx_new - (ms2 * c_h + mf2 * s_h)
+        cz2 = fz_new - (-ms2 * s_h + mf2 * c_h)
+        # Back off if any shooter frame would land on blocked terrain
+        for _ in range(int(self.c["blocked_steps"]) + 1):
+            if not self._on_blocked(cx2, cz2, c_h, s_h, s2, f2):
+                break
+            cen_along -= float(self.c["blocked_step_m"])
+            fx_new, fz_new = inf_cx + cen_along * ux, inf_cz + cen_along * uz
+            cx2 = fx_new - (ms2 * c_h + mf2 * s_h)
+            cz2 = fz_new - (-ms2 * s_h + mf2 * c_h)
+
+        if math.hypot(cx2 - cur_cx2, cz2 - cur_cz2) < 15.0:
+            return False
+
+        B = tac.B
+        g = side.groups0.clone()
+        g.cx = tac.cx.view(B, tac.G).clone()
+        g.cz = tac.cz.view(B, tac.G).clone()
+        g.heading = tac.heading.view(B, tac.G).clone()
+        g.cx[b, 2], g.cz[b, 2], g.heading[b, 2] = cx2, cz2, h_deg
+        g.verb[b, 2] = DC.VERBS.index("hold")
+        side.groups0.cx[b, 2] = g.cx[b, 2]
+        side.groups0.cz[b, 2] = g.cz[b, 2]
+        side.groups0.heading[b, 2] = g.heading[b, 2]
+        task = torch.zeros((B, tac.G), dtype=torch.bool, device=tac.dev)
+        task[b, 2] = True
+        task = task & g.on
+        tac.apply(g, task, task.clone(), side.hidden(raw))
+        if units is not None:
+            units.write(tac)
+            # Only reset shooters not already in melee so they jog smoothly into the advanced firing line
+            sh_reset = tac.mine[r2] & ok & ~(S[:, I["m"]] > 0)
+            units.intended.kind[b] = torch.where(
+                sh_reset, torch.full_like(units.intended.kind[b], O.KEEP), units.intended.kind[b]
+            )
+        return True
+
     def step(self, side, raw, card, sec, units=None):
         """(module doc)."""
         if sec < self.next_t:

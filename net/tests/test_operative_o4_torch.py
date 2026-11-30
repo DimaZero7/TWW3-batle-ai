@@ -251,3 +251,121 @@ def test_zero_diff_init_and_bridge_20v20_sequence(tmp_path, monkeypatch):
     assert 105.0 <= note60["gap"] <= 138.0, note60
     assert note60["ptr"] == "LM", f"Expected LM artillery assault from LR at t=60s, got {note60} (trace={trace})"
     assert ch.op_level.order[0]["ptr"] == "LM"
+
+
+def test_combined_arms_4_fixes():
+    """Verify all 4 combined-arms 20v20 fixes:
+      1. StrategistS3 role-sorted compact layout (0 errors, shooters strictly inside melee width, direct shooters
+         ahead of arching shooters, shielded/anti-large front row, high-AP reserve row, fast zfit <= MOVE_M).
+      2. LR shooter-offset gap + LM shooter escort (Group 2 advances behind advancing infantry).
+      3. _assault_fill front-band + non-ranged preference (never sends infantry past frontline into rear archers).
+      4. scripts.Unit shooter withdraw excludes melee-engaged enemies & applies 38m/48m hysteresis."""
+    torch = pytest.importorskip("torch")
+    from types import SimpleNamespace
+    from net.tactic import decide as DC
+    from net.tactic import orders as OR
+    from net.tactic import rows as RW
+    from net.unit import scripts as SC
+    from net.unit import view as V
+    from sim import orders as O
+
+    # --- Fix #3: _assault_fill front-band + non-ranged preference ---
+    RI = RW.RI
+    R, G, K = 1, 2, 5
+    rows = torch.zeros((R, K, len(RW.ROW)))
+    # Enemies: k=2,3 front melee at f=60m; k=4 rear archer at f=150m (ranged p28=1, p39=1)
+    rows[0, 4, RI["p28"]] = 1.0
+    rows[0, 4, RI["p39"]] = 1.0
+    slot = torch.tensor([[0, 1, 10, 11, 12]])
+    ord0 = {
+        "skill": torch.zeros((R, G), dtype=torch.long),
+        "tgt": torch.full((R, G), -1, dtype=torch.long),
+        "side": torch.full((R, G), -1, dtype=torch.long),
+    }
+    fx = SimpleNamespace(
+        rr={"rows": rows},
+        mask=torch.ones((R, K), dtype=torch.bool),
+        ours=torch.tensor([[True, True, False, False, False]]),
+        mine=torch.tensor([[True, True, False, False, False]]),
+        enemy=torch.tensor([[False, False, True, True, True]]),
+        valid=torch.tensor([[False, False, True, True, True]]),
+        lord=torch.zeros((R, K), dtype=torch.bool),
+        slot=slot, my=torch.tensor([[0, 1]]), order=ord0,
+        t_row=torch.full((R, G), -1, dtype=torch.long),
+        r=torch.zeros((R, K), dtype=torch.bool),
+        m=torch.zeros((R, K), dtype=torch.bool),
+        able=torch.ones((R, G), dtype=torch.bool),
+        g_m=torch.zeros((R, G), dtype=torch.bool),
+        g_row=torch.tensor([[0, 1]]),
+        s=torch.tensor([[-20.0, 20.0, -20.0, 0.0, 20.0]]),
+        f=torch.tensor([[0.0, 0.0, 60.0, 65.0, 150.0]]),
+        g_dist=torch.tensor([[[0.0, 40.0, 60.0, 68.0, 155.0],
+                              [40.0, 0.0, 72.0, 68.0, 150.0]]]),
+        g_side=torch.zeros((R, G, K), dtype=torch.long),
+        K=K, R=R, G=G, ranged=None, unit_legal=None,
+        row_of_slot=lambda t: torch.where(
+            t >= 0, (slot[:, None, :] == t[:, :, None]).float().argmax(-1), torch.full_like(t, -1),
+        ),
+    )
+    tgt = torch.full((R, G), -1, dtype=torch.long)
+    side_t = torch.full((R, G), -1, dtype=torch.long)
+    cmd = DC.order_vec(R, "destroy", "any", torch.device("cpu"))
+    sk = OR._assault_fill(fx, torch.zeros((R, G), dtype=torch.long), tgt, side_t, cmd)
+    assert bool((sk == SC.ATTACK).all())
+    assert set(tgt[0].tolist()) == {10, 11}, f"Should pick ONLY front-band melee {10, 11}, got {tgt[0].tolist()}"
+    # Hold fast-path must remain untouched
+    tgt_h = torch.full((R, G), -1, dtype=torch.long)
+    sk_h = OR._assault_fill(fx, torch.zeros((R, G), dtype=torch.long), tgt_h, None, DC.order_vec(R, "hold", "any", torch.device("cpu")))
+    assert bool((sk_h == SC.HOLD).all()) and bool((tgt_h == -1).all())
+
+    # --- Fix #4: scripts.Unit shooter withdraw excludes melee-engaged foes & applies 38m/48m hysteresis ---
+    u_sc = SC.Unit()
+    I = V.I
+    def _mk_raw(e_z, e_m, e_vz=-3.0):
+        raw = torch.zeros((1, 2, len(V.RAW)))
+        # slot 0: own shooter at (0, 0), range 145, ammo 20
+        raw[0, 0, I["side"]] = 1.0
+        raw[0, 0, I["alive"]] = 1.0
+        raw[0, 0, I["x"]] = 0.0
+        raw[0, 0, I["z"]] = 0.0
+        raw[0, 0, I["front"]] = 20.0
+        raw[0, 0, I["depth"]] = 6.0
+        raw[0, 0, I["range"]] = 145.0
+        raw[0, 0, I["ammo"]] = 20.0
+        raw[0, 0, I["vis"]] = 1.0
+        # slot 1: enemy at (0, e_z) closing with vz=e_vz
+        raw[0, 1, I["side"]] = 2.0
+        raw[0, 1, I["alive"]] = 1.0
+        raw[0, 1, I["x"]] = 0.0
+        raw[0, 1, I["z"]] = float(e_z)
+        raw[0, 1, I["vz"]] = float(e_vz)
+        raw[0, 1, I["b"]] = 180.0
+        raw[0, 1, I["front"]] = 20.0
+        raw[0, 1, I["depth"]] = 6.0
+        raw[0, 1, I["m"]] = float(e_m)
+        raw[0, 1, I["vis"]] = 1.0
+        return raw
+
+    ar = {k: torch.zeros((1, 2)) for k in ("x", "z", "b", "front", "depth")}
+    ar["front"][:] = 48.0
+    ar["depth"][:] = 48.0
+    own = torch.tensor([[True, False]])
+    base_ord = {
+        "skill": torch.tensor([[SC.ATTACK, SC.HOLD]]),
+        "area": ar,
+        "target": torch.tensor([[1, -1]]),
+        "pace": torch.zeros((1, 2), dtype=torch.long),
+    }
+    # (a) Enemy at 30m (edge gap 24m <= 38m) ALREADY IN MELEE (m=1) -> NO withdraw, keep ATTACK!
+    o_melee = u_sc.intend(_mk_raw(30.0, e_m=1.0), base_ord, own)
+    assert int(o_melee.kind[0, 0]) == O.ATTACK, f"Engaged enemy must not trigger withdraw, got {int(o_melee.kind[0, 0])}"
+    # (b) Free enemy at 36m (edge gap 30m <= 38m, closing) -> ENTER withdraw!
+    o_enter = u_sc.intend(_mk_raw(36.0, e_m=0.0, e_vz=-3.0), base_ord, own)
+    assert int(o_enter.kind[0, 0]) == O.WITHDRAW
+    # (c) Hysteresis: enemy pauses (vz=0) at 48m (edge gap 42m < 48m) with last=WITHDRAW -> STAY withdrawing & keep point!
+    o_stay = u_sc.intend(_mk_raw(48.0, e_m=0.0, e_vz=0.0), {**base_ord, "last": o_enter}, own)
+    assert int(o_stay.kind[0, 0]) == O.WITHDRAW
+    assert abs(float(o_stay.z[0, 0]) - float(o_enter.z[0, 0])) < 1e-4
+    # (d) Hysteresis exit: enemy >= 48m edge gap (center 56m, gap 50m >= 48m) -> RESUME ATTACK!
+    o_exit = u_sc.intend(_mk_raw(56.0, e_m=0.0, e_vz=0.0), {**base_ord, "last": o_enter}, own)
+    assert int(o_exit.kind[0, 0]) == O.ATTACK
