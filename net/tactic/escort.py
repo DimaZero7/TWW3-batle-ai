@@ -201,6 +201,7 @@ def tick_escort(side, raw, card, now=0.0):
         S = raw[b]
         alive = S[:, I["alive"]] > 0
         routing = (S[:, I["r"]] > 0) | (S[:, I["s"]] > 0)
+        shattered = S[:, I["s"]] > 0
         stand = alive & ~routing
         melee = S[:, I["m"]] > 0
         vis = S[:, I["vis"]] > 0
@@ -230,10 +231,11 @@ def tick_escort(side, raw, card, now=0.0):
             st = {"fast_slots": fast_slots, "wings": wings, "released": False, "post_xy": {}}
             side._escort_state[b] = st
 
-        # Check fast-enemy active status (HONEST fog-of-war: hidden alive fast enemy is STILL active!)
+        # Check fast-enemy active status (HONEST fog-of-war + anti-rally: hidden alive OR temporarily routing fast
+        # enemies are STILL active — release ONLY once every known fast enemy is dead or visibly SHATTERED!)
         active_fast = [
             j for j in st["fast_slots"]
-            if bool(alive[j].item()) and not (bool(vis[j].item()) and bool(routing[j].item()))
+            if bool(alive[j].item()) and not (bool(vis[j].item()) and bool(shattered[j].item()))
         ]
         sh_mask = side.ranged[b] if getattr(side, "ranged", None) is not None else torch.zeros_like(alive)
         sh_ok = sh_mask & stand

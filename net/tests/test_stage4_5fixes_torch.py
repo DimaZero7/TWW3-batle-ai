@@ -258,17 +258,23 @@ def test_fix3_escort_deploy_split_sector_leash_stealth_release(monkeypatch):
     ch.step(r_bait, 6)
     assert int(tac.skill[3, el_idx]) == SC.HOLD and int(tac.tgt[3, el_idx]) == -1
 
-    # 5. Honest forest stealth: hide wolf_1 (alive=1, vis=0) while killing wolf_2 & brood -> MUST NOT release!
+    # 5. Honest forest stealth & anti-rally: hide wolf_1 (vis=0) OR temporarily rout (r=1, s=0) -> MUST NOT release!
     r_hid = r_bait.clone()
     r_hid[0, w1_idx, I["vis"]] = 0.0
     r_hid[0, w2_idx, I["alive"]] = 0.0
     r_hid[0, bh_idx, I["alive"]] = 0.0
     ch.step(r_hid, 10)
     assert ch.side._escort_state[0]["released"] is False
+    r_rout = r_hid.clone()
+    r_rout[0, w1_idx, I["vis"]] = 1.0
+    r_rout[0, w1_idx, I["r"]] = 1.0
+    r_rout[0, w1_idx, I["s"]] = 0.0
+    ch.step(r_rout, 11)
+    assert ch.side._escort_state[0]["released"] is False
 
-    # 6. Clean release: kill wolf_1 too -> G3 releases! Under verb='destroy', escorts attack!
-    r_rel = r_hid.clone()
-    r_rel[0, w1_idx, I["alive"]] = 0.0
+    # 6. Clean release: shatter wolf_1 (s=1) -> G3 releases! Under verb='destroy', escorts attack!
+    r_rel = r_rout.clone()
+    r_rel[0, w1_idx, I["s"]] = 1.0
     from net.tactic import decide as DC
     tac.order[0].zero_()
     tac.order[0, DC.VERBS.index("destroy")] = 1.0

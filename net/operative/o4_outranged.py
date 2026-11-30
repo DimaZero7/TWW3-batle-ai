@@ -253,12 +253,15 @@ def mission_feats_o4(f, sec):
 
 
 def legal_o4(f, order=None, c=None):
-    """[4] bool: KEEP, LS, LM, LR legality matching O3.legal_o3 and teach_o4."""
+    """[4] bool: KEEP, LS, LM, LR legality matching O3.legal_o3 and teach_o4.
+    On endgame_ranged_only (enemy melee wiped >=65% ranged after main-line contact), mask LS/LR so
+    breakout commits cleanly to LM assault (never camping on LR vs kiting snipers/artillery)."""
     locked = lm_locked_o4(f, order, c)
-    has_rng = float(f.get("own_max_range", 0.0)) >= O3.LR_MIN_RANGE_M
+    endgame = bool(f.get("endgame_ranged_only", False))
+    has_rng = (float(f.get("own_max_range", 0.0)) >= O3.LR_MIN_RANGE_M) and (not endgame)
     return [
         True,
-        (not bool(f.get("ls_same", False))) and (not locked),
+        (not endgame) and (not bool(f.get("ls_same", False))) and (not locked),
         (not bool(f.get("lm_same", False))) and (not locked),
         has_rng and (not bool(f.get("lr_same", False))) and (not locked),
     ]
