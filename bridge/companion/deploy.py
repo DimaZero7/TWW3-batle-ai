@@ -537,13 +537,15 @@ class StrategistS3:
         outer_half = max(abs(x) + w / 2.0 for x, w in zip(xs2, ws2))
         return xs2, outer_half
 
-    def _layout_points(self, tok, own_zone, laid, deploy_front_edge=False, nav_map=None):
+    def _layout_points(self, tok, own_zone, laid, deploy_front_edge=False, nav_map=None, reverse_slope_back_m=0.0):
         """Build {name: (x, z, b, width)} for all own units in a compact, role-sorted, staggered formation
         (natural compact melee spacing <= 20m gaps, staggered Row 2 in Row 1 gaps with ZERO column stacks,
         shooters compressed cleanly inside melee frontage with >= 36m pairwise spacing, escorts on shooter
         corners angled +-35 deg, lord tucked behind melee center) strictly inside `own_zone` with 0 errors.
         When `deploy_front_edge=True`, shifts forward to the front edge of `own_zone` and chooses the
-        laterally cleanest unobstructed corridor via `nav_map`."""
+        laterally cleanest unobstructed corridor via `nav_map`.
+        When `reverse_slope_back_m > 0`, shifts the anchor 25-35 m behind the selected crest facing the enemy
+        with shooters positioned immediately behind the infantry line on the reverse slope."""
         import math
         from net.strategist import s3_cover as S3
         from net.tactic import escort as ESC
@@ -783,11 +785,14 @@ class StrategistS3:
             places, _ = clamp_into_zone(places)
             return places
 
-        places = build_at(float(tok["x"]), float(tok["z"]), float(tok["b"]))
+        anc_x, anc_z, anc_b = float(tok["x"]), float(tok["z"]), float(tok["b"])
+        if reverse_slope_back_m > 0.0:
+            anc_x, anc_z = DP.reverse_slope_shift(anc_x, anc_z, anc_b, back_m=float(reverse_slope_back_m))
+        places = build_at(anc_x, anc_z, anc_b)
         places, fits = clamp_into_zone(places)
         if not fits:
             # A turned 20-unit wide line exceeded the rotated zone corners: align facing to zone bearing
-            places = build_at(float(tok["x"]), float(tok["z"]), zb)
+            places = build_at(anc_x, anc_z, zb)
             places, _ = clamp_into_zone(places)
         return places
 
@@ -899,7 +904,14 @@ class StrategistS3:
         pre_plan = BP.assess_battle_plan(own_all_units, enemy_all_units, self.P.units, task=self.task)
         nav_map = NAV.load_nav_map(doc.get("map"))
 
-        places = self._layout_points(tok, mz, laid, deploy_front_edge=pre_plan.deploy_front_edge, nav_map=nav_map)
+        places = self._layout_points(
+            tok,
+            mz,
+            laid,
+            deploy_front_edge=pre_plan.deploy_front_edge,
+            nav_map=nav_map,
+            reverse_slope_back_m=pre_plan.reverse_slope_back_m,
+        )
         escort_names = list(getattr(self, "_last_escort", []) or [])
         battle_plan = BP.assess_battle_plan(
             own_all_units, enemy_all_units, self.P.units, task=self.task, escort_names=escort_names

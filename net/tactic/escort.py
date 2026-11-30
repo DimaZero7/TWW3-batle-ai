@@ -252,15 +252,20 @@ def tick_escort(side, raw, card, now=0.0):
 
     verb_destroy = DC.VERBS.index("destroy")
     now = float(now)
+    # Hoist read-only tensors to CPU once per tick to avoid >100k per-element CUDA .item() syncs at large B
+    raw_c = raw.detach().cpu()
+    card_c = card.detach().cpu()
+    esc_c = side.escort.detach().cpu()
+    rng_c = side.ranged.detach().cpu() if getattr(side, "ranged", None) is not None else None
 
     for b in range(B):
-        e_mask = side.escort[b]
+        e_mask = esc_c[b]
         if not bool(e_mask.any()):
             continue
         r0 = b * G
         r2 = r0 + 2
         r3 = r0 + 3
-        S = raw[b]
+        S = raw_c[b]
         alive = S[:, I["alive"]] > 0
         routing = (S[:, I["r"]] > 0) | (S[:, I["s"]] > 0)
         shattered = S[:, I["s"]] > 0
@@ -278,7 +283,7 @@ def tick_escort(side, raw, card, now=0.0):
         # Initialize per-battle fast-enemy roster & left/right wing assignment once at battle start
         st = side._escort_state.get(b)
         if st is None:
-            fast_slots = (en_all & alive & (card[b, :, FAST_CARD_COL] >= (FAST_RUN_MS / 10.0) - 1e-4)).nonzero()[:, 0].tolist()
+            fast_slots = (en_all & alive & (card_c[b, :, FAST_CARD_COL] >= (FAST_RUN_MS / 10.0) - 1e-4)).nonzero()[:, 0].tolist()
             pref = (getattr(side, "escort_order", None) or {}).get(b)
             if pref and len(pref) == 2 and pref[0] in e_slots and pref[1] in e_slots:
                 wings = [int(pref[0]), int(pref[1])]
@@ -299,7 +304,7 @@ def tick_escort(side, raw, card, now=0.0):
             j for j in st["fast_slots"]
             if bool(alive[j].item()) and not (bool(vis[j].item()) and bool(shattered[j].item()))
         ]
-        sh_mask = side.ranged[b] if getattr(side, "ranged", None) is not None else torch.zeros_like(alive)
+        sh_mask = rng_c[b] if rng_c is not None else torch.zeros_like(alive)
         sh_ok = sh_mask & stand
         has_shooters = bool(sh_ok.any())
 
@@ -316,7 +321,7 @@ def tick_escort(side, raw, card, now=0.0):
         flanking_monster_near = False
         if has_shooters and foe_slots:
             for j in foe_slots:
-                if _is_large_melee_card(card[b], j):
+                if _is_large_melee_card(card_c[b], j):
                     jx, jz = float(x[j].item()), float(z[j].item())
                     d_sh_j = min(math.hypot(jx - float(x[si].item()), jz - float(z[si].item())) for si in sh_idx)
                     if d_sh_j <= INTERCEPT_SHOOTER_M:
@@ -395,9 +400,9 @@ def tick_escort(side, raw, card, now=0.0):
                 jx, jz = float(x[j].item()), float(z[j].item())
                 d_sh_map[j] = min(math.hypot(jx - float(x[si].item()), jz - float(z[si].item())) for si in sh_idx)
                 s_en_map[j] = _world_to_local(jx, jz, sh_cx, sh_cz, h2)[0]
-                if float(card[b, j, FAST_CARD_COL].item()) >= (FAST_RUN_MS / 10.0) - 1e-4 or _is_large_melee_card(card[b], j):
+                if float(card_c[b, j, FAST_CARD_COL].item()) >= (FAST_RUN_MS / 10.0) - 1e-4 or _is_large_melee_card(card_c[b], j):
                     fast_or_monster_set.add(j)
-                if float(card[b, j, RANGED_CARD_COL].item()) > 0.5:
+                if float(card_c[b, j, RANGED_CARD_COL].item()) > 0.5:
                     ranged_en_set.add(j)
 
             # Split-sector intercept + anti-bait chase leash per escort

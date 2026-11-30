@@ -6,8 +6,21 @@ using ONLY player-visible pre-battle rosters and battle task.
 from dataclasses import asdict, dataclass, field
 from typing import Any, Dict, Iterable, List, Mapping, Optional, Sequence
 
-DOCTRINES = ("HOLD_CREST", "CLOSE_TO_MIDRANGE", "ASSAULT")
+import math
+
+DOCTRINES = ("HOLD_CREST", "REVERSE_SLOPE", "CLOSE_TO_MIDRANGE", "ASSAULT")
 INITIAL_OP_PTRS = ("KEEP", "LR", "LS", "LM")
+S1_PLANS = (
+    "HOLD_CREST_1",
+    "HOLD_CREST_2",
+    "HOLD_CREST_3",
+    "REVERSE_SLOPE_1",
+    "REVERSE_SLOPE_2",
+    "REVERSE_SLOPE_3",
+    "CLOSE_TO_MIDRANGE",
+    "ASSAULT",
+)
+REVERSE_SLOPE_BACK_M = 30.0  # 25-35 m behind selected ridge crest facing enemy
 
 LONG_RANGE_MIN_M = 200.0
 OUTRANGE_DIFF_M = 40.0
@@ -32,6 +45,9 @@ class BattlePlan:
     own_ranged_count: int = 0
     enemy_fast_present: bool = False
     reason: str = ""
+    ridge_idx: int = -1
+    reverse_slope_back_m: float = 0.0
+    plan_name: str = ""
 
     def to_dict(self) -> Dict[str, Any]:
         return asdict(self)
@@ -55,7 +71,71 @@ class BattlePlan:
             own_ranged_count=int(data.get("own_ranged_count", 0)),
             enemy_fast_present=bool(data.get("enemy_fast_present", False)),
             reason=str(data.get("reason", "")),
+            ridge_idx=int(data.get("ridge_idx", -1)),
+            reverse_slope_back_m=float(data.get("reverse_slope_back_m", 0.0)),
+            plan_name=str(data.get("plan_name", "")),
         )
+
+
+def reverse_slope_token(crest_tok: Mapping[str, Any], back_m: float = REVERSE_SLOPE_BACK_M) -> Dict[str, Any]:
+    """Shift a ridge crest line token `back_m` (default 30 m, within 25-35 m) behind the crest
+    along `-facing`, keeping the same facing toward the enemy for reverse-slope deployment."""
+    b_deg = float(crest_tok["b"])
+    rad = math.radians(b_deg)
+    dx = -float(back_m) * math.sin(rad)
+    dz = -float(back_m) * math.cos(rad)
+    out = dict(crest_tok)
+    out["x"] = float(crest_tok["x"]) + dx
+    out["z"] = float(crest_tok["z"]) + dz
+    if "f" in out:
+        out["f"] = float(out["f"]) - float(back_m)
+    out["reverse_slope"] = True
+    out["reverse_slope_back_m"] = float(back_m)
+    return out
+
+
+def plan_from_s1_action(
+    action_name: str,
+    own_units: Sequence[Mapping[str, Any]],
+    enemy_units: Sequence[Mapping[str, Any]],
+    passports: Mapping[str, Any],
+    task: str = "hold",
+    escort_names: Optional[Iterable[str]] = None,
+    back_m: float = REVERSE_SLOPE_BACK_M,
+) -> BattlePlan:
+    """Convert one of the 8 S1_PLANS actions into a concrete BattlePlan contract."""
+    if action_name not in S1_PLANS:
+        raise ValueError(f"Unknown S1 action {action_name!r}, expected one of {S1_PLANS}")
+    base = assess_battle_plan(own_units, enemy_units, passports, task=task, escort_names=escort_names)
+    if action_name.startswith("HOLD_CREST_"):
+        k = int(action_name.rsplit("_", 1)[1]) - 1
+        base.doctrine = "HOLD_CREST"
+        base.initial_op_ptr = "KEEP"
+        base.deploy_front_edge = False
+        base.ridge_idx = k
+        base.reverse_slope_back_m = 0.0
+    elif action_name.startswith("REVERSE_SLOPE_"):
+        k = int(action_name.rsplit("_", 1)[1]) - 1
+        base.doctrine = "REVERSE_SLOPE"
+        base.initial_op_ptr = "KEEP"
+        base.deploy_front_edge = False
+        base.ridge_idx = k
+        base.reverse_slope_back_m = float(back_m)
+    elif action_name == "CLOSE_TO_MIDRANGE":
+        base.doctrine = "CLOSE_TO_MIDRANGE"
+        base.initial_op_ptr = "LR"
+        base.deploy_front_edge = True
+        base.ridge_idx = -1
+        base.reverse_slope_back_m = 0.0
+    elif action_name == "ASSAULT":
+        base.doctrine = "ASSAULT"
+        base.initial_op_ptr = "LS"
+        base.deploy_front_edge = True
+        base.ridge_idx = -1
+        base.reverse_slope_back_m = 0.0
+    base.plan_name = action_name
+    base.reason = f"s1_plan:{action_name}"
+    return base
 
 
 def _unit_name(u: Mapping[str, Any]) -> str:
