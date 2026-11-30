@@ -306,6 +306,7 @@ if torch is not None:
         melee = v.melee if base.melee_row else torch.zeros_like(v.melee)
         shut_u, shut_e = base._shut(v)
         elig = fx.able & ~melee & (free | v.must) & ~shut_u
+        elig0 = elig.clone()
         elig_a = elig & ~PN.come_own(fx, base.come_free, base.come_reach) if base.co else elig
         thr = PN.through_own(fx) if base.no_through else None
 
@@ -393,7 +394,7 @@ if torch is not None:
 
         skill = OR.fill_default(fx, skill, tgt, base.idle, base.back, command=v.command, side=side)
         out = PN._out(v, fr, skill, tgt, side)
-        return out, k_out, cause
+        return out, k_out, cause, elig0
 
     class TEACH_S4_INF:
         """Stateless Stage 4 grp 0 infantry teacher (T0-1 + TI-1 + TI-2 + cdl brace)."""
@@ -407,9 +408,9 @@ if torch is not None:
             self.last_tags = None
 
         def __call__(self, v):
-            out, k_out, cause = pick_walk_inf_s4(v, base=self.base)
+            out, k_out, cause, elig0 = pick_walk_inf_s4(v, base=self.base)
             self.last_tags = {"cause": cause, "u": torch.full_like(out["target"], -1),
-                              "cell": PN.cell(v.fx, out["target"]), "k": k_out}
+                              "cell": PN.cell(v.fx, out["target"]), "k": k_out, "elig": elig0}
             return out
 
     # -------------------------------------------------------------- grp 1: TL-1 + Pack 2 (TL-2 + TL-3)
@@ -511,9 +512,11 @@ if torch is not None:
             return torch.where(fr, k, torch.full_like(k, -1)), torch.where(fr, ck, torch.zeros_like(ck))
 
         def __call__(self, v):
+            from net.tactic import lordgrp as LG
             fx = v.fx
             fr = v.frames()
             k, ck = self.pick(v)
+            fr_l = LG.free(v)[:, None] & (torch.arange(fx.G, device=k.device)[None] == 0)
             att = (k >= 0)[:, None] & (torch.arange(fx.G, device=k.device)[None] == 0)
             kk = torch.where(att, k[:, None].expand_as(att), torch.full_like(att, -1, dtype=torch.long))
             skill = torch.where(att, torch.full_like(v.order["skill"], SC.ATTACK), v.order["skill"])
@@ -521,7 +524,8 @@ if torch is not None:
             side = torch.where(att, fx.g_side.gather(2, kk.clamp(min=0)[..., None])[..., 0], v.order["side"])
             skill = OR.fill_default(fx, skill, tgt, self.idle, self.back, command=v.command, side=side)
             self.last_tags = {"cause": torch.where(att, ck[:, None].expand_as(att), 0),
-                              "u": torch.full_like(tgt, -1), "cell": torch.full_like(tgt, -1)}
+                              "u": torch.full_like(tgt, -1), "cell": torch.full_like(tgt, -1),
+                              "free": fr_l}
             return PN._out(v, fr, skill, tgt, side)
 
     # -------------------------------------------------------------- grp 2: SR4 (Packs 3 & 4)
@@ -594,24 +598,7 @@ if torch is not None:
             dist = fx.g_dist[:, g].double()
             cnt = w.count.double()
 
-            # 1. TS-1 Focus (with TS-8 non-expendable guard: don't pile onto chaff if real enemy is open!)
-            if enable_pack4:
-                has_non_exp_op = (op & ~is_exp).any(1)
-                foc = op & (cnt > 0.5) & (~is_exp | ~has_non_exp_op[:, None])
-            else:
-                foc = op & (cnt > 0.5)
-            has_f, kf, f_tie = _pick_min(foc, -cnt * 1e6 + dist + slot_eps, inf)
-
-            # 2. TS-2 Wavering (with TS-8 non-expendable preference!)
-            wv_all = op & wav & ~has_f[:, None]
-            if enable_pack4:
-                has_wv_ne = (wv_all & ~is_exp).any(1)
-                wv = torch.where(has_wv_ne[:, None], wv_all & ~is_exp, wv_all)
-            else:
-                wv = wv_all
-            has_w, kw, w_tie = _pick_min(wv, dist + slot_eps, inf)
-
-            # Closing velocity & exact shooter-to-target distance d_gk
+            # Closing velocity & exact shooter-to-target distance d_gk (computed BEFORE TS-1 so TS-1 knows exact TS-8 availability!)
             gs = fx.s.gather(1, fx.g_row[:, g:g + 1])
             gf = fx.f.gather(1, fx.g_row[:, g:g + 1])
             ws = gs - fx.s
@@ -619,6 +606,29 @@ if torch is not None:
             d_gk = torch.sqrt(ws * ws + wf * wf).clamp(min=1e-6)
             closing = (fx.vs * ws + fx.vf * wf) / d_gk
             cosv = closing / fx.speed.clamp(min=1e-6)
+
+            # Raw active-combat pool (0.0% conflict on standing V_shoot TS-1/2 & halted quiet twins!)
+            op_act_raw = op & ~fx.lord & (fx.m | (closing >= TS5_ACTIVE_CLOSE_MS))
+            d_min_act_raw = torch.where(op_act_raw, dist, inf).amin(1)
+
+            # 1. TS-1 Focus: when pack4 enabled, suppress focusing an expendable target ONLY if an ACTIVE
+            #    non-expendable enemy is open within +TS8_DELTA_M (60m) of the nearest active target.
+            #    On standing V_shoot TS-1 scenes (op_act_raw is False), TS-1 works 100% identically to SR3!
+            if enable_pack4:
+                has_active_non_exp = (op_act_raw & ~is_exp & (dist <= (d_min_act_raw[:, None] + TS8_DELTA_M))).any(1)
+                foc = op & (cnt > 0.5) & (~is_exp | ~has_active_non_exp[:, None])
+            else:
+                foc = op & (cnt > 0.5)
+            has_f, kf, f_tie = _pick_min(foc, -cnt * 1e6 + dist + slot_eps, inf)
+
+            # 2. TS-2 Wavering: when pack4 enabled, prefer non-expendable wavering over expendable wavering!
+            wv_all = op & wav & ~has_f[:, None]
+            if enable_pack4:
+                has_wv_ne = (wv_all & ~is_exp).any(1)
+                wv = torch.where(has_wv_ne[:, None], wv_all & ~is_exp, wv_all)
+            else:
+                wv = wv_all
+            has_w, kw, w_tie = _pick_min(wv, dist + slot_eps, inf)
 
             # 3. TS-4 Approaching Fast Threat
             fast_m = (
@@ -647,7 +657,7 @@ if torch is not None:
 
             # Active-combat pool for TS-8 / TS-5 / TS-6 (0.0% conflict on halted TS-1..4 quiet twins!)
             p6_prev = p5_prev | has_r
-            op_act = op & ~fx.lord & (fx.m | (closing >= TS5_ACTIVE_CLOSE_MS)) & ~p6_prev[:, None]
+            op_act = op_act_raw & ~p6_prev[:, None]
             has_near, k_near, _ = _pick_min(op_act, dist + slot_eps, inf)
             d_min_act = torch.where(op_act, dist, inf).amin(1)
 

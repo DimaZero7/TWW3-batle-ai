@@ -143,7 +143,7 @@ def scene(seed, split, held=None, twin=None):
         e_close_max = round(rnd.uniform(1.8, 3.5), 2)
         en_mode = "walkin"
     elif twin == "O3N_IN_RANGE":
-        gap = max(55.0, lr_thresh * rnd.uniform(0.55, 0.88))
+        gap = max(45.0, lr_thresh * rnd.uniform(0.45, 0.78))
         if rnd.random() < 0.50:
             ptr = "deploy"
             born = 0.0
@@ -160,12 +160,18 @@ def scene(seed, split, held=None, twin=None):
         born = 0.0
         lr_same = False
     elif twin == "O3_AMMO_EXIT":
-        # Own shooters ran out of ammo while on LR -> must exit LR (LS if gap > 100m else LM)!
+        # Own shooters ran out of ammo while on LR -> must exit LR (LS if above threshold else LM)!
+        # Account for BOTH thresholds (FAR_GAP_M=100m when en_rs<=0.15, ASSAULT_RNG_GAP_M=140m when en_rs>0.15)
+        # with >= 20m safety margins so actual formation depth NEVER flips the label!
         ptr = "LR"
         born = max(15.0, sec - float(rnd.choice((30, 45, 60))))
         empty_own_ammo = True
         lr_same = True
-        gap = rnd.uniform(115.0, 190.0) if (int(seed) % 2 == 0) else rnd.uniform(60.0, 92.0)
+        en_rs_chk = O2.ranged_share_keys(theirs)
+        if en_rs_chk > O2.ASSAULT_RNG_MARGIN:
+            gap = rnd.uniform(160.0, 210.0) if (int(seed) % 2 == 0) else rnd.uniform(55.0, 115.0)
+        else:
+            gap = rnd.uniform(120.0, 190.0) if (int(seed) % 2 == 0) else rnd.uniform(50.0, 75.0)
 
     mid_x = rnd.uniform(-120.0, 120.0)
     mid_z = rnd.uniform(-120.0, 120.0)
@@ -278,12 +284,15 @@ def held_specs(n=96, seed0=780_000_000):
 
 
 def battle_eval_specs(n=16, seed0=775_000_000, empty_ammo=False):
-    """Combined-arms battle specs (infantry + shooters + lord) vs passive holding enemy for live O0-3 vs O0-2 eval."""
+    """Combined-arms battle specs (infantry + shooters + lord) vs passive holding enemy for live O0-3 vs O0-2 eval.
+    When `empty_ammo=True`, battles start with live ammo in deploy so the operative FIRST enters LR, then
+    own shooter ammo is depleted to test the authentic live `LR -> LS/LM` transition!"""
     assert_seed_range("S", seed0, n)
     out = []
     for i in range(n):
-        sp = scene(int(seed0) + i, "S", held=None, twin="O3_AMMO_EXIT" if empty_ammo else None)
-        # Ensure clean battle start from deploy (or LR if empty_ammo test) with enemy holding at standoff distance
+        sp = scene(int(seed0) + i, "S", held=None, twin=None)
         sp["limit"] = 360
+        if empty_ammo:
+            sp["deplete_after_lr"] = True
         out.append(sp)
     return out

@@ -203,7 +203,7 @@ def _map_name(rnd, held):
 
 # ------------------------------------------------------------------ Pack 1: TI-1 + TI-2
 
-def _make_ti1(seed, held=None):
+def _make_ti1(seed, held=None, variant_idx=None):
     """TI-1 (Anti-Large Match): 2 anvils pinning 1 large + 1 small enemy; 1 bvl striker + 1 non-bvl low-AP striker
     placed so naive nearest crosses (bvl closer to small, non-bvl closer to large -> must cross-match!).
     Twin TI1N: enemies halted out of melee -> KEEP!"""
@@ -272,23 +272,26 @@ def _make_ti1(seed, held=None):
     return cause, twin
 
 
-def _make_ti2(seed, held=None):
+def _make_ti2(seed, held=None, variant_idx=None):
     """TI-2 (AP-to-Armor Match): 2 anvils pinning 1 high-armor (>=70) + 1 low-armor (<=30) enemy;
     1 high-AP striker + 1 low-AP striker placed crossed (high-AP closer to low-armor, low-AP closer to high-armor).
-    Every 4th seed with f1=='emp' uses Greatswords (bvl==0, hi-AP) facing cheap small + armored LARGE Empire Knights
+    50% of train/V4/S4/map scenes use Greatswords (bvl==0, hi-AP) facing cheap small + armored LARGE Empire Knights
     to exercise Pack 1's explicit TI-2-before-TI-1 priority for bvl==0 high-AP units!
     Twin TI2N: halted enemies -> KEEP!"""
     rnd = random.Random(int(seed) * 10007 + 202)
     c = scfg()
+    v = int(variant_idx) if variant_idx is not None else int(seed)
     f1, f2 = _factions(rnd, held)
     mp = _map_name(rnd, held)
     east = rnd.random() < 0.5
     mz, ez = SP.zone(1 if east else 0), SP.zone(0 if east else 1)
     b1, b2 = float(mz["b"]), (float(mz["b"]) + 180.0) % 360.0
 
+    armored_large_case = (v % 2 == 0) and (held not in ("factions", "unit"))
+    if armored_large_case:
+        f1, f2 = "emp", "emp"
     anv1 = rnd.choice(LO_AP_INF_TRAIN[f1])
     anv2 = rnd.choice(LO_AP_INF_TRAIN[f1])
-    armored_large_case = (int(seed) % 4 == 0) and (f1 == "emp") and (f2 == "emp")
     if armored_large_case:
         hi_ap = "wh_main_emp_inf_greatswords"
         en_hi = "wh_main_emp_cav_empire_knights"   # large AND armour=110 -> tests TI-2 > TI-1 for bvl=0 hi-AP!
@@ -351,7 +354,7 @@ def _make_ti2(seed, held=None):
 
 # ------------------------------------------------------------------ Pack 2: TL-2 + TL-3
 
-def _make_tl2_lord(seed, held=None):
+def _make_tl2_lord(seed, held=None, variant_idx=None):
     """TL-2a (Vulnerable Enemy Lord): enemy lord engaged/bound with our infantry at hp=0.35 (<0.50) while our lord
     has hp=1.0 (>=0.65) -> strike enemy lord!
     Uses shared spec['lord_hp'] handled by TacticSide.start in BOTH train AND exam!
@@ -392,7 +395,8 @@ def _make_tl2_lord(seed, held=None):
     }
 
     twin = copy.deepcopy(base)
-    low_own = (int(seed) % 2 == 1)
+    v = int(variant_idx) if variant_idx is not None else int(seed)
+    low_own = (v % 2 == 1)
     twin["lord_hp"] = {"mine": 0.50 if low_own else 1.0, "theirs": 0.35 if low_own else 0.85}
     twin["recipe"] = "S4.TL2N_LORD"
     twin["s4"] = {
@@ -403,7 +407,7 @@ def _make_tl2_lord(seed, held=None):
     return cause, twin
 
 
-def _make_tl2_waver(seed, held=None):
+def _make_tl2_waver(seed, held=None, variant_idx=None):
     """TL-2b (Bound Wavering Non-Expendable): 2 bound non-expendable enemies (nearer steady, farther wavering via real
     `waver={'theirs': [False, True]}`) -> lord finishes wavering enemy 1!
     Twin TL2N_WAVER: unbound halted enemies -> KEEP!"""
@@ -421,7 +425,7 @@ def _make_tl2_waver(seed, held=None):
     theirs = [rnd.choice(LO_ARM_EN_TRAIN[f2]), rnd.choice(LO_ARM_EN_TRAIN[f2])]
     p_mine = [(*SP.world(mz, s0 - 20.0, f0 + 20.0), b1), (*SP.world(mz, s0 + 30.0, f0 + 25.0), b1)]
     p_en_cause = [(*SP.world(mz, s0 - 20.0, f0 + 42.0), b2), (*SP.world(mz, s0 + 30.0, f0 + 47.0), b2)]
-    p_en_twin = [(*SP.world(mz, s0 - 20.0, f0 + 110.0), b2), (*SP.world(mz, s0 + 30.0, f0 + 115.0), b2)]
+    p_en_twin = [(*SP.world(mz, s0 - 20.0, f0 + 60.0), b2), (*SP.world(mz, s0 + 30.0, f0 + 65.0), b2)]
     lx1, lz1 = SP.world(mz, s0 - 15.0, f0 - 8.0)   # closer to enemy 0 (steady), farther from enemy 1 (wavering!)
     lx2, lz2 = SP.world(mz, s0, f0 + 220.0)
 
@@ -430,7 +434,9 @@ def _make_tl2_waver(seed, held=None):
         "mine": mine, "theirs": theirs, "places_mine": p_mine,
         "lords": {1: (float(lx1), float(lz1), b1), 2: (float(lx2), float(lz2), b2)},
         "mine_zone": mz, "enemy_zone": ez,
-        "worn": {"mine": [None, None], "theirs": [None, None]},
+        # Equal worn=0.45 on BOTH enemies (prevents HP guessing!) so enemy 1 stays genuinely wavering (w=1, r=0) at mt>=2
+        # while enemy 0 stays steady via steady_boost!
+        "worn": {"mine": [None, None], "theirs": [0.45, 0.45]},
         "steady_boost": {"mine": [True, True], "theirs": [True, False]},
         "enemy": "scene", "limit": 150, "seed": int(seed), "held": held, "family": "S4",
     }
@@ -454,7 +460,7 @@ def _make_tl2_waver(seed, held=None):
     return cause, twin
 
 
-def _make_tl3_crisis(seed, held=None):
+def _make_tl3_crisis(seed, held=None, variant_idx=None):
     """TL-3 (Lord Crisis Anchor): 2 friendly non-expendable anchor infantry pinning 2 steady enemies:
       - Anvil 0 (nearer our lord) is steady and fights Enemy 0.
       - Anvil 1 (farther from our lord) is WAVERING (`waver={'mine': [False, True]}`) and fights Enemy 1!
@@ -475,7 +481,7 @@ def _make_tl3_crisis(seed, held=None):
     theirs = [rnd.choice(LO_ARM_EN_TRAIN[f2]), rnd.choice(LO_ARM_EN_TRAIN[f2])]
     p_mine = [(*SP.world(mz, s0 - 22.0, f0 + 20.0), b1), (*SP.world(mz, s0 + 32.0, f0 + 25.0), b1)]
     p_en = [(*SP.world(mz, s0 - 22.0, f0 + 42.0), b2), (*SP.world(mz, s0 + 32.0, f0 + 47.0), b2)]
-    p_en_halt = [(*SP.world(mz, s0 - 22.0, f0 + 115.0), b2), (*SP.world(mz, s0 + 32.0, f0 + 120.0), b2)]
+    p_en_halt = [(*SP.world(mz, s0 - 22.0, f0 + 60.0), b2), (*SP.world(mz, s0 + 32.0, f0 + 65.0), b2)]
     lx1, lz1 = SP.world(mz, s0 - 18.0, f0 - 6.0)   # clearly nearer Enemy 0 than Enemy 1
     lx2, lz2 = SP.world(mz, s0, f0 + 220.0)
 
@@ -491,6 +497,8 @@ def _make_tl3_crisis(seed, held=None):
     cause = copy.deepcopy(base)
     cause["places_theirs"] = p_en
     cause["plan_theirs"] = [{"kind": "at", "k": 0, "run": True}, {"kind": "at", "k": 1, "run": True}]
+    # Anvil 1 is genuinely in crisis (worn hp=0.40 < TL3_WIT_HP_MAX=0.45 AND wavering w=1) at mt>=2!
+    cause["worn"] = {"mine": [None, 0.40], "theirs": [None, None]}
     cause["waver"] = {"mine": [False, True]}       # ONLY Anvil 1 (fighting Enemy 1) is in crisis!
     cause["recipe"] = "S4.TL3_CRISIS"
     cause["s4"] = {
@@ -500,7 +508,8 @@ def _make_tl3_crisis(seed, held=None):
 
     twin = copy.deepcopy(base)
     # Alternate exact morale-flip contrast (steady -> TL-1 nearer Enemy 0, NOT Enemy 1!) and quiet halted twin (KEEP)
-    halt_mode = (int(seed) % 2 == 1)
+    v = int(variant_idx) if variant_idx is not None else int(seed)
+    halt_mode = (v % 2 == 1)
     if halt_mode:
         twin["places_theirs"] = p_en_halt
         twin["plan_theirs"] = [{"kind": "halt", "k": 0, "gap": 300.0, "run": False},
@@ -520,23 +529,27 @@ def _make_tl3_crisis(seed, held=None):
 
 # ------------------------------------------------------------------ Pack 3: TS-5 (w/ Huntsmen m_bvl) + TS-7 (<= 235m)
 
-def _make_ts5(seed, held=None):
+def _make_ts5(seed, held=None, variant_idx=None):
     """TS-5 (Shooter AP / Anti-Large Match): advancing contrasting enemies with the WRONG subtype closer:
       - high_ap shooters: target high-armor/large (farther) over low-armor small (closer)
       - low_ap shooters : target low-armor small (farther) over high-armor/large (closer)
       - bvl shooters (Huntsmen m_bvl=8): target LARGE (farther) over small (closer)!
-    Twins TS5N: same-class / nearest-matches / halted -> KEEP!"""
+    Twins TS5N: 50% active (same_class / nearest_ok) + 50% halted -> KEEP!"""
     rnd = random.Random(int(seed) * 10007 + 505)
     c = scfg()
+    v = int(variant_idx) if variant_idx is not None else int(seed)
     f1, f2 = _factions(rnd, held)
     mp = _map_name(rnd, held)
     east = rnd.random() < 0.5
     mz, ez = SP.zone(1 if east else 0), SP.zone(0 if east else 1)
     b1, b2 = float(mz["b"]), (float(mz["b"]) + 180.0) % 360.0
 
-    mode = ("high", "low", "bvl")[int(seed) % 3]
-    if mode == "bvl" and (f1 != "emp" or held == "unit"):
-        mode = "high" if (int(seed) % 2 == 0) else "low"
+    mode = ("high", "low", "bvl")[v % 3]
+    if mode == "bvl":
+        if held in ("factions", "unit"):
+            mode = "high" if (v % 2 == 0) else "low"
+        else:
+            f1 = "emp"
 
     if mode == "bvl":
         sh_pool = BVL_SH_TRAIN["emp"]
@@ -593,7 +606,7 @@ def _make_ts5(seed, held=None):
     }
 
     twin = copy.deepcopy(base)
-    tmode = ("same_class", "nearest_ok", "halted")[int(seed) % 3]
+    tmode = ("same_class", "halted", "nearest_ok", "halted")[v % 4]
     if tmode == "same_class":
         same_k = en_lo if mode in ("high", "bvl") else en_hi
         twin["theirs"] = [same_k, same_k]
@@ -609,7 +622,7 @@ def _make_ts5(seed, held=None):
     return cause, twin
 
 
-def _make_ts7(seed, held=None):
+def _make_ts7(seed, held=None, variant_idx=None):
     """TS-7 (Sniper Lord-Hunt Out-of-Melee ONLY & <= 235 m): snipers (Hochland Long Rifles / Warplock Jezzails)
     with unengaged (~m) enemy lord within <= 235 m -> shoot lord!
     Twins TS7N:
@@ -639,7 +652,8 @@ def _make_ts7(seed, held=None):
     lx1, lz1 = SP.world(mz, s0, f0 - 35.0)
 
     en_place = [(*SP.world(mz, s0 - flank * 35.0, f0 + 130.0), b2)]
-    dist_boundary = (int(seed) % 2 == 1)
+    v = int(variant_idx) if variant_idx is not None else int(seed)
+    dist_boundary = (v % 2 == 1)
     if dist_boundary:
         # Sharp 235m boundary twin (identical m==0, LOS, ammo): cause ~220m, twin ~248m (still inside 260/275m weapon range!)
         el_cause = (*SP.world(mz, s0, f0 + 220.0), b2)
@@ -681,7 +695,7 @@ def _make_ts7(seed, held=None):
 
 # ------------------------------------------------------------------ Pack 4: TS-6 (Frontal Shields) + TS-8 (Expendable Chaff)
 
-def _make_ts6(seed, held=None):
+def _make_ts6(seed, held=None, variant_idx=None):
     """TS-6 (Avoid Frontal Shields): low-AP non-bvl non-blast shooters facing:
       - Nearer active low-armour small non-expendable enemy WITH shields facing shooter (cos_front >= 0.50)
       - Farther (+25..45 m <= 60 m) active low-armour small non-expendable enemy UNSHIELDED (p17 == 0)
@@ -741,7 +755,8 @@ def _make_ts6(seed, held=None):
     }
 
     twin = copy.deepcopy(base)
-    tmode = ("both_unshielded", "nearest_unshielded", "halted")[int(seed) % 3]
+    v = int(variant_idx) if variant_idx is not None else int(seed)
+    tmode = ("both_unshielded", "halted", "nearest_unshielded", "halted")[v % 4]
     if tmode == "both_unshielded":
         twin["theirs"] = [en_un, en_un]
         twin["plan_theirs"] = [{"kind": "at", "k": 1, "run": False}, {"kind": "at", "k": 1, "run": False}]
@@ -756,12 +771,13 @@ def _make_ts6(seed, held=None):
     return cause, twin
 
 
-def _make_ts8(seed, held=None):
+def _make_ts8(seed, held=None, variant_idx=None):
     """TS-8 (Ignore Expendable Chaff): shooters facing nearer active expendable chaff (Skavenslaves, p55==1)
     and farther (+20..45 m <= 60 m) active non-expendable enemy (Clanrats/Stormvermin, p55==0) -> pick non-expendable!
-    Twins TS8N: chaff-only (all expendable), nearest already non-expendable, or halted -> KEEP!"""
+    Twins TS8N: 50% active (chaff_only / nearest_real) + 50% halted -> KEEP!"""
     rnd = random.Random(int(seed) * 10007 + 808)
     c = scfg()
+    v = int(variant_idx) if variant_idx is not None else int(seed)
     f1 = "skv" if held == "factions" else rnd.choice(("emp", "skv"))
     f2 = "skv"   # Skaven has authentic expendable chaff (skavenslaves_0, skavenslave_spearmen_0)
     mp = _map_name(rnd, held)
@@ -769,7 +785,7 @@ def _make_ts8(seed, held=None):
     mz, ez = SP.zone(1 if east else 0), SP.zone(0 if east else 1)
     b1, b2 = float(mz["b"]), (float(mz["b"]) + 180.0) % 360.0
 
-    use_hi = (int(seed) % 2 == 0)
+    use_hi = ((v // 4) % 2 == 0)
     sh_pool = (HI_AP_SH_HELD[f1] if held == "unit" else HI_AP_SH_TRAIN[f1]) if use_hi else (
         LO_AP_SH_HELD[f1] if held == "unit" else LO_AP_SH_TRAIN[f1]
     )
@@ -814,7 +830,7 @@ def _make_ts8(seed, held=None):
     }
 
     twin = copy.deepcopy(base)
-    tmode = ("chaff_only", "nearest_real", "halted")[int(seed) % 3]
+    tmode = ("chaff_only", "halted", "nearest_real", "halted")[v % 4]
     if tmode == "chaff_only":
         twin["theirs"] = [en_exp, en_exp]
         twin["plan_theirs"] = [{"kind": "at", "k": 1, "run": False}, {"kind": "at", "k": 1, "run": False}]
@@ -843,15 +859,19 @@ _BUILDERS = {
 
 
 def set_specs(n, seed0, split="train", held=None, drills=None, pack=None):
-    """Build n balanced Stage 4 scenes (50% cause / 50% paired quiet twins) for the selected pack or drills."""
+    """Build n balanced Stage 4 scenes (50% cause / 50% paired quiet twins) for the selected pack or drills.
+    Uses an independent per-drill counter `drill_count[d]` so every drill covers 100% of its variants evenly!"""
     if drills is None:
         drills = drills_for_pack(pack)
     assert_seed_range(split, seed0, max(n // 2, 1))
     out = []
+    drill_count = {d: 0 for d in drills}
     i = 0
     while len(out) < n:
         d = drills[i % len(drills)]
-        c_sp, t_sp = _BUILDERS[d](int(seed0) + i, held=held)
+        vc = drill_count[d]
+        drill_count[d] = vc + 1
+        c_sp, t_sp = _BUILDERS[d](int(seed0) + i, held=held, variant_idx=vc)
         out.append(c_sp)
         if len(out) < n:
             out.append(t_sp)

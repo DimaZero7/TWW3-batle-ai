@@ -47,14 +47,23 @@ def cmd_preflight(a):
         zd = {"skipped": "torch_unavailable_on_host_python"}
 
     sp_tr = SO3.set_specs(40, 750_000_000, "train")
-    sp_s = SO3.set_specs(a.n_scenes, 770_000_000, "S")
-    sp_h = SO3.held_specs(n=40, seed0=780_000_000)
+    sp_s = SO3.set_specs(int(a.n_scenes), 770_000_000, "S")
+    sp_h = SO3.held_specs(n=96, seed0=780_000_000)
 
     # Assert strict range disjointness: train <= 145 m, held==range_m >= 160 m
     tr_max_r = max(O3.own_eff_range_keys(s["mine"]) for s in sp_tr)
     h_rng_min = min(O3.own_eff_range_keys(s["mine"]) for s in sp_h if s["held"] == "range_m")
     assert tr_max_r <= 145.0, f"Range leak into train: max={tr_max_r}m > 145m"
     assert h_rng_min >= 160.0, f"Held range_m too short: min={h_rng_min}m < 160m"
+
+    # Assert 0 geometry-vs-label mismatches across full S (192) + H (96) when torch is available!
+    if torch is not None:
+        sp_s_full = SO3.set_specs(192, 770_000_000, "S")
+        TRO3.observe_o3_specs(sp_s_full, device=a.device, P=P, chunk=64, verify_labels=True)
+        TRO3.observe_o3_specs(sp_h, device=a.device, P=P, chunk=64, verify_labels=True)
+        geom_verify = {"S_n": len(sp_s_full), "H_n": len(sp_h), "mismatches": 0, "passed": True}
+    else:
+        geom_verify = {"skipped": "torch_unavailable_on_host_python"}
 
     ptrs_s = Counter(s["o3"]["snap_order"]["ptr"] for s in sp_s)
     assert ptrs_s["deploy"] < len(sp_s), f"O0-3 S set is 100% deploy: {dict(ptrs_s)}"
@@ -68,6 +77,7 @@ def cmd_preflight(a):
         "table_o3_passed": len(tbl),
         "zero_diff": zd,
         "teacher_conflict_o1_o2": cf,
+        "geom_label_verify": geom_verify,
         "range_disjoint": {"train_max_m": tr_max_r, "held_range_min_m": h_rng_min, "passed": True},
         "scenes_S": {"n": len(sp_s), "kinds": dict(kinds_s), "labels": dict(labels_s), "ptrs": dict(ptrs_s)},
         "scenes_H": {"n": len(sp_h), "axes": dict(axes_h), "labels": dict(labels_h)},
@@ -90,8 +100,8 @@ def cmd_eval(a):
         specs = SO3.set_specs(int(a.n or 192), 770_000_000, "S")
     else:
         specs = SO3.held_specs(n=int(a.n or 96), seed0=780_000_000)
-    obs = TRO3.observe_o3_specs(specs, device=a.device, P=P, chunk=64)
-    tbl = TRO3.eval_o3_obs(net, specs, obs, device=a.device)
+    obs, metas = TRO3.observe_o3_specs(specs, device=a.device, P=P, chunk=64, verify_labels=True, return_meta=True)
+    tbl, errors = TRO3.eval_o3_obs(net, specs, obs, device=a.device, metas=metas, collect_errors=True)
     axes = {}
     if a.set == "H":
         for ax in SO3.HELD_AXES:
@@ -109,7 +119,10 @@ def cmd_eval(a):
     out = {
         "set": a.set, "ckpt": str(a.ckpt), "ckpt_sha256": TRO3.sha256_file(a.ckpt),
         "n": len(specs), "passed": bool(passed), "table": tbl,
-        **({"axes": axes} if axes else {}), "wall_s": round(time.time() - t0, 1),
+        **({"axes": axes} if axes else {}),
+        "n_errors": len(errors),
+        "errors": errors,
+        "wall_s": round(time.time() - t0, 1),
     }
     _save_json(a.out, out)
     print(json.dumps(out, ensure_ascii=False), flush=True)
@@ -195,6 +208,10 @@ def _run_o3_battles(specs, side_fn, tac_ckpt, device, P, chunk=32):
         first_volley = [None] * B
         swt_sum = [0.0] * B
         swt_n = [0] * B
+        entered_lr = [False] * B
+        depleted_sec = [None] * B
+        exited_lr_to = [None] * B
+        exited_lr_sec = [None] * B
         limit = max(int(s.get("limit", 360)) for s in part)
 
         for sec in range(limit):
@@ -203,6 +220,21 @@ def _run_o3_battles(specs, side_fn, tac_ckpt, device, P, chunk=32):
             raw = seer.raw(st)
             s1.tick(st, raw)
             s1.second(st)
+            # Authentic live ammo-exit test: wait until operative enters LR with live ammo,
+            # THEN deplete own shooters' ammo and record the first true LR -> LS/LM transition!
+            for b, sp in enumerate(part):
+                if not sp.get("deplete_after_lr", False) or bool(st.done[b]):
+                    continue
+                ord_b = s1.level.order[b] if hasattr(s1, "level") else None
+                ptr_b = ord_b["ptr"] if ord_b is not None else None
+                if not entered_lr[b] and ptr_b == "LR":
+                    entered_lr[b] = True
+                    depleted_sec[b] = sec
+                    st.u["a"][b, rng_m1[b]] = 0.0
+                elif entered_lr[b] and depleted_sec[b] is not None and sec > depleted_sec[b] and exited_lr_to[b] is None:
+                    if ptr_b in ("LS", "LM"):
+                        exited_lr_to[b] = ptr_b
+                        exited_lr_sec[b] = sec
             if sec >= 30 and sec % 5 == 0:
                 u = st.u
                 for b in range(B):
@@ -247,6 +279,10 @@ def _run_o3_battles(specs, side_fn, tac_ckpt, device, P, chunk=32):
                 "n_lr": sum(1 for p in ptrs if p == "LR"),
                 "n_ls": sum(1 for p in ptrs if p == "LS"),
                 "n_lm": sum(1 for p in ptrs if p == "LM"),
+                "entered_lr": bool(entered_lr[b]),
+                "depleted_sec": depleted_sec[b],
+                "exited_lr_to": exited_lr_to[b],
+                "exited_lr_sec": exited_lr_sec[b],
             })
     return rows
 
@@ -259,11 +295,20 @@ def cmd_battle(a):
     specs = SO3.battle_eval_specs(n=int(a.n), seed0=775_000_000, empty_ammo=False)
     ammo_specs = SO3.battle_eval_specs(n=max(4, int(a.n) // 4), seed0=776_000_000, empty_ammo=True)
 
-    o3_net, _ = O3.restore_o3(a.ckpt, device=a.device) if a.ckpt and Path(a.ckpt).exists() else (None, None)
-    o3_player = O3.NetPlayerO3(o3_net) if o3_net is not None else O3.TeachO3Player()
+    # Fail loudly if checkpoints do not exist (never silently fall back to teacher!)
+    if a.ckpt == "TEACH":
+        o3_player = O3.TeachO3Player()
+    else:
+        if not a.ckpt or not Path(a.ckpt).is_file():
+            raise FileNotFoundError(f"O0-3 checkpoint not found: {a.ckpt!r}")
+        o3_net, _ = O3.restore_o3(a.ckpt, device=a.device)
+        o3_player = O3.NetPlayerO3(o3_net)
 
-    o2_player = O2.TeachO2Player()
-    if a.o2_ckpt and Path(a.o2_ckpt).exists():
+    if a.o2_ckpt == "TEACH":
+        o2_player = O2.TeachO2Player()
+    else:
+        if not a.o2_ckpt or not Path(a.o2_ckpt).is_file():
+            raise FileNotFoundError(f"O0-2 checkpoint not found: {a.o2_ckpt!r}")
         ck_p = torch.load(a.o2_ckpt, map_location="cpu", weights_only=False)
         if ck_p.get("kind") == O2.KIND_O2:
             o2_net, _ = O2.restore_o2(a.o2_ckpt, device=a.device)
@@ -271,25 +316,31 @@ def cmd_battle(a):
             o2_net, _ = O2.OpNet2.from_o1_ckpt(a.o2_ckpt, device=a.device)
         o2_player = O2.NetPlayerO2(o2_net)
 
+    tac_ckpt = None if (not a.tactic_ckpt or a.tactic_ckpt == "KEEP") else a.tactic_ckpt
+    if tac_ckpt is not None and not Path(tac_ckpt).is_file():
+        raise FileNotFoundError(f"Tactic checkpoint not found: {tac_ckpt!r}")
+
     r_o3 = _run_o3_battles(
         specs,
         lambda tp, part: O3.O3Side(tp, o3_player, part, seed=a.seed, lord_script="group", ranged_group=True),
-        a.tactic_ckpt, a.device, P, chunk=a.chunk,
+        tac_ckpt, a.device, P, chunk=a.chunk,
     )
     r_o2 = _run_o3_battles(
         specs,
         lambda tp, part: O2.O2Side(tp, o2_player, part, seed=a.seed, lord_script="group", ranged_group=True),
-        a.tactic_ckpt, a.device, P, chunk=a.chunk,
+        tac_ckpt, a.device, P, chunk=a.chunk,
     )
     r_ammo = _run_o3_battles(
         ammo_specs,
         lambda tp, part: O3.O3Side(tp, o3_player, part, seed=a.seed, lord_script="group", ranged_group=True),
-        a.tactic_ckpt, a.device, P, chunk=a.chunk,
+        tac_ckpt, a.device, P, chunk=a.chunk,
     )
 
     def _agg(rows):
         n = max(len(rows), 1)
         fvs = [r["first_volley_s"] for r in rows if r["first_volley_s"] is not None]
+        n_ent = sum(1 for r in rows if r.get("entered_lr"))
+        n_ext = sum(1 for r in rows if r.get("exited_lr_to") in ("LS", "LM"))
         return {
             "n": len(rows),
             "hp_trade": round(sum(r["hp_trade"] for r in rows) / n, 4),
@@ -300,6 +351,8 @@ def cmd_battle(a):
             "timeout_share": round(sum(1 for r in rows if r["timeout"]) / n, 4),
             "lr_share": round(sum(1 for r in rows if r["n_lr"] > 0) / n, 4),
             "lm_share": round(sum(1 for r in rows if r["n_lm"] > 0) / n, 4),
+            "entered_lr_share": round(n_ent / n, 4),
+            "lr_exit_after_deplete_share": round(n_ext / max(n_ent, 1), 4) if n_ent > 0 else 0.0,
         }
 
     diffs = [a_r["hp_trade"] - b_r["hp_trade"] for a_r, b_r in zip(r_o3, r_o2)]

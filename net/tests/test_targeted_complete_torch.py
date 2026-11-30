@@ -550,35 +550,110 @@ def test_item8_packs1_to_4_teachers_and_shared_lord_hp():
     assert _run_ts7(234.0) == (1, S4.CK_SNIPER_LORD)
     assert _run_ts7(236.0) == (-1, S4.CK_NONE)
 
-    # (e) Pack 4 TS-8 blocks TS-1 focus pile-on onto Skavenslaves when real enemy is open!
-    R, G, K = 1, 2, 4
-    rows = torch.zeros((R, K, len(RW.ROW)))
-    rows[0, 0, RI["p39"]] = 1.0
-    rows[0, 1, RI["p39"]] = 1.0
-    rows[0, 2, RI["p55"]] = 1.0   # Skavenslave chaff (already targeted by shooter 0!)
-    rows[0, 3, RI["p55"]] = 0.0   # Real non-expendable enemy (open!)
-    ord8 = {"tgt": torch.tensor([[10, -1]]), "skill": torch.tensor([[1, 0]]), "side": torch.tensor([[0, -1]])}
-    fx = SimpleNamespace(
-        rr={"rows": rows}, mask=torch.ones((R, K), dtype=torch.bool),
-        ours=torch.tensor([[True, True, False, False]]), mine=torch.tensor([[True, True, False, False]]),
-        enemy=torch.tensor([[False, False, True, True]]), valid=torch.tensor([[False, False, True, True]]),
-        lord=torch.zeros((R, K), dtype=torch.bool), slot=torch.tensor([[1, 2, 10, 11]]),
-        my=torch.tensor([[1, 2]]), order=ord8, t_row=torch.tensor([[2, -1]]),
-        striking=torch.tensor([[True, False]]),
-        r=torch.zeros((R, K), dtype=torch.bool), m=torch.tensor([[False, False, True, True]]),
-        able=torch.ones((R, G), dtype=torch.bool), g_m=torch.zeros((R, G), dtype=torch.bool),
-        g_row=torch.tensor([[0, 1]]), s=torch.tensor([[0.0, 20.0, 0.0, 10.0]]),
-        f=torch.tensor([[0.0, 0.0, 70.0, 95.0]]), vs=torch.zeros((R, K)), vf=torch.zeros((R, K)),
-        speed=torch.zeros((R, K)),
-        g_dist=torch.tensor([[[0.0, 20.0, 70.0, 95.5], [20.0, 0.0, 72.8, 95.5]]]),
-        g_side=torch.zeros((R, G, K), dtype=torch.long),
-        ranged=torch.tensor([True]), unit_legal=torch.tensor([[[False, False, True, True], [False, False, True, True]]]),
-        K=K, R=R, G=G,
-    )
-    # Shooter 0 already targeting Skavenslave (slot 10); Shooter 1 free -> MUST NOT pile onto Skavenslaves, picks real enemy (row 3)!
-    v = SimpleNamespace(fx=fx, rr={"rows": rows}, card=None, order=ord8)
-    kk, ck, _, _ = S4.pick_walk_s4(v, enable_pack4=True)
-    assert int(kk[0, 1].item()) == 3 and int(ck[0, 1].item()) == S4.CK_SH_NO_CHAFF, (kk, ck)
+    # (e) Pack 4 TS-8 vs TS-1 Focus & TS-2 Wavering (using named SC.ATTACK constant!)
+    from net.unit import scripts as SC
+
+    def _run_ts8_focus(active_combat=True, wav_both=False, wav_exp_only=False):
+        R, G, K = 1, 2, 4
+        rows = torch.zeros((R, K, len(RW.ROW)))
+        rows[0, 0, RI["p39"]] = 1.0
+        rows[0, 1, RI["p39"]] = 1.0
+        rows[0, 2, RI["p55"]] = 1.0   # Skavenslave chaff (closer)
+        rows[0, 3, RI["p55"]] = 0.0   # Real non-expendable enemy (farther, within +60m)
+        if wav_both:
+            rows[0, 2, RI["w"]] = 1.0
+            rows[0, 3, RI["w"]] = 1.0
+        elif wav_exp_only:
+            rows[0, 2, RI["w"]] = 1.0
+        has_seed_focus = not (wav_both or wav_exp_only)
+        ord8 = {
+            "tgt": torch.tensor([[10, -1]]) if has_seed_focus else torch.tensor([[-1, -1]]),
+            "skill": torch.tensor([[SC.ATTACK, SC.HOLD]]) if has_seed_focus else torch.tensor([[SC.HOLD, SC.HOLD]]),
+            "side": torch.tensor([[0, -1]]) if has_seed_focus else torch.tensor([[-1, -1]]),
+        }
+        fx = SimpleNamespace(
+            rr={"rows": rows}, mask=torch.ones((R, K), dtype=torch.bool),
+            ours=torch.tensor([[True, True, False, False]]), mine=torch.tensor([[True, True, False, False]]),
+            enemy=torch.tensor([[False, False, True, True]]), valid=torch.tensor([[False, False, True, True]]),
+            lord=torch.zeros((R, K), dtype=torch.bool), slot=torch.tensor([[1, 2, 10, 11]]),
+            my=torch.tensor([[1, 2]]), order=ord8,
+            t_row=torch.tensor([[2, -1]]) if has_seed_focus else torch.tensor([[-1, -1]]),
+            striking=torch.tensor([[True, False]]) if has_seed_focus else torch.tensor([[False, False]]),
+            r=torch.zeros((R, K), dtype=torch.bool),
+            m=torch.tensor([[False, False, active_combat, active_combat]]),
+            able=torch.ones((R, G), dtype=torch.bool), g_m=torch.zeros((R, G), dtype=torch.bool),
+            g_row=torch.tensor([[0, 1]]), s=torch.tensor([[0.0, 20.0, 0.0, 10.0]]),
+            f=torch.tensor([[0.0, 0.0, 70.0, 95.0]]), vs=torch.zeros((R, K)), vf=torch.zeros((R, K)),
+            speed=torch.zeros((R, K)),
+            g_dist=torch.tensor([[[0.0, 20.0, 70.0, 95.5], [20.0, 0.0, 72.8, 95.5]]]),
+            g_side=torch.zeros((R, G, K), dtype=torch.long),
+            ranged=torch.tensor([True]),
+            unit_legal=torch.tensor([[[False, False, True, True], [False, False, True, True]]]),
+            K=K, R=R, G=G,
+        )
+        v = SimpleNamespace(fx=fx, rr={"rows": rows}, card=None, order=ord8)
+        kk, ck, _, _ = S4.pick_walk_s4(v, enable_pack4=True)
+        return kk, ck
+
+    # (e1) Active combat focus on Skavenslaves (SC.ATTACK!) with active non-exp within +60m -> second shooter picks non-exp (CK_SH_NO_CHAFF)!
+    kk_act, ck_act = _run_ts8_focus(active_combat=True)
+    assert int(kk_act[0, 1].item()) == 3 and int(ck_act[0, 1].item()) == S4.CK_SH_NO_CHAFF, (kk_act, ck_act)
+
+    # (e2) Standing V_shoot TS-1 focus on Skavenslaves (not closing / not melee) -> second shooter DOES focus (CK_FOCUS)!
+    kk_st, ck_st = _run_ts8_focus(active_combat=False)
+    assert int(kk_st[0, 1].item()) == 2 and int(ck_st[0, 1].item()) == S4.CK_FOCUS, (kk_st, ck_st)
+
+    # (e3) TS-2 wavering prefers non-expendable (row 3) over expendable wavering (row 2), and falls back if only expendable wavers!
+    kk_wv, ck_wv = _run_ts8_focus(active_combat=False, wav_both=True)
+    assert int(kk_wv[0, 0].item()) == 3 and int(ck_wv[0, 0].item()) == S4.CK_WAVER, (kk_wv, ck_wv)
+    kk_wve, ck_wve = _run_ts8_focus(active_combat=False, wav_exp_only=True)
+    assert int(kk_wve[0, 0].item()) == 2 and int(ck_wve[0, 0].item()) == S4.CK_WAVER, (kk_wve, ck_wve)
+
+    # (f) Strict pack_gate_passes: rejects pure-KEEP 12/12 even if slot_twin_false=0.0161, and rejects n==0!
+    from net.tactic import exam_stage4 as E4
+    bad_ti1 = {
+        "TI1": {
+            "MAKES_cause": {"share": 1.0, "n": 12},
+            "EXECUTES": {"share": 1.0, "n": 12},
+            "QUIET_twin": {"share": 1.0, "n": 12},
+            "QUIET_pure_keep": {"share": 1.0, "n": 12},
+            "slot_twin_false": {"share": 0.0161, "n": 1488},
+            "slot_contrast_false": {"share": None, "n": 0},
+        }
+    }
+    assert not E4.pack_gate_passes(bad_ti1), "Pure-KEEP 12/12 failure must NEVER pass gate!"
+    empty_den = {
+        "TI1": {
+            "MAKES_cause": {"share": 1.0, "n": 0},
+            "EXECUTES": {"share": 1.0, "n": 12},
+            "QUIET_twin": {"share": 0.0, "n": 12},
+            "QUIET_pure_keep": {"share": 0.0, "n": 12},
+            "slot_twin_false": {"share": 0.0, "n": 100},
+            "slot_contrast_false": {"share": None, "n": 0},
+        }
+    }
+    assert not E4.pack_gate_passes(empty_den), "Empty denominator (n==0) must NEVER pass gate!"
+    good_contrast = {
+        "TL3_CRISIS": {
+            "MAKES_cause": {"share": 0.90, "n": 16},
+            "EXECUTES": {"share": 0.85, "n": 16},
+            "QUIET_twin": {"share": 0.0625, "n": 16},
+            "QUIET_pure_keep": {"share": 0.0, "n": 8},
+            "slot_twin_false": {"share": 0.01, "n": 200},
+            "slot_contrast_false": {"share": 0.01, "n": 100},
+        }
+    }
+    assert E4.pack_gate_passes(good_contrast, makes_min=0.85), "Clean pure-KEEP + <=0.03 contrast twin should pass!"
+
+    # (g) exam_o3.cmd_battle must raise FileNotFoundError on nonexistent checkpoints (never silent teacher fallback!)
+    import pytest
+    from net.operative import exam_o3 as EO3
+    with pytest.raises(FileNotFoundError):
+        EO3.cmd_battle(SimpleNamespace(
+            ckpt="weights/operative/DOES_NOT_EXIST/final.pt",
+            o2_ckpt="weights/operative/o0_2_v3/final.pt",
+            tactic_ckpt="KEEP", n=4, chunk=4, seed=1, device="cpu", out="tmp/eval_tgt_c/never.json",
+        ))
 
 
 # ------------------------------------------------------------------ 9. Decisive Blast FF Dynamic Stop Test

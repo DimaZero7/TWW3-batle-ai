@@ -113,9 +113,12 @@ def _spec_meta(sp):
 if torch is not None:
 
     @torch.no_grad()
-    def observe_o3_specs(specs, device="cpu", P=None, chunk=64):
-        """Build snapshot OpNet3 observations for O0-2 or O0-3 specs using exact OpScript._facts + OpScript._line."""
+    def observe_o3_specs(specs, device="cpu", P=None, chunk=64, verify_labels=True, return_meta=False):
+        """Build snapshot OpNet3 observations for O0-2 or O0-3 specs using exact OpScript._facts + OpScript._line.
+        Uses ACTUAL built fc['gap'], actual e_close_max, actual own_eff_range, and actual ranged shares for both
+        observation features/legal mask AND ground-truth label verification (asserting 0 mismatches on O0-3 specs!)."""
         from net.matchup import duel as DU
+        from net.operative import cfg as op_cfg
         from net.operative import heads as HD
         from net.operative import lines as LN
         from net.operative import opside as OPS
@@ -125,8 +128,11 @@ if torch is not None:
         from net.tactic import side as TS
         from sim.params import load
         P = P or load()
+        o1_c = op_cfg()["o1"]
         standoff_m = float(LN.conf()["standoff_m"])
         out = []
+        metas = []
+        mismatches = []
         for a in range(0, len(specs), chunk):
             part = specs[a:a + chunk]
             ps = max(BA.PER_SIDE, max(max(len(s["mine"]), len(s["theirs"])) for s in part) + 1)
@@ -203,19 +209,53 @@ if torch is not None:
                                             float(wrap.tac.heading[b])),
                              "goal": (float(fc["C"][0]) + float(dx_d), float(fc["C"][1]) + float(dz_d))}
 
+                # Compute ACTUAL closing speed from built raw state (exact lines.py formula)
+                vx, vz = raw[b, :, I["vx"]], raw[b, :, I["vz"]]
+                tx, tz = fc["C"][0] - fc["x"], fc["C"][1] - fc["z"]
+                tn = torch.sqrt(tx * tx + tz * tz).clamp(min=1e-6)
+                close = (vx * tx + vz * tz) / tn
+                actual_e_close = float(close[fc["E"]].max().item()) if bool(fc["E"].any()) else 0.0
+                actual_gap = float(fc["gap"])
+                own_rs = O2.ranged_share_card(card[b:b + 1], fc["mem"], raw1=raw[b:b + 1])
+                en_rs = O2.ranged_share_card(card[b:b + 1], fc["E"], raw1=raw[b:b + 1])
+
                 f3 = dict(sf)
                 f3["fc"] = fc
                 f3["ls"] = ls_zone
                 f3["lm"] = lm_zone
                 f3["lr"] = lr_zone
+                f3["gap"] = actual_gap
+                f3["e_close_max"] = actual_e_close
                 f3["own_max_range"] = own_rng
-                f3["own_ranged_share"] = O2.ranged_share_card(card[b:b + 1], fc["mem"], raw1=raw[b:b + 1])
-                f3["enemy_ranged_share"] = O2.ranged_share_card(card[b:b + 1], fc["E"], raw1=raw[b:b + 1])
+                f3["own_ranged_share"] = own_rs
+                f3["enemy_ranged_share"] = en_rs
+
+                actual_ptr, actual_why = O3.teach_o3(f3, order, o1_c)
+                actual_idx = O3.label_idx_o3(actual_ptr)
+                if verify_labels and s.get("kind") == "o3":
+                    spec_idx = int(s["o3"]["teacher_idx"])
+                    if actual_idx != spec_idx:
+                        mismatches.append({
+                            "seed": int(s["seed"]), "kind": s["o3"]["kind"], "held": s.get("held"),
+                            "spec_gap": round(float(sf["gap"]), 2), "actual_gap": round(actual_gap, 2),
+                            "spec_e_close": round(float(sf["e_close_max"]), 3), "actual_e_close": round(actual_e_close, 3),
+                            "spec_label": O3.CANDIDATES_O3[spec_idx], "actual_label": O3.CANDIDATES_O3[actual_idx],
+                            "actual_why": actual_why,
+                        })
 
                 axes = HD.axes_of(raw[b:b + 1], P.map_half)
                 ob = O3.observe_o3(raw[b:b + 1], card[b:b + 1], f3, order, sf["sec"], axes)
                 out.append({k: v.detach().cpu() for k, v in ob.items()})
-        return out
+                metas.append({
+                    "actual_gap": actual_gap, "actual_e_close_max": actual_e_close,
+                    "own_rng": own_rng, "own_rs": own_rs, "en_rs": en_rs,
+                    "ptr": str(order["ptr"]), "actual_idx": actual_idx, "actual_why": actual_why,
+                })
+        if verify_labels and mismatches:
+            raise AssertionError(
+                f"O0-3 geometry-vs-label mismatch on {len(mismatches)}/{len(specs)} specs: {mismatches[:5]}"
+            )
+        return (out, metas) if return_meta else out
 
 
     def verify_zero_diff_init(parent_ckpt, device="cpu", n=32, P=None):
@@ -265,29 +305,52 @@ if torch is not None:
 
 
     @torch.no_grad()
-    def eval_o3_obs(net, specs, obs, device="cpu"):
+    def eval_o3_obs(net, specs, obs, device="cpu", metas=None, collect_errors=False):
         from net.operative import heads as HD
         net.eval()
         x = {k: v.to(device) for k, v in HD.stack(obs).items()}
-        preds = net(x).argmax(-1).detach().cpu().tolist()
+        logits = net(x).detach().cpu()
+        preds = logits.argmax(-1).tolist()
         lr_hit = [0, 0]
         bal_ls_hit = [0, 0]
         ammo_exit_hit = [0, 0]
         q_hits = {k: [0, 0] for k in SO3.QUIET_TWIN_KINDS}
-        for sp, pr in zip(specs, preds):
-            _, _, kd, _, te = _spec_meta(sp)
+        errors = []
+        for idx, (sp, pr) in enumerate(zip(specs, preds)):
+            sf, so, kd, _, te = _spec_meta(sp)
+            is_err = False
             if kd == "O3_LR":
                 lr_hit[1] += 1
                 lr_hit[0] += int(pr == te)
+                is_err = (pr != te)
             elif kd == "O3N_BAL_LS":
                 bal_ls_hit[1] += 1
                 bal_ls_hit[0] += int(pr == te)
+                is_err = (pr != te)
             elif kd == "O3_AMMO_EXIT":
                 ammo_exit_hit[1] += 1
                 ammo_exit_hit[0] += int(pr == te)
+                is_err = (pr != te)
             elif kd in q_hits:
                 q_hits[kd][1] += 1
                 q_hits[kd][0] += int(pr > 0)
+                is_err = (pr > 0)
+            if collect_errors and is_err:
+                mt = metas[idx] if metas is not None else {}
+                errors.append({
+                    "seed": int(sp["seed"]),
+                    "kind": kd,
+                    "axis": sp.get("held"),
+                    "expected": O3.CANDIDATES_O3[te],
+                    "pred": O3.CANDIDATES_O3[pr],
+                    "logits": [round(float(v), 3) for v in logits[idx].tolist()],
+                    "gap": round(float(mt.get("actual_gap", sf["gap"])), 2),
+                    "e_close_max": round(float(mt.get("actual_e_close_max", sf["e_close_max"])), 3),
+                    "ptr": str(mt.get("ptr", so["ptr"])),
+                    "own_rng": round(float(mt.get("own_rng", sf.get("own_max_range", 0.0))), 1),
+                    "own_rs": round(float(mt.get("own_rs", sf.get("own_ranged_share", 0.0))), 3),
+                    "en_rs": round(float(mt.get("en_rs", sf.get("enemy_ranged_share", 0.0))), 3),
+                })
         out = {
             "MAKES_LR": _stat_rate(lr_hit[0], lr_hit[1]),
             "BAL_LS": _stat_rate(bal_ls_hit[0], bal_ls_hit[1]),
@@ -296,7 +359,7 @@ if torch is not None:
         }
         for k, (h, n) in q_hits.items():
             out[f"QUIET_{k[4:]}"] = _stat_rate(h, n)
-        return out
+        return (out, errors) if collect_errors else out
 
 
     @torch.no_grad()

@@ -11,6 +11,7 @@ Subcommands:
 import argparse
 import json
 import math
+import sys
 import time
 from collections import Counter
 from pathlib import Path
@@ -219,22 +220,92 @@ def _verify_cdl_brace_torch():
     return {"passed": True, "cases": 6}
 
 
+DRILL_CAUSE_CK = {
+    "TI1": S4.CK_INF_TI1,
+    "TI2": S4.CK_INF_TI2,
+    "TL2_LORD": S4.CK_LORD_ELORD,
+    "TL2_WAVER": S4.CK_LORD_WAVER,
+    "TL3_CRISIS": S4.CK_LORD_CRISIS,
+    "TS5": S4.CK_SH_AP,
+    "TS7": S4.CK_SNIPER_LORD,
+    "TS6": S4.CK_SH_SHIELD,
+    "TS8": S4.CK_SH_NO_CHAFF,
+}
+
+
+def _verify_variant_coverage():
+    """Verify independent per-drill variant counters give balanced coverage on Pack 1 train and full S4."""
+    sp_p1_tr = S4S.set_specs(640, 800_000_000, split="train", pack=1)
+    ti2_tr = [s for s in sp_p1_tr if s["s4"]["kind"] == "TI2"]
+    ti2_tr_gs = sum(1 for s in ti2_tr if s["s4"].get("armored_large_case"))
+    ti2_tr_share = ti2_tr_gs / max(len(ti2_tr), 1)
+    assert len(ti2_tr) == 160 and 0.40 <= ti2_tr_share <= 0.60, (
+        f"Pack 1 train TI2 Greatswords coverage skewed: {ti2_tr_gs}/{len(ti2_tr)}"
+    )
+
+    sp_s4_all = S4S.set_specs(32 * len(S4S.DRILLS), 810_000_000, split="S4", drills=S4S.DRILLS)
+    ti2_s4 = [s for s in sp_s4_all if s["s4"]["kind"] == "TI2"]
+    ti2_s4_gs = sum(1 for s in ti2_s4 if s["s4"].get("armored_large_case"))
+    assert 0.40 <= ti2_s4_gs / max(len(ti2_s4), 1) <= 0.60, f"S4 TI2 Greatswords skewed: {ti2_s4_gs}/{len(ti2_s4)}"
+
+    def _twin_modes(kind):
+        return Counter(s["s4"].get("twin_mode") for s in sp_s4_all if s["s4"]["kind"] == kind)
+
+    tl2n = _twin_modes("TL2N_LORD")
+    tl3n = _twin_modes("TL3N_CRISIS")
+    ts5n = _twin_modes("TS5N")
+    ts7n = _twin_modes("TS7N")
+    ts6n = _twin_modes("TS6N")
+    ts8n = _twin_modes("TS8N")
+    ts5_modes = Counter(s["s4"].get("shooter_mode") for s in sp_s4_all if s["s4"]["kind"] == "TS5")
+
+    assert tl2n["low_own_hp"] == 8 and tl2n["healthy_elord"] == 8, f"S4 TL2N_LORD skewed: {dict(tl2n)}"
+    assert tl3n["halted"] == 8 and tl3n["steady_flip"] == 8, f"S4 TL3N_CRISIS skewed: {dict(tl3n)}"
+    assert ts7n["in_melee"] == 8 and ts7n["beyond_235m"] == 8, f"S4 TS7N skewed: {dict(ts7n)}"
+    assert ts5n["halted"] == 8 and (ts5n["same_class"] + ts5n["nearest_ok"]) == 8 and ts5n["same_class"] > 0 and ts5n["nearest_ok"] > 0, (
+        f"S4 TS5N skewed: {dict(ts5n)}"
+    )
+    assert ts6n["halted"] == 8 and (ts6n["both_unshielded"] + ts6n["nearest_unshielded"]) == 8 and ts6n["both_unshielded"] > 0 and ts6n["nearest_unshielded"] > 0, (
+        f"S4 TS6N skewed: {dict(ts6n)}"
+    )
+    assert ts8n["halted"] == 8 and (ts8n["chaff_only"] + ts8n["nearest_real"]) == 8 and ts8n["chaff_only"] > 0 and ts8n["nearest_real"] > 0, (
+        f"S4 TS8N skewed: {dict(ts8n)}"
+    )
+    assert all(ts5_modes[m] >= 4 for m in ("high", "low", "bvl")), f"S4 TS5 shooter modes skewed: {dict(ts5_modes)}"
+
+    return {
+        "passed": True,
+        "pack1_train_ti2_greatswords": f"{ti2_tr_gs}/{len(ti2_tr)}",
+        "s4_ti2_greatswords": f"{ti2_s4_gs}/{len(ti2_s4)}",
+        "s4_TL2N_LORD": dict(tl2n),
+        "s4_TL3N_CRISIS": dict(tl3n),
+        "s4_TS5_modes": dict(ts5_modes),
+        "s4_TS5N": dict(ts5n),
+        "s4_TS7N": dict(ts7n),
+        "s4_TS6N": dict(ts6n),
+        "s4_TS8N": dict(ts8n),
+    }
+
+
 def eval_pack_torch(specs, arm, net, P, device, chunk=64, pack=4):
     """Run full simulated Stage 4 evaluation measuring per-drill:
-      - MAKES_cause: share of cause battles where player matched the drill's teacher target!
-      - QUIET_twin : share of quiet-twin battles where player fired an unwanted/wrong attack!
-      - EXECUTES   : share of cause battles where the targeted enemy took damage or entered melee contact!
+      - MAKES_cause: share of cause battles where player matched the EXACT drill cause (CK_*) & target on a FREE slot!
+      - QUIET_pure_keep: strict episode-level false attack rate on pure-KEEP quiet twins (teacher never attacks)!
+      - slot_contrast_false: per-slot false rate on contrast twins (teacher attacks a non-drill slot, e.g. TL3N steady_flip)!
+      - QUIET_twin & slot_twin_false: aggregate twin telemetry logged transparently alongside!
+      - EXECUTES: share of cause battles where the FIRST drill-specific target ordered by player took damage/routed!
       - hp_trade_cause & hp_trade_twin reported SEPARATELY (never mixed!).
     """
     from net.stage0 import battle as BA
     from net.stage0 import watch as W
     from net.tactic import exam_pin as EP
+    from net.tactic import heads as HD
     from net.tactic import learn as LN
+    from net.tactic import lordgrp as LG
     from net.tactic import pin as PN
     from net.unit import scripts as SC
 
     seeds = LN._seeds(88000, len(specs), chunk)
-    t_inf, t_ld, t_sh = S4.teachers_for_pack(pack)
     drills = sorted(set(s["s4"]["drill"] for s in specs))
 
     # Per-battle telemetry accumulated across ticks via teacher comparison wrapper
@@ -242,7 +313,14 @@ def eval_pack_torch(specs, arm, net, P, device, chunk=64, pack=4):
     chunks_idx = [list(range(a, min(a + chunk, len(specs)))) for a in range(0, len(specs), chunk)]
     per_battle = {}
     gp_box = [None]
-    hp_start = {}
+
+    def _new_rec(s4m):
+        return {
+            "drill": s4m["drill"], "kind": s4m["kind"], "cause": bool(s4m["cause"]),
+            "cause_opp": 0, "cause_hit": 0, "premature_att": 0,
+            "twin_opp": 0, "twin_false": 0, "twin_t_att": 0,
+            "exec_tgt": None, "hp_trade": 0.0,
+        }
 
     class _AuditWrap:
         def __init__(self, player, teacher, grp_id, ii_chunk):
@@ -258,6 +336,21 @@ def eval_pack_torch(specs, arm, net, P, device, chunk=64, pack=4):
             lab = out if self.player is self.teacher else self.teacher(v)
             fx = v.fx
             R, G = fx.R, fx.G
+            tags = getattr(self.teacher, "last_tags", None) or {}
+            t_cause = tags.get("cause")
+            if self.grp_id == 0:
+                free_m = tags.get("elig")
+                if free_m is None:
+                    free_m = HD.head_free(fx)
+            elif self.grp_id == 1:
+                free_m = tags.get("free")
+                if free_m is None:
+                    free_m = LG.free(v)[:, None] & (torch.arange(G, device=fx.s.device)[None] == 0)
+            else:
+                free_m = tags.get("head")
+                if free_m is None:
+                    free_m = HD.head_free(fx)
+
             for r_i in range(R):
                 b = int(v.idx[r_i].item())
                 if b >= len(self.ii_chunk):
@@ -274,35 +367,34 @@ def eval_pack_torch(specs, arm, net, P, device, chunk=64, pack=4):
                 )
                 if not grp_ok:
                     continue
-                rec = per_battle.setdefault(si, {
-                    "drill": d, "kind": s4m["kind"], "cause": bool(s4m["cause"]),
-                    "cause_opp": 0, "cause_hit": 0,
-                    "twin_opp": 0, "twin_false": 0,
-                    "exec_tgt": None, "hp_trade": 0.0,
-                })
+                rec = per_battle.setdefault(si, _new_rec(s4m))
+                want_ck = DRILL_CAUSE_CK[d]
                 for g in range(G):
-                    if not bool(fx.able[r_i, g]):
+                    if not (bool(fx.able[r_i, g]) and bool(free_m[r_i, g])):
                         continue
                     t_att = bool((lab["skill"][r_i, g] == SC.ATTACK) and (lab["target"][r_i, g] >= 0))
                     p_att = bool((out["skill"][r_i, g] == SC.ATTACK) and (out["target"][r_i, g] >= 0))
                     t_tgt = int(lab["target"][r_i, g].item())
                     p_tgt = int(out["target"][r_i, g].item())
+                    t_ck = int(t_cause[r_i, g].item()) if t_cause is not None else 0
                     if s4m["cause"]:
-                        # Count every slot where the teacher actively picks the drill target
-                        if t_att:
+                        # Count ONLY free decision slots matching this drill's exact CK_* cause!
+                        if t_att and t_ck == want_ck:
                             rec["cause_opp"] += 1
                             if p_att and p_tgt == t_tgt:
                                 rec["cause_hit"] += 1
-                                rec["exec_tgt"] = t_tgt
+                                if rec["exec_tgt"] is None:
+                                    rec["exec_tgt"] = t_tgt
+                        elif (not t_att) and p_att:
+                            rec["premature_att"] += 1
                     else:
-                        # Quiet twin (teacher says KEEP) OR contrast twin (e.g., TL3N steady_flip -> teacher picks nearer slot)
+                        # Pure-KEEP quiet twin (teacher never attacks) OR contrast twin (teacher attacks non-drill slot)
+                        rec["twin_opp"] += 1
                         if not t_att:
-                            rec["twin_opp"] += 1
                             if p_att:
                                 rec["twin_false"] += 1
                         else:
-                            # Contrast twin where teacher attacks a different (nearer) slot -> wrong target counts as false!
-                            rec["twin_opp"] += 1
+                            rec["twin_t_att"] += 1
                             if (not p_att) or (p_tgt != t_tgt):
                                 rec["twin_false"] += 1
             return out
@@ -330,17 +422,18 @@ def eval_pack_torch(specs, arm, net, P, device, chunk=64, pack=4):
         hp_tr = W.hp_trade(u, watch.lord).detach().cpu()
         for j, i in enumerate(ii):
             s4m = specs[i]["s4"]
-            rec = per_battle.setdefault(i, {
-                "drill": s4m["drill"], "kind": s4m["kind"], "cause": bool(s4m["cause"]),
-                "cause_opp": 0, "cause_hit": 0, "twin_opp": 0, "twin_false": 0,
-                "exec_tgt": None, "hp_trade": 0.0,
-            })
+            rec = per_battle.setdefault(i, _new_rec(s4m))
             rec["hp_trade"] = float(hp_tr[j].item())
             et = rec["exec_tgt"]
             if et is not None and 0 <= et < u["hp"].shape[1]:
-                # Executed iff targeted enemy took HP damage (< 0.995 of initial hp) or routed/died
-                # For TL2_LORD, initial enemy lord hp is 0.35 -> compare against initial hp0 override!
-                init_hp = float((specs[i].get("lord_hp") or {}).get("theirs", 1.0)) if et == S4S.PER_SIDE else 1.0
+                # Executed iff FIRST drill-specific target took HP damage (< init_hp - 0.01) or routed/died
+                if et == S4S.PER_SIDE:
+                    init_hp = float((specs[i].get("lord_hp") or {}).get("theirs", 1.0))
+                else:
+                    w_th = (specs[i].get("worn") or {}).get("theirs") or []
+                    en_k = et - S4S.PER_SIDE - 1
+                    w_val = w_th[en_k] if 0 <= en_k < len(w_th) else None
+                    init_hp = float(w_val) if w_val is not None else 1.0
                 rec["executed"] = bool((float(u["hp"][j, et].item()) < init_hp - 0.01) or bool(u["r"][j, et].item()) or float(u["men"][j, et].item()) <= 0)
             else:
                 rec["executed"] = False
@@ -361,46 +454,70 @@ def eval_pack_torch(specs, arm, net, P, device, chunk=64, pack=4):
     for d in drills:
         rows_c = [r for r in per_battle.values() if r["drill"] == d and r["cause"]]
         rows_t = [r for r in per_battle.values() if r["drill"] == d and not r["cause"]]
-        # Battle-level MAKES_cause: battle had >= 1 opportunity AND player hit >= 1 exact teacher target
-        c_with_opp = [r for r in rows_c if r["cause_opp"] > 0]
-        c_hits = sum(1 for r in c_with_opp if r["cause_hit"] > 0)
-        c_exec = sum(1 for r in c_with_opp if r.get("executed", False))
+        # Battle-level MAKES_cause: battle had >= 1 exact-CK opportunity (or premature attack) & hit >= 1 exact drill target
+        c_eval = [r for r in rows_c if r["cause_opp"] > 0 or r["premature_att"] > 0]
+        c_hits = sum(1 for r in c_eval if r["cause_opp"] > 0 and r["cause_hit"] > 0)
+        c_exec = sum(1 for r in c_eval if r["cause_opp"] > 0 and r["cause_hit"] > 0 and r.get("executed", False))
         t_with_opp = [r for r in rows_t if r["twin_opp"] > 0]
-        t_false = sum(1 for r in t_with_opp if r["twin_false"] > 0)
+        t_keep = [r for r in t_with_opp if r["twin_t_att"] == 0]
+        t_contrast = [r for r in t_with_opp if r["twin_t_att"] > 0]
         by_drill[d] = {
             "n_cause": len(rows_c),
             "n_twin": len(rows_t),
-            "MAKES_cause": _rate(c_hits, len(c_with_opp)),
-            "QUIET_twin": _rate(t_false, len(t_with_opp)),
-            "EXECUTES": _rate(c_exec, len(c_with_opp)),
+            "n_twin_keep": len(t_keep),
+            "n_twin_contrast": len(t_contrast),
+            "MAKES_cause": _rate(c_hits, len(c_eval)),
+            "QUIET_twin": _rate(sum(1 for r in t_with_opp if r["twin_false"] > 0), len(t_with_opp)),
+            "QUIET_pure_keep": _rate(sum(1 for r in t_keep if r["twin_false"] > 0), len(t_keep)),
+            "EXECUTES": _rate(c_exec, len(c_eval)),
             "slot_cause_acc": _rate(sum(r["cause_hit"] for r in rows_c), sum(r["cause_opp"] for r in rows_c)),
             "slot_twin_false": _rate(sum(r["twin_false"] for r in rows_t), sum(r["twin_opp"] for r in rows_t)),
+            "slot_contrast_false": _rate(sum(r["twin_false"] for r in t_contrast), sum(r["twin_opp"] for r in t_contrast)),
             "hp_trade_cause": round(sum(r["hp_trade"] for r in rows_c) / max(len(rows_c), 1), 4),
             "hp_trade_twin": round(sum(r["hp_trade"] for r in rows_t) / max(len(rows_t), 1), 4),
         }
     return by_drill
 
 
-def pack_gate_passes(by_drill, makes_min=0.80, quiet_max=0.05, exec_min=0.65):
-    """True iff EVERY drill in `by_drill` passes MAKES_cause, QUIET_twin, and EXECUTES!"""
+def pack_gate_passes(by_drill, makes_min=0.80, quiet_max=0.03, exec_min=0.65):
+    """Strict Stage 4 pack gate:
+      - Rejects empty dict OR empty denominators (n == 0 -> False)!
+      - Every drill must satisfy MAKES_cause >= makes_min and EXECUTES >= exec_min.
+      - On pure-KEEP quiet twins (teacher never attacks): STRICT episode-level QUIET_pure_keep <= quiet_max!
+      - On contrast twins (teacher attacks non-drill slot, e.g. TL3N steady_flip): slot_contrast_false <= quiet_max
+        AND slot_twin_false <= quiet_max!"""
     if not by_drill:
         return False
     for d, m in by_drill.items():
-        mk = m["MAKES_cause"]["share"]
-        qt = m["QUIET_twin"]["share"]
-        ex = m["EXECUTES"]["share"]
-        if mk is None or mk < makes_min:
+        mk_d = m.get("MAKES_cause") or {}
+        ex_d = m.get("EXECUTES") or {}
+        qt_d = m.get("QUIET_twin") or {}
+        if int(mk_d.get("n") or 0) <= 0 or int(ex_d.get("n") or 0) <= 0 or int(qt_d.get("n") or 0) <= 0:
             return False
-        if qt is not None and qt > quiet_max:
+        if mk_d["share"] is None or mk_d["share"] < makes_min:
             return False
-        if ex is None or ex < exec_min:
+        if ex_d["share"] is None or ex_d["share"] < exec_min:
             return False
+        qpk_d = m.get("QUIET_pure_keep")
+        scf_d = m.get("slot_contrast_false")
+        stf_d = m.get("slot_twin_false")
+        if qpk_d is not None:
+            if int(qpk_d.get("n") or 0) > 0 and (qpk_d["share"] is None or qpk_d["share"] > quiet_max):
+                return False
+            if scf_d is not None and int(scf_d.get("n") or 0) > 0 and (scf_d["share"] is None or scf_d["share"] > quiet_max):
+                return False
+            if stf_d is not None and int(stf_d.get("n") or 0) > 0 and (stf_d["share"] is None or stf_d["share"] > quiet_max):
+                return False
+        else:
+            if qt_d["share"] is None or qt_d["share"] > quiet_max:
+                return False
     return True
 
 
 def cmd_preflight(a):
     t0 = time.time()
     rules = S4.verify_rules_numpy()
+    variants = _verify_variant_coverage()
 
     pack_arg = None if a.pack == "all" else int(a.pack)
     drills = S4S.drills_for_pack(pack_arg)
@@ -432,6 +549,7 @@ def cmd_preflight(a):
         "pack": a.pack,
         "drills": list(drills),
         "rules_numpy": rules,
+        "variant_coverage": variants,
         "conflicts": conflicts,
         "zero_diff": zd,
         "cdl_brace": cdl,
@@ -470,15 +588,20 @@ def cmd_eval(a):
         p_net = TK.restore(a.parent_ckpt, a.device)[0].eval()
         parent_res = eval_pack_torch(specs, "N", p_net, P, a.device, chunk=a.chunk, pack=pack_arg or 4)
 
+    makes_min = 0.85 if a.set == "S4" else 0.80
+    passed = pack_gate_passes(by_drill, makes_min=makes_min, quiet_max=0.03, exec_min=0.65)
     out = {
         "set": a.set, "pack": a.pack, "arm": a.arm, "ckpt": a.ckpt, "n": len(specs),
-        "passed": pack_gate_passes(by_drill),
+        "thresholds": {"makes_min": makes_min, "quiet_max": 0.03, "exec_min": 0.65},
+        "passed": passed,
         "by_drill": by_drill,
         **({"parent_ckpt": a.parent_ckpt, "parent_by_drill": parent_res} if parent_res is not None else {}),
         "wall_s": round(time.time() - t0, 1),
     }
     _save_json(a.out, out)
     print(json.dumps(out, ensure_ascii=False), flush=True)
+    if not passed:
+        sys.exit(1)
 
 
 def main():
