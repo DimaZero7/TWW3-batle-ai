@@ -381,11 +381,14 @@ def main():
         q_max = max(v[f"QUIET_{k[4:]}"]["share"] if v[f"QUIET_{k[4:]}"]["share"] is not None else 1.0 for k in SO2.TWIN_KINDS)
         m_avg = ((v["MAKES_HOLD"]["share"] or 0.0) + (v["MAKES_RNG"]["share"] or 0.0) + (v["MAKES_LS"]["share"] or 0.0)) / 3.0
         score = m_avg - 2.0 * q_max
-        if ep <= 5 or ep % 10 == 0 or (ok and (best is None or score > best["score"])):
-            print(json.dumps({"epoch": ep, "loss": round(loss_sum / max(n_mb, 1), 5), "gate": ok,
+        ep_loss = loss_sum / max(n_mb, 1)
+        better = (best is None or score > best["score"] + 1e-6
+                  or (abs(score - best["score"]) <= 1e-6 and ep_loss < best["loss"]))
+        if ep <= 5 or ep % 10 == 0 or (ok and better):
+            print(json.dumps({"epoch": ep, "loss": round(ep_loss, 5), "gate": ok,
                               "score": round(score, 4), "V": v}), flush=True)
-        if ok and (best is None or score > best["score"]):
-            best = {"epoch": ep, "score": score, "V": v,
+        if ok and better:
+            best = {"epoch": ep, "score": score, "loss": ep_loss, "V": v,
                     "state": copy.deepcopy({k: v_.cpu() for k, v_ in net.state_dict().items()})}
 
     out_dir = Path(a.out)
