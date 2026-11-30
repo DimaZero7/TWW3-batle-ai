@@ -53,8 +53,8 @@ param(
     # the lord line's lane instrument (bridge/companion/lord_script.py): 'T' only by this parameter - an inherited
     # BAI_LORD_SCRIPT of the caller's shell never reaches the companion
     [ValidateSet('', 'T')][string]$LordScript = '',
-    # Battle AI tactical difficulty: 1 = Normal (default), 3 = Very Hard AI brains + fair stats (--fair-vh build)
-    [ValidateSet(1, 3)][int]$BattleDifficulty = 1
+    # Battle AI tactical difficulty: 1 = Normal (default), 2 = Hard, 3 = Very Hard AI brains + fair stats (--fair-vh build)
+    [ValidateSet(1, 2, 3)][int]$BattleDifficulty = 1
 )
 $ErrorActionPreference = 'Stop'
 $Target = 'nn-arena'
