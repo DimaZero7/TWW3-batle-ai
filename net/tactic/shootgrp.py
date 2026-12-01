@@ -18,11 +18,13 @@ from net.tactic import rows as RW
 from net.unit import scripts as SC
 
 STEP_S = 5.0
+LORD_COL = 36             # net/cards/passport.py: CASTES.index('lord') = 0 -> 36 (matches escort.py)
 CAST_MISSILE_COL = 39     # net/cards/passport.py: CASTES.index('missile_infantry') = 3 -> 36 + 3 = 39
 EXPENDABLE_COL = 55       # net/cards/passport.py: ATTRIBUTES.index('expendable') = 1 -> 54 + 1 = 55
 DIRECT_COL = 66           # net/cards/passport.py: FLIGHT[0] ('direct') = 66
 LINE_MARGIN_M = 10.0      # net/operative/lower.py:782 line_closed corridor margin
 BLAST_FF_MARGIN_M = 4.0   # shockwave ex_allies FF exclusion: blast_r + 4.0 m edge gap
+DIRECT_MELEE_FF_GAP_M = 14.0  # direct-fire melee-FF hygiene: small melee enemy <= 14m edge gap to non-exp ally
 TIE_M = 1.0
 SHIELD_COL = 17           # net/cards/passport.py: shield["missile_block_chance"] / 100.0
 RUN_SPEED_COL = 5         # net/cards/passport.py: speed["run"] / 10.0
@@ -215,17 +217,67 @@ def apply_blast_stop(out, raw, card, shooters, own_all, tac=None):
     return out
 
 
+def is_large_unit(card):
+    """[..., N] bool: monster / monstrous_infantry / monstrous_cavalry / large / very_large."""
+    lg = torch.zeros(card.shape[:-1], dtype=torch.bool, device=card.device)
+    for col in HIGH_PRIORITY_LARGE_COLS:
+        lg = lg | (card[..., col] > 0.5)
+    return lg
+
+
+def is_weapon_team(card):
+    """[..., N] bool: 100% passport-driven direct-fire non-expendable missile infantry
+    (weapon teams / elite gunners: Warpfire Throwers, Ratling Guns, Jezzails, Handgunners, Ironsides, Long Rifles;
+    excludes expendable / arching slingers)."""
+    return (
+        (card[..., CAST_MISSILE_COL] > 0.5)
+        & (card[..., DIRECT_COL] > 0.5)
+        & (card[..., EXPENDABLE_COL] < 0.5)
+    )
+
+
+def is_small_lord(card):
+    """[..., N] bool: small (non-large) foot lord."""
+    return (card[..., LORD_COL] > 0.5) & ~is_large_unit(card)
+
+
+def direct_melee_ff_enemies(raw, card, own_all):
+    """[B, N] bool: small (non-large) standing enemy j locked in melee (m > 0) with a standing
+    non-expendable own unit within <= DIRECT_MELEE_FF_GAP_M (14.0 m) formation edge gap."""
+    I = TR.I
+    alive = raw[..., I["alive"]] > 0
+    stand = alive & ~(raw[..., I["r"]] > 0) & ~(raw[..., I["s"]] > 0)
+    melee = raw[..., I["m"]] > 0
+    small_melee = stand & melee & ~is_large_unit(card)
+    if not bool(small_melee.any()):
+        return torch.zeros_like(small_melee)
+    ally_val = own_all & stand & (card[..., EXPENDABLE_COL] < 0.5)
+    if not bool(ally_val.any()):
+        return torch.zeros_like(small_melee)
+    from sim import geometry
+    x = raw[..., I["x"]].float()
+    z = raw[..., I["z"]].float()
+    b_ang = raw[..., I["b"]].float()
+    front = raw[..., I["front"]].float()
+    depth = raw[..., I["depth"]].float()
+    gap = geometry.rect_gap(x, z, b_ang, front, depth)                  # [B, f, j]
+    inf = torch.full_like(gap, float("inf"))
+    min_ally_gap = torch.where(ally_val[:, :, None], gap, inf).amin(1)  # [B, j]
+    return small_melee & (min_ally_gap <= DIRECT_MELEE_FF_GAP_M)
+
+
 def high_priority_threats(card):
     """[..., N] bool: 100% passport-driven high-priority ranged targets:
     monsters / monstrous infantry / monstrous cavalry / large / very_large, fast flankers (speed >= 65),
-    or long-range snipers / artillery (range >= 200m or warmachine)."""
+    direct-fire non-expendable weapon teams / elite gunners, or long-range snipers / artillery
+    (range >= 200m or warmachine)."""
     hp = (
         (card[..., RUN_SPEED_COL] >= FAST_THREAT_RUN_NORM - 1e-4)
         | (card[..., RANGE_COL] >= SNIPER_RANGE_NORM - 1e-4)
         | (card[..., WARMACHINE_COL] > 0.5)
+        | is_weapon_team(card)
+        | is_large_unit(card)
     )
-    for col in HIGH_PRIORITY_LARGE_COLS:
-        hp = hp | (card[..., col] > 0.5)
     return hp
 
 
@@ -238,9 +290,14 @@ def legal_ranged(raw, card, shooters, own_all, cap_expendable=False):
       - if direct fire (p66 > 0.5): ~line_closed_raw(i, j)
       - if shockwave blast with ex_allies=True: no standing non-expendable (p55 < 0.5) own unit
         (including own Lord) within blast_r + 4.0 m formation box edge gap of j.
-      - if cap_expendable=True: when non-expendable threats (monsters, ogres, wolves, snipers, heavy inf)
-        are legal for a shooter, cap expendable targets (p55 > 0.5) at <= EXPENDABLE_FOCUS_CAP (2) shooters
-        so the entire firing line never piles onto 1 expendable trash unit while monsters walk in free.
+      - if cap_expendable=True (strictly preserving cap_expendable=False bit-exact legacy parity):
+        (a) Small foot enemy Lord mask: mask small (non-large) foot lords whenever any non-small-lord enemy is legal.
+        (b) Direct-fire friendly-fire melee hygiene: for direct-fire shooters, mask small melee-locked enemies
+            within <= 14m edge gap of a standing non-expendable ally whenever any clear/large target is legal.
+        (c) High-priority vs shielded infantry hygiene: mask shielded non-HP infantry whenever a high-priority
+            non-small-lord threat (weapon teams, monsters, fast flankers, snipers/artillery) is legal.
+        (d) Expendable cap: cap expendable targets (p55 > 0.5) at <= EXPENDABLE_FOCUS_CAP (2) shooters and
+            mask expendables completely for shooters with legal high-priority threats.
     """
     I = TR.I
     x = raw[..., I["x"]].float()
@@ -270,9 +327,36 @@ def legal_ranged(raw, card, shooters, own_all, cap_expendable=False):
     if cap_expendable and bool(ok.any()):
         is_exp = card[..., EXPENDABLE_COL] > 0.5                         # [B, N]
         is_hp = high_priority_threats(card) & ~is_exp                    # [B, N]
+        small_lord = is_small_lord(card)                                 # [B, N]
+        shld = card[..., SHIELD_COL] > 0.05                              # [B, N]
+        melee_ff = direct_melee_ff_enemies(raw, card, own_all) if bool((sh_ok & direct).any()) else None
         B, N = shooters.shape
         ok = ok.clone()
         for b in range(B):
+            sh_list = ok[b].any(1).nonzero()[:, 0].tolist()
+            if not sh_list:
+                continue
+            sm_lord_b = small_lord[b]
+            has_sm_lord = bool(sm_lord_b.any().item())
+            melee_ff_b = melee_ff[b] if melee_ff is not None else None
+            has_melee_ff = bool(melee_ff_b is not None and melee_ff_b.any().item())
+            hp_unexp = is_hp[b] & ~sm_lord_b
+            shld_non_hp = shld[b] & ~is_hp[b]
+            has_shld_non_hp = bool(shld_non_hp.any().item())
+            for i in sh_list:
+                # (a) Small foot enemy Lord mask (mounted/large lords remain legal!)
+                if has_sm_lord and bool((ok[b, i] & sm_lord_b).any().item()):
+                    if bool((ok[b, i] & ~sm_lord_b).any().item()):
+                        ok[b, i, sm_lord_b] = False
+                # (b) Direct-fire friendly-fire melee hygiene: avoid shooting small melee-locked
+                #     enemies in the backs of our own G0 infantry when any clear/large target is legal
+                if has_melee_ff and bool(direct[b, i].item()) and bool((ok[b, i] & melee_ff_b).any().item()):
+                    if bool((ok[b, i] & ~melee_ff_b).any().item()):
+                        ok[b, i, melee_ff_b] = False
+                # (c) High-priority vs shielded infantry hygiene: delete weapon teams / monsters /
+                #     fast flankers / snipers instead of dumping arrows into shielded infantry
+                if has_shld_non_hp and bool((ok[b, i] & hp_unexp).any().item()):
+                    ok[b, i, shld_non_hp] = False
             exp_enemies = (foe[b] & is_exp[b]).nonzero()[:, 0].tolist()
             if not exp_enemies:
                 continue
@@ -287,7 +371,7 @@ def legal_ranged(raw, card, shooters, own_all, cap_expendable=False):
                     has_non_exp = bool((ok[b, i] & ~is_exp[b]).any().item())
                     if not has_non_exp:
                         only_exp.append(i)
-                    elif bool((ok[b, i] & is_hp[b]).any().item()):
+                    elif bool((ok[b, i] & hp_unexp).any().item()):
                         val_has_hp.append(i)
                     else:
                         val_no_hp.append(i)
@@ -309,6 +393,8 @@ def _calm_target_scores(raw_b, card_b, shooter_i):
     I = TR.I
     N = raw_b.shape[0]
     hp = high_priority_threats(card_b)
+    wt = is_weapon_team(card_b)
+    sm_lord = is_small_lord(card_b)
     exp = card_b[:, EXPENDABLE_COL] > 0.5
     shld = card_b[:, SHIELD_COL] > 0.05
     wav = (raw_b[:, I["w"]] > 0.5) & ~(raw_b[:, I["r"]] > 0)
@@ -320,16 +406,31 @@ def _calm_target_scores(raw_b, card_b, shooter_i):
     prox = 1.0 + 0.35 * (1.0 - (dist / rng).clamp(0.0, 1.0))
     sc = torch.ones(N, dtype=torch.float32, device=raw_b.device) * prox
     sc = torch.where(exp, sc * 0.55, sc)
+    sc = torch.where(sm_lord, sc * 0.45, sc)
     sc = torch.where(shld & ~hp, sc * 0.80, sc)
     sc = torch.where(hp & ~exp, sc * 2.10, sc)
+    sc = torch.where(wt, sc * 1.25, sc)
     sc = torch.where(wav, sc * 1.45, sc)
     return sc
 
 
-def apply_los_hysteresis(unit_legal, raw, card, tac, shooters, own_all, now, los_blk_state, block_s=CALM_LOS_BLOCK_S):
+def apply_los_hysteresis(
+    unit_legal,
+    raw,
+    card,
+    tac,
+    shooters,
+    own_all,
+    now,
+    los_blk_state,
+    block_s=CALM_LOS_BLOCK_S,
+    cap_expendable=True,
+):
     """Calm mode LOS flicker tolerance: if a shooter's current live target is still alive, standing, visible,
-    in range, ammo > 0, and blast-safe, and ONLY blocked by direct-fire `line_closed_raw` for < `block_s` (3s),
-    keep it legal in `unit_legal` so 1-tick LOS flickers do not cause attack<->hold drops."""
+    in range, ammo > 0, and blast-safe, and ONLY blocked by direct-fire `line_closed_raw` for < `block_s` (8s)
+    or drifted <= CALM_RANGE_HYST_M (12m) past range, keep it legal in `unit_legal` so 1-tick LOS flickers do not
+    cause attack<->hold drops. NEVER restores targets masked out by cap_expendable / (a) small_lord /
+    (b) direct-fire melee-FF / (c) shielded non-HP vs HP threat."""
     if tac is None or tac.G < 3 or shooters is None or unit_legal is None or los_blk_state is None:
         return unit_legal
     I = TR.I
@@ -346,6 +447,14 @@ def apply_los_hysteresis(unit_legal, raw, card, tac, shooters, own_all, now, los
     melee = raw[..., I["m"]] > 0
     _, unsafe = blast_unsafe_targets(raw, card, shooters, own_all)
     closed = line_closed_raw(raw, own_all)
+    if cap_expendable:
+        is_exp = card[..., EXPENDABLE_COL] > 0.5
+        is_hp = high_priority_threats(card) & ~is_exp
+        small_lord = is_small_lord(card)
+        shld = card[..., SHIELD_COL] > 0.05
+        melee_ff = direct_melee_ff_enemies(raw, card, own_all) if bool((shooters & direct).any()) else None
+    else:
+        is_exp = is_hp = small_lord = shld = melee_ff = None
 
     out = unit_legal
     cloned = False
@@ -364,10 +473,35 @@ def apply_los_hysteresis(unit_legal, raw, card, tac, shooters, own_all, now, los
             if bool(unit_legal[b, i, t_cur].item()):
                 los_blk_state.pop(key, None)
                 continue
+            # NEVER restore targets masked out by (a) small_lord, (b) direct-fire melee-FF,
+            # (c) shielded non-HP vs HP threat, or (d) cap_expendable when a valid target exists!
+            if cap_expendable and bool(unit_legal[b, i].any().item()):
+                sm_lord_b = small_lord[b]
+                hp_unexp = is_hp[b] & ~sm_lord_b
+                if bool(sm_lord_b[t_cur].item()) and bool((unit_legal[b, i] & ~sm_lord_b).any().item()):
+                    los_blk_state.pop(key, None)
+                    continue
+                if (
+                    melee_ff is not None
+                    and bool(direct[b, i].item())
+                    and bool(melee_ff[b, t_cur].item())
+                    and bool((unit_legal[b, i] & ~melee_ff[b]).any().item())
+                ):
+                    los_blk_state.pop(key, None)
+                    continue
+                if (
+                    bool(shld[b, t_cur].item())
+                    and (not bool(is_hp[b, t_cur].item()))
+                    and bool((unit_legal[b, i] & hp_unexp).any().item())
+                ):
+                    los_blk_state.pop(key, None)
+                    continue
+                if bool(is_exp[b, t_cur].item()) and bool((unit_legal[b, i] & ~is_exp[b]).any().item()):
+                    los_blk_state.pop(key, None)
+                    continue
             # Restore when:
             #   (a) existing target drifted 1..CALM_RANGE_HYST_M (12m) past range (matching scripts.py +12m hysteresis!), OR
             #   (b) direct-fire LOS (`closed`) flickered for < block_s (8s) while within range + 12m!
-            # NEVER restore when capped by cap_expendable!
             sh_base_ok = (
                 bool(stand[b, i].item())
                 and (not bool(melee[b, i].item()))

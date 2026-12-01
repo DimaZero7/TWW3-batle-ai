@@ -2891,24 +2891,24 @@ def test_stage4_v3_anchor_and_plant_feet_fixes():
     ctrl2.tick_tactic(st2, raw2)
     ctrl2.tac.cx[2], ctrl2.tac.cz[2], ctrl2.tac.heading[2] = -130.0, 0.0, 90.0
 
-    # 2a. >=75% shooters in range of main body (130m <= min_sh_rng - 10m = 135m) & lag_from_g0 <= 105m -> MUST plant feet!
+    # 2a. >=3 shooters in range of main body (130m <= eff_rng + 10m = 155m) & lag_from_g0 <= 125m -> MUST plant feet!
     moved_in_range = ctrl2.level.geo.follow_ranged_on_lm(
         ctrl2.wrap, raw2, card2, 0, ctrl2.units, own_rng=145.0, visible=True, sec=30.0,
     )
-    assert moved_in_range is False, "Fix 2: G2 MUST plant feet and shoot when >=75% shooters have main enemies <= min_sh_rng-10m!"
+    assert moved_in_range is False, "Fix 2: G2 MUST plant feet and shoot when >=3 shooters have main enemies <= eff_rng+10m!"
 
-    # 2b. Main enemy at 152m (160m bows in range & firing, 145m handgunners stranded out of range!) -> MUST advance!
+    # 2b. Main enemy at 152m (<= eff_rng + 10m = 155m, 160m bows in range & firing, lag <= 125m) -> MUST stay calm & plant feet!
     raw2_bows_only = raw2.clone()
     for i in main_en2:
-        raw2_bows_only[0, i, TR.I["x"]] = 22.0  # 152m from G2 at -130 (> 145m handgunners, <= 160m bows)
+        raw2_bows_only[0, i, TR.I["x"]] = 22.0  # 152m from G2 at -130 (<= eff_rng + 10m = 155m)
     for i in sh2_sl:
         if float(raw2_bows_only[0, i, TR.I["range"]].item()) >= 155.0:
             raw2_bows_only[0, i, TR.I["fire"]] = 1.0
     moved_bows_only = ctrl2.level.geo.follow_ranged_on_lm(
         ctrl2.wrap, raw2_bows_only, card2, 0, ctrl2.units, own_rng=145.0, visible=True, sec=35.0,
     )
-    assert moved_bows_only is True, (
-        "Fix 2: G2 MUST advance when 145m handgunners are out of range at 152m even if 160m bows are firing!"
+    assert moved_bows_only is False, (
+        "Calm guard: G2 MUST plant feet without ASSAULT churn when >=3/firing shooters are <= eff_rng+10m and lag <= 125m!"
     )
 
     # 2c. Main enemies out of range (> 200m away) -> MUST return True and advance!
@@ -2999,7 +2999,7 @@ def test_stage4_v4_nowolfwd_handgunner_and_escort_breach_fixes():
         f"Fix 1b failed: shooter withdrew FORWARD along +X (dst_x={float(o_slow_wd.x[0, 0]):.1f}) into enemy line!"
     )
 
-    # --- Fix 2: follow_ranged_on_lm lag_from_g0 > 105m advances even when main body <= 130m ---
+    # --- Fix 2: follow_ranged_on_lm lag_from_g0 <= 125m plants feet, > 125m advances ---
     P = PR.load()
     tac_p = _load_tac_player("cpu")
     st2, card2, maps2 = BR.build_showcase_batch(1, per_side=20, map_name="ksl_plains_01", P=P, device="cpu", attacker=1)
@@ -3013,13 +3013,13 @@ def test_stage4_v4_nowolfwd_handgunner_and_escort_breach_fixes():
     en2_sl = en2.nonzero()[:, 0].tolist()
     fast_en2 = [i for i in en2_sl if float(card2[0, i, 5].item()) >= 0.65 - 1e-4]
     main_en2 = [i for i in en2_sl if i not in fast_en2]
-    # G0 pushed far ahead to x=-10 (inf_rear=-14), G2 at x=-130 -> lag_from_g0=116 > 105m, main enemies at x=0 (130m)!
+    # G0 pushed far ahead to x=+5 (inf_rear=+1), G2 at x=-130 -> lag_from_g0=131 > 125m, main enemies ahead of G0 at x=+15 (145m)!
     for k, i in enumerate(mel2_sl):
-        u2["x"][0, i] = -10.0; u2["z"][0, i] = (k - (len(mel2_sl) - 1) / 2.0) * 16.0
+        u2["x"][0, i] = 5.0; u2["z"][0, i] = (k - (len(mel2_sl) - 1) / 2.0) * 16.0
     for k, i in enumerate(sh2_sl):
         u2["x"][0, i] = -130.0; u2["z"][0, i] = (k - (len(sh2_sl) - 1) / 2.0) * 14.0
     for k, i in enumerate(main_en2):
-        u2["x"][0, i] = 0.0; u2["z"][0, i] = (k - (len(main_en2) - 1) / 2.0) * 12.0
+        u2["x"][0, i] = 15.0; u2["z"][0, i] = (k - (len(main_en2) - 1) / 2.0) * 12.0
     for k, i in enumerate(fast_en2):
         u2["x"][0, i] = 160.0; u2["z"][0, i] = 200.0 + k * 10.0
     u2["b"][0, own2] = 90.0; u2["vis"][0, en2] = True
@@ -3030,7 +3030,7 @@ def test_stage4_v4_nowolfwd_handgunner_and_escort_breach_fixes():
     moved_lag = ctrl2.level.geo.follow_ranged_on_lm(
         ctrl2.wrap, raw2, card2, 0, ctrl2.units, own_rng=145.0, visible=True, sec=30.0,
     )
-    assert moved_lag is True, "Fix 2 failed: G2 lagging >105m behind G0 MUST follow even when main body is at 130m!"
+    assert moved_lag is True, "Fix 2 failed: G2 lagging >125m behind G0 MUST follow even when main body is at 130m!"
 
     # --- Fix 3: free G3 escort double-teams d_sh <= 35m breach when own wing is clear, stays when own wing busy ---
     st3, card3, maps3 = BR.build_showcase_batch(1, per_side=20, map_name="brt_hills_01", P=P, device="cpu", attacker=1)
@@ -3090,6 +3090,229 @@ def test_stage4_v4_nowolfwd_handgunner_and_escort_breach_fixes():
     assert int(ctrl3.tac.tgt[3, right_e].item()) == w2, (
         f"Fix 3b failed: right escort must defend right breach w2={w2}, got tgt={int(ctrl3.tac.tgt[3, right_e].item())}"
     )
+
+
+def test_stage4_v5_calm_plant_feet_and_counterfire_hygiene():
+    """Regression tests for Stage 4 v5 surgical fixes:
+      1. Fix 1 (opside.py): calm follow_ranged_on_lm plant-feet guard:
+         - plants feet when >=3 shooters in range (or any_firing), en_main <= eff_rng + 10m, and lag_from_g0 <= 125m
+           (even when lag_from_g0 is 116m and main body is 150m from 145m handgunners!),
+         - advances when lag_from_g0 > 125m OR en_main > eff_rng + 10m.
+      2. Fix 2 (shootgrp.py): 100% passport-driven counter-fire & target hygiene:
+         - high_priority_threats includes direct-fire non-expendable weapon teams (warpfire, ratling, jezzail,
+           handgunners, ironsides, long rifles) and excludes expendable/arching slingers, clanrats, foot warlord.
+         - _calm_target_scores penalizes small foot lord (0.45x) and boosts weapon teams (2.10 * 1.25 = 2.625x > ogre 2.10x).
+         - legal_ranged(cap_expendable=False) stays bit-exact legacy (small lord, melee-FF, shielded all legal).
+         - legal_ranged(cap_expendable=True):
+             (a) masks small foot lord when another enemy is legal (keeps mounted/large lord legal, keeps sole small lord legal),
+             (b) masks small melee-locked enemy (<= 14m edge gap to non-exp ally) for direct-fire Handgunner when clear/large
+                 target exists, while keeping it legal for arching Crossbowman and keeping large melee-locked Rat Ogre legal,
+             (c) masks shielded non-HP Clanrats when warpfire/ratling/ogre is legal, while keeping Clanrats legal when no HP exists.
+         - apply_los_hysteresis NEVER restores a target masked out by (a), (b), or (c).
+    """
+    from net.cards import passport as PP
+    from net.common import branch_rollout as BR
+    from net.tactic import raw as TR
+    from net.tactic import shootgrp as SG
+    from net.unit import scripts as SC
+    from sim import params as PR
+
+    ps = PP.load()
+    P = PR.load()
+    tac_p = _load_tac_player("cpu")
+
+    # --- Fix 1: calm follow_ranged_on_lm plant-feet guard (<= eff_rng+10m & lag <= 125m) ---
+    st1, card1, maps1 = BR.build_showcase_batch(1, per_side=20, map_name="ksl_plains_01", P=P, device="cpu", attacker=1)
+    u1 = st1.u
+    own1 = (u1["side"][0] == 1) & (u1["men"][0] > 0)
+    sh1 = own1 & (u1["range"][0] > 0)
+    mel1 = own1 & ~sh1 & ~u1["lord"][0]
+    en1 = (u1["side"][0] == 2) & (u1["men"][0] > 0) & ~u1["lord"][0]
+    mel1_sl = mel1.nonzero()[:, 0].tolist()
+    sh1_sl = sh1.nonzero()[:, 0].tolist()
+    en1_sl = en1.nonzero()[:, 0].tolist()
+    fast_en1 = [i for i in en1_sl if float(card1[0, i, 5].item()) >= 0.65 - 1e-4]
+    main_en1 = [i for i in en1_sl if i not in fast_en1]
+    # G0 at x=-10 (inf_rear=-14), G2 at x=-130 -> lag_from_g0=116 <= 125m; main enemy at x=+20 -> 150m <= 155m!
+    for k, i in enumerate(mel1_sl):
+        u1["x"][0, i] = -10.0; u1["z"][0, i] = (k - (len(mel1_sl) - 1) / 2.0) * 16.0
+    for k, i in enumerate(sh1_sl):
+        u1["x"][0, i] = -130.0; u1["z"][0, i] = (k - (len(sh1_sl) - 1) / 2.0) * 14.0
+    for k, i in enumerate(main_en1):
+        u1["x"][0, i] = 20.0; u1["z"][0, i] = (k - (len(main_en1) - 1) / 2.0) * 12.0
+    for k, i in enumerate(fast_en1):
+        u1["x"][0, i] = 160.0; u1["z"][0, i] = 200.0 + k * 10.0
+    u1["b"][0, own1] = 90.0; u1["vis"][0, en1] = True
+    ctrl1 = BR.StackController(st1, card1, P, tac_p, att=[1], map_names=maps1, visible=True)
+    raw1 = ctrl1.seer.raw(st1)
+    ctrl1.tick_tactic(st1, raw1)
+    ctrl1.tac.cx[2], ctrl1.tac.cz[2], ctrl1.tac.heading[2] = -130.0, 0.0, 90.0
+    assert ctrl1.level.geo.follow_ranged_on_lm(
+        ctrl1.wrap, raw1, card1, 0, ctrl1.units, own_rng=145.0, visible=True, sec=30.0,
+    ) is False, "Fix 1 failed: >=3 bows in range at 150m (<= eff_rng+10m) & lag=116m (<= 125m) MUST plant feet!"
+
+    # --- Fix 2a: high_priority_threats on real unit passports ---
+    keys_hp = [
+        "wh2_main_skv_inf_warpfire_thrower",
+        "wh2_dlc12_skv_inf_ratling_gun_0",
+        "wh2_dlc12_skv_inf_warplock_jezzails_0",
+        "wh_main_emp_inf_handgunners",
+        "wh3_dlc25_emp_inf_nuln_ironsides",
+        "wh3_dlc25_emp_inf_hochland_long_rifles",
+        "wh2_main_skv_mon_rat_ogres",
+    ]
+    keys_non_hp = [
+        "wh2_main_skv_inf_skavenslave_slingers_0",
+        "wh2_main_skv_inf_clanrats_1",
+        "wh2_main_skv_cha_warlord_0",
+        "wh_main_emp_inf_crossbowmen",
+    ]
+    all_k = keys_hp + keys_non_hp
+    c_test = torch.tensor([[PP.features(ps[k]) for k in all_k]], dtype=torch.float32)
+    hp_out = SG.high_priority_threats(c_test)[0]
+    for idx, k in enumerate(all_k):
+        if k in keys_hp:
+            assert bool(hp_out[idx].item()) is True, f"{k} MUST be high_priority_threat!"
+        else:
+            assert bool(hp_out[idx].item()) is False, f"{k} MUST NOT be high_priority_threat!"
+
+    # --- Fix 2b-e: synthetic battle testing _calm_target_scores, legal_ranged (a)(b)(c), legacy parity, and apply_los_hysteresis ---
+    # Slots:
+    #  0: own_hand (direct=1, rng=145)
+    #  1: own_xbow (direct=0, rng=160)
+    #  2: own_halberd (G0 melee ally in contact with slot 4 clanrat & slot 5 ogre)
+    #  3: enemy_warlord (small foot lord)
+    #  4: enemy_clanrat (shielded, melee-locked with slot 2)
+    #  5: enemy_ogre (large, melee-locked with slot 2)
+    #  6: enemy_warpfire (direct-fire weapon team, clear)
+    #  7: enemy_ratling (direct-fire weapon team, clear)
+    #  8: enemy_mounted_lord (large mounted lord: lord=1 + large=1)
+    #  9: enemy_slinger (expendable, arching)
+    slot_keys = [
+        "wh_main_emp_inf_handgunners",
+        "wh_main_emp_inf_crossbowmen",
+        "wh_main_emp_inf_halberdiers",
+        "wh2_main_skv_cha_warlord_0",
+        "wh2_main_skv_inf_clanrats_1",
+        "wh2_main_skv_mon_rat_ogres",
+        "wh2_main_skv_inf_warpfire_thrower",
+        "wh2_dlc12_skv_inf_ratling_gun_0",
+        "wh2_main_skv_cha_warlord_0",  # patched below with size=large to simulate mounted monster lord
+        "wh2_main_skv_inf_skavenslave_slingers_0",
+    ]
+    N = len(slot_keys)
+    card = torch.tensor([[PP.features(ps[k]) for k in slot_keys]], dtype=torch.float32)
+    card[0, 8, 51] = 1.0  # mounted/large lord (size=large)
+    raw = torch.zeros((1, N, len(TR.RAW)), dtype=torch.float32)
+    I = TR.I
+    for s_i in range(N):
+        raw[0, s_i, I["side"]] = 1.0 if s_i <= 2 else 2.0
+        raw[0, s_i, I["alive"]] = 1.0
+        raw[0, s_i, I["vis"]] = 1.0
+        raw[0, s_i, I["front"]] = 26.0
+        raw[0, s_i, I["depth"]] = 6.0
+        raw[0, s_i, I["b"]] = 90.0 if s_i <= 2 else 270.0
+    # Own shooters at x=0 (offset laterally so own_halberd at z=0 is NOT in direct-fire LOS corridor to clear targets!)
+    raw[0, 0, I["x"]] = 0.0; raw[0, 0, I["z"]] = -40.0; raw[0, 0, I["range"]] = 145.0; raw[0, 0, I["ammo"]] = 20.0
+    raw[0, 1, I["x"]] = 0.0; raw[0, 1, I["z"]] = 40.0; raw[0, 1, I["range"]] = 160.0; raw[0, 1, I["ammo"]] = 20.0
+    # Own halberdier engaged at (70, 20) (z in [7, 33]): edge gap 2m to clanrat (70, -8) & ogre (78, 8),
+    # while keeping direct-fire LOS ray from Handgunner (0, -40) to BOTH clanrat and ogre 100% open!
+    raw[0, 2, I["x"]] = 70.0; raw[0, 2, I["z"]] = 20.0; raw[0, 2, I["m"]] = 1.0
+    # Enemies all within 115m of both shooters
+    raw[0, 3, I["x"]] = 85.0; raw[0, 3, I["z"]] = -35.0; raw[0, 3, I["front"]] = 2.0; raw[0, 3, I["depth"]] = 2.0  # small lord
+    raw[0, 4, I["x"]] = 70.0; raw[0, 4, I["z"]] = -8.0; raw[0, 4, I["m"]] = 1.0  # clanrat melee-locked (gap=2m <= 14m, clear LOS!)
+    raw[0, 5, I["x"]] = 78.0; raw[0, 5, I["z"]] = 8.0; raw[0, 5, I["m"]] = 1.0  # large ogre melee-locked (gap=2m <= 14m, clear LOS!)
+    raw[0, 6, I["x"]] = 95.0; raw[0, 6, I["z"]] = -60.0  # warpfire clear
+    raw[0, 7, I["x"]] = 95.0; raw[0, 7, I["z"]] = -20.0  # ratling clear (clear LOS from both shooters)
+    raw[0, 8, I["x"]] = 85.0; raw[0, 8, I["z"]] = -15.0  # mounted/large lord
+    raw[0, 9, I["x"]] = 90.0; raw[0, 9, I["z"]] = -50.0  # slinger expendable (clear LOS from Handgunner!)
+
+    shooters = torch.zeros((1, N), dtype=torch.bool); shooters[0, 0] = True; shooters[0, 1] = True
+    own_all = torch.zeros((1, N), dtype=torch.bool); own_all[0, 0:3] = True
+
+    # _calm_target_scores checks (place warpfire, ogre, small_lord at equal dist for pure multiplier check)
+    raw_eq = raw.clone()
+    for s_i in (3, 4, 5, 6, 7):
+        raw_eq[0, s_i, I["x"]] = 80.0; raw_eq[0, s_i, I["z"]] = -40.0
+    sc0 = SG._calm_target_scores(raw_eq[0], card[0], 0)
+    assert float(sc0[6]) > float(sc0[5]) * 1.20, f"Weapon team must score 1.25x above large ogre: wt={sc0[6]:.3f} vs ogre={sc0[5]:.3f}"
+    assert float(sc0[7]) > float(sc0[5]) * 1.20, f"Ratling must score 1.25x above large ogre: rat={sc0[7]:.3f} vs ogre={sc0[5]:.3f}"
+    assert float(sc0[3]) < float(sc0[4]) * 0.60, f"Small foot lord must be heavily penalized (0.45x): lord={sc0[3]:.3f} vs clan={sc0[4]:.3f}"
+
+    # Legacy parity: cap_expendable=False keeps small_lord, melee_ff clanrat, and shielded clanrat legal!
+    u_leg_false, _ = SG.legal_ranged(raw, card, shooters, own_all, cap_expendable=False)
+    assert bool(u_leg_false[0, 0, 3].item()) is True, "Legacy cap_expendable=False must keep small_lord legal"
+    assert bool(u_leg_false[0, 0, 4].item()) is True, "Legacy cap_expendable=False must keep melee clanrat legal"
+    assert bool(u_leg_false[0, 1, 4].item()) is True, "Legacy cap_expendable=False must keep shielded clanrat legal"
+
+    # Stage 4 v5 hygiene: cap_expendable=True
+    u_leg_true, _ = SG.legal_ranged(raw, card, shooters, own_all, cap_expendable=True)
+    # (a) Small foot lord (slot 3) masked for BOTH shooters; mounted/large lord (slot 8) stays legal!
+    assert bool(u_leg_true[0, 0, 3].item()) is False, "(a) Small foot lord must be masked when other targets exist"
+    assert bool(u_leg_true[0, 1, 3].item()) is False, "(a) Small foot lord must be masked for xbow too"
+    assert bool(u_leg_true[0, 0, 8].item()) is True, "(a) Large/mounted lord must remain legal"
+    # (c) Shielded non-HP clanrat (slot 4) & expendable slinger (slot 9) masked when warpfire/ratling/ogre are legal!
+    assert bool(u_leg_true[0, 0, 4].item()) is False, "(b/c) Shielded melee clanrat must be masked for Handgunner"
+    assert bool(u_leg_true[0, 1, 4].item()) is False, "(c) Shielded clanrat must be masked for Crossbow when warpfire/ratling legal"
+    assert bool(u_leg_true[0, 0, 9].item()) is False and bool(u_leg_true[0, 1, 9].item()) is False
+    # Weapon teams (6, 7) & large melee ogre (5) remain 100% legal!
+    assert bool(u_leg_true[0, 0, 6].item()) is True and bool(u_leg_true[0, 1, 6].item()) is True
+    assert bool(u_leg_true[0, 0, 7].item()) is True and bool(u_leg_true[0, 1, 7].item()) is True
+    assert bool(u_leg_true[0, 0, 5].item()) is True, "(b) Large melee-locked Rat Ogre must stay legal for direct-fire Handgunner!"
+
+    # Isolate (b) direct-fire melee-FF WITHOUT any HP threats present:
+    # Hide ogre(5), warpfire(6), ratling(7), large_lord(8), small_lord(3); keep melee clanrat(4) & clear slinger(9)
+    raw_b = raw.clone()
+    for hi in (3, 5, 6, 7, 8):
+        raw_b[0, hi, I["vis"]] = 0.0
+    # Make slot 9 non-expendable unshielded clear infantry (no HP) so only melee-FF distinguishes slot 4 from slot 9
+    card_b = card.clone()
+    card_b[0, 9, SG.EXPENDABLE_COL] = 0.0
+    card_b[0, 9, SG.CAST_MISSILE_COL] = 0.0
+    u_leg_b, _ = SG.legal_ranged(raw_b, card_b, shooters, own_all, cap_expendable=True)
+    assert bool(u_leg_b[0, 0, 4].item()) is False, "(b) Direct-fire Handgunner must mask small melee-FF enemy when clear target exists!"
+    assert bool(u_leg_b[0, 0, 9].item()) is True
+    assert bool(u_leg_b[0, 1, 4].item()) is True, "(b) Arching Crossbowman must NOT be masked by direct-fire melee-FF!"
+
+    # Isolate (a) sole small_lord fallback: if ONLY small_lord is visible, shooter must NOT go idle!
+    raw_sole = raw.clone()
+    for hi in (4, 5, 6, 7, 8, 9):
+        raw_sole[0, hi, I["vis"]] = 0.0
+    u_leg_sole, _ = SG.legal_ranged(raw_sole, card, shooters, own_all, cap_expendable=True)
+    assert bool(u_leg_sole[0, 0, 3].item()) is True, "(a) Sole small foot lord must stay legal so shooter never goes idle"
+
+    # apply_los_hysteresis MUST NEVER restore targets masked by (a), (b), or (c) even when LOS-closed or rng+5m!
+    class _DummyTac:
+        B = 1
+        G = 3
+        skill = torch.full((3, N), SC.HOLD, dtype=torch.long)
+        tgt = torch.full((3, N), -1, dtype=torch.long)
+
+    tac_d = _DummyTac()
+    # Shooter 0 locked on (a) small lord 3 that drifted to rng+5m (150m); warpfire(6) is legal -> MUST NOT restore!
+    raw_hyst = raw.clone()
+    raw_hyst[0, 3, I["x"]] = 150.0; raw_hyst[0, 3, I["z"]] = -40.0  # d=150m = rng+5m
+    tac_d.skill[2, 0] = SC.ATTACK; tac_d.tgt[2, 0] = 3
+    # Shooter 1 locked on (c) shielded clanrat 4 that drifted to rng+5m (165m); warpfire(6) is legal -> MUST NOT restore!
+    raw_hyst[0, 4, I["x"]] = 165.0; raw_hyst[0, 4, I["z"]] = 40.0
+    tac_d.skill[2, 1] = SC.ATTACK; tac_d.tgt[2, 1] = 4
+    u_leg_h0, _ = SG.legal_ranged(raw_hyst, card, shooters, own_all, cap_expendable=True)
+    u_leg_h1 = SG.apply_los_hysteresis(u_leg_h0, raw_hyst, card, tac_d, shooters, own_all, now=20.0, los_blk_state={})
+    assert bool(u_leg_h1[0, 0, 3].item()) is False, "apply_los_hysteresis must NEVER restore (a) masked small_lord!"
+    assert bool(u_leg_h1[0, 1, 4].item()) is False, "apply_los_hysteresis must NEVER restore (c) masked shielded clanrat when HP legal!"
+
+    # Also test (b) melee-FF with closed=True for direct-fire Handgunner -> MUST NOT restore!
+    raw_b_los = raw_b.clone()
+    # Put own_halberd directly in front of clanrat along Handgunner's LOS line so closed[0, 0, 4] is ALSO True!
+    raw_b_los[0, 2, I["x"]] = 65.0; raw_b_los[0, 2, I["z"]] = -10.0
+    raw_b_los[0, 4, I["x"]] = 72.0; raw_b_los[0, 4, I["z"]] = -7.0
+    tac_d.skill[2, 0] = SC.ATTACK; tac_d.tgt[2, 0] = 4
+    tac_d.skill[2, 1] = SC.HOLD; tac_d.tgt[2, 1] = -1
+    u_leg_b0, _ = SG.legal_ranged(raw_b_los, card_b, shooters, own_all, cap_expendable=True)
+    assert bool(u_leg_b0[0, 0, 4].item()) is False and bool(u_leg_b0[0, 0, 9].item()) is True
+    u_leg_b1 = SG.apply_los_hysteresis(u_leg_b0, raw_b_los, card_b, tac_d, shooters, own_all, now=25.0, los_blk_state={})
+    assert bool(u_leg_b1[0, 0, 4].item()) is False, "apply_los_hysteresis must NEVER restore (b) direct-fire melee-FF target!"
+
 
 
 

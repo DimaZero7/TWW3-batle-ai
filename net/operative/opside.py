@@ -1191,7 +1191,6 @@ class OpScript:
                 if float(d_fast.min().item()) <= 85.0:
                     return False
         sh_rng_t = S[sh_ok, I["range"]].float()
-        n_sh = int(sh_ok.sum().item())
         min_sh_rng = float(sh_rng_t.min().item() or 145.0)
         in_range_cnt = int((dist_se <= sh_rng_t[:, None]).any(dim=1).sum().item())
         any_in_range = in_range_cnt > 0
@@ -1267,14 +1266,10 @@ class OpScript:
         comfort_m = min(0.80 * eff_rng, 115.0)
         lag_from_g0 = inf_rear - sh_med_cur
         front_lag = inf_rear - sh_front_cur
-        # Plant-feet-and-shoot guard: stand still and pour volleys ONLY when >=75% (and >=3) of standing shooters
-        # are in range (so 160m bows cannot strand 145m Handgunners at 0 shots!), enemy main body is comfortably
-        # inside even the shortest shooter's range (<= min_sh_rng - 10m), AND G2 hasn't fallen >105m behind G0!
-        if (
-            in_range_cnt >= max(3, int(math.ceil(0.75 * n_sh)))
-            and en_main_dist_se <= min_sh_rng - 10.0
-            and lag_from_g0 <= 105.0
-        ):
+        # Plant-feet-and-shoot guard: when enemy main body is already inside effective firing range
+        # (<= eff_rng + 10m), >=3 shooters are in range (or actively firing), and G2 hasn't fallen >125m
+        # behind live G0 rear, stand still and pour volleys cleanly without ASSAULT G2 churn!
+        if (in_range_cnt >= 3 or any_firing) and en_main_dist_se <= eff_rng + 10.0 and lag_from_g0 <= 125.0:
             return False
         # Lagging > 60m behind live G0 rear: use responsive 15s cooldown (still 30s when within <= 60m and firing!)
         lagging_gt_70 = (front_lag > 60.0) or (lag_from_g0 > 60.0)

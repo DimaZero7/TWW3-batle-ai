@@ -550,7 +550,8 @@ class Side:
                 if not hasattr(self, "_sh_los_blk") or self._sh_los_blk is None:
                     self._sh_los_blk = {}
                 u_leg = SG.apply_los_hysteresis(
-                    u_leg, full_raw, card, self.tac, self.ranged, own_all, now, self._sh_los_blk
+                    u_leg, full_raw, card, self.tac, self.ranged, own_all, now, self._sh_los_blk,
+                    cap_expendable=self.shooter_reeval,
                 )
                 g_mask = u_leg.any(1)
             g2 = g.clone() if g is not None else self.groups0.clone()
