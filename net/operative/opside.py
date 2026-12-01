@@ -874,8 +874,11 @@ class OpScript:
                 f_g0_zone_rear0 = g0_base_f0 - 4.0
             f_g0_live_rear0 = _live_g0_rear_f(S_b0, inf_live0, s0_g0, c0_g0)
             excess_proj0 = max(0.0, f_g0_zone_rear0 - f_g0_live_rear0) if f_g0_live_rear0 is not None else 0.0
-            anc_x0 = zx0 - excess_proj0 * s0_g0
-            anc_z0 = zz0 - excess_proj0 * c0_g0
+            if excess_proj0 > 0.0 and inf_live0:
+                anc_x0 = float(S_b0[inf_live0, TR.I["x"]].float().mean().item())
+                anc_z0 = float(S_b0[inf_live0, TR.I["z"]].float().mean().item())
+            else:
+                anc_x0, anc_z0 = zx0, zz0
             cx2 = anc_x0 + s_rel * c1 + f_rel * s1
             cz2 = anc_z0 - s_rel * s1 + f_rel * c1
             # For forward LR/LM moves, avoid dragging Group 2 backwards ONLY if old G2 remains strictly behind G0
@@ -1188,7 +1191,8 @@ class OpScript:
                 if float(d_fast.min().item()) <= 85.0:
                     return False
         sh_rng_t = S[sh_ok, I["range"]].float()
-        any_in_range = bool((dist_se <= sh_rng_t[:, None]).any().item())
+        in_range_cnt = int((dist_se <= sh_rng_t[:, None]).any(dim=1).sum().item())
+        any_in_range = in_range_cnt > 0
         any_firing = bool((sh_ok & (S[:, I["fire"]] > 0)).any().item())
 
         inf_cx, inf_cz = float(x[inf_ok].mean()), float(z[inf_ok].mean())
@@ -1198,6 +1202,16 @@ class OpScript:
             en_dir_mask = en_nonfast if bool(en_nonfast.any()) else en_ok
         else:
             en_dir_mask = en_ok
+        eff_rng = float(own_rng) if own_rng > 0.0 else float(sh_rng_t.min().item() or 145.0)
+        dist_se_main = torch.sqrt(
+            (x[sh_ok][:, None] - x[en_dir_mask][None, :]) ** 2
+            + (z[sh_ok][:, None] - z[en_dir_mask][None, :]) ** 2
+        )
+        en_main_dist_se = float(dist_se_main.min().item())
+        # Plant-feet-and-shoot guard: when enemy main body is ALREADY within effective firing range of our shooters
+        # (<= eff_rng + 10m) and >=3 shooters are in range (or actively firing), stand still and pour volleys!
+        if (in_range_cnt >= 3 or any_firing) and en_main_dist_se <= eff_rng + 10.0:
+            return False
         en_cx, en_cz = float(x[en_dir_mask].mean()), float(z[en_dir_mask].mean())
         dx, dz = en_cx - inf_cx, en_cz - inf_cz
         dist_ie = math.hypot(dx, dz)
@@ -1252,7 +1266,6 @@ class OpScript:
         sh_front_cur = float(torch.quantile(along[sh_ok], 0.75).item())
         sh_med_cur = float(along[sh_ok].median().item())
 
-        eff_rng = float(own_rng) if own_rng > 0.0 else float(sh_rng_t.min().item() or 145.0)
         comfort_m = min(0.80 * eff_rng, 115.0)
         lag_from_g0 = inf_rear - sh_med_cur
         front_lag = inf_rear - sh_front_cur

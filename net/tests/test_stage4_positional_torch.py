@@ -2768,6 +2768,159 @@ def test_stage4_v3_4_surgical_fixes():
         assert int(ctrl4.tac.approach[0, si].item()) > 0
 
 
+def test_stage4_v3_anchor_and_plant_feet_fixes():
+    """Regression tests for the 2 surgical opside.py fixes:
+      1. Fix 1 (_apply live-G0 anchor): when g0_zone is 250m ahead at rotated heading 61 deg (excess_proj0 > 0),
+         _apply anchors G2 behind LIVE G0 centroid (|lat_err| <= 15m, cohesively ~45-65m behind live G0),
+         NEVER throwing G2 -114m backwards / +143m sideways!
+      2. Fix 2 (follow_ranged_on_lm plant-feet-and-shoot guard):
+         - returns False when >= 3 shooters already have main enemies inside eff_rng + 10m (<= 155m),
+         - returns False when any_firing=True and main enemies are inside eff_rng + 10m,
+         - returns True and advances G2 behind live G0 when main enemies are > eff_rng + 10m away!
+    """
+    from net.common import branch_rollout as BR
+    from net.tactic import raw as TR
+    from sim import params as PR
+
+    P = PR.load()
+    tac_p = _load_tac_player("cpu")
+
+    # --- Fix 1: rotated g0_zone 250m ahead at 61 deg -> G2 anchored directly behind LIVE G0 centroid ---
+    st1, card1, maps1 = BR.build_showcase_batch(1, per_side=20, map_name="ksl_plains_01", P=P, device="cpu", attacker=1)
+    u1 = st1.u
+    own1 = (u1["side"][0] == 1) & (u1["men"][0] > 0)
+    sh1 = own1 & (u1["range"][0] > 0)
+    mel1 = own1 & ~sh1 & ~u1["lord"][0]
+    en1 = (u1["side"][0] == 2) & (u1["men"][0] > 0) & ~u1["lord"][0]
+    mel1_sl = mel1.nonzero()[:, 0].tolist()
+    sh1_sl = sh1.nonzero()[:, 0].tolist()
+    en1_sl = en1.nonzero()[:, 0].tolist()
+
+    # Place live G0 centered at (-100, 0), live G2 at (-150, 0), enemies at (+200, 0) (facing ~90 deg)
+    for k, i in enumerate(mel1_sl):
+        u1["x"][0, i] = -100.0
+        u1["z"][0, i] = (k - (len(mel1_sl) - 1) / 2.0) * 16.0
+    for k, i in enumerate(sh1_sl):
+        u1["x"][0, i] = -150.0
+        u1["z"][0, i] = (k - (len(sh1_sl) - 1) / 2.0) * 16.0
+    for k, i in enumerate(en1_sl):
+        u1["x"][0, i] = 200.0
+        u1["z"][0, i] = (k - (len(en1_sl) - 1) / 2.0) * 14.0
+    u1["b"][0, own1] = 90.0
+    u1["vis"][0, en1] = True
+
+    ctrl1 = BR.StackController(st1, card1, P, tac_p, att=[1], map_names=maps1, visible=True)
+    raw1 = ctrl1.seer.raw(st1)
+    ctrl1.tick_tactic(st1, raw1)
+    # Disable nav/blocked to isolate pure geometric anchoring math in _apply
+    ctrl1.level.geo.nav = None
+    ctrl1.level.geo.blocked = None
+    ctrl1.wrap.groups0.cx[0, 0], ctrl1.wrap.groups0.cz[0, 0], ctrl1.wrap.groups0.heading[0, 0] = -100.0, 0.0, 90.0
+    ctrl1.wrap.groups0.cx[0, 2], ctrl1.wrap.groups0.cz[0, 2], ctrl1.wrap.groups0.heading[0, 2] = -150.0, 0.0, 90.0
+    ctrl1.tac.cx[0], ctrl1.tac.cz[0], ctrl1.tac.heading[0] = -100.0, 0.0, 90.0
+    ctrl1.tac.cx[2], ctrl1.tac.cz[2], ctrl1.tac.heading[2] = -150.0, 0.0, 90.0
+    for k, i in enumerate(sh1_sl):
+        ctrl1.tac.fr["s"][2, i] = (k - (len(sh1_sl) - 1) / 2.0) * 14.0
+        ctrl1.tac.fr["f"][2, i] = 0.0
+        ctrl1.tac.fr_on[2, i] = True
+    g0_sl1 = ctrl1.tac.mine[0].nonzero()[:, 0].tolist()
+    for k, i in enumerate(g0_sl1):
+        ctrl1.tac.fr["s"][0, i] = (k - (len(g0_sl1) - 1) / 2.0) * 16.0
+        ctrl1.tac.fr["f"][0, i] = 0.0
+        ctrl1.tac.fr_on[0, i] = True
+
+    # Project g0_zone 250m ahead along map axis (+x) at rotated 61 deg heading
+    # (exact gen_mountains_01 213310 / ksl_plains_01 213630 bug: backing off excess_proj0 along 61 deg from (+150, 0)
+    # threw anc_z0 by -106m / +121m sideways off live G0; Fix 1 anchors directly on live G0 centroid -> ~0m lat err!)
+    rot_h = 61.0
+    rot_zx = 150.0
+    rot_zz = 0.0
+    ctrl1.level.geo._apply(ctrl1.wrap, raw1, 0, (rot_zx, rot_zz, rot_h), ctrl1.units, frames=None, verb=0, allow_ranged_retire=False)
+
+    g0_live_x = float(raw1[0, g0_sl1, TR.I["x"]].float().mean().item())
+    g0_live_z = float(raw1[0, g0_sl1, TR.I["z"]].float().mean().item())
+    g2_cx_after = float(ctrl1.tac.cx[2].item())
+    g2_cz_after = float(ctrl1.tac.cz[2].item())
+    g2_h_rad = math.radians(float(ctrl1.tac.heading[2].item()))
+    c2_h, s2_h = math.cos(g2_h_rad), math.sin(g2_h_rad)
+    dx_g2, dz_g2 = g2_cx_after - g0_live_x, g2_cz_after - g0_live_z
+    lat_err = abs(dx_g2 * c2_h - dz_g2 * s2_h)
+    fwd_offset = dx_g2 * s2_h + dz_g2 * c2_h
+    assert lat_err <= 15.0, (
+        f"Fix 1 failed: G2 drifted sideways off live G0! g2=({g2_cx_after:.1f},{g2_cz_after:.1f}) "
+        f"vs live G0=({g0_live_x:.1f},{g0_live_z:.1f}), |lat_err|={lat_err:.1f}m > 15m"
+    )
+    assert -75.0 <= fwd_offset <= -30.0, (
+        f"Fix 1 failed: G2 must sit ~45-58m behind live G0, got fwd_offset={fwd_offset:.1f}m"
+    )
+
+    # --- Fix 2: follow_ranged_on_lm plant-feet-and-shoot guard ---
+    st2, card2, maps2 = BR.build_showcase_batch(1, per_side=20, map_name="brt_hills_01", P=P, device="cpu", attacker=1)
+    u2 = st2.u
+    own2 = (u2["side"][0] == 1) & (u2["men"][0] > 0)
+    sh2 = own2 & (u2["range"][0] > 0)
+    mel2 = own2 & ~sh2 & ~u2["lord"][0]
+    en2 = (u2["side"][0] == 2) & (u2["men"][0] > 0) & ~u2["lord"][0]
+    mel2_sl = mel2.nonzero()[:, 0].tolist()
+    sh2_sl = sh2.nonzero()[:, 0].tolist()
+    en2_sl = en2.nonzero()[:, 0].tolist()
+    fast_en2 = [i for i in en2_sl if float(card2[0, i, 5].item()) >= 0.65 - 1e-4]
+    main_en2 = [i for i in en2_sl if i not in fast_en2]
+    assert main_en2 and len(sh2_sl) >= 3
+
+    # G0 at x=-40, G2 lagging 90m behind at x=-130 (so follow WOULD trigger if not guarded!),
+    # main non-fast enemies ALREADY in firing range at x=+10 (140m <= eff_rng+10 = 155m)!
+    for k, i in enumerate(mel2_sl):
+        u2["x"][0, i] = -40.0
+        u2["z"][0, i] = (k - (len(mel2_sl) - 1) / 2.0) * 16.0
+    for k, i in enumerate(sh2_sl):
+        u2["x"][0, i] = -130.0
+        u2["z"][0, i] = (k - (len(sh2_sl) - 1) / 2.0) * 14.0
+    for k, i in enumerate(main_en2):
+        u2["x"][0, i] = 10.0
+        u2["z"][0, i] = (k - (len(main_en2) - 1) / 2.0) * 12.0
+    for k, i in enumerate(fast_en2):
+        u2["x"][0, i] = 150.0
+        u2["z"][0, i] = 200.0 + k * 10.0
+    u2["b"][0, own2] = 90.0
+    u2["vis"][0, en2] = True
+    u2["fire"][0, :] = False
+
+    ctrl2 = BR.StackController(st2, card2, P, tac_p, att=[1], map_names=maps2, visible=True)
+    raw2 = ctrl2.seer.raw(st2)
+    ctrl2.tick_tactic(st2, raw2)
+    ctrl2.tac.cx[2], ctrl2.tac.cz[2], ctrl2.tac.heading[2] = -130.0, 0.0, 90.0
+
+    # 2a. >=3 shooters in range of main body (140m <= 155m), even with any_firing=False -> MUST return False (plant feet!)
+    moved_in_range = ctrl2.level.geo.follow_ranged_on_lm(
+        ctrl2.wrap, raw2, card2, 0, ctrl2.units, own_rng=145.0, visible=True, sec=30.0,
+    )
+    assert moved_in_range is False, "Fix 2: G2 MUST plant feet and shoot when >=3 shooters have main enemies <= eff_rng+10m!"
+
+    # 2b. any_firing=True with main enemy at 150m <= 155m (even if <3 shooters strictly in range) -> MUST return False!
+    raw2_fire = raw2.clone()
+    for i in main_en2:
+        raw2_fire[0, i, TR.I["x"]] = 20.0  # 150m from G2 at -130 (<= 155m, > 145m for handgunners)
+    raw2_fire[0, sh2_sl[0], TR.I["fire"]] = 1.0
+    moved_firing = ctrl2.level.geo.follow_ranged_on_lm(
+        ctrl2.wrap, raw2_fire, card2, 0, ctrl2.units, own_rng=145.0, visible=True, sec=35.0,
+    )
+    assert moved_firing is False, "Fix 2: G2 MUST plant feet when actively firing and main enemy <= eff_rng+10m!"
+
+    # 2c. Main enemies out of range (> eff_rng + 10m, e.g. at x=+80 -> 210m away) -> MUST return True and advance!
+    raw2_far = raw2.clone()
+    for i in main_en2:
+        raw2_far[0, i, TR.I["x"]] = 80.0
+    moved_far = ctrl2.level.geo.follow_ranged_on_lm(
+        ctrl2.wrap, raw2_far, card2, 0, ctrl2.units, own_rng=145.0, visible=True, sec=40.0,
+    )
+    assert moved_far is True, "Fix 2: G2 MUST advance behind live G0 when main enemies are > eff_rng+10m away!"
+    assert float(ctrl2.tac.cx[2].item()) > -115.0, (
+        f"Fix 2: Expected G2 to advance forward toward G0 (-40), got cx={float(ctrl2.tac.cx[2].item()):.1f}"
+    )
+
+
+
 
 
 
