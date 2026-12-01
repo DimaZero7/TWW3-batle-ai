@@ -454,7 +454,7 @@ class TacticChain:
 
         facts["has_free_flanker"] = bool(facts.get("has_free_flanker", True)) and O1B.has_free_flankers_on_side(self.side, r, 0)
         n_act = int(getattr(self.op_net, "n_actions", O1B.N_MANEUVERS))
-        leg = O1B.legal_o1_maneuvers(facts)[:n_act]
+        leg = O1B.mask_o1_actions(facts, tracker=self.o1_tracker, sec=float(sec))[:n_act]
         xt = torch.tensor(vec[None], dtype=torch.float32, device=self.device)
         lt = torch.tensor([leg], dtype=torch.bool, device=self.device)
         act = int(self.op_net(xt, lt)[0].argmax().item())
@@ -560,9 +560,11 @@ class TacticChain:
                 op_reason = "backwards_cancel"
 
             if ptr is not None:
-                self.op_level.apply(self.side, r, 0, ptr, f4, self.units, sec)
+                self.op_level.apply(self.side, r, 0, ptr, f4, self.units, sec, card=self.card)
                 self.o1_last_m = O1B.MANEUVERS.index(exec_man)
                 self.o1_last_m_t = float(sec)
+                if self.o1_tracker is not None:
+                    self.o1_tracker.note_maneuver(self.o1_last_m, float(sec))
         self.op_level.sync_lm_verb(self.side, r, self.card, 0, f=f4)
 
         ranged_followed = O1B.step_o1_ranged_follow(
@@ -720,7 +722,7 @@ class TacticChain:
             ptr = None
             op_reason = "melee_masked"
         if ptr is not None:
-            self.op_level.apply(self.side, r, 0, ptr, f_en, self.units, sec)
+            self.op_level.apply(self.side, r, 0, ptr, f_en, self.units, sec, card=self.card)
         self.op_level.sync_lm_verb(self.side, r, self.card, 0, f=f_en)
         # Combined-arms cohesive shooter escort: advance Group 2 behind advancing/fighting infantry on LM/LR!
         ranged_followed = False

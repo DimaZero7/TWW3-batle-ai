@@ -105,6 +105,8 @@ def _deep_clone_value(v: Any) -> Any:
         return tuple(_deep_clone_value(x) for x in v)
     if isinstance(v, set):
         return {_deep_clone_value(x) for x in v}
+    if hasattr(v, "clone") and callable(v.clone):
+        return v.clone()
     return copy.deepcopy(v)
 
 
@@ -260,6 +262,7 @@ class StackController:
         self.moved_t = torch.zeros(B, dtype=torch.bool, device=dev)
         self.axes_b: Dict[int, Any] = {}
         self.extra_state: List[Dict[str, Any]] = [{} for _ in range(B)]
+        self.o1_trackers: Optional[List[Any]] = None
         self._ticked_sec: int = -1
         self._ticked_raw: Optional[torch.Tensor] = None
 
@@ -545,7 +548,9 @@ class BranchSnapshot:
         dst.lord_new = [copy.deepcopy(src.lord_new[i]) for i in idx_list]
         dst.moved_t = src.moved_t[idx].clone()
         dst.axes_b = {nb: copy.deepcopy(src.axes_b[ob]) for nb, ob in enumerate(idx_list) if ob in src.axes_b}
-        dst.extra_state = [copy.deepcopy(src.extra_state[i]) for i in idx_list]
+        dst.extra_state = [_deep_clone_value(src.extra_state[i]) for i in idx_list]
+        src_trks = getattr(src, "o1_trackers", None)
+        dst.o1_trackers = None if src_trks is None else [_deep_clone_value(src_trks[i]) for i in idx_list]
         dst._ticked_sec = int(getattr(src, "_ticked_sec", -1))
         src_tr = getattr(src, "_ticked_raw", None)
         dst._ticked_raw = None if src_tr is None else src_tr[idx.to(src_tr.device)].clone()

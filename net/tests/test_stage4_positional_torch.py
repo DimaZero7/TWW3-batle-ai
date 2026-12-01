@@ -1389,6 +1389,299 @@ def test_combat_lock_g2_rotation_and_o2_v3_fixes():
     assert O1B.PILOT_THR_MIN == 0.015 and O1B.PILOT_THR_MAX == 0.028
 
 
+def test_3_live_vision_bug_fixes_g2_g3_real_gap_cooldown():
+    """Proves all 3 surgical live-vision bug fixes before O2 v3 GPU training:
+      1. When G0 zone is projected +180m ahead while live G0 units are at 0m, G2 shooters AND G3 escorts
+         (both guarding AND released!) stay strictly >= 18m behind ACTUAL LIVE G0 (NEVER outrunning infantry!).
+      2. sync_lm_verb & Level.apply('LM') use true 2D live G0 -> non-fast enemy distance (`real_gap`),
+         staying in HOLD even if projected f['gap'] = -101m or fast wolf-rats (run >= 6.5) sprint to 30m,
+         and upgrading to 'destroy' at real_gap <= 60m OR g0_in_melee (and ptr != 'LS').
+      3. Repeating the same zone-moving maneuver (PRESS_BATTERY) within < 30s is masked out in mask_o1_actions,
+         while KEEP & urgent different maneuvers (STOP_BRACE, RETIRE_REVERSE) remain legal; becomes legal at
+         dt >= 30s; O1Tracker.clone() and BranchSnapshot preserve cooldown state cleanly with zero aliasing."""
+    from net.common import branch_rollout as BR
+    from net.operative import lines as LN
+    from net.operative import o1_branch as O1B
+    from net.tactic import decide as DC
+    from net.tactic import escort as ESC
+    from net.tactic import raw as TR
+    from sim.params import load as load_params
+
+    P = load_params()
+    tac_p = _load_tac_player("cpu")
+    h_idx = DC.VERBS.index("hold")
+    d_idx = DC.VERBS.index("destroy")
+
+    # --- 1. Projected G0 zone +180m ahead while live G0 sits at x=0 -> G2 & G3 stay >= 18m behind LIVE G0 ---
+    st1, card1, maps1 = BR.build_showcase_batch(1, per_side=20, map_name="ksl_plains_01", P=P, device="cpu", attacker=1)
+    u1 = st1.u
+    own1 = (u1["side"][0] == 1) & (u1["men"][0] > 0)
+    sh1 = own1 & (u1["range"][0] > 0)
+    mel1 = own1 & ~sh1 & ~u1["lord"][0]
+    en1 = (u1["side"][0] == 2) & (u1["men"][0] > 0)
+    mel1_sl = mel1.nonzero()[:, 0].tolist()
+    sh1_sl = sh1.nonzero()[:, 0].tolist()
+    en1_sl = en1.nonzero()[:, 0].tolist()
+    for k, i in enumerate(mel1_sl):
+        u1["x"][0, i] = 0.0
+        u1["z"][0, i] = (k - len(mel1_sl) / 2.0) * 16.0
+    for k, i in enumerate(sh1_sl):
+        u1["x"][0, i] = -48.0
+        u1["z"][0, i] = (k - len(sh1_sl) / 2.0) * 16.0
+    for k, i in enumerate(en1_sl):
+        u1["x"][0, i] = 240.0
+        u1["z"][0, i] = (k - len(en1_sl) / 2.0) * 14.0
+    u1["b"][0, own1] = 90.0
+    u1["vis"][0, en1] = True
+    ctrl1 = BR.StackController(st1, card1, P, tac_p, att=[1], map_names=maps1, visible=True)
+    raw1 = ctrl1.seer.raw(st1)
+    ctrl1.tick_tactic(st1, raw1)
+    assert ctrl1.wrap.escort_group and ctrl1.tac.G >= 4
+
+    # Project G0 future zone +180m ahead (like PRESS_BATTERY / ASSAULT_FRONT!) while live G0 units remain at x=0
+    ctrl1.level.geo._apply(ctrl1.wrap, raw1, 0, (180.0, 0.0, 90.0), ctrl1.units, allow_ranged_retire=False)
+    tac1 = ctrl1.tac
+    g0_live_rear = 0.0 - 4.0  # all live G0 infantry are at x=0, half-depth=4m
+    # Verify EVERY G2 shooter front edge (+4m) is strictly >= 18m behind actual LIVE G0!
+    h2_rad = math.radians(float(tac1.heading[2].item()))
+    c2, s2 = math.cos(h2_rad), math.sin(h2_rad)
+    g2_cx, g2_cz = float(tac1.cx[2].item()), float(tac1.cz[2].item())
+    g2_sl = (tac1.mine[2] & tac1.fr_on[2]).nonzero()[:, 0].tolist()
+    assert g2_sl
+    for j in g2_sl:
+        wx = g2_cx + float(tac1.fr["s"][2, j].item()) * c2 + float(tac1.fr["f"][2, j].item()) * s2
+        assert wx + 4.0 <= g0_live_rear - 17.9, (
+            f"G2 shooter slot {j} outran live G0! wx+4={wx + 4.0:.1f} > live_rear-18={g0_live_rear - 18.0:.1f} (G0 zone at +180m)"
+        )
+    # Verify G3 escort zone AND frames stay anchored to G2's clamped zone (>= 18m behind live G0, NEVER at +180m!)
+    g3_cx, g3_cz = float(tac1.cx[3].item()), float(tac1.cz[3].item())
+    assert abs(g3_cx - g2_cx) < 1e-3 and abs(g3_cz - g2_cz) < 1e-3, (
+        f"G3 zone ({g3_cx:.1f},{g3_cz:.1f}) must match clamped G2 zone ({g2_cx:.1f},{g2_cz:.1f}), not projected G0 (+180m)!"
+    )
+    h3_rad = math.radians(float(tac1.heading[3].item()))
+    c3, s3 = math.cos(h3_rad), math.sin(h3_rad)
+    for ei in (tac1.mine[3] & tac1.fr_on[3]).nonzero()[:, 0].tolist():
+        ex_w = g3_cx + float(tac1.fr["s"][3, ei].item()) * c3 + float(tac1.fr["f"][3, ei].item()) * s3
+        assert ex_w + 4.0 <= g0_live_rear - 17.9, f"G3 escort slot {ei} outran live G0: ex_w+4={ex_w + 4.0:.1f}"
+    # Even when G3 is RELEASED (no fast enemies left), tick_escort & sync_escort_to_ranged_zone keep G3 at G2's zone, NEVER +180m!
+    ctrl1.wrap._escort_state[0]["released"] = True
+    ESC.sync_escort_to_ranged_zone(ctrl1.wrap, raw1, 0)
+    assert float(tac1.cx[3].item()) < 0.0 and abs(float(tac1.cx[3].item()) - g2_cx) < 1e-3
+    # Shatter all enemy fast units and tick_escort -> G3 still stays anchored to clamped G2 (not +180m!)
+    fast_m = (u1["side"][0] == 2) & (u1["run"][0] >= 6.5 - 1e-4)
+    u1["s"][0, fast_m] = True
+    u1["r"][0, fast_m] = True
+    raw1_rel = ctrl1.seer.raw(st1)
+    ESC.tick_escort(ctrl1.wrap, raw1_rel, card1, now=20.0)
+    assert float(tac1.cx[3].item()) < 0.0 and abs(float(tac1.cx[3].item()) - g2_cx) < 1e-3
+
+    # --- 2. sync_lm_verb uses true 2D live real_gap (ignoring negative projected gap & isolated fast wolves!) ---
+    st2, card2, maps2 = BR.build_showcase_batch(1, per_side=20, map_name="ksl_plains_01", P=P, device="cpu", attacker=1)
+    u2 = st2.u
+    own2 = (u2["side"][0] == 1) & (u2["men"][0] > 0)
+    en2 = (u2["side"][0] == 2) & (u2["men"][0] > 0)
+    en2_fast = en2 & (u2["run"][0] >= 6.5 - 1e-4)
+    en2_slow = en2 & ~en2_fast
+    assert bool(en2_fast.any()) and bool(en2_slow.any())
+    # Place live G0 at x=0, slow enemy main body at x=+90 (> 60m!), and fast wolf-rats right in front at x=+25 (25m!)
+    u2["x"][0, own2] = 0.0
+    u2["z"][0, own2] = 0.0
+    u2["x"][0, en2_slow] = 90.0
+    u2["z"][0, en2_slow] = 0.0
+    u2["x"][0, en2_fast] = 25.0
+    u2["z"][0, en2_fast] = 0.0
+    u2["vis"][0, en2] = True
+    ctrl2 = BR.StackController(st2, card2, P, tac_p, att=[1], map_names=maps2, visible=True)
+    raw2 = ctrl2.seer.raw(st2)
+    ctrl2.tick_tactic(st2, raw2)
+    assert LN.real_g0_enemy_gap(ctrl2.wrap, raw2, card2, 0, visible=True) >= 85.0
+    # Even when passed a bogus negative projected f["gap"] = -101.0 AND fast wolves sit 25m away -> MUST stay HOLD!
+    fake_f = {"gap": -101.0, "melee": False}
+    assert ctrl2.level.sync_lm_verb(ctrl2.wrap, raw2, card2, 0, f=fake_f) is False
+    assert float(ctrl2.tac.order[0, h_idx].item()) == 1.0
+    assert float(ctrl2.tac.order[0, d_idx].item()) == 0.0
+    # At 65m from slow main body (> 60m) -> STILL HOLD!
+    u2["x"][0, en2_slow] = 65.0
+    raw2_65 = ctrl2.seer.raw(st2)
+    assert ctrl2.level.sync_lm_verb(ctrl2.wrap, raw2_65, card2, 0, f=fake_f) is False
+    assert float(ctrl2.tac.order[0, h_idx].item()) == 1.0
+    # At 58m from slow main body (<= 60m) -> upgrades cleanly to DESTROY!
+    u2["x"][0, en2_slow] = 58.0
+    raw2_58 = ctrl2.seer.raw(st2)
+    assert ctrl2.level.sync_lm_verb(ctrl2.wrap, raw2_58, card2, 0) is True
+    assert float(ctrl2.tac.order[0, d_idx].item()) == 1.0
+    # And g0_in_melee triggers DESTROY even at > 60m (when ptr != 'LS')
+    ctrl2.tac.order[0, :len(DC.VERBS)] = 0.0
+    ctrl2.tac.order[0, h_idx] = 1.0
+    raw2_m = raw2.clone()
+    g0_0 = ctrl2.tac.mine[0].nonzero()[0, 0].item()
+    raw2_m[0, g0_0, TR.I["m"]] = 1.0
+    assert ctrl2.level.sync_lm_verb(ctrl2.wrap, raw2_m, card2, 0) is True
+    assert float(ctrl2.tac.order[0, d_idx].item()) == 1.0
+
+    # --- 3. 30s same-maneuver cooldown on zone-moving maneuvers in mask_o1_actions & O1Tracker.clone() ---
+    pb_idx = O1B.MANEUVERS.index("PRESS_BATTERY")
+    sb_idx = O1B.MANEUVERS.index("STOP_BRACE")
+    rr_idx = O1B.MANEUVERS.index("RETIRE_REVERSE")
+    af_idx = O1B.MANEUVERS.index("ASSAULT_FRONT")
+    tr = O1B.O1Tracker()
+    base_facts = {
+        "melee": False, "has_crest": True, "has_battery": True,
+        "enemy_near_150": True, "own_ranged_n": 4,
+        "had_contact": False, "t_since_contact": 0.0, "enemy_routed_any": False,
+    }
+    # Initially at t=10s: PRESS_BATTERY is legal
+    leg_10 = O1B.mask_o1_actions(base_facts, tracker=tr, sec=10.0)
+    assert leg_10[pb_idx] is True and leg_10[0] is True
+    # Execute PRESS_BATTERY at t=10s -> masked out at t=20s and t=30s (< 30s cooldown), KEEP & urgent moves stay legal!
+    tr.note_maneuver(pb_idx, 10.0)
+    for t_chk in (10.0, 20.0, 30.0, 39.5):
+        leg_c = O1B.mask_o1_actions(base_facts, tracker=tr, sec=t_chk)
+        assert leg_c[pb_idx] is False, f"PRESS_BATTERY must be masked at t={t_chk}s (<30s cooldown)!"
+        assert leg_c[0] is True, "KEEP must remain legal!"
+        assert leg_c[sb_idx] is True, "STOP_BRACE must remain legal!"
+        assert leg_c[rr_idx] is True, "RETIRE_REVERSE must remain legal!"
+        assert leg_c[af_idx] is True, "Different maneuver ASSAULT_FRONT must remain legal!"
+    # At t=40.0s (dt == 30.0s) -> PRESS_BATTERY is legal again!
+    leg_40 = O1B.mask_o1_actions(base_facts, tracker=tr, sec=40.0)
+    assert leg_40[pb_idx] is True, "PRESS_BATTERY must become legal again at dt >= 30.0s!"
+    # O1Tracker.clone() and BranchSnapshot.gather() preserve cooldown state cleanly with ZERO shared mutation
+    tr_cl = tr.clone()
+    assert tr_cl.last_zone_maneuver == pb_idx and tr_cl.last_zone_maneuver_t == 10.0
+    tr_cl.note_maneuver(rr_idx, 25.0)
+    assert tr.last_zone_maneuver == pb_idx and tr.last_zone_maneuver_t == 10.0
+
+    trks = O1B.ensure_o1_trackers(ctrl2)
+    trks[0].note_maneuver(pb_idx, 10.0)
+    snap_cd = BR.BranchSnapshot.capture(st2, ctrl2)
+    _, ctrl_cd = snap_cd.gather([0, 0])
+    assert ctrl_cd.o1_trackers[0].last_zone_maneuver == pb_idx and ctrl_cd.o1_trackers[0].last_zone_maneuver_t == 10.0
+    assert ctrl_cd.o1_trackers[1].last_zone_maneuver == pb_idx and ctrl_cd.o1_trackers[1].last_zone_maneuver_t == 10.0
+    ctrl_cd.o1_trackers[0].note_maneuver(rr_idx, 20.0)
+    assert ctrl_cd.o1_trackers[1].last_zone_maneuver == pb_idx and ctrl_cd.o1_trackers[1].last_zone_maneuver_t == 10.0
+
+
+def test_astra_3_microfixes_bounds_stale_g0_keep_dominance():
+    """Verifies Astra 6.2's micro-fixes:
+      1. Flat-map (nav=None, blocked=None) G2 & G3 final world positions (including released +-80m posts) stay in [-480, 480].
+      2. Stale rear G0 zone in non-LS mode anchors G2 to f_g0_live_rear instead of pulling G2 back toward stale rear G0.
+      3. KEEP-only dominance relaxation up to 0.88 when >= 4 active maneuvers have >= 1 label (still 0.80 otherwise)."""
+    from net.common import branch_rollout as BR
+    from net.operative import o1_branch as O1B
+    from net.tactic import escort as ESC
+    from sim.params import load as load_params
+
+    P = load_params()
+    tac_p = _load_tac_player("cpu")
+
+    # 1. Flat map (nav=None, blocked=None) near map edge -> G2 and G3 (both guarding & released +-80m) stay inside [-480, 480]
+    st, card, maps = BR.build_showcase_batch(1, per_side=20, map_name="flat", P=P, device="cpu", attacker=1)
+    u = st.u
+    own = (u["side"][0] == 1) & (u["men"][0] > 0)
+    sh = own & (u["range"][0] > 0)
+    mel = own & ~sh & ~u["lord"][0]
+    en = (u["side"][0] == 2) & (u["men"][0] > 0)
+    for k, i in enumerate(mel.nonzero()[:, 0].tolist()):
+        u["x"][0, i] = 460.0
+        u["z"][0, i] = 430.0 + (k - 4) * 10.0
+    for k, i in enumerate(sh.nonzero()[:, 0].tolist()):
+        u["x"][0, i] = 440.0
+        u["z"][0, i] = 380.0 + (k - 4) * 10.0
+    for k, i in enumerate(en.nonzero()[:, 0].tolist()):
+        u["x"][0, i] = 460.0
+        u["z"][0, i] = 490.0
+    u["b"][0, own] = 0.0
+    u["vis"][0, en] = True
+    ctrl = BR.StackController(st, card, P, tac_p, att=[1], map_names=maps, visible=True)
+    ctrl.level.geo.nav = None
+    ctrl.level.geo.blocked = None
+    raw = ctrl.seer.raw(st)
+    ctrl.tick_tactic(st, raw)
+    # Apply near edge on flat map
+    ctrl.level.geo._apply(ctrl.wrap, raw, 0, (470.0, 470.0, 0.0), ctrl.units, allow_ranged_retire=False)
+    tac = ctrl.tac
+    for r_idx in (2, 3):
+        hr = math.radians(float(tac.heading[r_idx].item()))
+        c_r, s_r = math.cos(hr), math.sin(hr)
+        cx_r, cz_r = float(tac.cx[r_idx].item()), float(tac.cz[r_idx].item())
+        assert -480.01 <= cx_r <= 480.01 and -480.01 <= cz_r <= 480.01
+        for j in (tac.mine[r_idx] & tac.fr_on[r_idx]).nonzero()[:, 0].tolist():
+            wx = cx_r + float(tac.fr["s"][r_idx, j].item()) * c_r + float(tac.fr["f"][r_idx, j].item()) * s_r
+            wz = cz_r - float(tac.fr["s"][r_idx, j].item()) * s_r + float(tac.fr["f"][r_idx, j].item()) * c_r
+            assert -480.01 <= wx <= 480.01 and -480.01 <= wz <= 480.01, f"r={r_idx} slot={j} OOB ({wx:.1f},{wz:.1f})"
+    # Also test released G3 +-80m posts near x=460 edge
+    ctrl.wrap._escort_state[0]["released"] = True
+    ESC.sync_escort_to_ranged_zone(ctrl.wrap, raw, 0)
+    hr3 = math.radians(float(tac.heading[3].item()))
+    c3, s3 = math.cos(hr3), math.sin(hr3)
+    cx3, cz3 = float(tac.cx[3].item()), float(tac.cz[3].item())
+    for ei in ctrl.wrap._escort_state[0]["wings"]:
+        wx = cx3 + float(tac.fr["s"][3, ei].item()) * c3 + float(tac.fr["f"][3, ei].item()) * s3
+        wz = cz3 - float(tac.fr["s"][3, ei].item()) * s3 + float(tac.fr["f"][3, ei].item()) * c3
+        assert -480.01 <= wx <= 480.01 and -480.01 <= wz <= 480.01, f"Released G3 slot={ei} OOB ({wx:.1f},{wz:.1f})"
+
+    # 2. Stale rear G0 zone in non-LS follow_ranged_on_lm: G0 fought forward to x=+120 while stale G0 zone sits at x=-120
+    st2, card2, maps2 = BR.build_showcase_batch(1, per_side=20, map_name="flat", P=P, device="cpu", attacker=1)
+    u2 = st2.u
+    own2 = (u2["side"][0] == 1) & (u2["men"][0] > 0)
+    sh2 = own2 & (u2["range"][0] > 0)
+    mel2 = own2 & ~sh2 & ~u2["lord"][0]
+    en2 = (u2["side"][0] == 2) & (u2["men"][0] > 0)
+    for k, i in enumerate(mel2.nonzero()[:, 0].tolist()):
+        u2["x"][0, i] = 120.0
+        u2["z"][0, i] = (k - 4) * 14.0
+    for k, i in enumerate(sh2.nonzero()[:, 0].tolist()):
+        u2["x"][0, i] = -80.0
+        u2["z"][0, i] = (k - 4) * 14.0
+    for k, i in enumerate(en2.nonzero()[:, 0].tolist()):
+        u2["x"][0, i] = 280.0
+        u2["z"][0, i] = (k - 4) * 14.0
+    u2["b"][0, own2] = 90.0
+    u2["vis"][0, en2] = True
+    ctrl2 = BR.StackController(st2, card2, P, tac_p, att=[1], map_names=maps2, visible=True)
+    raw2 = ctrl2.seer.raw(st2)
+    ctrl2.tick_tactic(st2, raw2)
+    # Artificially place G0's assigned zone way behind live G0 (stale rear zone at x=-120)
+    ctrl2.tac.cx[0] = -120.0
+    ctrl2.tac.cz[0] = 0.0
+    ctrl2.tac.heading[0] = 90.0
+    ctrl2.level.geo.nav = None
+    ctrl2.level.geo.blocked = None
+    moved = ctrl2.level.geo.follow_ranged_on_lm(ctrl2.wrap, raw2, card2, 0, ctrl2.units, own_rng=150.0, visible=True, sec=60.0)
+    assert moved is True
+    # G2 should advance behind LIVE G0 (x ~ +50..+80), NOT get pulled back behind stale G0 zone (x=-120)!
+    assert float(ctrl2.tac.cx[2].item()) > 20.0, f"G2 pulled back by stale G0 zone! cx2={float(ctrl2.tac.cx[2].item()):.1f}"
+
+    # 3. KEEP-only dominance guard (0.88 allowed with >= 4 active maneuvers; 0.80 otherwise)
+    rng = np.random.default_rng(7)
+    N = 100
+    X_d = rng.normal(size=(N, O1B.O1_DIM)).astype(np.float32)
+    L_d = np.ones((N, O1B.N_MANEUVERS), dtype=bool)
+    # 85% KEEP + 4 distinct active maneuvers (4+4+4+3 = 15) -> PASSES (<= 0.88)
+    Q_ok = np.full((N, O1B.N_MANEUVERS), 0.01, dtype=np.float32)
+    labs_ok = [0] * 85 + [1] * 4 + [2] * 4 + [3] * 4 + [5] * 3
+    for i, lb in enumerate(labs_ok):
+        Q_ok[i, lb] = 0.93
+    _, inf_ok = O1B.train_o1_from_dataset(X_d, L_d, Q_ok, epochs=5, device="cpu", seed=1)
+    assert inf_ok["aborted"] is False
+    # 85% KEEP + only 2 active maneuvers -> ABORTS (> 0.80)
+    Q_few = np.full((N, O1B.N_MANEUVERS), 0.01, dtype=np.float32)
+    labs_few = [0] * 85 + [1] * 8 + [2] * 7
+    for i, lb in enumerate(labs_few):
+        Q_few[i, lb] = 0.93
+    _, inf_few = O1B.train_o1_from_dataset(X_d, L_d, Q_few, epochs=5, device="cpu", seed=1)
+    assert inf_few["aborted"] is True
+    # 82% ASSAULT_FRONT + 4 other maneuvers -> ABORTS (> 0.80 for non-KEEP!)
+    Q_nk = np.full((N, O1B.N_MANEUVERS), 0.01, dtype=np.float32)
+    labs_nk = [3] * 82 + [0] * 6 + [1] * 4 + [2] * 4 + [5] * 4
+    for i, lb in enumerate(labs_nk):
+        Q_nk[i, lb] = 0.93
+    _, inf_nk = O1B.train_o1_from_dataset(X_d, L_d, Q_nk, epochs=5, device="cpu", seed=1)
+    assert inf_nk["aborted"] is True
+
+
+
+
 
 
 

@@ -197,6 +197,19 @@ def _preserve_g2_spacing(s_map, f_map, sh_slots, min_lat=26.0, min_row_depth=22.
     return new_s, new_f, changed
 
 
+def _live_g0_rear_f(S_b, inf_live_sl, s_axis, c_axis):
+    """Actual live rear-row forward projection (q25 minus 4m half-depth) of standing G0 infantry units
+    along unit axis `(s_axis, c_axis)`. Returns None if no standing G0 units exist."""
+    if not inf_live_sl:
+        return None
+    I = TR.I
+    vals = torch.tensor(
+        [float(S_b[ii, I["x"]].item()) * s_axis + float(S_b[ii, I["z"]].item()) * c_axis for ii in inf_live_sl],
+        dtype=torch.float32,
+    )
+    return float(torch.quantile(vals, 0.25).item()) - 4.0
+
+
 class OpScript:
     def __init__(self, arm, names=None, B=1, blocked=None, nav=None):
         assert arm in ARMS, arm
@@ -371,14 +384,25 @@ class OpScript:
             z0 + (B.shape[0] - 1) * st - margin,
         )
 
-    def _pt_blocked_or_oob(self, x, z, margin=28.0):
-        """True if world point (x, z) lies outside safe map bounds or within blocked_r_m of impassable terrain."""
+    def _bounds_xy(self, margin=32.0):
+        """Playable (x_min, x_max, z_min, z_max) clamped inside [-480.0, 480.0] even when nav/blocked is None."""
+        lim = min(480.0, max(0.0, 512.0 - float(margin)))
+        if self.nav is not None:
+            xb0, xb1, zb0, zb1 = self.nav.bounds(margin=margin)
+            return max(-480.0, xb0), min(480.0, xb1), max(-480.0, zb0), min(480.0, zb1)
+        if self.blocked is not None:
+            xb0, xb1, zb0, zb1 = self._map_bounds_xy(margin)
+            return max(-480.0, xb0), min(480.0, xb1), max(-480.0, zb0), min(480.0, zb1)
+        return (-lim, lim, -lim, lim)
+
+    def _pt_blocked_or_oob(self, x, z, margin=32.0):
+        """True if world point (x, z) lies outside safe map bounds [-480, 480] or within blocked_r_m of impassable terrain."""
+        xb0, xb1, zb0, zb1 = self._bounds_xy(margin)
+        if x < xb0 or x > xb1 or z < zb0 or z > zb1:
+            return True
         if self.blocked is None:
             return False
         B, x0, z0, st = self.blocked
-        xb0, xb1, zb0, zb1 = self._map_bounds_xy(margin)
-        if x < xb0 or x > xb1 or z < zb0 or z > zb1:
-            return True
         r = int(math.ceil(float(self.c["blocked_r_m"]) / st))
         ix, iz = int(round((x - x0) / st)), int(round((z - z0) / st))
         if not (0 <= ix < B.shape[1] and 0 <= iz < B.shape[0]):
@@ -386,35 +410,31 @@ class OpScript:
         return bool(B[max(iz - r, 0):iz + r + 1, max(ix - r, 0):ix + r + 1].max() > 0)
 
     def _clamp_pt(self, px, pz, margin=45.0):
-        """Clamp world point (px, pz) inside playable nav/map bounds with `margin`."""
-        if self.nav is not None:
-            return self.nav.clamp_xy(px, pz, margin=margin)
-        if self.blocked is not None:
-            xb0, xb1, zb0, zb1 = self._map_bounds_xy(margin)
-            return max(xb0, min(xb1, px)), max(zb0, min(zb1, pz))
-        return px, pz
+        """Clamp world point (px, pz) inside playable nav/map bounds (always within [-480.0, 480.0])."""
+        xb0, xb1, zb0, zb1 = self._bounds_xy(margin)
+        return max(xb0, min(xb1, float(px))), max(zb0, min(zb1, float(pz)))
 
     def _safe_rigid_pull_back(self, cx2, cz2, h2_deg, pull_f, s_fwd, c_fwd, sh_sl, s_map, f_map,
                               hz2=None, dz2=None, hw_map=None, hd_map=None):
         """Rigidly pull G2 center backwards by `pull_f` along `(s_fwd, c_fwd)` while guaranteeing
-        in-bounds (`_clamp_pt`) and passable (`_pt_blocked_or_oob`) placement for all shooter slots.
+        in-bounds (`_clamp_pt` within [-480, 480]) and passable (`_pt_blocked_or_oob`) placement for all shooter slots.
         Returns `(new_cx2, new_cz2, per_slot_overrides)`."""
         h2_rad = float(h2_deg) * TR.DEG
         c2, s2 = math.cos(h2_rad), math.sin(h2_rad)
 
         def _bad_cnt(tx, tz, ov=None):
             ov = ov or {}
-            cnt = 1 if self._pt_blocked_or_oob(tx, tz, margin=28.0) else 0
+            cnt = 1 if self._pt_blocked_or_oob(tx, tz, margin=32.0) else 0
             for i in sh_sl:
                 ns, nf = ov.get(i, (s_map[i], f_map[i]))
                 wx = tx + ns * c2 + nf * s2
                 wz = tz - ns * s2 + nf * c2
-                if self._pt_blocked_or_oob(wx, wz, margin=28.0):
+                if self._pt_blocked_or_oob(wx, wz, margin=32.0):
                     cnt += 1
             return cnt
 
-        tx, tz = self._clamp_pt(cx2 - pull_f * s_fwd, cz2 - pull_f * c_fwd, margin=28.0)
-        if self.blocked is None or _bad_cnt(tx, tz) == 0:
+        tx, tz = self._clamp_pt(cx2 - pull_f * s_fwd, cz2 - pull_f * c_fwd, margin=32.0)
+        if _bad_cnt(tx, tz) == 0:
             return tx, tz, {}
 
         # Try clearing blocked/OOB slots at pulled position without moving forward (max_fwd_off=0.0)
@@ -422,7 +442,7 @@ class OpScript:
             tx, tz, h2_deg, sh_sl, s_map, f_map,
             hz2=hz2, dz2=dz2, hw_map=hw_map, hd_map=hd_map, max_fwd_off=0.0,
         )
-        rx, rz = self._clamp_pt(rx, rz, margin=28.0)
+        rx, rz = self._clamp_pt(rx, rz, margin=32.0)
         best = (_bad_cnt(rx, rz, ov), 0.0, rx, rz, ov)
         if best[0] == 0:
             return rx, rz, ov
@@ -430,7 +450,7 @@ class OpScript:
         # Fallback: test partial rigid backward pulls (0.75, 0.5, 0.25, 0.0) clamped in-bounds,
         # preferring fewest blocked/OOB slots then largest backward pull
         for frac in (0.75, 0.5, 0.25, 0.0):
-            px, pz = self._clamp_pt(cx2 - frac * pull_f * s_fwd, cz2 - frac * pull_f * c_fwd, margin=28.0)
+            px, pz = self._clamp_pt(cx2 - frac * pull_f * s_fwd, cz2 - frac * pull_f * c_fwd, margin=32.0)
             bc = _bad_cnt(px, pz)
             cand = (bc, 1.0 - frac, px, pz, {})
             if cand < best:
@@ -462,11 +482,11 @@ class OpScript:
         3. If isolated boulders still touch 1-2 individual slots, nudge ONLY those slots to the nearest passable
            point inside Group 2's zone while keeping >= 22 m separation from every other shooter frame.
         Returns (cx2_new, cz2_new, per_slot_sf_overrides {slot: (s_new, f_new)})."""
-        if self.blocked is None or not sh_slots:
+        if not sh_slots:
             return cx2, cz2, {}
         hr = h2_deg * TR.DEG
         c, sn = math.cos(hr), math.sin(hr)
-        xb0, xb1, zb0, zb1 = self._map_bounds_xy(28.0)
+        xb0, xb1, zb0, zb1 = self._bounds_xy(32.0)
 
         # Step 1: rigid map-bounds clamp so entire formation stays inside playable area
         xs = [cx2 + s_map[i] * c + f_map[i] * sn for i in sh_slots]
@@ -672,6 +692,7 @@ class OpScript:
             return False
 
         inf_sl = (tac.mine[r0] & ok & tac.fr_on[r0]).nonzero()[:, 0].tolist()
+        inf_live_sl = (tac.mine[r0] & ok).nonzero()[:, 0].tolist()
         if inf_sl:
             g0_new_pts = [
                 (
@@ -684,10 +705,17 @@ class OpScript:
             ]
             g0_mx = sum(p[0] for p in g0_new_pts) / len(g0_new_pts)
             g0_mz = sum(p[1] for p in g0_new_pts) / len(g0_new_pts)
-            f_g0_rear = min(px * s1 + pz * c1 for px, pz in g0_new_pts) - 4.0
+            f_g0_zone_rear = min(px * s1 + pz * c1 for px, pz in g0_new_pts) - 4.0
         else:
             g0_mx, g0_mz = float(zx0), float(zz0)
-            f_g0_rear = g0_mx * s1 + g0_mz * c1 - 4.0
+            f_g0_zone_rear = g0_mx * s1 + g0_mz * c1 - 4.0
+        f_g0_live_rear = _live_g0_rear_f(S, inf_live_sl, s1, c1)
+        if f_g0_live_rear is not None:
+            f_g0_rear = f_g0_live_rear
+            g0_mx = float(S[inf_live_sl, I["x"]].float().mean().item())
+            g0_mz = float(S[inf_live_sl, I["z"]].float().mean().item())
+        else:
+            f_g0_rear = f_g0_zone_rear
         max_g2_front = max(px * s1 + pz * c1 + 4.0 for px, pz in g2_cur_pts)
         # Verify current G2 frames stay strictly behind new G0 rear edge by >= 18 m AND not lagging > 80 m edge-to-edge
         # (using edge gap instead of centroid-to-centroid so deep 2-row G0+G2 grids don't defeat the 28m deadband!).
@@ -785,12 +813,31 @@ class OpScript:
                 new_h0_deg = self._enemy_heading_deg(raw, b, ref_x0, ref_z0, new_h0_deg, own_sd0, visible=True)
             new_h0 = new_h0_deg * TR.DEG
             c1, s1 = math.cos(new_h0), math.sin(new_h0)
-            cx2 = zx0 + s_rel * c1 + f_rel * s1
-            cz2 = zz0 - s_rel * s1 + f_rel * c1
-            # For forward LR/LM moves, avoid dragging Group 2 backwards ONLY if old G2 remains strictly behind new G0
-            # (by >= 28 m) AND still within cohesive 75 m follow distance; NEVER allow G2 to stay ahead of G0!
+            # Anchor G2 behind ACTUAL LIVE standing G0 infantry (NOT G0's projected future zone 180m downfield!)
+            # When G0's projected zone is far ahead of live G0 (e.g. PRESS_BATTERY / ASSAULT_FRONT march), pull the
+            # G2 anchor back onto actual live G0 so G2 NEVER outruns our infantry into enemy jaws!
+            h0_g_rad0 = zh0 * TR.DEG
+            c0_g0, s0_g0 = math.cos(h0_g_rad0), math.sin(h0_g_rad0)
+            inf_fr0 = (tac.mine[r0] & ok_b0 & tac.fr_on[r0]).nonzero()[:, 0].tolist()
+            inf_live0 = (tac.mine[r0] & ok_b0).nonzero()[:, 0].tolist()
+            g0_base_f0 = zx0 * s0_g0 + zz0 * c0_g0
+            if inf_fr0:
+                f_g0_zone_rear0 = min(
+                    g0_base_f0 + (float(frames[ii][1]) if (frames and ii in frames) else float(tac.fr["f"][r0, ii].item()))
+                    for ii in inf_fr0
+                ) - 4.0
+            else:
+                f_g0_zone_rear0 = g0_base_f0 - 4.0
+            f_g0_live_rear0 = _live_g0_rear_f(S_b0, inf_live0, s0_g0, c0_g0)
+            excess_proj0 = max(0.0, f_g0_zone_rear0 - f_g0_live_rear0) if f_g0_live_rear0 is not None else 0.0
+            anc_x0 = zx0 - excess_proj0 * s0_g0
+            anc_z0 = zz0 - excess_proj0 * c0_g0
+            cx2 = anc_x0 + s_rel * c1 + f_rel * s1
+            cz2 = anc_z0 - s_rel * s1 + f_rel * c1
+            # For forward LR/LM moves, avoid dragging Group 2 backwards ONLY if old G2 remains strictly behind G0
+            # (by >= 28 m) AND still within cohesive 75 m follow distance; NEVER allow G2 to stay ahead of live G0!
             old_cx2, old_cz2 = float(g.cx[b, 2].item()), float(g.cz[b, 2].item())
-            old_behind_new = (old_cx2 - zx0) * s1 + (old_cz2 - zz0) * c1
+            old_behind_new = (old_cx2 - anc_x0) * s1 + (old_cz2 - anc_z0) * c1
             if (not allow_ranged_retire) and frames is None and ((cx2 - old_cx2) * s1 + (cz2 - old_cz2) * c1) < -10.0:
                 if -75.0 <= old_behind_new <= -28.0:
                     cx2, cz2 = old_cx2, old_cz2
@@ -843,18 +890,24 @@ class OpScript:
                 r2_overrides.update(clr_overrides)
                 # Strict post-shift G2-behind-G0 invariant in world coordinates onto G0's forward axis (s0_g, c0_g)
                 # (exact even when G0 heading zh0 and G2 heading new_h0_deg differ!):
-                # EVERY G2 shooter's front edge (+4m) must sit >= 18.0 m behind G0's rear edge (-4m).
+                # EVERY G2 shooter's front edge (+4m) must sit >= 18.0 m behind min(G0_zone_rear, G0_live_rear).
                 h0_g_rad = zh0 * TR.DEG
                 c0_g, s0_g = math.cos(h0_g_rad), math.sin(h0_g_rad)
                 g0_base_f = zx0 * s0_g + zz0 * c0_g
+                inf_live_sl = (tac.mine[r0] & ok_b).nonzero()[:, 0].tolist()
                 if inf_sl:
                     g0_f_vals = [
                         g0_base_f + (float(frames[ii][1]) if (frames and ii in frames) else float(tac.fr["f"][r0, ii].item()))
                         for ii in inf_sl
                     ]
-                    f_g0_rear = min(g0_f_vals) - 4.0
+                    f_g0_zone_rear = min(g0_f_vals) - 4.0
                 else:
-                    f_g0_rear = g0_base_f - 4.0
+                    f_g0_zone_rear = g0_base_f - 4.0
+                f_g0_live_rear = _live_g0_rear_f(S_b, inf_live_sl, s0_g, c0_g)
+                if allow_ranged_retire:
+                    f_g0_rear = min(f_g0_zone_rear, f_g0_live_rear) if f_g0_live_rear is not None else f_g0_zone_rear
+                else:
+                    f_g0_rear = f_g0_live_rear if f_g0_live_rear is not None else f_g0_zone_rear
                 g2_limit_center_f = f_g0_rear - 18.0 - 4.0
                 cur_sf = {i: r2_overrides.get(i, (s_map[i], f_map[i])) for i in sh_sl}
                 cur_s_m = {i: cur_sf[i][0] for i in sh_sl}
@@ -879,8 +932,8 @@ class OpScript:
                     if rem_excess > 0.0 and abs((new_h0_deg - zh0 + 180.0) % 360.0 - 180.0) <= 60.0:
                         # Rigidly pull ALL shooters' local f back together only if passable & in-bounds
                         cand_ov = {i: (ns, nf - rem_excess) for i, (ns, nf) in cur_sf.items()}
-                        if self.blocked is None or all(
-                            not self._pt_blocked_or_oob(cx2 + ns * c1 + nf * s1, cz2 - ns * s1 + nf * c1, margin=28.0)
+                        if all(
+                            not self._pt_blocked_or_oob(cx2 + ns * c1 + nf * s1, cz2 - ns * s1 + nf * c1, margin=32.0)
                             for ns, nf in cand_ov.values()
                         ):
                             r2_overrides.update(cand_ov)
@@ -929,12 +982,18 @@ class OpScript:
             S_chk = raw[b]
             ok_chk = (S_chk[:, TR.I["alive"]] > 0) & ~(S_chk[:, TR.I["r"]] > 0)
             inf_chk = (tac.mine[r0] & ok_chk & tac.fr_on[r0]).nonzero()[:, 0].tolist()
+            inf_live_chk = (tac.mine[r0] & ok_chk).nonzero()[:, 0].tolist()
             sh_chk = (tac.mine[r2] & ok_chk & tac.fr_on[r2]).nonzero()[:, 0].tolist()
             if sh_chk:
                 if inf_chk:
-                    f_g0_rear_f = min(g0_cx_f * s_f + g0_cz_f * c_f + float(tac.fr["f"][r0, ii].item()) for ii in inf_chk) - 4.0
+                    f_g0_zone_rear_f = min(g0_cx_f * s_f + g0_cz_f * c_f + float(tac.fr["f"][r0, ii].item()) for ii in inf_chk) - 4.0
                 else:
-                    f_g0_rear_f = g0_cx_f * s_f + g0_cz_f * c_f - 4.0
+                    f_g0_zone_rear_f = g0_cx_f * s_f + g0_cz_f * c_f - 4.0
+                f_g0_live_rear_f = _live_g0_rear_f(S_chk, inf_live_chk, s_f, c_f)
+                if allow_ranged_retire:
+                    f_g0_rear_f = min(f_g0_zone_rear_f, f_g0_live_rear_f) if f_g0_live_rear_f is not None else f_g0_zone_rear_f
+                else:
+                    f_g0_rear_f = f_g0_live_rear_f if f_g0_live_rear_f is not None else f_g0_zone_rear_f
                 s_chk_m = {ii: float(tac.fr["s"][r2, ii].item()) for ii in sh_chk}
                 f_chk_m = {ii: float(tac.fr["f"][r2, ii].item()) for ii in sh_chk}
                 max_g2_wf = max(
@@ -963,8 +1022,29 @@ class OpScript:
                         tac.fr["s"][r2, ii] = ns
                         tac.fr["f"][r2, ii] = nf
                         tac.fr_on[r2, ii] = True
+                # Guarantee every final G2 world position lies strictly inside [-480, 480] / map bounds even on flat maps!
+                xb0_g2, xb1_g2, zb0_g2, zb1_g2 = self._bounds_xy(32.0)
+                g2_cx_cl = max(xb0_g2, min(xb1_g2, float(tac.cx[r2].item())))
+                g2_cz_cl = max(zb0_g2, min(zb1_g2, float(tac.cz[r2].item())))
+                tac.cx[r2] = g2_cx_cl
+                tac.cz[r2] = g2_cz_cl
+                side.groups0.cx[b, 2] = g2_cx_cl
+                side.groups0.cz[b, 2] = g2_cz_cl
+                for ii in sh_chk:
+                    si_cur = float(tac.fr["s"][r2, ii].item())
+                    fi_cur = float(tac.fr["f"][r2, ii].item())
+                    wx_i = g2_cx_cl + si_cur * c2_f + fi_cur * s2_f
+                    wz_i = g2_cz_cl - si_cur * s2_f + fi_cur * c2_f
+                    wx_c = max(xb0_g2, min(xb1_g2, wx_i))
+                    wz_c = max(zb0_g2, min(zb1_g2, wz_i))
+                    if abs(wx_c - wx_i) > 1e-4 or abs(wz_c - wz_i) > 1e-4:
+                        dx_i, dz_i = wx_c - g2_cx_cl, wz_c - g2_cz_cl
+                        tac.fr["s"][r2, ii] = dx_i * c2_f - dz_i * s2_f
+                        tac.fr["f"][r2, ii] = dx_i * s2_f + dz_i * c2_f
         # Sync G3 escort corners rigidly with translated G2 zone so escorts move in lockstep with shooters
-        if getattr(side, "escort_group", False) and getattr(side, "escort", None) is not None and tac.G >= 4 and bool(task[b, 2]):
+        if getattr(side, "escort_group", False) and getattr(side, "escort", None) is not None and tac.G >= 4 and (
+            bool(task[b, 2]) or (not bool(g.on[b, 2]) and bool(task[b, 0]))
+        ):
             from net.tactic import escort as ESC
             ESC.sync_escort_to_ranged_zone(side, raw, b)
         if units is None:
@@ -1062,21 +1142,9 @@ class OpScript:
         fr, dp, bb = S[:, I["front"]].float(), S[:, I["depth"]].float(), S[:, I["b"]].float()
         ext = extent(fr, dp, bb, ux, uz)
         en_front = float((along - ext)[en_ok].min())
+        # Non-LS cohesive follow: anchor strictly to ACTUAL LIVE standing G0 infantry rear (never a stale rear G0 zone!)
         inf_rear = float(torch.quantile(along[inf_ok], 0.25).item()) - 4.0
-        # Anchor inf_rear against G0 assigned frames too so routing front infantry never makes rear jump forward!
         inf_fr_sl = (inf_ok & tac.fr_on[r0]).nonzero()[:, 0].tolist()
-        if inf_fr_sl:
-            h0_rad = float(tac.heading[r0].item()) * TR.DEG
-            c0_f, s0_f = math.cos(h0_rad), math.sin(h0_rad)
-            g0x_f, g0z_f = float(tac.cx[r0].item()), float(tac.cz[r0].item())
-            fr_al = [
-                ((g0x_f + float(tac.fr["s"][r0, ii].item()) * c0_f + float(tac.fr["f"][r0, ii].item()) * s0_f) - inf_cx) * ux
-                + ((g0z_f - float(tac.fr["s"][r0, ii].item()) * s0_f + float(tac.fr["f"][r0, ii].item()) * c0_f) - inf_cz) * uz
-                for ii in inf_fr_sl
-            ]
-            inf_fr_rear = float(torch.quantile(torch.tensor(fr_al, dtype=torch.float32), 0.25).item()) - 4.0
-            if abs(inf_fr_rear - inf_rear) <= 60.0:
-                inf_rear = min(inf_rear, inf_fr_rear)
         sh_front_cur = float(along[sh_ok].max())
         sh_med_cur = float(along[sh_ok].median().item())
 
@@ -1219,7 +1287,10 @@ class OpScript:
                 h0_lm = float(tac.heading[r0].item()) * TR.DEG
                 c0_lm, s0_lm = math.cos(h0_lm), math.sin(h0_lm)
                 g0_cx_lm, g0_cz_lm = float(tac.cx[r0].item()), float(tac.cz[r0].item())
-                f_g0_rear_h0 = min(g0_cx_lm * s0_lm + g0_cz_lm * c0_lm + float(tac.fr["f"][r0, ii].item()) for ii in inf_fr_sl) - 4.0
+                f_g0_zone_h0 = min(g0_cx_lm * s0_lm + g0_cz_lm * c0_lm + float(tac.fr["f"][r0, ii].item()) for ii in inf_fr_sl) - 4.0
+                f_g0_live_h0 = _live_g0_rear_f(S, inf_ok.nonzero()[:, 0].tolist(), s0_lm, c0_lm)
+                # Non-LS cohesive follow: anchor to live G0 rear so a stale rear G0 zone never pulls G2 backwards!
+                f_g0_rear_h0 = f_g0_live_h0 if f_g0_live_h0 is not None else f_g0_zone_h0
                 max_g2_h0 = max(
                     (g2_cx_now + s_now_m[ii] * c2_now + f_now_m[ii] * s2_now) * s0_lm
                     + (g2_cz_now - s_now_m[ii] * s2_now + f_now_m[ii] * c2_now) * c0_lm
@@ -1247,6 +1318,25 @@ class OpScript:
                     tac.fr["s"][r2, ii] = ns
                     tac.fr["f"][r2, ii] = nf
                     tac.fr_on[r2, ii] = True
+            # Guarantee every final G2 world position lies strictly inside [-480, 480] / map bounds even on flat maps!
+            xb0_lm, xb1_lm, zb0_lm, zb1_lm = self._bounds_xy(32.0)
+            g2_cx_cl = max(xb0_lm, min(xb1_lm, float(tac.cx[r2].item())))
+            g2_cz_cl = max(zb0_lm, min(zb1_lm, float(tac.cz[r2].item())))
+            tac.cx[r2] = g2_cx_cl
+            tac.cz[r2] = g2_cz_cl
+            side.groups0.cx[b, 2] = g2_cx_cl
+            side.groups0.cz[b, 2] = g2_cz_cl
+            for ii in sh_sl:
+                si_cur = float(tac.fr["s"][r2, ii].item())
+                fi_cur = float(tac.fr["f"][r2, ii].item())
+                wx_i = g2_cx_cl + si_cur * c2_now + fi_cur * s2_now
+                wz_i = g2_cz_cl - si_cur * s2_now + fi_cur * c2_now
+                wx_c = max(xb0_lm, min(xb1_lm, wx_i))
+                wz_c = max(zb0_lm, min(zb1_lm, wz_i))
+                if abs(wx_c - wx_i) > 1e-4 or abs(wz_c - wz_i) > 1e-4:
+                    dx_i, dz_i = wx_c - g2_cx_cl, wz_c - g2_cz_cl
+                    tac.fr["s"][r2, ii] = dx_i * c2_now - dz_i * s2_now
+                    tac.fr["f"][r2, ii] = dx_i * s2_now + dz_i * c2_now
         if getattr(side, "escort_group", False) and getattr(side, "escort", None) is not None and tac.G >= 4:
             from net.tactic import escort as ESC
             ESC.sync_escort_to_ranged_zone(side, raw, b)

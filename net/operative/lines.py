@@ -35,7 +35,48 @@ INPUT = ("att", "t", "own_n", "own_melee", "e_n", "gap", "e_right", "e_fwd", "u_
 MOTION = ("own_v_mean", "own_v_max", "e_close_mean", "e_close_max", "e_v_mean", "e_v_max", "comer")
 PLACE_M = 1024.0      # (operative.json place_m: positions / 1024 m)
 SPEED_MS = 3.0        # (speeds / 3 m/s: the infantry's run, sim/config/units.json speed.run)
-LM_DESTROY_GAP_M = 75.0   # LM (ASSAULT_FRONT) keeps cohesive verb='hold' while gap > 75m; switches to 'destroy' <= 75m
+LM_DESTROY_GAP_M = 60.0   # LM/sync_lm_verb keeps cohesive verb='hold' while real_gap > 60m; switches to 'destroy' <= 60m
+FAST_ENEMY_RUN_MS = 6.5   # Ignore isolated fast wolf-rats / light cav (run >= 6.5 m/s) unless no slow enemies remain
+
+
+def real_g0_enemy_gap(side, raw, card, b, visible=True):
+    """True 2D physical distance (meters) from actual live standing G0 infantry units (`raw["x"], raw["z"]`)
+    to the nearest standing non-fast enemy main-body unit (infantry / monsters / ranged — ignoring isolated
+    fast wolf-rats / light cav with `run >= 6.5` unless no slow enemies remain).
+    Returns `float('inf')` if no standing G0 or no standing enemy exists."""
+    from net.tactic import side as TS
+    tac = getattr(side, "tac", None)
+    if tac is None:
+        return float("inf")
+    r0 = b * tac.G
+    I = TR.I
+    S = raw[b]
+    ok = (S[:, I["alive"]] > 0) & ~(S[:, I["r"]] > 0) & ~(S[:, I["s"]] > 0)
+    g0_ok = tac.mine[r0] & ok
+    if not bool(g0_ok.any()):
+        return float("inf")
+    own_side = int(round(float(S[g0_ok.nonzero()[0, 0], I["side"]].item())))
+    foe = ok & (S[:, I["side"]].round().long() != own_side) & (S[:, I["side"]] > 0)
+    if visible:
+        foe = foe & (S[:, I["vis"]] > 0)
+    if card is not None:
+        lord = card[b, :, TS.LORD_CARD] > 0.5
+        foe_nl = foe & ~lord
+        if bool(foe_nl.any()):
+            foe = foe_nl
+    if not bool(foe.any()):
+        return float("inf")
+    is_fast = S[:, I["run"]] >= (FAST_ENEMY_RUN_MS - 1e-4)
+    if card is not None:
+        is_fast = is_fast | (card[b, :, 5] >= (FAST_ENEMY_RUN_MS / 10.0) - 1e-4)
+    foe_main = foe & ~is_fast
+    en_use = foe_main if bool(foe_main.any()) else foe
+    gx = S[g0_ok, I["x"]].float()
+    gz = S[g0_ok, I["z"]].float()
+    ex = S[en_use, I["x"]].float()
+    ez = S[en_use, I["z"]].float()
+    dist = torch.sqrt((gx[:, None] - ex[None, :]) ** 2 + (gz[:, None] - ez[None, :]) ** 2)
+    return float(dist.min().item())
 
 
 def conf():
@@ -132,10 +173,11 @@ class Level:
         f["row"] = row
         return f
 
-    def apply(self, side, raw, b, ptr, f, units, sec):
+    def apply(self, side, raw, b, ptr, f, units, sec, card=None):
         """The pointer's zone (module doc) through opside's _apply; the order in force set (born = sec).
-        LM sets verb='destroy' (decide.VERBS index 0) and skill=1 ('attack') so melee infantry close in and engage;
-        LS / LR / L0 keep verb='hold' (decide.VERBS index 1) and skill=0 ('hold') for exact O0-1 parity."""
+        LM sets verb='destroy' (decide.VERBS index 0) and skill=1 ('attack') ONLY when real live 2D distance
+        (G0 -> nearest non-fast enemy main body) <= 60m OR G0 is already in melee; otherwise keeps verb='hold'
+        so the marching infantry wall & 18m corridors stay intact all the way to charge distance."""
         from net.tactic import decide as DC
         g = self.geo
         g.blocked = self.blocked[b]
@@ -152,8 +194,13 @@ class Level:
             skill = SKILLS.index("hold")
         elif ptr == "LM":
             zone = f["lm"] if "lm" in f else g._line(side, fc, b, 0.0)
-            gap_m = float(f.get("gap", float(fc.get("gap", 0.0))))
-            in_close = bool(f.get("melee", bool(fc.get("melee", False)))) or (gap_m <= LM_DESTROY_GAP_M)
+            S = raw[b]
+            I = TR.I
+            ok = (S[:, I["alive"]] > 0) & ~(S[:, I["r"]] > 0) & ~(S[:, I["s"]] > 0)
+            r0_chk = b * side.tac.G
+            g0_in_melee = bool((side.tac.mine[r0_chk] & ok & (S[:, I["m"]] > 0)).any().item())
+            real_gap = real_g0_enemy_gap(side, raw, card, b, visible=self.visible)
+            in_close = g0_in_melee or (real_gap <= LM_DESTROY_GAP_M)
             verb = DC.VERBS.index("destroy") if in_close else DC.VERBS.index("hold")
             skill = SKILLS.index("attack") if in_close else SKILLS.index("hold")
         elif ptr == "L0":
@@ -173,8 +220,9 @@ class Level:
 
     def sync_lm_verb(self, side, raw, card, b, f=None):
         """Upgrade G0 verb from 'hold' -> 'destroy' whenever G0 is NOT actively retreating (ptr != 'LS')
-        AND (front gap <= 75m OR any standing G0 unit is already in melee).
-        Keeps advancing infantry wall & 18m corridors intact in 'hold' while gap > 75m and not in melee!"""
+        AND (real_gap <= 60m OR any standing G0 unit is already in melee), where real_gap is the true 2D
+        physical distance from live standing G0 infantry to the nearest standing non-fast enemy main-body unit!
+        Keeps advancing infantry wall & 18m corridors intact in 'hold' all the way to 60m charge distance."""
         from net.tactic import decide as DC
         o = self.order[b] if b < len(self.order) else None
         if isinstance(o, dict) and o.get("ptr") == "LS":
@@ -188,35 +236,19 @@ class Level:
             return False
         S = raw[b]
         I = TR.I
-        ok = (S[:, I["alive"]] > 0) & ~(S[:, I["r"]] > 0)
+        ok = (S[:, I["alive"]] > 0) & ~(S[:, I["r"]] > 0) & ~(S[:, I["s"]] > 0)
         g0_in_melee = bool((tac.mine[r0] & ok & (S[:, I["m"]] > 0)).any().item())
-        if g0_in_melee:
-            gap_m = 0.0
-            melee = True
-        elif f is not None:
-            gap_m = float(f.get("gap", float("inf")))
-            melee = bool(f.get("melee", False))
-        else:
-            g = self.geo
-            old_e, old_rs = g.E[b], g.resel[b]
-            g.blocked = self.blocked[b]
-            g.nav = self.nav[b] if hasattr(self, "nav") else None
-            g.E[b], g.resel[b] = None, False
-            fc = g._facts(side, raw, card, b, visible=self.visible)
-            g.E[b], g.resel[b] = old_e, old_rs
-            if fc is None:
+        if not g0_in_melee:
+            real_gap = real_g0_enemy_gap(side, raw, card, b, visible=self.visible)
+            if real_gap > LM_DESTROY_GAP_M:
                 return False
-            gap_m = float(fc["gap"])
-            melee = bool(fc["melee"])
-        if melee or gap_m <= LM_DESTROY_GAP_M:
-            tac.order[r0, :len(DC.VERBS)] = 0.0
-            tac.order[r0, d_idx] = 1.0
-            if getattr(side, "groups0", None) is not None:
-                side.groups0.verb[b, 0] = d_idx
-            if isinstance(o, dict):
-                o["skill"] = SKILLS.index("attack")
-            return True
-        return False
+        tac.order[r0, :len(DC.VERBS)] = 0.0
+        tac.order[r0, d_idx] = 1.0
+        if getattr(side, "groups0", None) is not None:
+            side.groups0.verb[b, 0] = d_idx
+        if isinstance(o, dict):
+            o["skill"] = SKILLS.index("attack")
+        return True
 
     def lord(self, side, raw, b, f):
         """The lord's order of this tick after the zone's first move, at most one a tick: ('move', x, z, heading) -

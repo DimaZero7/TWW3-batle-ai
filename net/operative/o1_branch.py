@@ -72,6 +72,8 @@ MANEUVERS = (
     "ROLL_UP_FLANK",
 )
 N_MANEUVERS = len(MANEUVERS)  # 8 (O2 positional operative: +ROLL_UP_FLANK)
+ZONE_MOVING_MANEUVERS = (1, 2, 3, 5, 6)  # HOLD_CREST, ADVANCE_MIDRANGE, ASSAULT_FRONT, PRESS_BATTERY, RETIRE_REVERSE
+SAME_MANEUVER_COOLDOWN_S = 30.0
 MACRO_DIM = 50
 UNIT_COLS = 8
 DEEPSETS_DIM = 4 * UNIT_COLS  # 32 (own mean+max + enemy mean+max)
@@ -181,6 +183,8 @@ class O1Tracker:
         self.prev_sec: Optional[float] = None
         self.prev_pos: Dict[str, Tuple[float, float, bool, bool]] = {}
         self.contact_start_sec: Optional[float] = None
+        self.last_zone_maneuver: int = 0
+        self.last_zone_maneuver_t: float = -1e9
 
     def clone(self) -> "O1Tracker":
         t = O1Tracker()
@@ -189,7 +193,16 @@ class O1Tracker:
         t.prev_sec = self.prev_sec
         t.prev_pos = dict(self.prev_pos)
         t.contact_start_sec = self.contact_start_sec
+        t.last_zone_maneuver = int(self.last_zone_maneuver)
+        t.last_zone_maneuver_t = float(self.last_zone_maneuver_t)
         return t
+
+    def note_maneuver(self, maneuver_idx: int, sec: float) -> None:
+        """Record an executed maneuver; zone-moving maneuvers (1, 2, 3, 5, 6) start a 30s same-maneuver cooldown."""
+        m = int(maneuver_idx)
+        if m in ZONE_MOVING_MANEUVERS:
+            self.last_zone_maneuver = m
+            self.last_zone_maneuver_t = float(sec)
 
     def note_contact(self, sec: float, any_melee: bool) -> float:
         """Record first melee contact second and return `t_since_contact` (0.0 before first contact)."""
@@ -602,8 +615,25 @@ def has_free_flankers_on_side(side: Any, raw: torch.Tensor, b: int) -> bool:
     return bool((free_g0 | free_g3).any().item())
 
 
-def legal_o1_maneuvers(facts: Dict[str, Any]) -> List[bool]:
-    """Geometry/fact availability mask over the 8 O2 maneuvers (ZERO tactical heuristics/overrides!)."""
+def ensure_o1_trackers(ctrl: BR.StackController) -> List[O1Tracker]:
+    """Attach (or return existing) per-battle `O1Tracker` list on `ctrl` so `BranchSnapshot` clones it cleanly."""
+    trks = getattr(ctrl, "o1_trackers", None)
+    if trks is None or len(trks) != ctrl.level.B:
+        trks = [O1Tracker() for _ in range(ctrl.level.B)]
+        ctrl.o1_trackers = trks
+    return trks
+
+
+def legal_o1_maneuvers(
+    facts: Dict[str, Any],
+    *,
+    tracker: Optional[O1Tracker] = None,
+    sec: Optional[float] = None,
+) -> List[bool]:
+    """Geometry/fact availability mask over the 8 O2 maneuvers (ZERO tactical heuristics/overrides!).
+    Enforces a 30.0s same-maneuver cooldown on zone-moving maneuvers (1, 2, 3, 5, 6) so O2 chooses KEEP
+    and lets the army execute + shooters fire volleys instead of spamming the same zone move every 10s,
+    while always allowing switching to a different urgent maneuver (e.g. STOP_BRACE, RETIRE_REVERSE)."""
     melee = bool(facts.get("melee", False))
     has_crest = bool(facts.get("has_crest", False))
     has_bat = bool(facts.get("has_battery", False))
@@ -613,7 +643,7 @@ def legal_o1_maneuvers(facts: Dict[str, Any]) -> List[bool]:
     t_since_c = float(facts.get("t_since_contact", 0.0))
     en_rout = bool(facts.get("enemy_routed_any", False))
     has_flanker = bool(facts.get("has_free_flanker", True))
-    return [
+    leg = [
         True,                                                 # 0: KEEP
         has_crest and (not melee),                            # 1: HOLD_CREST
         has_rng and (not melee),                              # 2: ADVANCE_MIDRANGE
@@ -623,6 +653,20 @@ def legal_o1_maneuvers(facts: Dict[str, Any]) -> List[bool]:
         has_crest and (not melee),                            # 6: RETIRE_REVERSE
         had_c and has_flanker and (t_since_c >= 25.0 or en_rout),  # 7: ROLL_UP_FLANK (requires >=1 free flanker!)
     ]
+    last_zm = int(tracker.last_zone_maneuver) if tracker is not None else int(facts.get("last_zone_maneuver", 0))
+    last_zm_t = float(tracker.last_zone_maneuver_t) if tracker is not None else float(facts.get("last_zone_maneuver_t", -1e9))
+    cur_sec = float(sec) if sec is not None else facts.get("sec", None)
+    if (
+        cur_sec is not None
+        and last_zm in ZONE_MOVING_MANEUVERS
+        and 0 <= last_zm < len(leg)
+        and 0.0 <= (float(cur_sec) - last_zm_t) < SAME_MANEUVER_COOLDOWN_S
+    ):
+        leg[last_zm] = False
+    return leg
+
+
+mask_o1_actions = legal_o1_maneuvers
 
 
 def reflect_o1_features(x: np.ndarray) -> np.ndarray:
@@ -701,6 +745,10 @@ def extract_o1_from_sim(
         }
         (own_u if sd == 1 else en_u).append(rec)
 
+    if tracker is None:
+        trks_c = getattr(ctrl, "o1_trackers", None)
+        if trks_c is not None and b < len(trks_c):
+            tracker = trks_c[b]
     dmg_o15 = dmg_e15 = bat_d30 = bat_r30 = 0.0
     any_m_now = any(u["alive"] and (not u["routing"]) and u["melee"] for u in own_u)
     t_since_c = 0.0
@@ -728,6 +776,9 @@ def extract_o1_from_sim(
         bat_dmg_recv_30=bat_r30,
         map_half=map_half,
     )
+    facts["sec"] = float(ctrl.sec)
+    facts["last_zone_maneuver"] = int(tracker.last_zone_maneuver) if tracker is not None else 0
+    facts["last_zone_maneuver_t"] = float(tracker.last_zone_maneuver_t) if tracker is not None else -1e9
     # Sync exact ROLL_UP_FLANK free-flanker availability with side.tac (side-effect-free, never touches seer!)
     if getattr(ctrl, "wrap", None) is not None and getattr(ctrl.wrap, "tac", None) is not None:
         facts["has_free_flanker"] = bool(facts["has_free_flanker"]) and has_free_flankers_on_state(ctrl.wrap, st, b)
@@ -809,7 +860,7 @@ def extract_o1_from_live_doc(
         t_since_c = tracker.note_contact(t_s, any_m_now)
     map_half = float(nav_map.map_half) if nav_map is not None else 512.0
 
-    return _build_o1_vector(
+    feat, facts = _build_o1_vector(
         sec=t_s,
         doctrine=doctrine,
         maneuver_age=maneuver_age,
@@ -825,6 +876,10 @@ def extract_o1_from_live_doc(
         bat_dmg_recv_30=bat_r30,
         map_half=map_half,
     )
+    facts["sec"] = float(t_s)
+    facts["last_zone_maneuver"] = int(tracker.last_zone_maneuver) if tracker is not None else 0
+    facts["last_zone_maneuver_t"] = float(tracker.last_zone_maneuver_t) if tracker is not None else -1e9
+    return feat, facts
 
 
 def extract_live_o1_by_battle(
@@ -1211,9 +1266,9 @@ def apply_o1_maneuver(
         if should_cancel_backwards(name, z_target, fc, facts):
             return False
         f4["lm"] = z_target
-        ctrl.level.apply(ctrl.wrap, raw, b, "LM", f4, ctrl.units, sec)
+        ctrl.level.apply(ctrl.wrap, raw, b, "LM", f4, ctrl.units, sec, card=ctrl.setup.card)
     elif name == "STOP_BRACE":
-        ctrl.level.apply(ctrl.wrap, raw, b, "L0", f4, ctrl.units, sec)
+        ctrl.level.apply(ctrl.wrap, raw, b, "L0", f4, ctrl.units, sec, card=ctrl.setup.card)
     elif name == "PRESS_BATTERY":
         bpos = facts.get("battery_pos")
         if bpos is None:
@@ -1224,23 +1279,26 @@ def apply_o1_maneuver(
         if should_cancel_backwards(name, z_target, fc, facts):
             return False
         f4["lr"] = z_target
-        ctrl.level.apply(ctrl.wrap, raw, b, "LR", f4, ctrl.units, sec)
+        ctrl.level.apply(ctrl.wrap, raw, b, "LR", f4, ctrl.units, sec, card=ctrl.setup.card)
     elif name == "HOLD_CREST":
         cxy = facts.get("crest_xy")
         if cxy is None:
             return False
         f4["ls"] = _safe_ls_zone(cxy, facts, back_m=0.0, nav_map=nav_b)
-        ctrl.level.apply(ctrl.wrap, raw, b, "LS", f4, ctrl.units, sec)
+        ctrl.level.apply(ctrl.wrap, raw, b, "LS", f4, ctrl.units, sec, card=ctrl.setup.card)
     elif name == "RETIRE_REVERSE":
         cxy = facts.get("crest_xy")
         if cxy is None:
             return False
         f4["ls"] = _safe_ls_zone(cxy, facts, back_m=BP.REVERSE_SLOPE_BACK_M, nav_map=nav_b)
-        ctrl.level.apply(ctrl.wrap, raw, b, "LS", f4, ctrl.units, sec)
+        ctrl.level.apply(ctrl.wrap, raw, b, "LS", f4, ctrl.units, sec, card=ctrl.setup.card)
     else:
         return False
 
     ctrl.moved_t[b] = True
+    trks_c = getattr(ctrl, "o1_trackers", None)
+    if trks_c is not None and b < len(trks_c) and trks_c[b] is not None:
+        trks_c[b].note_maneuver(int(maneuver_idx), float(sec))
     ctrl.level.sync_lm_verb(ctrl.wrap, raw, ctrl.setup.card, b, f=f4)
     return True
 
@@ -2107,6 +2165,8 @@ def train_o1_from_dataset(
     device: str = "cpu",
     seed: int = 42,
     max_dominance: float = 0.80,
+    max_keep_dominance: float = 0.88,
+    min_active_maneuvers_for_keep_relax: int = 4,
 ) -> Tuple[OpBranchNet, Dict[str, Any]]:
     """Distill compact 82-dim OpBranchNet (O2: 8 maneuvers) with gentle calibrated class weighting
     (`KEEP = 1.0`, active maneuvers `pow(freq_keep / freq_c, 0.25)` clamped to `[1.0, 1.45]`),
@@ -2115,11 +2175,18 @@ def train_o1_from_dataset(
     man_names = MANEUVERS[:n_act]
     top_labs = [int(np.argmax(q_targets[i])) for i in range(X.shape[0])]
     counts = {man_names[k]: int(sum(1 for w in top_labs if w == k)) for k in range(n_act)}
-    top_share = max(counts.values()) / max(len(top_labs), 1)
-    if top_share > max_dominance:
+    top_k = max(range(n_act), key=lambda k: counts[man_names[k]])
+    top_share = counts[man_names[top_k]] / max(len(top_labs), 1)
+    n_active_present = sum(1 for k in range(1, n_act) if counts[man_names[k]] >= 1)
+    eff_max_dom = (
+        max(float(max_dominance), float(max_keep_dominance))
+        if (top_k == 0 and n_active_present >= int(min_active_maneuvers_for_keep_relax))
+        else float(max_dominance)
+    )
+    if top_share > eff_max_dom:
         return OpBranchNet(in_dim=X.shape[1], n_actions=n_act).to(device), {
             "aborted": True,
-            "reason": f"single_maneuver_dominance:{top_share:.3f}>{max_dominance:.2f}",
+            "reason": f"single_maneuver_dominance:{man_names[top_k]}:{top_share:.3f}>{eff_max_dom:.2f}",
             "label_counts": counts,
         }
 
@@ -2290,7 +2357,7 @@ def run_wagging_wolf_exam(
     ctrl = BR.StackController(st, card, P, tac_player, att=[0] * n_scenes, map_names=maps, visible=True)
     enemy_fn = make_wagging_wolf_enemy()
     crest_xy = find_best_crest_xy("ksl_plains_01", n_units=19)
-    trackers = [O1Tracker() for _ in range(n_scenes)]
+    trackers = ensure_o1_trackers(ctrl)
 
     switches = [0] * n_scenes
     last_m = [0] * n_scenes
@@ -2323,10 +2390,11 @@ def run_wagging_wolf_exam(
             lt = torch.tensor([leg], dtype=torch.bool, device=device)
             act = int(net(xt, lt)[0].argmax().item())
             executed = False
-            if act != 0 and act != last_m[b]:
+            if act != 0:
                 executed = apply_o1_maneuver(c_cur, st_cur, raw_cur, b, act, facts, sec_cur)
                 if executed:
-                    switches[b] += 1
+                    if act != last_m[b]:
+                        switches[b] += 1
                     last_m[b] = act
                     last_m_t[b] = sec_cur
             step_o1_ranged_follow(
@@ -2480,7 +2548,7 @@ def run_o1_exam(
     last_m = [0] * n_pairs
     last_m_t = [0] * n_pairs
     had_c = [False] * n_pairs
-    trackers = [O1Tracker() for _ in range(n_pairs)]
+    trackers = ensure_o1_trackers(ctrl_a)
     o1_act_counts = {m: 0 for m in MANEUVERS}
 
     def _o1_cb(st_cur, c_cur, raw_cur, sec_cur):
@@ -2546,7 +2614,7 @@ def run_o1_exam(
             if ov is not None:
                 ptr = ov
             if ptr is not None and not f4["melee"]:
-                c_cur.level.apply(c_cur.wrap, raw_cur, b, ptr, f4, c_cur.units, sec_cur)
+                c_cur.level.apply(c_cur.wrap, raw_cur, b, ptr, f4, c_cur.units, sec_cur, card=card_c)
                 c_cur.moved_t[b] = True
 
     BR.rollout_seconds(st_b, ctrl_b, en_b, limit_s, compile=compile, op_cb=_o4_cb, early_stop_ratio=3.0)
@@ -2599,7 +2667,7 @@ def _collect_o1_trajectories_and_snapshots(
     st, ctrl, en_fn, en_names, crests, docs = _build_o1_scene_batch(
         scenes, tac_player, P, device, per_side=20, enemy_override=en_ov
     )
-    trackers = [O1Tracker() for _ in range(n_b)]
+    trackers = ensure_o1_trackers(ctrl)
     had_c = [False] * n_b
     last_m_t = [0] * n_b
     sim_rows: List[np.ndarray] = []
@@ -2690,9 +2758,12 @@ def _collect_o1_trajectories_and_snapshots(
                     if ov is not None:
                         ptr = ov
                     if ptr is not None and not f4["melee"]:
-                        c_cur.level.apply(c_cur.wrap, raw_cur, b, ptr, f4, c_cur.units, sec_cur)
+                        c_cur.level.apply(c_cur.wrap, raw_cur, b, ptr, f4, c_cur.units, sec_cur, card=card_c)
                         c_cur.moved_t[b] = True
                         last_m_t[b] = sec_cur
+                        m_o4 = {"LS": 1, "LR": 2, "LM": 3}.get(ptr, 0)
+                        if m_o4:
+                            trackers[b].note_maneuver(m_o4, float(sec_cur))
 
     BR.rollout_seconds(st, ctrl, en_fn, limit_s, compile=compile, op_cb=_cb, early_stop_ratio=3.0)
     rows_arr = np.stack(sim_rows, axis=0) if sim_rows else np.zeros((0, O1_DIM), dtype=np.float32)

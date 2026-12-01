@@ -64,6 +64,24 @@ POST_HYST_M = 14.0           # corner post update hysteresis to avoid order jitt
 CORNER_MARGIN_M = 8.0        # tighter lateral clearance outside standing shooter box edge for faster intercept
 POST_FWD_OFF_M = 8.0         # slightly forward of shooter median row so halberds meet chargers BEFORE G2!
 FRAME_HALF_M = 24.0          # 48 m x 48 m escort guard frame
+MAP_BOUND_M = 480.0          # safe playable world coordinate bound [-480, 480] even on flat maps (nav=None)
+
+
+def _clamp_world_xy(px, pz, side=None, b=0, margin=32.0):
+    """Clamp world position `(px, pz)` inside playable map bounds (always within [-480.0, 480.0] even if nav is None)."""
+    lim = min(MAP_BOUND_M, max(0.0, 512.0 - float(margin)))
+    xb0, xb1, zb0, zb1 = -lim, lim, -lim, lim
+    nav_src = getattr(side, "nav", None) if side is not None else None
+    nav_b = None
+    if isinstance(nav_src, (list, tuple)) and b < len(nav_src):
+        nav_b = nav_src[b]
+    elif nav_src is not None and hasattr(nav_src, "bounds"):
+        nav_b = nav_src
+    if nav_b is not None and hasattr(nav_b, "bounds"):
+        nb0, nb1, nz0, nz1 = nav_b.bounds(margin=margin)
+        xb0, xb1 = max(-MAP_BOUND_M, float(nb0)), min(MAP_BOUND_M, float(nb1))
+        zb0, zb1 = max(-MAP_BOUND_M, float(nz0)), min(MAP_BOUND_M, float(nz1))
+    return max(xb0, min(xb1, float(px))), max(zb0, min(zb1, float(pz)))
 
 
 def _slot_no(name):
@@ -193,9 +211,21 @@ def _is_large_melee_card(card_b, j):
     return any(float(card_b[j, col].item()) > 0.5 for col in LARGE_MONSTER_COLS)
 
 
+def _mirror_g3_zone(side, tac, b, r3, cx3, cz3, h3):
+    tac.cx[r3] = cx3
+    tac.cz[r3] = cz3
+    tac.heading[r3] = h3
+    g0 = getattr(side, "groups0", None)
+    if g0 is not None and g0.G >= 4:
+        g0.cx[b, 3] = cx3
+        g0.cz[b, 3] = cz3
+        g0.heading[b, 3] = h3
+
+
 def sync_escort_to_ranged_zone(side, raw, b):
-    """Immediately translate G3 escort corner frames rigidly to match Group 2's newly shifted zone
-    (or Group 0's flanks when G3 is already released), so escorts always relocate in lockstep with G0/G2."""
+    """Immediately translate G3 escort corner frames rigidly to match Group 2's newly shifted & clamped zone
+    (NEVER jumping to G0's projected enemy-backline zone!). If G3 is released and no G2 shooters remain,
+    anchors to actual live standing G0 infantry centroid."""
     tac = side.tac
     if tac is None or tac.G < 4 or getattr(side, "escort", None) is None:
         return
@@ -207,27 +237,39 @@ def sync_escort_to_ranged_zone(side, raw, b):
     r3 = r0 + 3
     S = raw[b]
     alive = S[:, TR.I["alive"]] > 0
+    routing = (S[:, TR.I["r"]] > 0) | (S[:, TR.I["s"]] > 0)
+    stand = alive & ~routing
+    sh_mask = side.ranged[b] if getattr(side, "ranged", None) is not None else torch.zeros_like(alive)
+    sh_sl = (sh_mask & stand & tac.fr_on[r2]).nonzero()[:, 0].tolist()
     if st.get("released", False):
-        h0 = float(tac.heading[r0].item())
-        cx0, cz0 = float(tac.cx[r0].item()), float(tac.cz[r0].item())
-        tac.cx[r3] = cx0
-        tac.cz[r3] = cz0
-        tac.heading[r3] = h0
+        if sh_sl:
+            h_anc = float(tac.heading[r2].item())
+            cx_anc, cz_anc = float(tac.cx[r2].item()), float(tac.cz[r2].item())
+        else:
+            inf_ok = tac.mine[r0] & stand
+            h_anc = float(tac.heading[r0].item())
+            if bool(inf_ok.any()):
+                cx_anc = float(S[inf_ok, TR.I["x"]].float().mean().item())
+                cz_anc = float(S[inf_ok, TR.I["z"]].float().mean().item())
+            else:
+                cx_anc, cz_anc = float(tac.cx[r2].item()), float(tac.cz[r2].item())
+        cx_anc, cz_anc = _clamp_world_xy(cx_anc, cz_anc, side=side, b=b, margin=32.0)
+        _mirror_g3_zone(side, tac, b, r3, cx_anc, cz_anc, h_anc)
         for wi, ei in enumerate(st["wings"]):
             sgn = -1.0 if wi == 0 else 1.0
-            tac.fr["s"][r3, ei] = sgn * 80.0
-            tac.fr["f"][r3, ei] = -10.0
+            wx_r, wz_r = _local_to_world(sgn * 80.0, -10.0, cx_anc, cz_anc, h_anc)
+            wx_r, wz_r = _clamp_world_xy(wx_r, wz_r, side=side, b=b, margin=32.0)
+            ls_r, lf_r = _world_to_local(wx_r, wz_r, cx_anc, cz_anc, h_anc)
+            tac.fr["s"][r3, ei] = ls_r
+            tac.fr["f"][r3, ei] = lf_r
             tac.fr["hw"][r3, ei] = FRAME_HALF_M
             tac.fr["hd"][r3, ei] = FRAME_HALF_M
             tac.fr_on[r3, ei] = bool(alive[ei].item())
         return
-    routing = (S[:, TR.I["r"]] > 0) | (S[:, TR.I["s"]] > 0)
-    sh_mask = side.ranged[b] if getattr(side, "ranged", None) is not None else torch.zeros_like(alive)
-    sh_sl = (sh_mask & alive & ~routing & tac.fr_on[r2]).nonzero()[:, 0].tolist()
     if not sh_sl:
         return
     h2 = float(tac.heading[r2].item())
-    cx2, cz2 = float(tac.cx[r2].item()), float(tac.cz[r2].item())
+    cx2, cz2 = _clamp_world_xy(float(tac.cx[r2].item()), float(tac.cz[r2].item()), side=side, b=b, margin=32.0)
     s_vals = [float(tac.fr["s"][r2, si].item()) for si in sh_sl]
     f_vals = [float(tac.fr["f"][r2, si].item()) for si in sh_sl]
     s_min, s_max = min(s_vals), max(s_vals)
@@ -235,20 +277,21 @@ def sync_escort_to_ranged_zone(side, raw, b):
     s_left = max(-190.0, s_min - CORNER_MARGIN_M - 4.0)
     s_right = min(190.0, s_max + CORNER_MARGIN_M + 4.0)
 
-    tac.cx[r3] = cx2
-    tac.cz[r3] = cz2
-    tac.heading[r3] = h2
+    _mirror_g3_zone(side, tac, b, r3, cx2, cz2, h2)
     if getattr(side, "escort_face", None) is None or side.escort_face.shape != (tac.B, tac.N):
         side.escort_face = torch.full((tac.B, tac.N), -1.0, dtype=torch.float32, device=tac.dev)
-    f_post = f_med + POST_FWD_OFF_M
+    # Never let G3 corner posts protrude ahead of G2's clamped front row (keeps G3 >= 18m behind live G0!)
+    f_post = min(f_med + POST_FWD_OFF_M, max(f_vals))
     for wi, ei in enumerate(st["wings"]):
         sgn = -1.0 if wi == 0 else 1.0
         ps = s_left if wi == 0 else s_right
         wx, wz = _local_to_world(ps, f_post, cx2, cz2, h2)
+        wx, wz = _clamp_world_xy(wx, wz, side=side, b=b, margin=32.0)
+        ps_c, fp_c = _world_to_local(wx, wz, cx2, cz2, h2)
         st["post_xy"][ei] = (wx, wz)
         side.escort_face[b, ei] = (h2 + sgn * OUTWARD_DEG) % 360.0
-        tac.fr["s"][r3, ei] = ps
-        tac.fr["f"][r3, ei] = f_post
+        tac.fr["s"][r3, ei] = ps_c
+        tac.fr["f"][r3, ei] = fp_c
         tac.fr["hw"][r3, ei] = FRAME_HALF_M
         tac.fr["hd"][r3, ei] = FRAME_HALF_M
         tac.fr_on[r3, ei] = bool(alive[ei].item())
@@ -381,11 +424,10 @@ def tick_escort(side, raw, card, now=0.0):
 
             s_left = max(-190.0, s_min - CORNER_MARGIN_M - 4.0)
             s_right = min(190.0, s_max + CORNER_MARGIN_M + 4.0)
-            f_post = f_med + POST_FWD_OFF_M
+            f_post = min(f_med + POST_FWD_OFF_M, max(p[1] for p in sh_loc))
 
-            tac.cx[r3] = anchor_cx
-            tac.cz[r3] = anchor_cz
-            tac.heading[r3] = h2
+            anchor_cx, anchor_cz = _clamp_world_xy(anchor_cx, anchor_cz, side=side, b=b, margin=32.0)
+            _mirror_g3_zone(side, tac, b, r3, anchor_cx, anchor_cz, h2)
             tac.active[r3] = bool((e_mask & alive).any())
 
             wings = st["wings"]
@@ -395,6 +437,7 @@ def tick_escort(side, raw, card, now=0.0):
                 sgn = -1.0 if wi == 0 else 1.0
                 ps = s_left if wi == 0 else s_right
                 wx, wz = _local_to_world(ps, f_post, anchor_cx, anchor_cz, h2)
+                wx, wz = _clamp_world_xy(wx, wz, side=side, b=b, margin=32.0)
                 out_b = (h2 + sgn * OUTWARD_DEG) % 360.0
                 wing_info[ei] = (sgn, wx, wz, out_b)
                 side.escort_face[b, ei] = out_b
@@ -403,7 +446,8 @@ def tick_escort(side, raw, card, now=0.0):
                 prev_xy = st["post_xy"].get(ei)
                 if prev_xy is None or (not bool(tac.fr_on[r3, ei])) or math.hypot(wx - prev_xy[0], wz - prev_xy[1]) >= POST_HYST_M:
                     st["post_xy"][ei] = (wx, wz)
-                px_u, pz_u = st["post_xy"][ei]
+                px_u, pz_u = _clamp_world_xy(st["post_xy"][ei][0], st["post_xy"][ei][1], side=side, b=b, margin=32.0)
+                st["post_xy"][ei] = (px_u, pz_u)
                 ls_u, lf_u = _world_to_local(px_u, pz_u, anchor_cx, anchor_cz, h2)
                 tac.fr["s"][r3, ei] = ls_u
                 tac.fr["f"][r3, ei] = lf_u
@@ -528,7 +572,10 @@ def tick_escort(side, raw, card, now=0.0):
                         vdx, vdz = tx_j - sh_x, tz_j - sh_z
                         vn = max(math.hypot(vdx, vdz), 1e-3)
                         step_d = min(25.0, 0.5 * vn)
-                        ix_w, iz_w = sh_x + step_d * (vdx / vn), sh_z + step_d * (vdz / vn)
+                        ix_w, iz_w = _clamp_world_xy(
+                            sh_x + step_d * (vdx / vn), sh_z + step_d * (vdz / vn),
+                            side=side, b=b, margin=32.0,
+                        )
                         ls_i, lf_i = _world_to_local(ix_w, iz_w, anchor_cx, anchor_cz, h2)
                         tac.fr["s"][r3, ei] = ls_i
                         tac.fr["f"][r3, ei] = lf_i
@@ -547,22 +594,35 @@ def tick_escort(side, raw, card, now=0.0):
                     tac.skill[r3, ei] = SC.HOLD
                     tac.tgt[r3, ei] = -1
         else:
-            # MODE B — RELEASED: all known fast enemies dead/routing (or no shooters remain)
+            # MODE B — RELEASED: all known fast enemies dead/routing (or no shooters remain).
+            # ALWAYS keep G3's zone anchored at G2's actual clamped zone (or actual live G0 centroid if no shooters
+            # remain) — NEVER jump G3's zone to G0's projected enemy-backline target!
             st["released"] = True
             tac.order[r3] = tac.order[r0]
-            h0 = float(tac.heading[r0].item())
-            cx0, cz0 = float(tac.cx[r0].item()), float(tac.cz[r0].item())
-            tac.cx[r3] = cx0
-            tac.cz[r3] = cz0
-            tac.heading[r3] = h0
+            if has_shooters:
+                h_anc = float(tac.heading[r2].item())
+                cx_anc, cz_anc = float(tac.cx[r2].item()), float(tac.cz[r2].item())
+            else:
+                inf_ok = tac.mine[r0].detach().cpu() & stand
+                h_anc = float(tac.heading[r0].item())
+                if bool(inf_ok.any()):
+                    cx_anc = float(x[inf_ok].mean().item())
+                    cz_anc = float(z[inf_ok].mean().item())
+                else:
+                    cx_anc, cz_anc = float(tac.cx[r2].item()), float(tac.cz[r2].item())
+            cx_anc, cz_anc = _clamp_world_xy(cx_anc, cz_anc, side=side, b=b, margin=32.0)
+            _mirror_g3_zone(side, tac, b, r3, cx_anc, cz_anc, h_anc)
             tac.active[r3] = bool((e_mask & alive).any())
             is_destroy = bool(tac.order[r0, verb_destroy].item() > 0.5)
 
             for wi, ei in enumerate(st["wings"]):
                 sgn = -1.0 if wi == 0 else 1.0
-                # Flank frame on Group 0
-                tac.fr["s"][r3, ei] = sgn * 80.0
-                tac.fr["f"][r3, ei] = -10.0
+                # Flank frame on Group 0 / G2 clamped inside [-480, 480] / map bounds
+                wx_r, wz_r = _local_to_world(sgn * 80.0, -10.0, cx_anc, cz_anc, h_anc)
+                wx_r, wz_r = _clamp_world_xy(wx_r, wz_r, side=side, b=b, margin=32.0)
+                ls_r, lf_r = _world_to_local(wx_r, wz_r, cx_anc, cz_anc, h_anc)
+                tac.fr["s"][r3, ei] = ls_r
+                tac.fr["f"][r3, ei] = lf_r
                 tac.fr["hw"][r3, ei] = FRAME_HALF_M
                 tac.fr["hd"][r3, ei] = FRAME_HALF_M
                 tac.fr_on[r3, ei] = bool(alive[ei].item())
