@@ -75,7 +75,9 @@ def split_ranged(mine, card):
 
 def zone_of(places, course, spec_zone=None):
     """{cx, cz, heading, line, rows, cols, worst} of one battle's group (module doc: start)."""
+    import math
     from net.tactic import zfit
+    from net.tactic import zone as ZN
     fit = bool(cfg()["orders"]["zone_fit"])
     if spec_zone is not None and fit:
         return spec_zone
@@ -84,7 +86,39 @@ def zone_of(places, course, spec_zone=None):
         n = max(len(places), 1)
         mx = sum(p[0] for p in places) / n if places else 0.0
         mz = sum(p[1] for p in places) / n if places else 0.0
-        zn = {"cx": mx, "cz": mz, "heading": course, "line": True, "rows": 1, "cols": n, "worst": float("nan")}
+        rows, cols = 1, min(n, ZN.MAX_TILES)
+        cx, cz = mx, mz
+        if places:
+            tile = float(cfg()["tile_m"])
+            fr = float(cfg()["orders"]["frame_m"])
+            sf = [zfit.local(mx, mz, course, p[0], p[1]) for p in places]
+            s_lo, s_hi = min(s for s, _ in sf), max(s for s, _ in sf)
+            f_lo, f_hi = min(f for _, f in sf), max(f for _, f in sf)
+            cs, cf = 0.5 * (s_lo + s_hi), 0.5 * (f_lo + f_hi)
+            cx, cz = zfit.world(mx, mz, course, cs, cf)
+            need_w = (s_hi - s_lo) + fr
+            need_d = (f_hi - f_lo) + fr
+            min_t = min(n, ZN.MAX_TILES)
+            cands = [
+                (r * c, max(r, c), r, c)
+                for r in range(1, ZN.MAX_TILES + 1)
+                for c in range(1, ZN.MAX_TILES + 1)
+                if min_t <= r * c <= ZN.MAX_TILES
+                and c * tile >= need_w - 1e-6
+                and r * tile >= need_d - 1e-6
+            ]
+            if cands:
+                _, _, rows, cols = min(cands)
+            else:
+                all_g = [
+                    (max(0.0, need_w - c * tile) + max(0.0, need_d - r * tile), r * c, r, c)
+                    for r in range(1, ZN.MAX_TILES + 1)
+                    for c in range(1, ZN.MAX_TILES + 1)
+                    if min_t <= r * c <= ZN.MAX_TILES
+                ]
+                if all_g:
+                    _, _, rows, cols = min(all_g)
+        zn = {"cx": cx, "cz": cz, "heading": course, "line": rows == 1, "rows": rows, "cols": cols, "worst": float("nan")}
     return zn
 
 
@@ -413,6 +447,52 @@ class Side:
         r[..., a] = torch.where(self.hide, torch.zeros_like(r[..., a]), r[..., a])
         return r
 
+    def _seed_deploy_frames(self, raw):
+        """Seed tac.fr (s, f, hw, hd) & tac.fr_on=True for every standing unit in G0 and G2
+        directly from each unit's actual deployed world position (x, z) projected into its
+        group zone's (cx, cz, heading) axes, clamped inside [-hz+hw, hz-hw] x [-dz+hd, dz-hd].
+        Ensures frame_walk preserves Strategist deployment formations & 18m corridors cleanly
+        at t=0 startup and across all rigid operative zone moves (moved=True)."""
+        import math
+        I = TR.I
+        tac = self.tac
+        tile = float(cfg()["tile_m"])
+        half_fr = 0.5 * float(cfg()["orders"]["frame_m"])
+        B, G = tac.B, tac.G
+        grp_list = [0]
+        if self.ranged_group and G >= 3:
+            grp_list.append(2)
+        for b in range(B):
+            S_b = raw[b]
+            alive = (S_b[:, I["alive"]] > 0) & ~(S_b[:, I["r"]] > 0)
+            for gi in grp_list:
+                r = b * G + gi
+                if not bool(tac.active[r].item()):
+                    continue
+                sl = (tac.mine[r] & alive).nonzero()[:, 0].tolist()
+                if not sl:
+                    continue
+                cx = float(tac.cx[r].item())
+                cz = float(tac.cz[r].item())
+                h = float(tac.heading[r].item()) * TR.DEG
+                c, sn = math.cos(h), math.sin(h)
+                hz = float(tac.cols[r].item()) * tile * 0.5
+                dz = float(tac.rows[r].item()) * tile * 0.5
+                hw = min(half_fr, max(hz - 1e-3, 1.0))
+                hd = min(half_fr, max(dz - 1e-3, 1.0))
+                lim_s = max(0.0, hz - hw)
+                lim_f = max(0.0, dz - hd)
+                for i in sl:
+                    dx = float(S_b[i, I["x"]].item()) - cx
+                    dz_u = float(S_b[i, I["z"]].item()) - cz
+                    s_loc = dx * c - dz_u * sn
+                    f_loc = dx * sn + dz_u * c
+                    tac.fr["s"][r, i] = max(-lim_s, min(lim_s, s_loc))
+                    tac.fr["f"][r, i] = max(-lim_f, min(lim_f, f_loc))
+                    tac.fr["hw"][r, i] = hw
+                    tac.fr["hd"][r, i] = hd
+                    tac.fr_on[r, i] = True
+
     def tick(self, raw, card, bounds=None, now=None, sim=None):
         if self.group or self.ranged_group:
             return self._tick_group(raw, card, bounds, now, sim)
@@ -422,6 +502,7 @@ class Side:
             on = self.groups0.on
             self.tac.apply(self.groups0, on, torch.zeros_like(on), raw)
             self.tac.shape(*self.shape0)
+            self._seed_deploy_frames(raw)
         self.tac.tick(raw, card, bounds, now=now, sim=sim)
         return self.tac
 
@@ -435,6 +516,7 @@ class Side:
             on = self.groups0.on
             self.tac.apply(self.groups0, on, torch.zeros_like(on), full_raw)
             self.tac.shape(*self.shape0)
+            self._seed_deploy_frames(full_raw)
             if self.group:
                 self.tac.lord_ok = self._rows(1) & self.enemy_lord
             if self.ranged_group:

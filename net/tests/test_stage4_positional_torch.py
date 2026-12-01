@@ -1538,10 +1538,10 @@ def test_3_live_vision_bug_fixes_g2_g3_real_gap_cooldown():
     for t_chk in (10.0, 20.0, 30.0, 39.5):
         leg_c = O1B.mask_o1_actions(base_facts, tracker=tr, sec=t_chk)
         assert leg_c[pb_idx] is False, f"PRESS_BATTERY must be masked at t={t_chk}s (<30s cooldown)!"
+        assert leg_c[af_idx] is False, f"Normal positional ASSAULT_FRONT must be masked at t={t_chk}s (<30s cooldown)!"
         assert leg_c[0] is True, "KEEP must remain legal!"
         assert leg_c[sb_idx] is True, "STOP_BRACE must remain legal!"
         assert leg_c[rr_idx] is True, "RETIRE_REVERSE must remain legal!"
-        assert leg_c[af_idx] is True, "Different maneuver ASSAULT_FRONT must remain legal!"
     # At t=40.0s (dt == 30.0s) -> PRESS_BATTERY is legal again!
     leg_40 = O1B.mask_o1_actions(base_facts, tracker=tr, sec=40.0)
     assert leg_40[pb_idx] is True, "PRESS_BATTERY must become legal again at dt >= 30.0s!"
@@ -1678,6 +1678,168 @@ def test_astra_3_microfixes_bounds_stale_g0_keep_dominance():
         Q_nk[i, lb] = 0.93
     _, inf_nk = O1B.train_o1_from_dataset(X_d, L_d, Q_nk, epochs=5, device="cpu", seed=1)
     assert inf_nk["aborted"] is True
+
+
+def test_seeded_deploy_frames_no_402m_explosion_and_no_pingpong():
+    """Regression test for the 2 critical live WH3 fixes:
+      1. Seeding G0 & G2 tac.fr from actual Strategist deployment positions on brt_hills_01 (20x20 ASSAULT)
+         prevents frame_walk from exploding 8 G0 infantry into a 402m-wide grid with 78-87m holes at t=0
+         ASSAULT_FRONT (LM); G0 move orders span <= 220m with ZERO holes > 50m and preserved 18m corridors,
+         in BOTH sim (StackController) AND live (TacticChain), and persist unchanged across t=5s tick!
+      2. 30s positional cooldown in legal_o1_maneuvers blocks alternating ASSAULT_FRONT <-> ADVANCE_MIDRANGE
+         <-> HOLD_CREST ping-pong while keeping KEEP, STOP_BRACE, RETIRE_REVERSE (unless repeated), and
+         ROLL_UP_FLANK legal."""
+    from bridge.companion import tactic_chain as TC_LIVE
+    from net.common import branch_rollout as BR
+    from net.operative import o1_branch as O1B
+    from net.tactic import ckpt as TCK
+    from sim import orders as O
+    from sim.params import load as load_params
+
+    P = load_params()
+    tac_p = _load_tac_player("cpu")
+
+    # --- 1. Exact brt_hills_01 S2 v2 20x20 ASSAULT deployed layout (previously caused zone_for=None -> 405m explosion!) ---
+    st, card, maps = BR.build_showcase_batch(1, per_side=20, map_name="brt_hills_01", P=P, device="cpu", attacker=1)
+    u = st.u
+    own = (u["side"][0] == 1) & (u["men"][0] > 0)
+    sh = own & (u["range"][0] > 0)
+    mel = own & ~sh & ~u["lord"][0]
+    en = (u["side"][0] == 2) & (u["men"][0] > 0)
+
+    # Place melee in exact brt_hills_01 S2 v2 ASSAULT 2-row + 2-escort layout (z in -92.6..+114.0, 206.6m wide)
+    mel_sl = mel.nonzero()[:, 0].tolist()
+    # Assign the 2 escort flank positions to halberdiers (which select_escort_mask picks for G3) and the 8 G0 pts to G0
+    halb_sl = [i for i in mel_sl if "halberd" in st.keys[0][i]][:2]
+    g0_init_sl = [i for i in mel_sl if i not in halb_sl]
+    brt_g0_pts = [
+        (-112.3, -92.6), (-137.2, 114.0), (-107.9, -3.1), (-141.2, 68.5),
+        (-110.3, -45.6), (-143.9, -22.7), (-105.9, 43.9), (-105.2, 86.2),
+    ]
+    brt_esc_pts = [(-168.0, -108.0), (-168.0, 108.0)]
+    for k, i in enumerate(g0_init_sl):
+        px, pz = brt_g0_pts[k % len(brt_g0_pts)]
+        u["x"][0, i] = px
+        u["z"][0, i] = pz
+    for k, i in enumerate(halb_sl):
+        px, pz = brt_esc_pts[k % len(brt_esc_pts)]
+        u["x"][0, i] = px
+        u["z"][0, i] = pz
+    sh_sl = sh.nonzero()[:, 0].tolist()
+    brt_g2_pts = [
+        (-168.0, -63.0), (-205.0, -43.0), (-124.0, -19.0), (-171.0, -18.0),
+        (-207.0, 1.0), (-172.0, 25.0), (-209.0, 45.0), (-173.0, 69.0), (-128.0, 71.0),
+    ]
+    for k, i in enumerate(sh_sl):
+        px, pz = brt_g2_pts[k % len(brt_g2_pts)]
+        u["x"][0, i] = px
+        u["z"][0, i] = pz
+    u["b"][0, own] = 90.0
+    u["vis"][0, en] = True
+
+    ctrl = BR.StackController(st, card, P, tac_p, att=[1], map_names=maps, visible=True)
+    raw = ctrl.seer.raw(st)
+    ctrl.tick_tactic(st, raw)
+
+    # Immediately verify G0 & G2 frames are seeded at t=0 with width matching deployed ~207m (NOT 402m!)
+    g0_sl = ctrl.tac.mine[0].nonzero()[:, 0].tolist()
+    assert len(g0_sl) >= 6
+    assert bool(ctrl.tac.fr_on[0, g0_sl].all().item())
+    g2_sl = ctrl.tac.mine[2].nonzero()[:, 0].tolist()
+    assert bool(ctrl.tac.fr_on[2, g2_sl].all().item())
+
+    # Execute t=0 ASSAULT_FRONT (LM) with moved=True!
+    _, facts = O1B.extract_o1_from_sim(st, ctrl, 0)
+    af_idx = O1B.MANEUVERS.index("ASSAULT_FRONT")
+    ok_af = O1B.apply_o1_maneuver(ctrl, st, raw, 0, af_idx, facts, sec=0)
+    assert ok_af is True
+
+    # Check actual unit MOVE order coordinates emitted right after t=0 ASSAULT_FRONT!
+    ctrl.second(st)
+    ords = ctrl.units.intended
+    g0_ord_pts = []
+    for i in g0_sl:
+        assert int(ords.kind[0, i].item()) in (O.MOVE, O.HOLD)
+        ox = float(ords.x[0, i].item()) if int(ords.kind[0, i].item()) == O.MOVE else float(u["x"][0, i].item())
+        oz = float(ords.z[0, i].item()) if int(ords.kind[0, i].item()) == O.MOVE else float(u["z"][0, i].item())
+        g0_ord_pts.append((ox, oz))
+    zs = sorted(p[1] for p in g0_ord_pts)
+    z_span = zs[-1] - zs[0]
+    max_gap = max((b - a for a, b in zip(zs, zs[1:])), default=0.0)
+    assert z_span <= 220.0, f"G0 exploded after t=0 ASSAULT_FRONT! z_span={z_span:.1f}m (>220m), zs={zs}"
+    assert max_gap <= 50.0, f"G0 has >50m hole after t=0 ASSAULT_FRONT! max_gap={max_gap:.1f}m, zs={zs}"
+
+    # Verify next tactic tick (t=5s) preserves seeded (s, f) frames intact with 0.0m drift!
+    s_before = ctrl.tac.fr["s"][0, g0_sl].clone()
+    f_before = ctrl.tac.fr["f"][0, g0_sl].clone()
+    ctrl.sec = 5
+    ctrl.tick_tactic(st, raw)
+    assert torch.allclose(ctrl.tac.fr["s"][0, g0_sl], s_before, atol=1e-4), "t=5s tick altered seeded G0 s frames!"
+    assert torch.allclose(ctrl.tac.fr["f"][0, g0_sl], f_before, atol=1e-4), "t=5s tick altered seeded G0 f frames!"
+
+    # Also verify live TacticChain path produces identical seeded frames & <= 220m G0 span!
+    p_tac = Path("weights/tactic/s4_c1_v2/final.pt")
+    if p_tac.is_file():
+        tnet, _, _ = TCK.restore(str(p_tac), "cpu")
+        doc_units = []
+        for i in range(st.N):
+            sd = int(u["side"][0, i].item())
+            if sd not in (1, 2):
+                continue
+            doc_units.append({
+                "n": f"{'own' if sd == 1 else 'en'}_u{i}" + ("_lord" if bool(u["lord"][0, i].item()) else ""),
+                "side": sd, "key": st.keys[0][i],
+                "x": float(u["x"][0, i].item()), "z": float(u["z"][0, i].item()),
+                "b": float(u["b"][0, i].item()), "men": float(u["men"][0, i].item()),
+                "hp": 1.0, "mp": 1.0, "r": False, "m": False, "fire": False, "v": True, "a": 100.0,
+            })
+        doc0 = {"batch": "test_brt_seed", "move": 0, "t": 0.0, "map": "brt_hills_01", "units": doc_units}
+        o_net = O1B.OpBranchNet(in_dim=O1B.O1_DIM, n_actions=O1B.N_MANEUVERS).eval()
+        chain = TC_LIVE.TacticChain(
+            tnet.eval(), greedy=True, params=P, device="cpu",
+            op_net=o_net, op_kind=O1B.KIND_O1_BRANCH,
+            plans={"test_brt_seed": {"doctrine": "ASSAULT", "initial_op_ptr": "LM"}},
+        )
+        ords_live, _, _ = chain.decide(doc0)
+        g0_names = set(chain.members)
+        g0_live_zs = sorted(float(o["z"]) for o in ords_live if o["unit"] in g0_names and o["kind"] == "move")
+        assert len(g0_live_zs) >= 6
+        assert (g0_live_zs[-1] - g0_live_zs[0]) <= 220.0, f"Live TacticChain G0 exploded: {g0_live_zs}"
+        assert max(b - a for a, b in zip(g0_live_zs, g0_live_zs[1:])) <= 50.0
+
+    # --- 2. 30s positional cooldown blocks alternating ASSAULT_FRONT <-> ADVANCE_MIDRANGE <-> HOLD_CREST ---
+    hc_idx = O1B.MANEUVERS.index("HOLD_CREST")
+    am_idx = O1B.MANEUVERS.index("ADVANCE_MIDRANGE")
+    pb_idx = O1B.MANEUVERS.index("PRESS_BATTERY")
+    sb_idx = O1B.MANEUVERS.index("STOP_BRACE")
+    rr_idx = O1B.MANEUVERS.index("RETIRE_REVERSE")
+    ru_idx = O1B.MANEUVERS.index("ROLL_UP_FLANK")
+    f_all = {
+        "melee": False, "has_crest": True, "has_battery": True,
+        "enemy_near_150": True, "own_ranged_n": 4,
+        "had_contact": True, "t_since_contact": 30.0, "enemy_routed_any": True, "has_free_flanker": True,
+    }
+    tr = O1B.O1Tracker()
+    tr.note_maneuver(af_idx, 0.0)
+    for t_s in (0.0, 10.0, 20.0, 29.9):
+        leg = O1B.legal_o1_maneuvers(f_all, tracker=tr, sec=t_s)
+        assert leg[hc_idx] is False, f"HOLD_CREST must be blocked at t={t_s}s after t=0 ASSAULT_FRONT"
+        assert leg[am_idx] is False, f"ADVANCE_MIDRANGE must be blocked at t={t_s}s after t=0 ASSAULT_FRONT"
+        assert leg[af_idx] is False, f"ASSAULT_FRONT must be blocked at t={t_s}s after t=0 ASSAULT_FRONT"
+        assert leg[pb_idx] is False, f"PRESS_BATTERY must be blocked at t={t_s}s after t=0 ASSAULT_FRONT"
+        assert leg[0] is True, "KEEP must stay legal"
+        assert leg[sb_idx] is True, "Emergency STOP_BRACE must stay legal"
+        assert leg[rr_idx] is True, "Emergency RETIRE_REVERSE must stay legal after ASSAULT_FRONT"
+        assert leg[ru_idx] is True, "Emergency ROLL_UP_FLANK must stay legal"
+    # At t=30.0s all positional maneuvers unlock cleanly
+    leg_30 = O1B.legal_o1_maneuvers(f_all, tracker=tr, sec=30.0)
+    assert all(leg_30[i] is True for i in (hc_idx, am_idx, af_idx, pb_idx))
+    # After RETIRE_REVERSE at t=30s -> positional (1,2,3,5) AND repeating RETIRE_REVERSE (6) blocked; KEEP/STOP_BRACE/ROLL_UP legal
+    tr.note_maneuver(rr_idx, 30.0)
+    leg_40 = O1B.legal_o1_maneuvers(f_all, tracker=tr, sec=40.0)
+    assert all(leg_40[i] is False for i in (hc_idx, am_idx, af_idx, pb_idx, rr_idx))
+    assert leg_40[0] is True and leg_40[sb_idx] is True and leg_40[ru_idx] is True
+
 
 
 

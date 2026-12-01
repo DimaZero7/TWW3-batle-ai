@@ -73,6 +73,7 @@ MANEUVERS = (
 )
 N_MANEUVERS = len(MANEUVERS)  # 8 (O2 positional operative: +ROLL_UP_FLANK)
 ZONE_MOVING_MANEUVERS = (1, 2, 3, 5, 6)  # HOLD_CREST, ADVANCE_MIDRANGE, ASSAULT_FRONT, PRESS_BATTERY, RETIRE_REVERSE
+POSITIONAL_ZONE_MANEUVERS = (1, 2, 3, 5)  # Normal positional maneuvers blocked during 30s cooldown (emergency 4, 6, 7 stay reactive)
 SAME_MANEUVER_COOLDOWN_S = 30.0
 MACRO_DIM = 50
 UNIT_COLS = 8
@@ -631,9 +632,11 @@ def legal_o1_maneuvers(
     sec: Optional[float] = None,
 ) -> List[bool]:
     """Geometry/fact availability mask over the 8 O2 maneuvers (ZERO tactical heuristics/overrides!).
-    Enforces a 30.0s same-maneuver cooldown on zone-moving maneuvers (1, 2, 3, 5, 6) so O2 chooses KEEP
-    and lets the army execute + shooters fire volleys instead of spamming the same zone move every 10s,
-    while always allowing switching to a different urgent maneuver (e.g. STOP_BRACE, RETIRE_REVERSE)."""
+    Enforces a 30.0s positional cooldown after ANY zone-moving maneuver (1, 2, 3, 5, 6): masks OUT all
+    normal positional maneuvers (1, 2, 3, 5) (and repeating 6 if last == 6) so O2 executes its chosen
+    maneuver for 30s without 10s alternating ping-pong (ASSAULT_FRONT <-> ADVANCE_MIDRANGE <-> HOLD_CREST),
+    while keeping KEEP (0) and emergency maneuvers STOP_BRACE (4), RETIRE_REVERSE (6, if last != 6), and
+    ROLL_UP_FLANK (7) ALWAYS legal."""
     melee = bool(facts.get("melee", False))
     has_crest = bool(facts.get("has_crest", False))
     has_bat = bool(facts.get("has_battery", False))
@@ -659,10 +662,13 @@ def legal_o1_maneuvers(
     if (
         cur_sec is not None
         and last_zm in ZONE_MOVING_MANEUVERS
-        and 0 <= last_zm < len(leg)
         and 0.0 <= (float(cur_sec) - last_zm_t) < SAME_MANEUVER_COOLDOWN_S
     ):
-        leg[last_zm] = False
+        for pm in POSITIONAL_ZONE_MANEUVERS:
+            if 0 <= pm < len(leg):
+                leg[pm] = False
+        if last_zm == 6 and 6 < len(leg):
+            leg[6] = False
     return leg
 
 
