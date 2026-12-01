@@ -544,7 +544,8 @@ class TacticChain:
                     exec_man = "KEEP"
                     op_reason = "no_crest"
                 else:
-                    f4["ls"] = O1B._safe_ls_zone(crest_xy, facts, back_m=0.0, nav_map=nav_map)
+                    z_target = O1B._safe_ls_zone(crest_xy, facts, back_m=0.0, nav_map=nav_map)
+                    f4["ls"] = z_target
             elif exec_man == "RETIRE_REVERSE":
                 if crest_xy is None:
                     ptr = None

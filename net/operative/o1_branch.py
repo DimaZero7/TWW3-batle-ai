@@ -517,6 +517,21 @@ def _build_o1_vector(
         1 for u in o_st
         if (not bool(u["melee"])) and (not bool(u.get("is_lord", False))) and (float(u["rng"]) <= 0.0)
     )
+    g0_st = [u for u in o_st if (not bool(u.get("is_lord", False))) and (float(u["rng"]) <= 0.0)] or o_st
+    if g0_st:
+        g0_cx = float(np.mean([u["x"] for u in g0_st]))
+        g0_cz = float(np.mean([u["z"] for u in g0_st]))
+        g0_al_max = max((u["x"] - g0_cx) * ux + (u["z"] - g0_cz) * uz for u in g0_st)
+    else:
+        g0_cx, g0_cz, g0_al_max = cx, cz, 0.0
+    en_main = [u for u in e_st if float(u["run"]) < 6.5 - 1e-4] or e_st
+    if en_main:
+        en_main_front_dist = min((u["x"] - g0_cx) * ux + (u["z"] - g0_cz) * uz for u in en_main) - g0_al_max
+    else:
+        en_main_front_dist = float(front_gap)
+    crest_fwd_from_g0 = (
+        (float(crest_xy[0]) - g0_cx) * ux + (float(crest_xy[1]) - g0_cz) * uz
+    ) if crest_xy is not None else 0.0
     facts = {
         "melee": any_melee,
         "had_contact": bool(had_contact or any_melee),
@@ -532,6 +547,9 @@ def _build_o1_vector(
         "enemy_max_rng": e_mrng,
         "outranged": outranged,
         "front_gap": front_gap,
+        "en_main_front_dist": float(en_main_front_dist),
+        "crest_fwd_from_g0": float(crest_fwd_from_g0),
+        "g0_cx": g0_cx, "g0_cz": g0_cz,
         "slope_u": slope_u,
         "h_diff": h_diff * 10.0,
         "crest_xy": crest_xy,
@@ -646,9 +664,25 @@ def legal_o1_maneuvers(
     t_since_c = float(facts.get("t_since_contact", 0.0))
     en_rout = bool(facts.get("enemy_routed_any", False))
     has_flanker = bool(facts.get("has_free_flanker", True))
+    # HOLD_CREST (action 1) is for advancing onto / holding a forward crest, NEVER for turning 180 deg backwards
+    # post-contact or into an approaching enemy (< 180m)! (RETIRE_REVERSE action 6 is the deliberate retreat move.)
+    crest_behind_close = False
+    if has_crest:
+        if "crest_fwd_from_g0" in facts:
+            crest_fwd = float(facts["crest_fwd_from_g0"])
+        elif facts.get("crest_xy") is not None and all(k in facts for k in ("cx", "cz", "ux", "uz")):
+            cxy_f = facts["crest_xy"]
+            gx_f = float(facts.get("g0_cx", facts["cx"]))
+            gz_f = float(facts.get("g0_cz", facts["cz"]))
+            crest_fwd = (float(cxy_f[0]) - gx_f) * float(facts["ux"]) + (float(cxy_f[1]) - gz_f) * float(facts["uz"])
+        else:
+            crest_fwd = 0.0
+        en_main_d = float(facts.get("en_main_front_dist", facts.get("front_gap", 999.0)))
+        crest_behind_close = (crest_fwd < -35.0) and (en_main_d < 180.0)
+    hold_crest_ok = has_crest and (not melee) and (not had_c) and (not crest_behind_close)
     leg = [
         True,                                                 # 0: KEEP
-        has_crest and (not melee),                            # 1: HOLD_CREST
+        hold_crest_ok,                                        # 1: HOLD_CREST
         has_rng and (not melee),                              # 2: ADVANCE_MIDRANGE
         not melee,                                            # 3: ASSAULT_FRONT
         near_150 and (not melee),                             # 4: STOP_BRACE
@@ -1204,8 +1238,23 @@ def should_cancel_backwards(
     fc: Dict[str, Any],
     facts: Dict[str, Any],
 ) -> bool:
-    """Shared sim + live physical safety check: cancel a forward maneuver (ADVANCE_MIDRANGE / ASSAULT_FRONT /
-    PRESS_BATTERY) if its target zone would drag our army >10 m backwards away from its target centroid."""
+    """Shared sim + live physical safety check:
+    - Cancel a forward maneuver (ADVANCE_MIDRANGE / ASSAULT_FRONT / PRESS_BATTERY) if its target zone would drag
+      our army >10 m backwards away from its target centroid.
+    - Cancel HOLD_CREST whenever had_contact is True OR target crest lies >35 m behind live G0 with enemy main
+      front within <180 m (matching legal_o1_maneuvers 1:1 so HOLD_CREST NEVER turns the army 180 deg backwards!)."""
+    if maneuver_name == "HOLD_CREST":
+        if bool(facts.get("had_contact", False)):
+            return True
+        if z_target is not None:
+            ux, uz = float(facts.get("ux", fc["u"][0])), float(facts.get("uz", fc["u"][1]))
+            gx = float(facts.get("g0_cx", float(fc["C"][0])))
+            gz = float(facts.get("g0_cz", float(fc["C"][1])))
+            crest_fwd = (float(z_target[0]) - gx) * ux + (float(z_target[1]) - gz) * uz
+            en_main_d = float(facts.get("en_main_front_dist", facts.get("front_gap", 999.0)))
+            if crest_fwd < -35.0 and en_main_d < 180.0:
+                return True
+        return False
     if z_target is None or maneuver_name not in ("ADVANCE_MIDRANGE", "ASSAULT_FRONT", "PRESS_BATTERY"):
         return False
     ec = facts["battery_pos"] if (maneuver_name == "PRESS_BATTERY" and facts.get("battery_pos") is not None) else fc["Ec"]
@@ -1290,7 +1339,10 @@ def apply_o1_maneuver(
         cxy = facts.get("crest_xy")
         if cxy is None:
             return False
-        f4["ls"] = _safe_ls_zone(cxy, facts, back_m=0.0, nav_map=nav_b)
+        z_target = _safe_ls_zone(cxy, facts, back_m=0.0, nav_map=nav_b)
+        if should_cancel_backwards(name, z_target, fc, facts):
+            return False
+        f4["ls"] = z_target
         ctrl.level.apply(ctrl.wrap, raw, b, "LS", f4, ctrl.units, sec, card=ctrl.setup.card)
     elif name == "RETIRE_REVERSE":
         cxy = facts.get("crest_xy")
@@ -1322,8 +1374,11 @@ def step_o1_ranged_follow(
     sec: Optional[float] = None,
 ) -> bool:
     """Shared sim+live cohesive G2 follow after an operative decision step:
-    runs `follow_ranged_on_lm` whenever our current operative order is forward (`LM` / `LR` / `ASSAULT_FRONT` /
-    `PRESS_BATTERY` / `ADVANCE_MIDRANGE`) or after contact (`ptr != 'LS'`), keeping G2 shooters cleanly behind G0."""
+    runs `follow_ranged_on_lm` EVEN WHEN `exec_man == 'KEEP'` whenever `cur_ptr != 'LS'` AND:
+      - active `level.order` is advancing (`LM` / `LR`), OR
+      - `exec_man` is a forward maneuver (`ASSAULT_FRONT` / `PRESS_BATTERY` / `ADVANCE_MIDRANGE`), OR
+      - post-contact (`had_contact`), OR
+      - live `G0` rear is > 65 m ahead of live `G2` front (or > 70 m ahead of live `G2` median)!"""
     cur_ord = level.order[b] if b < len(level.order) else None
     cur_ptr = cur_ord.get("ptr") if isinstance(cur_ord, dict) else None
     should_follow = (
@@ -1331,6 +1386,39 @@ def step_o1_ranged_follow(
         or exec_man in ("ASSAULT_FRONT", "PRESS_BATTERY", "ADVANCE_MIDRANGE")
         or (bool(facts.get("had_contact", False)) and cur_ptr != "LS")
     )
+    if (not should_follow) and cur_ptr != "LS" and getattr(side, "ranged_group", False):
+        tac = getattr(side, "tac", None)
+        if tac is not None and tac.G >= 3 and getattr(side, "ranged", None) is not None and bool(side.groups0.on[b, 2]):
+            I = TR.I
+            S_b = raw[b]
+            ok = (S_b[:, I["alive"]] > 0) & ~(S_b[:, I["r"]] > 0)
+            r0 = b * tac.G
+            inf_ok = tac.mine[r0] & ok
+            sh_ok = side.ranged[b] & ok & (S_b[:, I["ammo"]] > 0)
+            if bool(inf_ok.any()) and bool(sh_ok.any()):
+                x = S_b[:, I["x"]].float()
+                z = S_b[:, I["z"]].float()
+                if "ux" in facts and "uz" in facts:
+                    ux, uz = float(facts["ux"]), float(facts["uz"])
+                else:
+                    own_sd = int(round(float(S_b[inf_ok.nonzero()[0, 0], I["side"]])))
+                    en_ok = ok & (S_b[:, I["side"]].round().long() != own_sd) & (S_b[:, I["side"]] > 0)
+                    if bool(getattr(level, "visible", True)):
+                        en_ok = en_ok & (S_b[:, I["vis"]] > 0)
+                    if bool(en_ok.any()):
+                        dx = float(x[en_ok].mean()) - float(x[inf_ok].mean())
+                        dz = float(z[en_ok].mean()) - float(z[inf_ok].mean())
+                        dn = max(math.hypot(dx, dz), 1e-6)
+                        ux, uz = dx / dn, dz / dn
+                    else:
+                        h0 = math.radians(float(tac.heading[r0].item()))
+                        ux, uz = math.sin(h0), math.cos(h0)
+                along = x * ux + z * uz
+                g0_rear = float(torch.quantile(along[inf_ok], 0.25).item()) - 4.0
+                g2_front = float(along[sh_ok].max().item()) + 4.0
+                g2_med = float(along[sh_ok].median().item())
+                if (g0_rear - g2_front) > 65.0 or (g0_rear - g2_med) > 70.0:
+                    should_follow = True
     if not should_follow:
         return False
     g = level.geo

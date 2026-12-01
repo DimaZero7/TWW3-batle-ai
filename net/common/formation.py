@@ -481,28 +481,18 @@ def build_oblique_local(
         s_sh_lo = min((it["s"] - 0.5 * it["w"] for it in sh_items), default=-60.0)
         s_sh_hi = max((it["s"] + 0.5 * it["w"] for it in sh_items), default=60.0)
         f_esc_mid = (sum(it["f"] for it in sh_items) / len(sh_items)) if sh_items else -56.0
-        if anchor_ref >= 0.5 and len(escort_units) == 2:
-            # Anchor protects refused left flank -> place BOTH escorts guarding the open right wing!
-            w_e0, w_e1 = float(escort_units[0]["w"]), float(escort_units[1]["w"])
-            s_open = min(max_half_s - 0.5 * max(w_e0, w_e1) - 4.0, s_sh_hi + 0.5 * max(w_e0, w_e1) + 14.0)
+        # ALWAYS assign 1 escort to LEFT flank (s_min - 12m) and 1 escort to RIGHT flank (s_max + 12m)
+        # whenever len(escort_units) >= 2 (NEVER stack both escorts on one wing leaving the opposite flank naked!).
+        for ei, u in enumerate(escort_units):
+            is_left = (ei % 2 == 0)
+            sgn = -1.0 if is_left else 1.0
+            we = float(u["w"])
+            s_e = (s_sh_lo - 0.5 * we - 12.0) if is_left else (s_sh_hi + 0.5 * we + 12.0)
+            s_e = max(-(max_half_s - 0.5 * we - 4.0), min(max_half_s - 0.5 * we - 4.0, s_e))
             items.append({
-                "id": escort_units[0]["id"], "s": s_open, "f": max(-46.0, f_esc_mid + 16.0),
-                "db": 35.0, "w": w_e0, "role": "escort", "prio": 3,
+                "id": u["id"], "s": s_e, "f": f_esc_mid,
+                "db": sgn * 35.0, "w": we, "role": "escort", "prio": 3,
             })
-            items.append({
-                "id": escort_units[1]["id"], "s": s_open, "f": min(-78.0, f_esc_mid - 16.0),
-                "db": 35.0, "w": w_e1, "role": "escort", "prio": 3,
-            })
-        else:
-            for ei, u in enumerate(escort_units):
-                sgn = -1.0 if ei == 0 else 1.0
-                we = float(u["w"])
-                s_e = (s_sh_lo - 0.5 * we - 14.0) if ei == 0 else (s_sh_hi + 0.5 * we + 14.0)
-                s_e = max(-(max_half_s - 0.5 * we - 4.0), min(max_half_s - 0.5 * we - 4.0, s_e))
-                items.append({
-                    "id": u["id"], "s": s_e, "f": f_esc_mid,
-                    "db": sgn * 35.0, "w": we, "role": "escort", "prio": 3,
-                })
 
     # Fit lateral span inside [-max_half_s, +max_half_s] if extremely wide
     s_lo_all = min(it["s"] - 0.5 * it["w"] for it in items)

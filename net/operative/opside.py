@@ -87,12 +87,15 @@ def extent(front, depth, b, ux, uz):
 
 
 def _preserve_g2_spacing(s_map, f_map, sh_slots, min_lat=26.0, min_row_depth=22.0,
-                         hz2=None, dz2=None, hw_map=None, hd_map=None):
+                         hz2=None, dz2=None, hw_map=None, hd_map=None, max_row_depth=32.0):
     """Preserve full G2 lateral spread & 2-row staggered spacing when shifting/advancing G2 shooters:
       - Never squeezes wider existing spacing; expands collapsed slots to >= min_lat (26m, ~140-160m for 9 shooters)
         within each row.
       - Keeps/restores 2 rows (>= 6 shooters or existing depth span >= 10m) with >= min_row_depth (22m)
         between front and back rows (pulling back row rearward so front row never encroaches on G0).
+      - When corridor-deployed G2 has an over-stretched depth span (> max_row_depth + 4m, e.g. 85m between
+        corridor handgunners and rear crossbows), compacts the 2 rows to a cohesive ~26m volley box so all
+        shooters march and fire together at 40-48m behind G0 instead of stranding back crossbows 130m behind!
       - Centers overall lateral mean near 0.0 so G2 stays aligned directly behind G0's lateral center.
       - When hz2/dz2 are provided, keeps frames cleanly inside the zone box so subsequent frame_walk ticks
         cannot reset or clump shooters!
@@ -108,7 +111,7 @@ def _preserve_g2_spacing(s_map, f_map, sh_slots, min_lat=26.0, min_row_depth=22.
     if use_two_rows:
         by_f = sorted(sh_slots, key=lambda i: (-orig_f[i], orig_s[i], i))
         n_front = (len(sh_slots) + 1) // 2
-        if f_span >= 10.0:
+        if f_span >= 10.0 and f_span <= max_row_depth + 4.0:
             f_mid = 0.5 * (max(f_vals) + min(f_vals))
             r1_cand = [i for i in by_f if orig_f[i] >= f_mid]
             r2_cand = [i for i in by_f if orig_f[i] < f_mid]
@@ -123,6 +126,14 @@ def _preserve_g2_spacing(s_map, f_map, sh_slots, min_lat=26.0, min_row_depth=22.
 
     new_s = dict(orig_s)
     new_f = dict(orig_f)
+
+    # Compact over-stretched corridor+archer depth (> max_row_depth + 4m) into a cohesive 2-row volley box (~26m deep)
+    if len(rows) == 2 and rows[0] and rows[1] and f_span > max_row_depth + 4.0:
+        half_d = 0.5 * max(min_row_depth + 4.0, 26.0)
+        for i in rows[0]:
+            new_f[i] = +half_d
+        for i in rows[1]:
+            new_f[i] = -half_d
 
     # 1. Enforce >= min_lat lateral spacing within each row without shrinking wider spreads
     row_ords = []
@@ -716,12 +727,14 @@ class OpScript:
             g0_mz = float(S[inf_live_sl, I["z"]].float().mean().item())
         else:
             f_g0_rear = f_g0_zone_rear
-        max_g2_front = max(px * s1 + pz * c1 + 4.0 for px, pz in g2_cur_pts)
-        # Verify current G2 frames stay strictly behind new G0 rear edge by >= 18 m AND not lagging > 80 m edge-to-edge
-        # (using edge gap instead of centroid-to-centroid so deep 2-row G0+G2 grids don't defeat the 28m deadband!).
+        g2_cur_fs = sorted(px * s1 + pz * c1 for px, pz in g2_cur_pts)
+        max_g2_front = g2_cur_fs[-1] + 4.0
+        med_g2_f = g2_cur_fs[len(g2_cur_fs) // 2]
+        # Verify current G2 frames stay strictly behind new G0 rear edge by >= 18 m AND not lagging > 70 m
+        # (do NOT freeze G2 when lagging > 70 m behind live G0 rear even if 1 long-range huntsman is in range!).
         if max_g2_front > f_g0_rear - 18.0:
             return False
-        if (f_g0_rear - max_g2_front) > 80.0:
+        if (f_g0_rear - max_g2_front) > 70.0 or (f_g0_rear - med_g2_f) > 95.0:
             return False
         lat_gap = abs((g0_mx - g2_cur_mx) * c1 - (g0_mz - g2_cur_mz) * s1)
         if lat_gap > 80.0:
@@ -1121,13 +1134,6 @@ class OpScript:
         sh_rng_t = S[sh_ok, I["range"]].float()
         any_in_range = bool((dist_se <= sh_rng_t[:, None]).any().item())
         any_firing = bool((sh_ok & (S[:, I["fire"]] > 0)).any().item())
-        # Enforce >= 30s cooldown between G2 zone shifts while shooters are already in range or actively firing
-        if sec is not None and (any_in_range or any_firing):
-            while len(self._last_g2_follow_t) <= b:
-                self._last_g2_follow_t.append(None)
-            last_ft = self._last_g2_follow_t[b]
-            if last_ft is not None and (float(sec) - float(last_ft)) < 30.0:
-                return False
 
         inf_cx, inf_cz = float(x[inf_ok].mean()), float(z[inf_ok].mean())
         en_cx, en_cz = float(x[en_ok].mean()), float(z[en_ok].mean())
@@ -1139,11 +1145,22 @@ class OpScript:
         h_deg = math.degrees(math.atan2(ux, uz)) % 360.0
 
         along = (x - inf_cx) * ux + (z - inf_cz) * uz
+        lat = (x - inf_cx) * uz - (z - inf_cz) * ux
         fr, dp, bb = S[:, I["front"]].float(), S[:, I["depth"]].float(), S[:, I["b"]].float()
         ext = extent(fr, dp, bb, ux, uz)
-        en_front = float((along - ext)[en_ok].min())
+        # Exclude wide-flanking fast wolves (lat outside G0 corridor) from 1D en_front projection so a flanker
+        # 200m sideways cannot clamp en_front behind G0 and strand all 9 shooters! (2D checks above still guard G2.)
+        g0_lat_lim = max(float(lat[inf_ok].abs().max().item()) + 55.0, 140.0)
+        if card is not None:
+            en_main = en_ok & ((card[b, :, 5] < 0.65 - 1e-4) | (lat.abs() <= g0_lat_lim))
+        else:
+            en_main = en_ok & (lat.abs() <= g0_lat_lim)
+        en_front_mask = en_main if bool(en_main.any()) else en_ok
+        en_front = float((along - ext)[en_front_mask].min())
         # Non-LS cohesive follow: anchor strictly to ACTUAL LIVE standing G0 infantry rear (never a stale rear G0 zone!)
         inf_rear = float(torch.quantile(along[inf_ok], 0.25).item()) - 4.0
+        if min_en_sh > 90.0:
+            en_front = max(en_front, inf_rear + 10.0)
         inf_fr_sl = (inf_ok & tac.fr_on[r0]).nonzero()[:, 0].tolist()
         sh_front_cur = float(along[sh_ok].max())
         sh_med_cur = float(along[sh_ok].median().item())
@@ -1152,15 +1169,25 @@ class OpScript:
         comfort_m = min(0.80 * eff_rng, 115.0)
         lag_from_g0 = inf_rear - sh_med_cur
         front_lag = inf_rear - sh_front_cur
-        # Trigger follow if G2 lags > 75m behind G0 rear (or front row > 65m behind G0 rear) OR median shooters out of range!
-        lagging_behind_g0 = (lag_from_g0 > 75.0) or (front_lag > 65.0)
+        # Lagging > 70m behind live G0 rear: use responsive 15s cooldown (still 30s when within <= 70m and firing!)
+        lagging_gt_70 = (front_lag > 70.0) or (lag_from_g0 > 70.0)
+        if sec is not None and (any_in_range or any_firing):
+            while len(self._last_g2_follow_t) <= b:
+                self._last_g2_follow_t.append(None)
+            last_ft = self._last_g2_follow_t[b]
+            cd_s = 15.0 if lagging_gt_70 else 30.0
+            if last_ft is not None and (float(sec) - float(last_ft)) < cd_s:
+                return False
+
+        # Trigger follow if G2 lags > 70m (median) or > 65m (front) behind live G0 rear, OR median shooters out of range!
+        lagging_behind_g0 = lagging_gt_70 or (front_lag > 65.0)
         out_of_comfort = (en_front - sh_med_cur) > comfort_m
         if any_firing and not lagging_behind_g0:
             return False
         if (not lagging_behind_g0) and (not out_of_comfort):
             return False
 
-        # Preserve full G2 lateral spread (>= 26m) & 2-row staggered depth (>= 22m) BEFORE computing zone target!
+        # Preserve full G2 lateral spread (>= 26m) & cohesive 2-row staggered depth (~26m) BEFORE computing zone target!
         from net.tactic import cfg as tcfg
         sh_sl = (sh_ok & tac.fr_on[r2]).nonzero()[:, 0].tolist()
         tile_g2 = float(tcfg()["tile_m"])
@@ -1174,10 +1201,10 @@ class OpScript:
             s_map, f_map, sh_sl, hz2=hz2_g2, dz2=dz2_g2, hw_map=hw_g2, hd_map=hd_g2,
         )
 
-        # Target front shooter row: ~45m behind G0's rear edge (clamped strictly >= 18m behind G0 rear
-        # so front_edge = target_front + 4m <= inf_rear - 18m, and >= 55m from enemy front!)
-        target_front = min(inf_rear - 45.0, inf_rear - 22.0, en_front - 55.0)
-        # Ensure G2 center never lags > 75m behind G0 rear when enemy is far enough ahead
+        # Target front shooter row: 40-48m behind live G0 rear (center at -46m -> front edge at -42m behind G0 rear,
+        # clamped strictly >= 18m behind live G0 rear and >= 55m from main enemy front!)
+        target_front = min(inf_rear - 46.0, inf_rear - 22.0, en_front - 55.0)
+        # Ensure G2 center never lags > 70m behind G0 rear when enemy is far enough ahead
         if sh_sl:
             ms2 = sum(s_map[i] for i in sh_sl) / len(sh_sl)
             mf2 = sum(f_map[i] for i in sh_sl) / len(sh_sl)
@@ -1186,8 +1213,8 @@ class OpScript:
             s2_t, f2_t = tac.fr["s"][r2][sh_ok], tac.fr["f"][r2][sh_ok]
             ms2, mf2 = float(s2_t.mean()), float(f2_t.mean())
             sh_front_off = float((f2_t - mf2).max())
-        if (inf_rear - (target_front - sh_front_off)) > 75.0 and (en_front - 55.0) > target_front:
-            target_front = min(inf_rear - 22.0, en_front - 55.0, inf_rear - 75.0 + sh_front_off)
+        if (inf_rear - (target_front - sh_front_off)) > 70.0 and (en_front - 55.0) > target_front:
+            target_front = min(inf_rear - 22.0, en_front - 55.0, inf_rear - 70.0 + sh_front_off)
 
         cur_cx2, cur_cz2, cur_h2 = float(tac.cx[r2].item()), float(tac.cz[r2].item()), float(tac.heading[r2].item()) * TR.DEG
         cc2, cs2 = math.cos(cur_h2), math.sin(cur_h2)
@@ -1195,7 +1222,9 @@ class OpScript:
         cur_fx = cur_cx2 + s2_cur * cc2 + f2_cur * cs2
         cur_fz = cur_cz2 - s2_cur * cs2 + f2_cur * cc2
         cur_frame_front = float(((cur_fx - inf_cx) * ux + (cur_fz - inf_cz) * uz).max().item())
-        if (target_front - sh_front_cur) < 15.0 or (target_front - cur_frame_front) < 15.0:
+        if (target_front - cur_frame_front) < 15.0 and not sp_changed and not lagging_gt_70:
+            return False
+        if (target_front - sh_front_cur) < 15.0 and lag_from_g0 <= 70.0:
             return False
 
         # Place Group 2's frames centroid aligned behind G0's actual lateral center (inf_cx, inf_cz)
@@ -1240,8 +1269,9 @@ class OpScript:
             r2_overrides.update(clr_overrides)
 
         shift_m = math.hypot(cx2 - cur_cx2, cz2 - cur_cz2)
-        # Keep 28m group-level deadband ALWAYS active while shooters are already in range (prevent 10s jitter!)
-        if any_in_range and shift_m < 28.0:
+        # Keep 28m group-level deadband while within <= 70m and in range (prevent 10s jitter!),
+        # but NEVER freeze a > 70m lagging G2 group behind advancing G0!
+        if any_in_range and (not lagging_gt_70) and shift_m < 28.0:
             return False
         if shift_m < 15.0 and not r2_overrides:
             return False

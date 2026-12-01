@@ -1814,15 +1814,17 @@ def test_seeded_deploy_frames_no_402m_explosion_and_no_pingpong():
     sb_idx = O1B.MANEUVERS.index("STOP_BRACE")
     rr_idx = O1B.MANEUVERS.index("RETIRE_REVERSE")
     ru_idx = O1B.MANEUVERS.index("ROLL_UP_FLANK")
-    f_all = {
+    f_pre = {
         "melee": False, "has_crest": True, "has_battery": True,
         "enemy_near_150": True, "own_ranged_n": 4,
-        "had_contact": True, "t_since_contact": 30.0, "enemy_routed_any": True, "has_free_flanker": True,
+        "had_contact": False, "t_since_contact": 0.0, "enemy_routed_any": False, "has_free_flanker": True,
+        "crest_fwd_from_g0": 20.0, "en_main_front_dist": 120.0,
     }
+    f_post = dict(f_pre, had_contact=True, t_since_contact=30.0, enemy_routed_any=True)
     tr = O1B.O1Tracker()
     tr.note_maneuver(af_idx, 0.0)
     for t_s in (0.0, 10.0, 20.0, 29.9):
-        leg = O1B.legal_o1_maneuvers(f_all, tracker=tr, sec=t_s)
+        leg = O1B.legal_o1_maneuvers(f_pre, tracker=tr, sec=t_s)
         assert leg[hc_idx] is False, f"HOLD_CREST must be blocked at t={t_s}s after t=0 ASSAULT_FRONT"
         assert leg[am_idx] is False, f"ADVANCE_MIDRANGE must be blocked at t={t_s}s after t=0 ASSAULT_FRONT"
         assert leg[af_idx] is False, f"ASSAULT_FRONT must be blocked at t={t_s}s after t=0 ASSAULT_FRONT"
@@ -1830,15 +1832,212 @@ def test_seeded_deploy_frames_no_402m_explosion_and_no_pingpong():
         assert leg[0] is True, "KEEP must stay legal"
         assert leg[sb_idx] is True, "Emergency STOP_BRACE must stay legal"
         assert leg[rr_idx] is True, "Emergency RETIRE_REVERSE must stay legal after ASSAULT_FRONT"
-        assert leg[ru_idx] is True, "Emergency ROLL_UP_FLANK must stay legal"
-    # At t=30.0s all positional maneuvers unlock cleanly
-    leg_30 = O1B.legal_o1_maneuvers(f_all, tracker=tr, sec=30.0)
-    assert all(leg_30[i] is True for i in (hc_idx, am_idx, af_idx, pb_idx))
+        leg_p = O1B.legal_o1_maneuvers(f_post, tracker=tr, sec=t_s)
+        assert leg_p[ru_idx] is True, "Emergency ROLL_UP_FLANK must stay legal post-contact"
+    # At t=30.0s all positional maneuvers unlock cleanly (HOLD_CREST legal pre-contact, masked post-contact!)
+    leg_30_pre = O1B.legal_o1_maneuvers(f_pre, tracker=tr, sec=30.0)
+    assert all(leg_30_pre[i] is True for i in (hc_idx, am_idx, af_idx, pb_idx))
+    leg_30_post = O1B.legal_o1_maneuvers(f_post, tracker=tr, sec=30.0)
+    assert leg_30_post[hc_idx] is False and all(leg_30_post[i] is True for i in (am_idx, af_idx, pb_idx, ru_idx))
     # After RETIRE_REVERSE at t=30s -> positional (1,2,3,5) AND repeating RETIRE_REVERSE (6) blocked; KEEP/STOP_BRACE/ROLL_UP legal
     tr.note_maneuver(rr_idx, 30.0)
-    leg_40 = O1B.legal_o1_maneuvers(f_all, tracker=tr, sec=40.0)
+    leg_40 = O1B.legal_o1_maneuvers(f_post, tracker=tr, sec=40.0)
     assert all(leg_40[i] is False for i in (hc_idx, am_idx, af_idx, pb_idx, rr_idx))
     assert leg_40[0] is True and leg_40[sb_idx] is True and leg_40[ru_idx] is True
+
+
+def test_cohesive_g2_keep_follow_lr_escorts_and_no_backward_hold_crest(tmp_path):
+    """Regression test for the 3 visual bottlenecks:
+      1. G2 follows advancing G0 under KEEP (t=0 ASSAULT_FRONT -> t=10..50 KEEP as G0 advances +140m, even with a
+         wide-flanking fast wolf and 1 huntsman in range!), keeping gap(G0_rear, G2_front) strictly in [18m, 70m]
+         (never 246m!), with 15s cooldown when lagging > 70m and _g2_should_freeze=False when lagging > 70m.
+      2. gen_mountains_01 OBLIQUE_LEFT deploys 1 escort LEFT (halberd_1, s < 0) and 1 escort RIGHT (halberd_2, s > 0),
+         0 blocked, errors == 0, and select_escort_mask keeps [left, right] wing order without crossing on OBLIQUE_RIGHT.
+      3. HOLD_CREST (action 1) is masked out in legal_o1_maneuvers AND cancelled by should_cancel_backwards whenever
+         had_contact=True OR (crest is > 35m behind live G0 AND enemy main front < 180m), while RETIRE_REVERSE stays legal."""
+    from bridge.companion import deploy as DP
+    from net.common import branch_rollout as BR
+    from net.operative import nav as NAV
+    from net.operative import o1_branch as O1B
+    from net.strategist import s1_branch as S1B
+    from net.tactic import escort as ESC
+    from sim.params import load as load_params
+
+    P = load_params()
+    tac_p = _load_tac_player("cpu")
+
+    # --- 1. t=0 ASSAULT_FRONT -> t=10..50 KEEP as G0 advances +140m -> G2 stays within [18m, 70m] ---
+    st, card, maps = BR.build_showcase_batch(1, per_side=20, map_name="brt_hills_01", P=P, device="cpu", attacker=1)
+    u = st.u
+    own = (u["side"][0] == 1) & (u["men"][0] > 0)
+    sh = own & (u["range"][0] > 0)
+    mel = own & ~sh & ~u["lord"][0]
+    en = (u["side"][0] == 2) & (u["men"][0] > 0)
+
+    mel_sl = mel.nonzero()[:, 0].tolist()
+    halb_sl = [i for i in mel_sl if "halberd" in st.keys[0][i]][:2]
+    g0_init_sl = [i for i in mel_sl if i not in halb_sl]
+    sh_sl = sh.nonzero()[:, 0].tolist()
+    en_sl = en.nonzero()[:, 0].tolist()
+
+    # Start G0 at x=-120..-110, G2 at x=-195..-130 (with stretched corridor handgunners + rear crossbows!),
+    # enemy main body at x=+130, and 1 wide-flanking fast wolf at (x=-70, z=+220) to verify no 1D en_front poison!
+    for k, i in enumerate(g0_init_sl):
+        u["x"][0, i] = -120.0 + (10.0 if k % 2 == 0 else 0.0)
+        u["z"][0, i] = (k - len(g0_init_sl) / 2.0) * 18.0
+    for k, i in enumerate(halb_sl):
+        u["x"][0, i] = -165.0
+        u["z"][0, i] = -100.0 if k == 0 else 100.0
+    for k, i in enumerate(sh_sl):
+        u["x"][0, i] = -132.0 if k < 2 else (-165.0 if k < 5 else -198.0)
+        u["z"][0, i] = (k - len(sh_sl) / 2.0) * 16.0
+    fast_en_i = None
+    for k, i in enumerate(en_sl):
+        if float(u["run"][0, i].item()) >= 6.5 and fast_en_i is None:
+            fast_en_i = i
+            # Start fast wolf on enemy flank at t=0, then move it wide-flanking at t>=20s (like brt_hills_01!)
+            u["x"][0, i] = 150.0
+            u["z"][0, i] = 220.0
+        else:
+            u["x"][0, i] = 130.0
+            u["z"][0, i] = (k - len(en_sl) / 2.0) * 14.0
+    u["b"][0, own] = 90.0
+    u["vis"][0, en] = True
+
+    ctrl = BR.StackController(st, card, P, tac_p, att=[1], map_names=maps, visible=True)
+    raw0 = ctrl.seer.raw(st)
+    ctrl.tick_tactic(st, raw0)
+
+    # t=0 ASSAULT_FRONT
+    _, facts0 = O1B.extract_o1_from_sim(st, ctrl, 0)
+    af_idx = O1B.MANEUVERS.index("ASSAULT_FRONT")
+    assert O1B.apply_o1_maneuver(ctrl, st, raw0, 0, af_idx, facts0, sec=0) is True
+    g0_sl = ctrl.tac.mine[0].nonzero()[:, 0].tolist()
+    g2_sl = ctrl.tac.mine[2].nonzero()[:, 0].tolist()
+
+    # Simulate G0 marching +140m over t=10..50s while O2 chooses KEEP every 10s, and G2 moves toward its assigned frames!
+    any_followed = False
+    for t_step in (10, 20, 30, 40, 50):
+        # Advance G0 +28m each 10s (total +140m by t=50s!)
+        for i in g0_sl:
+            u["x"][0, i] = float(u["x"][0, i].item()) + 28.0
+        # Move fast wolf wide out on the flank (lat +220m, x=-70) at t>=20s to verify ZERO 1D en_front poison!
+        if fast_en_i is not None and t_step >= 20:
+            u["x"][0, fast_en_i] = -70.0
+            u["z"][0, fast_en_i] = 220.0
+        # Move G2 smoothly toward its current assigned frame world positions (simulating real march speed ~28m/10s)
+        cx2_c, cz2_c = float(ctrl.tac.cx[2].item()), float(ctrl.tac.cz[2].item())
+        hr2_c = math.radians(float(ctrl.tac.heading[2].item()))
+        c2_c, s2_c = math.cos(hr2_c), math.sin(hr2_c)
+        for j in g2_sl:
+            tx = cx2_c + float(ctrl.tac.fr["s"][2, j].item()) * c2_c + float(ctrl.tac.fr["f"][2, j].item()) * s2_c
+            tz = cz2_c - float(ctrl.tac.fr["s"][2, j].item()) * s2_c + float(ctrl.tac.fr["f"][2, j].item()) * c2_c
+            dx_j, dz_j = tx - float(u["x"][0, j].item()), tz - float(u["z"][0, j].item())
+            d_j = math.hypot(dx_j, dz_j)
+            step_j = min(d_j, 30.0)
+            if d_j > 1e-3:
+                u["x"][0, j] = float(u["x"][0, j].item()) + dx_j / d_j * step_j
+                u["z"][0, j] = float(u["z"][0, j].item()) + dz_j / d_j * step_j
+        # Mark 1 long-range shooter firing at t>=30 to verify it does NOT strand the other 8 shooters!
+        if t_step >= 30:
+            u["fire"][0, sh_sl[0]] = True
+        ctrl.sec = t_step
+        raw_t = ctrl.seer.raw(st)
+        _, facts_t = O1B.extract_o1_from_sim(st, ctrl, 0)
+        if O1B.step_o1_ranged_follow(
+            ctrl.level, ctrl.wrap, raw_t, card, 0, ctrl.units, facts_t, exec_man="KEEP", sec=float(t_step)
+        ):
+            any_followed = True
+
+    assert any_followed is True, "step_o1_ranged_follow must advance G2 under KEEP when G0 advances +140m!"
+    # Check final assigned G2 front vs live G0 rear: strictly in [18m, 70m] (never 246m!)
+    g0_rear_final = float(torch.quantile(u["x"][0, g0_sl].float(), 0.25).item()) - 4.0
+    cx2_f, cz2_f = float(ctrl.tac.cx[2].item()), float(ctrl.tac.cz[2].item())
+    hr2_f = math.radians(float(ctrl.tac.heading[2].item()))
+    c2_f, s2_f = math.cos(hr2_f), math.sin(hr2_f)
+    g2_tgt_front = max(
+        cx2_f + float(ctrl.tac.fr["s"][2, j].item()) * c2_f + float(ctrl.tac.fr["f"][2, j].item()) * s2_f + 4.0
+        for j in g2_sl
+    )
+    gap_final = g0_rear_final - g2_tgt_front
+    assert 17.9 <= gap_final <= 70.0, f"Expected gap(G0_rear, G2_front) in [18, 70]m, got {gap_final:.1f}m"
+
+    # Also check _g2_should_freeze returns False when lagging > 70m even with enemy in range!
+    for i in g0_sl:
+        u["x"][0, i] = 80.0
+    raw_lag = ctrl.seer.raw(st)
+    assert ctrl.level.geo._g2_should_freeze(
+        ctrl.wrap, raw_lag, 0, float(ctrl.tac.cx[2].item()) + 10.0, float(ctrl.tac.cz[2].item()),
+        80.0, 0.0, 90.0, allow_ranged_retire=False,
+    ) is False, "_g2_should_freeze must NOT freeze G2 when lagging > 70m behind live G0 rear!"
+
+    # --- 2. gen_mountains_01 OBLIQUE_LEFT: halberd_1 LEFT (s < 0), halberd_2 RIGHT (s > 0), 0 blocked, 0 errors ---
+    doc_gm = _make_map_doc("gen_mountains_01")
+    oz_gm = doc_gm["zones"]["own"]
+    zb_gm = math.radians(float(oz_gm["b"]))
+    cz_gm, sz_gm = math.cos(zb_gm), math.sin(zb_gm)
+    zx_gm, zz_gm = float(oz_gm["x"]), float(oz_gm["z"])
+    for pname in ("OBLIQUE_LEFT", "OBLIQUE_RIGHT"):
+        net_ob = S1B.StratBranchNet(in_dim=S1B.S1_FEAT_DIM, n_actions=S1B.N_ACTIONS).eval()
+        with torch.no_grad():
+            net_ob.head.weight.zero_()
+            net_ob.head.bias.zero_()
+            net_ob.head.bias[S1B.ACTIONS.index(pname)] = 10.0
+        ck_ob = tmp_path / f"s2_gm_{pname}.pt"
+        S1B.save_s1_branch(ck_ob, net_ob)
+        strat_ob = DP.make(str(ck_ob), task="hold", device="cpu")
+        _, rec_ob = strat_ob.decide(doc_gm)
+        assert rec_ob["plan_name"] == pname and rec_ob["errors"] == 0
+        nav_gm = NAV.load_nav_map("gen_mountains_01")
+        n_blk_gm = sum(1 for p in rec_ob["places"].values() if nav_gm.is_blocked_pt(p[0], p[1], r_m=0.0, margin=4.0))
+        assert n_blk_gm == 0, f"{pname} on gen_mountains_01 had {n_blk_gm} blocked units!"
+        esc_names = rec_ob["escort"]
+        assert len(esc_names) == 2
+        g0_pts_gm = [
+            p for nm, p in rec_ob["places"].items()
+            if nm not in esc_names and not nm.endswith("_lord") and not any(k in nm for k in ("hand", "xbow", "hunts"))
+        ]
+        cx_g0 = sum(p[0] for p in g0_pts_gm) / len(g0_pts_gm)
+        cz_g0 = sum(p[1] for p in g0_pts_gm) / len(g0_pts_gm)
+        s_esc = [
+            (rec_ob["places"][nm][0] - cx_g0) * cz_gm - (rec_ob["places"][nm][1] - cz_g0) * sz_gm
+            for nm in esc_names
+        ]
+        if pname == "OBLIQUE_LEFT":
+            assert s_esc[0] < 0.0 and s_esc[1] > 0.0, (
+                f"gen_mountains_01 OBLIQUE_LEFT must place halberd_1 LEFT (s<0) & halberd_2 RIGHT (s>0), got {s_esc}"
+            )
+        else:
+            assert min(s_esc) < 0.0 and max(s_esc) > 0.0, (
+                f"gen_mountains_01 OBLIQUE_RIGHT must place 1 escort LEFT & 1 escort RIGHT, got {s_esc}"
+            )
+
+    # --- 3. HOLD_CREST masked out & backwards-cancelled when had_contact OR (crest > 35m behind G0 & enemy < 180m) ---
+    hc_i = O1B.MANEUVERS.index("HOLD_CREST")
+    rr_i = O1B.MANEUVERS.index("RETIRE_REVERSE")
+    f_suicide = {
+        "melee": False, "has_crest": True, "has_battery": False,
+        "enemy_near_150": True, "own_ranged_n": 9, "had_contact": False,
+        "t_since_contact": 0.0, "enemy_routed_any": False,
+        "crest_xy": (-176.0, -72.0), "g0_cx": 50.0, "g0_cz": -72.0,
+        "cx": 20.0, "cz": -72.0, "ux": 1.0, "uz": 0.0,
+        "crest_fwd_from_g0": -226.0, "en_main_front_dist": 100.0, "front_gap": 90.0,
+    }
+    leg_suic = O1B.legal_o1_maneuvers(f_suicide)
+    assert leg_suic[hc_i] is False, "HOLD_CREST must be masked out when crest is >35m behind live G0 & enemy <180m!"
+    assert leg_suic[rr_i] is True, "RETIRE_REVERSE must remain legal as the dedicated deliberate retreat maneuver!"
+    assert O1B.should_cancel_backwards("HOLD_CREST", (-176.0, -72.0, 90.0), {"C": (50.0, -72.0), "u": (1.0, 0.0), "Ec": (150.0, -72.0)}, f_suicide) is True
+
+    # Post-contact HOLD_CREST must ALWAYS be masked out even if crest is forward!
+    f_post_hc = dict(f_suicide, had_contact=True, crest_fwd_from_g0=10.0, en_main_front_dist=250.0)
+    assert O1B.legal_o1_maneuvers(f_post_hc)[hc_i] is False
+    assert O1B.should_cancel_backwards("HOLD_CREST", (60.0, -72.0, 90.0), {"C": (50.0, -72.0), "u": (1.0, 0.0), "Ec": (300.0, -72.0)}, f_post_hc) is True
+
+    # Pre-contact with crest forward (or enemy far >= 180m): HOLD_CREST stays legal!
+    f_safe_hc = dict(f_suicide, had_contact=False, crest_fwd_from_g0=-40.0, en_main_front_dist=220.0)
+    assert O1B.legal_o1_maneuvers(f_safe_hc)[hc_i] is True
+    assert O1B.should_cancel_backwards("HOLD_CREST", (10.0, -72.0, 90.0), {"C": (50.0, -72.0), "u": (1.0, 0.0), "Ec": (270.0, -72.0)}, f_safe_hc) is False
+
 
 
 

@@ -167,19 +167,21 @@ def select_escort_mask(mine, ranged, enemy, card, names=None, plan_escort=None, 
                 return (0 if is_al else 1, 0 if unsh_al else 1, -round(bvl, 2), _slot_no(nm), i)
 
             ranked = sorted(ml_sl, key=_ckey)
-            c0, c1 = ranked[0], ranked[1]
-            # Order left vs right by lateral position relative to shooter heading if coordinates are given
-            if x is not None and z is not None:
-                h_deg = float(heading[b]) if heading is not None else 0.0
-                hr = math.radians(h_deg)
-                rx, rz = math.cos(hr), -math.sin(hr)
-                cx_s = float(x[b, sh_sl].mean().item())
-                cz_s = float(z[b, sh_sl].mean().item())
-                s0 = (float(x[b, c0].item()) - cx_s) * rx + (float(z[b, c0].item()) - cz_s) * rz
-                s1 = (float(x[b, c1].item()) - cx_s) * rx + (float(z[b, c1].item()) - cz_s) * rz
-                chosen = [c0, c1] if s0 <= s1 else [c1, c0]
-            else:
-                chosen = [c0, c1]
+            chosen = [ranked[0], ranked[1]]
+
+        # Always order [left_slot, right_slot] by deployed lateral position relative to shooter heading
+        # so left-deployed escort ALWAYS guards left wing (s_min - 12m) and right-deployed guards right wing (s_max + 12m),
+        # even when plan_escort was passed from a mirrored OBLIQUE_RIGHT deployment!
+        if x is not None and z is not None and len(chosen) >= 2:
+            c0, c1 = chosen[0], chosen[1]
+            h_deg = float(heading[b]) if heading is not None else 0.0
+            hr = math.radians(h_deg)
+            rx, rz = math.cos(hr), -math.sin(hr)
+            cx_s = float(x[b, sh_sl].mean().item())
+            cz_s = float(z[b, sh_sl].mean().item())
+            s0 = (float(x[b, c0].item()) - cx_s) * rx + (float(z[b, c0].item()) - cz_s) * rz
+            s1 = (float(x[b, c1].item()) - cx_s) * rx + (float(z[b, c1].item()) - cz_s) * rz
+            chosen = [c0, c1] if s0 <= s1 else [c1, c0]
 
         esc[b, chosen[0]] = True
         esc[b, chosen[1]] = True
