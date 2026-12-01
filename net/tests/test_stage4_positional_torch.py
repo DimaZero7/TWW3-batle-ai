@@ -381,3 +381,167 @@ def test_7_o2_roll_up_flank_and_synth_corr_w():
     v_blk, _ = O1B._build_o1_vector(sec=10.0, doctrine="HOLD_CREST", maneuver_age=0.0, had_contact=False,
                                     own_units=own_u, en_units=en_u, nav_map=None, ground_G=G_blk)
     assert float(v_blk[41]) < 1.5, f"Synth map corr_w (c41) must reflect blocked cliff, got {v_blk[41]}"
+
+
+def test_8_astra_must_fix_regressions(tmp_path, monkeypatch):
+    """Covers all 7 Astra Wave 2 MUST-FIX regressions."""
+    from bridge.companion.tactic_chain import TacticChain
+    from net.common import anchor as ANC
+    from net.common import branch_rollout as BR
+    from net.common import formation as FM
+    from net.common import sim_live_mask as B1
+    from net.operative import o1_branch as O1B
+    from net.strategist import crest as CR
+    from net.strategist import s1_branch as S1B
+    from net.tactic import ckpt as TC
+    from sim.params import load as load_params
+
+    P = load_params()
+
+    # 1. Anchor BFS detects an open bypass at 180m past wing tip on RIGHT flank!
+    H = np.full((1025, 1025), 220.0, dtype=np.float64)
+    B_180 = np.zeros((1025, 1025), dtype=np.uint8)
+    # Facing bearing=90 (+f=+x, +s=-z -> RIGHT is -z). Wing tip at z=-80 (iz=432).
+    # Block d=0..170m (z in [-250..-80], iz=262..432) spanning x in [-200..+300], leaving d>=180m (z<=-260) OPEN!
+    B_180[262:433, 312:812] = 1
+    G_180 = CR.ground_of(H, -512.0, -512.0, blocked=B_180)
+    res_180 = ANC.detect_flank_anchors(G_180, (0.0, 0.0), 90.0, half_width_m=80.0)
+    assert res_180["false_anchor_R"] is True, f"BFS missed open 180m bypass: {res_180}"
+    assert res_180["anchor_R"] == 0.0
+
+    # 2a. Formation: 3x28m units with tight max_half_s=51 must NOT produce a squeezed 10.8m corridor!
+    m3 = [{"id": f"m{i}", "w": 28.0, "direct": False} for i in range(3)]
+    d1 = [{"id": "h0", "w": 30.0, "direct": True}]
+    r1_0, oh_0 = FM._row_coords_with_corridors([28.0] * 3, 40.0, 6.0, [])
+    cres_tight = FM.apply_corridors_to_standard_rows([m3], [(r1_0, oh_0)], d1, max_half_s=51.0, m_step_eff=40.0)
+    assert cres_tight["corridor_s"] == [], f"Tight max_half_s=51 must drop narrow corridor, got {cres_tight}"
+
+    # 2b. Formation: asymmetric neighbor widths (40m left, 20m right) -> shooter at exact edge-to-edge midpoint!
+    m_asym = [
+        {"id": "m0", "w": 40.0, "direct": False},
+        {"id": "m1", "w": 20.0, "direct": False},
+        {"id": "m2", "w": 28.0, "direct": False},
+    ]
+    r1_a, oh_a = FM._row_coords_with_corridors([40.0, 20.0, 28.0], 40.0, 6.0, [])
+    cres_a = FM.apply_corridors_to_standard_rows([m_asym], [(r1_a, oh_a)], d1, max_half_s=180.0, m_step_eff=40.0)
+    assert len(cres_a["corridor_s"]) == 1
+    g_idx = FM.choose_corridor_gaps(3, 1)[0]
+    right_edge_l = cres_a["r1_xs"][g_idx] + 0.5 * m_asym[g_idx]["w"]
+    left_edge_r = cres_a["r1_xs"][g_idx + 1] - 0.5 * m_asym[g_idx + 1]["w"]
+    expected_mid = 0.5 * (right_edge_l + left_edge_r)
+    assert abs(cres_a["corridor_s"][0] - expected_mid) < 1e-5
+    assert abs(cres_a["corridor_shooters"][0]["s"] - expected_mid) < 1e-5
+    assert (left_edge_r - right_edge_l) >= FM.CORRIDOR_MIN_GAP_M - 1e-5
+
+    # 3a. S2 reflection consistency for 1, 2, AND 3 valid ridges!
+    for n_ridges in (1, 2, 3):
+        x = np.zeros(S1B.S1_FEAT_DIM, dtype=np.float32)
+        for k in range(n_ridges):
+            b0 = S1B.S1_GLOBAL_DIM + k * S1B.S1_RIDGE_DIM
+            x[b0] = -0.5 + 0.5 * k       # ascending s: [-0.5], [-0.5, 0.0], [-0.5, 0.0, 0.5]
+            x[b0 + 2] = 0.1 + 0.05 * k   # unique band tag per ridge
+        x[50:56] = [1.0, 0.0, 0.2, 1.2, 0.5, -2.5]
+        leg = np.array([n_ridges >= 1, n_ridges >= 2, n_ridges >= 1, n_ridges >= 2, True, True, True, True], dtype=bool)
+        sc = np.array([0.1, 0.2, 0.3, 0.4, 0.5, 0.6, 0.7, 0.8], dtype=np.float32)
+        ref = S1B.reflect_s1_sample(x, leg, scores=sc, sigma=0.05)
+        assert ref["x"][50] == x[51] and ref["x"][51] == x[50]
+        assert ref["x"][52] == x[53] and ref["x"][54] == x[55]
+        assert ref["scores"][6] == sc[7] and ref["scores"][7] == sc[6]
+        if n_ridges == 1:
+            assert ref["x"][20] == -x[20] and ref["x"][22] == x[22]
+            assert ref["scores"][0] == sc[0] and ref["scores"][2] == sc[2]
+        elif n_ridges == 2:
+            assert ref["x"][20] == -x[30] and ref["x"][22] == x[32]
+            assert ref["x"][30] == -x[20] and ref["x"][32] == x[22]
+            assert ref["scores"][0] == sc[1] and ref["scores"][1] == sc[0]
+            assert ref["scores"][2] == sc[3] and ref["scores"][3] == sc[2]
+        elif n_ridges == 3:
+            assert ref["x"][20] == -x[40] and ref["x"][22] == x[42]
+            assert ref["x"][30] == -x[30] and ref["x"][32] == x[32]
+            assert ref["x"][40] == -x[20] and ref["x"][42] == x[22]
+            # Unrolled mirror(old ridge 2) in slot 0 must be masked out; middle ridge 1 stays in slot 1!
+            assert bool(ref["legal"][0]) is False and bool(ref["legal"][2]) is False
+            assert bool(ref["legal"][1]) is True and ref["scores"][1] == sc[1]
+
+    # 3b. _verify_final_layout checks unit half-extents (not just center)!
+    G_flat = CR.ground_of(np.zeros((1025, 1025), dtype=np.float64), -512.0, -512.0)
+    oz_box = {"x": 0.0, "z": 0.0, "b": 90.0, "front": 100.0, "depth": 100.0}
+    # Unit center at s=42 (inside 46m half_f), but width=28 -> outer edge at 42+14=56 > 46 -> MUST FAIL!
+    protruding = [{"x": 0.0, "z": -42.0, "b": 90.0, "width": 28.0, "depth_est": 8.0, "general": False}]
+    assert S1B._verify_final_layout(protruding, G_flat, oz_box, edge_margin_m=4.0) is False
+
+    # 4. opside._apply strict G2-behind-G0 invariant under Astra's allow_ranged_retire=True + obstacle scenario!
+    tac_p = _load_tac_player("cpu")
+    st, card, maps = BR.build_showcase_batch(1, per_side=20, map_name="ksl_plains_01", P=P, device="cpu", attacker=2)
+    ctrl = BR.StackController(st, card, P, tac_p, att=[0], map_names=maps, visible=True)
+    raw = ctrl.seer.raw(st)
+    ctrl.tick_tactic(st, raw)
+    # Create a custom blocked grid placing a boulder directly on top of G2 (-45m behind G0)
+    # so _clear_ranged_zone has to nudge individual G2 shooters; NONE may ever end up ahead of f_g0_rear - 18m!
+    blk_grid = np.zeros((1025, 1025), dtype=np.uint8)
+    g0_x, g0_z = -120.0, 0.0
+    # Block the band x in [-180..-155] (right where G2 center lands at -45..-52m behind x=-120)
+    blk_grid[400:625, 332:358] = 1
+    ctrl.level.geo.blocked = (blk_grid, -512.0, -512.0, 1.0)
+    ctrl.level.geo._apply(ctrl.wrap, raw, 0, (g0_x, g0_z, 90.0), ctrl.units, allow_ranged_retire=True)
+    tac = ctrl.tac
+    h_rad = math.radians(float(tac.heading[0].item()))
+    s1, c1 = math.sin(h_rad), math.cos(h_rad)
+    g0_sl = (tac.mine[0] & tac.fr_on[0]).nonzero()[:, 0].tolist()
+    g2_sl = (tac.mine[2] & tac.fr_on[2]).nonzero()[:, 0].tolist()
+    g0_cx, g0_cz = float(tac.cx[0].item()), float(tac.cz[0].item())
+    g2_cx, g2_cz = float(tac.cx[2].item()), float(tac.cz[2].item())
+    f_g0_rear = min(g0_cx * s1 + g0_cz * c1 + float(tac.fr["f"][0, i].item()) for i in g0_sl) - 4.0
+    for j in g2_sl:
+        f_g2_unit_front = g2_cx * s1 + g2_cz * c1 + float(tac.fr["f"][2, j].item()) + 4.0
+        assert f_g2_unit_front <= f_g0_rear - 17.9, (
+            f"G2 shooter slot {j} violated rear invariant: front={f_g2_unit_front:.1f} > rear-18={f_g0_rear - 18.0:.1f}"
+        )
+
+    # 5. O2 +15s delayed branch preserves first_contact_t -> t_since_contact >= 25s stays legal!
+    ctrl.sec = 45
+    _, facts_fc = O1B.extract_o1_from_sim(st, ctrl, 0, had_contact=True, first_contact_t=10.0)
+    assert facts_fc["t_since_contact"] >= 35.0
+    assert O1B.legal_o1_maneuvers(facts_fc)[7] is True
+
+    # 6. TacticChain: opening LS maps to RETIRE_REVERSE (LS), NOT ASSAULT_FRONT/LM, and O2 n_actions=8 has zero overrides!
+    tac_ckpt = Path("weights/tactic/s4_c1_v2/final.pt")
+    if tac_ckpt.is_file():
+        monkeypatch.setenv("BAI_RANGED_GROUP", "1")
+        tac_net, _, _ = TC.restore(str(tac_ckpt), "cpu")
+        o2_net = O1B.OpBranchNet(n_actions=O1B.N_MANEUVERS).eval()
+        doc = _make_map_doc("ksl_plains_01")
+        crest_xy = O1B.find_best_crest_xy("ksl_plains_01", own_zone=doc["zones"]["own"], n_units=10)
+        plans = {doc["batch"]: {
+            "doctrine": "REVERSE_SLOPE",
+            "initial_op_ptr": "LS",
+            "crest_xy": list(crest_xy),
+            "escort": [],
+        }}
+        chain = TacticChain(tac_net.eval(), greedy=True, device="cpu", op_net=o2_net, op_kind=O1B.KIND_O1_BRANCH, plans=plans)
+        chain.decide(dict(doc, t=0))
+        notes0 = chain.log_extra().get("op") or []
+        assert notes0, "Expected opening op note at t=0"
+        assert notes0[0]["o1_maneuver"] == "RETIRE_REVERSE" and notes0[0]["exec_ptr"] == "LS", (
+            f"Opening LS must map to RETIRE_REVERSE/LS, got {notes0[0]}"
+        )
+        assert notes0[0]["outr_override"] is False
+
+    # 7. B1 small-live-set persistence (>=2/3 battles, med>0.05) + single-matchup exemption (keeps dead_sim muted!)
+    rng = np.random.default_rng(7)
+    sim_b = rng.normal(0.0, 1.0, size=(300, 4)).astype(np.float32)
+    sim_b[:, 0] = 0.0                                          # dead_sim (even if exempt, MUST be muted!)
+    sim_b[:, 1] = (rng.random(300) < 0.3).astype(np.float32)   # binary matchup flag (exempt when constant in 3 live battles)
+    live3 = {}
+    for bi in range(3):
+        arr = rng.normal(0.0, 1.0, size=(80, 4)).astype(np.float32)
+        arr[:, 0] = 0.0
+        arr[:, 1] = 1.0          # constant 1 across all 3 showcase battles -> exempt from dead_live/binary_drift
+        if bi == 0:
+            arr[:, 2] = 10.0     # only 1/3 battle OOR (med=0.0) -> MUST STAY ALIVE!
+        if bi < 2:
+            arr[:, 3] = 10.0     # 2/3 battles OOR (med=1.0 > 0.05) -> MUST BE MUTED!
+        live3[f"run_{bi}"] = arr
+    m_res = B1.compute_mask(sim_b, live3, binary_cols=[1], persist_battle_frac=0.50, exempt_single_matchup_cols=[0, 1])
+    assert m_res["mask"].tolist() == [False, True, True, False], f"Unexpected small-set B1 mask: {m_res['reasons']}"
+    assert m_res["reasons"][0] == "dead_sim" and m_res["reasons"][3] == "oor_persistent"

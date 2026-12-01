@@ -489,8 +489,9 @@ class TacticChain:
                 ptr = "LR"
                 op_reason = f"battle_plan:{plan_doctrine}"
             elif init_ptr == "LS":
-                exec_man = "ASSAULT_FRONT"
-                ptr = "LM"
+                # Keep opening LS mapped properly to RETIRE_REVERSE (LS), NEVER turn it into ASSAULT_FRONT/LM!
+                exec_man = "RETIRE_REVERSE"
+                ptr = "LS"
                 op_reason = f"battle_plan:{plan_doctrine}"
             elif init_ptr == "LM":
                 exec_man = "ASSAULT_FRONT"
@@ -551,16 +552,11 @@ class TacticChain:
                 else:
                     f4["ls"] = O1B._safe_ls_zone(crest_xy, facts, back_m=BP.REVERSE_SLOPE_BACK_M, nav_map=nav_map)
 
-            # Physical safety: no-backwards-drag on forward maneuvers (never blocks HOLD_CREST / RETIRE_REVERSE / STOP_BRACE)
-            if ptr is not None and exec_man in ("ADVANCE_MIDRANGE", "ASSAULT_FRONT", "PRESS_BATTERY") and z_target is not None:
-                _ec = facts["battery_pos"] if (exec_man == "PRESS_BATTERY" and facts.get("battery_pos") is not None) else fc["Ec"]
-                _c0 = fc["C"]
-                _d_now = _math.hypot(float(_c0[0]) - float(_ec[0]), float(_c0[1]) - float(_ec[1]))
-                _d_zt = _math.hypot(float(z_target[0]) - float(_ec[0]), float(z_target[1]) - float(_ec[1]))
-                if _d_zt > _d_now + 10.0:
-                    ptr = None
-                    exec_man = "KEEP"
-                    op_reason = "backwards_cancel"
+            # Physical safety: shared sim+live no-backwards-drag on forward maneuvers
+            if ptr is not None and O1B.should_cancel_backwards(exec_man, z_target, fc, facts):
+                ptr = None
+                exec_man = "KEEP"
+                op_reason = "backwards_cancel"
 
             if ptr is not None:
                 self.op_level.apply(self.side, r, 0, ptr, f4, self.units, sec)

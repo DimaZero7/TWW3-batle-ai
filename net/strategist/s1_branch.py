@@ -65,7 +65,7 @@ KIND_S1_BRANCH = "strategist_s1_branch_v1"
 ACTIONS = BP.S2_PLANS
 N_ACTIONS = len(ACTIONS)  # 8
 REVERSE_BACK_M = BP.REVERSE_SLOPE_BACK_M  # 22.0 m (relaxed so REVERSE_SLOPE_1 unlocks on hilly maps)
-LIMIT_S = 420
+LIMIT_S = 360
 EARLY_STOP_RATIO = 3.0
 
 # 16 composition archetypes (12 train / 4 held-out exam):
@@ -192,6 +192,17 @@ def map_zones(map_name: str, rng: Optional[random.Random] = None) -> Tuple[Dict[
     return oz, ez
 
 
+def _unit_half_extents(u: Dict[str, Any], ref_b_deg: float) -> Tuple[float, float]:
+    """Return `(hs, hf)` rotated half-extents of unit `u` along `(s, f)` axes of bearing `ref_b_deg`."""
+    is_lord = bool(u.get("general", False))
+    w = float(u.get("width") or (4.0 if is_lord else 28.0))
+    d = float(u.get("depth_est") or (2.0 if is_lord else 8.0))
+    hw, hd = 0.5 * w, 0.5 * d
+    db = math.radians(float(u.get("b", ref_b_deg)) - float(ref_b_deg))
+    cb, sb = abs(math.cos(db)), abs(math.sin(db))
+    return hw * cb + hd * sb, hw * sb + hd * cb
+
+
 def _verify_final_layout(
     placed: Sequence[Dict[str, Any]],
     G: Dict[str, Any],
@@ -200,12 +211,14 @@ def _verify_final_layout(
     min_dist_m: float = 8.0,
     edge_margin_m: float = 4.0,
 ) -> bool:
-    """Verify final deployed formation: every unit inside own_zone, unblocked on G, and pairwise distinct."""
+    """Verify final deployed formation: every unit's full footprint (center + rotated front/depth half-extents)
+    fits inside own_zone, unblocked on G, and pairwise distinct."""
     if not placed:
         return False
     half_f = float(own_zone["front"]) / 2.0 - edge_margin_m
     half_d = float(own_zone["depth"]) / 2.0 - edge_margin_m
-    zb = math.radians(float(own_zone["b"]))
+    zb_deg = float(own_zone["b"])
+    zb = math.radians(zb_deg)
     cz, sz = math.cos(zb), math.sin(zb)
     zx, zz = float(own_zone["x"]), float(own_zone["z"])
     coords: List[Tuple[float, float]] = []
@@ -215,7 +228,8 @@ def _verify_final_layout(
         dx, dz = ux - zx, uz - zz
         s_loc = dx * cz - dz * sz
         f_loc = dx * sz + dz * cz
-        if abs(s_loc) > half_f or abs(f_loc) > half_d:
+        hs_u, hf_u = _unit_half_extents(u, zb_deg)
+        if abs(s_loc) + hs_u > half_f or abs(f_loc) + hf_u > half_d:
             return False
         if int(CR._node(G, "blk", ux, uz)) != 0:
             return False
@@ -227,9 +241,9 @@ def _verify_final_layout(
 
 
 def _plan_anchor_info(fd: Dict[str, Any], G: Dict[str, Any], own_zone: Dict[str, float]) -> Dict[str, Any]:
-    """Compute geometric flank anchor descriptors on the primary crest (or zone center) for S2 features & Oblique slide."""
-    cands = fd.get("cands") or []
-    ref_tok = next((c for c in cands if bool(c.get("valid", False))), fd["centre"])
+    """Compute geometric flank anchor descriptors on symmetric `own_zone` center (`fd['centre']`)
+    so anchor features and OBLIQUE_LEFT/RIGHT are 100% invariant under L<->R reflection regardless of ridge count."""
+    ref_tok = fd["centre"]
     half_w = min(float(own_zone["front"]) * 0.35, 115.0)
     return ANC.detect_flank_anchors(
         G,
@@ -272,7 +286,7 @@ def legal_plans_for_names(
     )
     if anchor_info is None:
         anchor_info = _plan_anchor_info(fd, G, own_zone)
-    ref_tok = next((c for c in cands if bool(c.get("valid", False))), fd["centre"])
+    ref_tok = fd["centre"]
 
     legal: List[bool] = []
     for pname in plan_names:
@@ -291,10 +305,16 @@ def legal_plans_for_names(
             if not _verify_final_layout(placed_rev, G, own_zone, edge_margin_m=4.0):
                 legal.append(False)
                 continue
-            rad = math.radians(float(tok["b"]))
+            tb_deg = float(tok["b"])
+            rad = math.radians(tb_deg)
             sa, ca = math.sin(rad), math.cos(rad)
             non_lord = [u for u in placed_rev if not u.get("general")] or placed_rev
-            fwd_projs = [(float(u["x"]) - float(tok["x"])) * sa + (float(u["z"]) - float(tok["z"])) * ca for u in non_lord]
+            fwd_projs = [
+                (float(u["x"]) - float(tok["x"])) * sa
+                + (float(u["z"]) - float(tok["z"])) * ca
+                + _unit_half_extents(u, tb_deg)[1]
+                for u in non_lord
+            ]
             front_proj = max(fwd_projs)
             legal.append(front_proj <= -8.0)
         elif pname in ("OBLIQUE_LEFT", "OBLIQUE_RIGHT"):
@@ -448,16 +468,33 @@ def reflect_s1_sample(
     scores: Optional[np.ndarray] = None,
     q: Optional[np.ndarray] = None,
     s03_probs: Optional[np.ndarray] = None,
+    *,
+    sigma: Optional[float] = None,
 ) -> Dict[str, Any]:
-    """Exact left-right reflection augmentation for S2:
-      - Negates lateral `s` and reverses valid ridge slots 0..1 (keeping ascending-`s` left-to-right ordering)
-      - Swaps `(L <-> R)` in the 6 anchor features (`[50<->51, 52<->53, 54<->55]`)
-      - Swaps `OBLIQUE_LEFT (6) <-> OBLIQUE_RIGHT (7)` in actions/legal/scores/q/anchor!"""
+    """Exact left-right reflection augmentation for S2 (1, 2, AND 3 valid ridges in 100% geometric agreement):
+      - Detects all valid ridge blocks among `k in (0, 1, 2)` (sorted ascending by `s`), reverses their order
+        (`1 -> [0,1,2]`, `2 -> [1,0,2]`, `3 -> [2,1,0]`), and negates lateral `s` (offset 0) in every block.
+      - Swaps `(L <-> R)` in the 6 symmetric anchor features (`[50<->51, 52<->53, 54<->55]`).
+      - Swaps `OBLIQUE_LEFT (6) <-> OBLIQUE_RIGHT (7)` (anchored symmetrically on `own_zone` center).
+      - When 3 valid ridges exist, new ridge 0 is mirror(old ridge 2) which has no S2_PLANS rollout score,
+        so new HC1 (0) and RS1 (2) are cleanly masked out (`legal=False`), while HC2 (1) / RS2 (3) preserve
+        mirror(old ridge 1) and `q` / `s03_probs` are renormalized over remaining legal actions."""
     xr = x.copy()
-    valid_k = [k for k in range(2) if bool(legal[k])]
+    valid_blocks = [
+        k for k in range(3)
+        if bool(np.any(np.abs(x[S1_GLOBAL_DIM + k * S1_RIDGE_DIM:S1_GLOBAL_DIM + (k + 1) * S1_RIDGE_DIM]) > 1e-12))
+    ]
+    for k in range(2):
+        if bool(legal[k]) and k not in valid_blocks:
+            valid_blocks.append(k)
+    valid_blocks.sort()
+
     perm_k = [0, 1, 2]
-    if len(valid_k) == 2:
-        perm_k[0], perm_k[1] = 1, 0
+    if len(valid_blocks) == 2:
+        a, b = valid_blocks
+        perm_k[a], perm_k[b] = b, a
+    elif len(valid_blocks) == 3:
+        perm_k = [2, 1, 0]
 
     # Reorder ridge blocks & negate lateral `s` (offset 0 of each ridge block)
     for dst_k in range(3):
@@ -475,14 +512,53 @@ def reflect_s1_sample(
         xr[a0 + 4], xr[a0 + 5] = x[a0 + 5], x[a0 + 4]
 
     # S2_PLANS: 0:HC1, 1:HC2, 2:RS1, 3:RS2, 4:CLOSE, 5:ASSAULT, 6:OBL_L, 7:OBL_R
-    act_perm = [perm_k[0], perm_k[1], 2 + perm_k[0], 2 + perm_k[1], 4, 5, 7, 6]
-    out: Dict[str, Any] = {"x": xr, "legal": legal[act_perm].copy()}
+    mask_slot0 = perm_k[0] >= 2  # True iff 3 valid ridges -> new slot 0 = old ridge 2 (not in S2_PLANS)
+    src0 = 0 if mask_slot0 else perm_k[0]
+    src1 = perm_k[1] if perm_k[1] < 2 else 1
+    act_perm = [src0, src1, 2 + src0, 2 + src1, 4, 5, 7, 6]
+
+    leg_r = legal[act_perm].copy()
+    if mask_slot0:
+        leg_r[0] = False
+        leg_r[2] = False
+    out: Dict[str, Any] = {"x": xr, "legal": leg_r}
+
     if scores is not None:
-        out["scores"] = scores[act_perm].copy()
+        sc_r = scores[act_perm].copy()
+        if mask_slot0:
+            sc_r[0] = -1e9
+            sc_r[2] = -1e9
+        out["scores"] = sc_r
+
     if q is not None:
-        out["q"] = q[act_perm].copy()
+        q_r = q[act_perm].copy()
+        if mask_slot0:
+            q_r[0] = 0.0
+            q_r[2] = 0.0
+            if scores is not None and sigma is not None and bool(leg_r.any()):
+                sc_leg = np.where(leg_r, out["scores"].astype(np.float64), -1e9)
+                smax = float(np.max(sc_leg))
+                ex = np.where(leg_r, np.exp(np.clip((out["scores"].astype(np.float64) - smax) / max(float(sigma), 0.01), -40.0, 0.0)), 0.0)
+                q_r = (ex / max(ex.sum(), 1e-12)).astype(np.float32)
+            else:
+                q_r = np.where(leg_r, q_r, 0.0)
+                qs = float(q_r.sum())
+                if qs > 1e-12:
+                    q_r = (q_r / qs).astype(np.float32)
+                elif bool(leg_r.any()):
+                    q_r = (leg_r.astype(np.float32) / float(leg_r.sum()))
+        out["q"] = q_r
+
     if s03_probs is not None:
-        out["s03_probs"] = s03_probs[act_perm].copy()
+        a_r = s03_probs[act_perm].copy()
+        if mask_slot0:
+            a_r = np.where(leg_r, a_r, 0.0)
+            asum = float(a_r.sum())
+            if asum > 1e-12:
+                a_r = (a_r / asum).astype(np.float32)
+            elif bool(leg_r.any()):
+                a_r = (leg_r.astype(np.float32) / float(leg_r.sum()))
+        out["s03_probs"] = a_r
     return out
 
 
@@ -553,9 +629,17 @@ def s0_3_anchor_probs(s03_logits_4: np.ndarray, legal_8: np.ndarray, eps: float 
         else:
             p8[close_idx] += p4[1 + k]
     leg_f = np.asarray(legal_8, dtype=np.float64)
-    n_leg = max(leg_f.sum(), 1.0)
-    p8 = (1.0 - eps) * (p8 * leg_f) + eps * (leg_f / n_leg)
-    p8 = p8 / max(p8.sum(), 1e-12)
+    n_leg = float(leg_f.sum())
+    if n_leg <= 0.0:
+        return np.zeros(N_ACTIONS, dtype=np.float32)
+    p8 = p8 * leg_f
+    p8_sum = float(p8.sum())
+    if p8_sum > 1e-12:
+        p8 = p8 / p8_sum
+    else:
+        p8 = leg_f / n_leg
+    p8 = (1.0 - eps) * p8 + eps * (leg_f / n_leg)
+    p8 = p8 / max(float(p8.sum()), 1e-12)
     return p8.astype(np.float32)
 
 
@@ -584,6 +668,7 @@ def compute_s03_anchor_for_scenes(
     P: Any = None,
     device: str = "cpu",
     chunk: int = 32,
+    legal_override: Optional[np.ndarray] = None,
 ) -> np.ndarray:
     """Compute real S0-3 anchor probability matrix [N_scenes, 8] mapped via `s0_3_anchor_probs`
     (KEEP -> CLOSE_TO_MIDRANGE, crest k -> HOLD_CREST_k). Never falls back to uniform!"""
@@ -681,7 +766,8 @@ def compute_s03_anchor_for_scenes(
 
             logits_4 = s_net(SN.stack(obs_list)).detach().cpu().numpy()
             for b_i, si in enumerate(sub_idxs):
-                out_probs[si] = s0_3_anchor_probs(logits_4[b_i], np.asarray(scenes[si]["legal"], dtype=bool))
+                leg_i = np.asarray(legal_override[si], dtype=bool) if legal_override is not None else np.asarray(scenes[si]["legal"], dtype=bool)
+                out_probs[si] = s0_3_anchor_probs(logits_4[b_i], leg_i)
     return out_probs
 
 
@@ -776,8 +862,9 @@ def _deploy_plan_units(
     is_rev = plan_name.startswith("REVERSE_SLOPE_")
     is_obl = plan_name in ("OBLIQUE_LEFT", "OBLIQUE_RIGHT")
     use_corridors = is_rev or plan_name.startswith("HOLD_CREST_") or is_obl
-    edge_pad_d = 8.0 if is_rev else 12.0
-    half_f = float(own_zone["front"]) / 2.0 - 10.0
+    edge_pad_f = 4.0
+    edge_pad_d = 4.0
+    half_f = float(own_zone["front"]) / 2.0 - edge_pad_f
     half_d = float(own_zone["depth"]) / 2.0 - edge_pad_d
     zrad = math.radians(zb)
     cz, sz = math.cos(zrad), math.sin(zrad)
@@ -817,6 +904,8 @@ def _deploy_plan_units(
                     "key": key_by_id[it["id"]],
                     "x": ux, "z": uz,
                     "b": (heading + float(it["db"])) % 360.0,
+                    "width": float(it["w"]),
+                    "depth_est": 2.0 if it["id"] == 0 else 8.0,
                     "general": (it["id"] == 0),
                 })
             return placed_ob
@@ -924,18 +1013,25 @@ def _deploy_plan_units(
                 "key": key_by_id[it["id"]],
                 "x": ux, "z": uz,
                 "b": (heading + float(it["db"])) % 360.0,
+                "width": float(it["w"]),
+                "depth_est": 2.0 if it["id"] == 0 else 8.0,
                 "general": (it["id"] == 0),
             })
         return placed
 
     def _clamp_rigid(placed: List[Dict[str, Any]]) -> Tuple[List[Dict[str, Any]], bool]:
-        s_vals, f_vals = [], []
+        s_lo_vals, s_hi_vals, f_lo_vals, f_hi_vals = [], [], [], []
         for u in placed:
             dx, dz = float(u["x"]) - zx, float(u["z"]) - zz
-            s_vals.append(dx * cz - dz * sz)
-            f_vals.append(dx * sz + dz * cz)
-        s_lo, s_hi = min(s_vals), max(s_vals)
-        f_lo, f_hi = min(f_vals), max(f_vals)
+            sl = dx * cz - dz * sz
+            fl = dx * sz + dz * cz
+            hs_u, hf_u = _unit_half_extents(u, zb)
+            s_lo_vals.append(sl - hs_u)
+            s_hi_vals.append(sl + hs_u)
+            f_lo_vals.append(fl - hf_u)
+            f_hi_vals.append(fl + hf_u)
+        s_lo, s_hi = min(s_lo_vals), max(s_hi_vals)
+        f_lo, f_hi = min(f_lo_vals), max(f_hi_vals)
         fits = (s_hi - s_lo) <= 2.0 * half_f and (f_hi - f_lo) <= 2.0 * half_d
         ds = (-half_f - s_lo) if s_lo < -half_f else ((half_f - s_hi) if s_hi > half_f else 0.0)
         df = (-half_d - f_lo) if f_lo < -half_d else ((half_d - f_hi) if f_hi > half_d else 0.0)
@@ -950,8 +1046,10 @@ def _deploy_plan_units(
     placed = _build_at(anc_x, anc_z, anc_b)
     placed, fits = _clamp_rigid(placed)
     if not fits and abs((anc_b - zb + 180.0) % 360.0 - 180.0) > 1e-3:
-        placed = _build_at(anc_x, anc_z, zb)
-        placed, _ = _clamp_rigid(placed)
+        placed_retry = _build_at(anc_x, anc_z, zb)
+        placed_retry, fits_retry = _clamp_rigid(placed_retry)
+        if fits_retry or not fits:
+            placed, fits = placed_retry, fits_retry
 
     # If terrain ground `G` is provided and any unit in OBLIQUE_* landed on a local rock/bank,
     # search rigid (df, ds) shifts strictly inside own_zone (preferring smallest shift) for 0 blocked units!
@@ -994,12 +1092,13 @@ def _deploy_plan_units(
                     if int(CR._node(G, "blk", u["x"], u["z"])) == 0:
                         continue
                     ux0, uz0 = float(u["x"]), float(u["z"])
+                    hs_u, hf_u = _unit_half_extents(u, zb)
                     for _, ds, df in nudge_steps:
                         nx = ux0 + ds * cz + df * sz
                         nz = uz0 - ds * sz + df * cz
                         sl = (nx - zx) * cz - (nz - zz) * sz
                         fl = (nx - zx) * sz + (nz - zz) * cz
-                        if abs(sl) > half_f or abs(fl) > half_d:
+                        if abs(sl) + hs_u > half_f or abs(fl) + hf_u > half_d:
                             continue
                         if int(CR._node(G, "blk", nx, nz)) != 0:
                             continue
@@ -1089,7 +1188,7 @@ def compute_s1_budget(
     calib_min: float = 2.0,
     train_min: float = 1.0,
     avg_plans: float = 5.5,
-    avg_battle_s: float = 300.0,
+    avg_battle_s: float = float(LIMIT_S),
     n_noise_pairs: int = 16,
     n_transfer_scenes: int = 6,
     n_exam_pairs: int = 24,
@@ -1186,7 +1285,7 @@ def evaluate_scene_plans(
                     rk = int(pname.rsplit("_", 1)[1]) - 1
                     tok = cands[rk] if rk < len(cands) else sc["fd"]["centre"]
                 elif pname in ("OBLIQUE_LEFT", "OBLIQUE_RIGHT"):
-                    tok = next((c for c in cands if bool(c.get("valid", False))), sc["fd"]["centre"])
+                    tok = sc["fd"]["centre"]
                 else:
                     tok = sc["fd"]["centre"]
                 own_u = _deploy_plan_units(
@@ -1411,19 +1510,35 @@ def train_s1_from_dataset(
 
     # Build soft targets q = softmax((s - s_max)/sigma) + reflection augmentation
     X_aug, L_aug, S_aug, Q_aug, A_aug = [], [], [], [], []
+    orig_eval_idx: List[int] = []
     for i in range(N_sc):
         leg = legal[i].astype(bool)
+        if not bool(leg.any()):
+            continue
         sc = scores[i].astype(np.float64)
         sc_leg = np.where(leg, sc, -1e9)
         smax = float(np.max(sc_leg))
         ex = np.where(leg, np.exp(np.clip((sc - smax) / sig, -40.0, 0.0)), 0.0)
         q = (ex / max(ex.sum(), 1e-12)).astype(np.float32)
-        anc = s03_anchor[i] if s03_anchor is not None else (leg.astype(np.float32) / max(leg.sum(), 1.0))
+        if s03_anchor is not None:
+            # Always re-mask anchor against post-execution legal mask `leg`!
+            anc = np.where(leg, np.asarray(s03_anchor[i], dtype=np.float64), 0.0)
+            anc_s = float(anc.sum())
+            anc = (anc / anc_s if anc_s > 1e-12 else (leg.astype(np.float64) / float(leg.sum()))).astype(np.float32)
+        else:
+            anc = (leg.astype(np.float32) / float(leg.sum()))
 
+        orig_eval_idx.append(len(X_aug))
         X_aug.append(X[i]); L_aug.append(leg); S_aug.append(scores[i]); Q_aug.append(q); A_aug.append(anc)
-        ref = reflect_s1_sample(X[i], leg, scores=scores[i], q=q, s03_probs=anc)
-        X_aug.append(ref["x"]); L_aug.append(ref["legal"]); S_aug.append(ref["scores"])
-        Q_aug.append(ref["q"]); A_aug.append(ref["s03_probs"])
+        ref = reflect_s1_sample(X[i], leg, scores=scores[i], q=q, s03_probs=anc, sigma=sig)
+        if bool(ref["legal"].any()):
+            X_aug.append(ref["x"]); L_aug.append(ref["legal"]); S_aug.append(ref["scores"])
+            Q_aug.append(ref["q"]); A_aug.append(ref["s03_probs"])
+
+    if not X_aug:
+        return StratBranchNet(in_dim=X.shape[1], n_actions=N_ACTIONS).to(device), {
+            "aborted": True, "reason": "no_legal_scenes", "winner_counts": counts,
+        }
 
     Xt = torch.tensor(np.asarray(X_aug, dtype=np.float32), device=device)
     Lt = torch.tensor(np.asarray(L_aug, dtype=bool), device=device)
@@ -1460,13 +1575,17 @@ def train_s1_from_dataset(
         last_loss = float(loss.item())
 
     with torch.no_grad():
-        pred = net(Xt[:N_sc * 2:2], Lt[:N_sc * 2:2]).argmax(-1).cpu().numpy()
+        idx_t = torch.tensor(orig_eval_idx, dtype=torch.long, device=device)
+        pred = net(Xt[idx_t], Lt[idx_t]).argmax(-1).cpu().numpy()
         within_sig = []
         pred_counts = {ACTIONS[k]: int(np.sum(pred == k)) for k in range(N_ACTIONS)}
-        for i in range(N_sc):
+        valid_scene_ids = [i for i in range(N_sc) if bool(legal[i].any())]
+        for p_k, i in zip(pred, valid_scene_ids):
             leg_idx = np.nonzero(legal[i])[0]
+            if leg_idx.size == 0:
+                continue
             best_s = float(np.max(scores[i, leg_idx]))
-            within_sig.append(1.0 if (best_s - float(scores[i, pred[i]])) <= sig else 0.0)
+            within_sig.append(1.0 if (best_s - float(scores[i, int(p_k)])) <= sig else 0.0)
 
     return net.eval(), {
         "aborted": False,
@@ -1574,13 +1693,14 @@ def main(argv: Optional[Sequence[str]] = None) -> None:
     ap.add_argument("--ckpt", default="")
     ap.add_argument("--s03-ckpt", default="")
     ap.add_argument("--live-dirs", nargs="*", default=[])
+    ap.add_argument("--n-scenes", type=int, default=0, help="Override train scene count (0 = auto from budget)")
     ap.add_argument("--skip-transfer", action="store_true")
     ap.add_argument("--skip-exam", action="store_true")
     ap.add_argument("--device", default="cuda" if torch.cuda.is_available() else "cpu")
     args = ap.parse_args(argv)
 
     if args.cmd == "budget":
-        print(json.dumps(compute_s1_budget(args.r12, args.r20, max_minutes=args.max_minutes), indent=2))
+        print(json.dumps(compute_s1_budget(args.r12, args.r20, max_minutes=args.max_minutes, n_transfer_scenes=0 if args.skip_transfer else 6), indent=2))
         return
 
     P = load_params()
@@ -1599,14 +1719,18 @@ def main(argv: Optional[Sequence[str]] = None) -> None:
         print(json.dumps(rep, indent=2))
     elif args.cmd == "train":
         t_all = time.perf_counter()
-        bud = compute_s1_budget(args.r12, args.r20, max_minutes=args.max_minutes)
-        if bud["n_train_scenes"] <= 0:
+        bud = compute_s1_budget(
+            args.r12, args.r20, max_minutes=args.max_minutes,
+            n_transfer_scenes=0 if args.skip_transfer else 6,
+        )
+        n_train_use = int(args.n_scenes) if args.n_scenes > 0 else int(bud["n_train_scenes"])
+        if n_train_use <= 0:
             rep = {"aborted": True, "reason": "empty_budget_n_train_scenes_0", "budget": bud}
             (out_dir / "report.json").write_text(json.dumps(rep, indent=2), encoding="utf-8")
             print(json.dumps(rep, indent=2))
             return
 
-        scenes = generate_s1_scenes(bud["n_train_scenes"], split="train", per_side=12)
+        scenes = generate_s1_scenes(n_train_use, split="train", per_side=12)
         if not scenes:
             rep = {"aborted": True, "reason": "empty_scenes", "budget": bud}
             (out_dir / "report.json").write_text(json.dumps(rep, indent=2), encoding="utf-8")
@@ -1649,11 +1773,11 @@ def main(argv: Optional[Sequence[str]] = None) -> None:
                     L[i, k] = False
                     n_exec_fail += 1
 
-        # 4. Real S0-3 anchor probabilities (KEEP -> CLOSE_TO_MIDRANGE, crest k -> HOLD_CREST_k)
+        # 4. Real S0-3 anchor probabilities using post-execution legal mask `L`!
         s03_path = find_s03_checkpoint(args.s03_ckpt)
         if s03_path is None:
             raise FileNotFoundError("S0-3 anchor checkpoint (weights/strategist/s0_3/final.pt) not found!")
-        s03_anc = compute_s03_anchor_for_scenes(scenes, s03_path, P=P, device=args.device)
+        s03_anc = compute_s03_anchor_for_scenes(scenes, s03_path, P=P, device=args.device, legal_override=L)
 
         # 5. B1 FeatureMask (sim dead-col + OOR check against real live runs; never mute valid pre-battle
         # geometry just because historical live runs only covered 1-2 maps!)
@@ -1699,18 +1823,13 @@ def main(argv: Optional[Sequence[str]] = None) -> None:
             X, L, S_mat, sigma, s03_anchor=s03_anc, b1_mask=b1_mask, b1_mu=b1_mu, device=args.device
         )
 
-        # 7. B1 sim_live_gate + 20x20 held-out exam using calibrated sigma
+        # 7. B1 sim_live_gate + SAVE final.pt & initial train_report.json BEFORE running final held-out exam!
         gate_rep = None
         exam_rep = None
         if not info.get("aborted"):
             if live_rows_all is not None:
                 gate_rep = B1.sim_live_gate(net, X, live_rows_all, b1_mask, b1_mu, col_names=S1_COL_NAMES)
-            if not args.skip_exam:
-                exam_rep = run_s1_exam(
-                    net, tac_player, n_pairs=bud["n_exam_pairs"], n_allplans=bud["n_exam_allplans"],
-                    sigma=sigma, P=P, device=args.device, compile=False
-                )
-            extra_meta = {
+            pre_exam_meta = {
                 "sigma": float(sigma),
                 "s03_ckpt": str(s03_path),
                 "budget": bud,
@@ -1718,6 +1837,34 @@ def main(argv: Optional[Sequence[str]] = None) -> None:
                 "b1": b1_info,
                 "sim_live_gate": gate_rep,
                 "train": info,
+                "exam": None,
+            }
+            save_s1_branch(out_dir / "final.pt", net, extra=pre_exam_meta)
+            save_s1_branch(out_dir / "s1_branch.pt", net, extra=pre_exam_meta)
+            pre_report = {
+                "wall_s": round(time.perf_counter() - t_all, 2),
+                "sigma": round(float(sigma), 4),
+                "s03_ckpt": str(s03_path),
+                "opening_exec_total": n_exec_tot,
+                "opening_exec_failed": n_exec_fail,
+                "budget": bud,
+                "transfer": transfer_rep,
+                "b1": b1_info,
+                "sim_live_gate": gate_rep,
+                "train": info,
+                "exam": None,
+            }
+            (out_dir / "train_report.json").write_text(json.dumps(pre_report, indent=2), encoding="utf-8")
+            (out_dir / "report.json").write_text(json.dumps(pre_report, indent=2), encoding="utf-8")
+            print(f"[S2] Saved final.pt & initial train_report.json ({time.perf_counter() - t_all:.1f}s), running exam...", flush=True)
+
+            if not args.skip_exam:
+                exam_rep = run_s1_exam(
+                    net, tac_player, n_pairs=bud["n_exam_pairs"], n_allplans=bud["n_exam_allplans"],
+                    sigma=sigma, P=P, device=args.device, compile=False
+                )
+            extra_meta = {
+                **pre_exam_meta,
                 "exam": exam_rep,
             }
             save_s1_branch(out_dir / "final.pt", net, extra=extra_meta)

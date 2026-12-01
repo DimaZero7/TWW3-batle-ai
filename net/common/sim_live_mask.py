@@ -85,6 +85,7 @@ def compute_mask(
     persist_battle_frac: float = 0.30,
     binary_diff_thresh: float = 0.25,
     col_names: Optional[Sequence[str]] = None,
+    exempt_single_matchup_cols: Optional[Iterable[int]] = None,
 ) -> Dict[str, Any]:
     """Compute B1 dead/drifted column mask with per-battle persistence (Astra #4).
 
@@ -129,6 +130,9 @@ def compute_mask(
     bin_set = set(int(c) for c in (binary_cols or ()))
     if auto_binary:
         bin_set |= _detect_binary_cols(sim, live_all)
+    exempt_set = set(int(c) for c in (exempt_single_matchup_cols or ()))
+    small_live_set = len(battles) <= 4
+    eff_persist_frac = max(float(persist_battle_frac), 0.50) if small_live_set else float(persist_battle_frac)
 
     mask = np.ones(D, dtype=bool)
     reasons: List[str] = ["alive"] * D
@@ -137,6 +141,7 @@ def compute_mask(
 
     for c in range(D):
         is_bin = c in bin_set
+        is_exempt = small_live_set and (c in exempt_set)
         name = col_names[c] if (col_names is not None and c < len(col_names)) else f"c{c}"
         s_sim = float(std_sim[c])
         s_live = float(std_live[c])
@@ -151,9 +156,12 @@ def compute_mask(
             pooled_oor = abs(float(live_all[:, c].mean()) - sim_rate)
             # Require pooled domain shift > thresh as well, so battle-level indicators (constant 0 or 1 within
             # each battle, e.g. has_battery/has_crest) with matching sim/live mix are NOT falsely muted!
-            persistent = (pooled_oor > binary_diff_thresh) and (
-                (med_metric > binary_diff_thresh) or (frac_over >= persist_battle_frac)
-            )
+            if small_live_set:
+                persistent = (pooled_oor > binary_diff_thresh) and (med_metric > binary_diff_thresh) and (frac_over >= eff_persist_frac)
+            else:
+                persistent = (pooled_oor > binary_diff_thresh) and (
+                    (med_metric > binary_diff_thresh) or (frac_over >= eff_persist_frac)
+                )
         else:
             lo_c, hi_c = float(q_lo[c]), float(q_hi[c])
             b_oors = [float(np.mean((a[:, c] < lo_c) | (a[:, c] > hi_c))) for _, a in battles]
@@ -161,18 +169,31 @@ def compute_mask(
             frac_over = float(np.mean([r > oor_thresh for r in b_oors]))
             max_metric = float(np.max(b_oors))
             pooled_oor = float(np.mean((live_all[:, c] < lo_c) | (live_all[:, c] > hi_c)))
-            persistent = (med_metric > oor_thresh) or (frac_over >= persist_battle_frac)
+            if small_live_set:
+                # Small live set (<=4 battles): require BOTH median > 0.05 AND >= 50% of battles (>=2/3)
+                # so healthy columns with median=0.00..0.02 are NEVER muted by a single battle!
+                persistent = (med_metric > oor_thresh) and (frac_over >= eff_persist_frac)
+            else:
+                persistent = (med_metric > oor_thresh) or (frac_over >= eff_persist_frac)
+
+        # For small single-matchup live sets, check whether live column is roster-constant across all battles
+        live_const_roster = is_exempt and (
+            s_live < std_eps or all(float(a[:, c].std()) < std_eps for _, a in battles)
+            or (is_bin and (float(live_all[:, c].mean()) >= 0.90 or float(live_all[:, c].mean()) <= 0.10))
+        )
 
         reason = "alive"
         if s_sim < std_eps:
             mask[c] = False
             reason = "dead_sim"
         elif s_live < std_eps:
-            mask[c] = False
-            reason = "dead_live"
+            if not live_const_roster:
+                mask[c] = False
+                reason = "dead_live"
         elif persistent:
-            mask[c] = False
-            reason = "binary_drift" if is_bin else "oor_persistent"
+            if not (is_bin and live_const_roster):
+                mask[c] = False
+                reason = "binary_drift" if is_bin else "oor_persistent"
         elif (not is_bin) and (pooled_oor > oor_thresh or max_metric > oor_thresh):
             flagged_single.append(c)
 

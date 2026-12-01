@@ -82,6 +82,8 @@ IDX_FLANK_L = 30
 IDX_FLANK_R = 31
 O1_BINARY_COLS = (1, 2, 3, 4, 6, 45, 46, 47, 48, 49)
 O1_DECISION_COLS = (23, 27, 28, 46, 48, 49)
+# Matchup/composition/scenario indicators constant across a single-matchup live set (still muted if dead_sim!)
+O1_MATCHUP_EXEMPT_COLS = (1, 2, 3, 4, 9, 10, 46, 47, 48, 52, 53, 60, 61)
 O1_COL_NAMES = (
     # Progress (7): 0..6
     "sec", "doc_hold_crest", "doc_reverse_slope", "doc_close_midrange", "doc_assault",
@@ -556,6 +558,7 @@ def extract_o1_from_sim(
     had_contact: bool = False,
     crest_xy: Optional[Tuple[float, float]] = None,
     tracker: Optional[O1Tracker] = None,
+    first_contact_t: Optional[float] = None,
 ) -> Tuple[np.ndarray, Dict[str, Any]]:
     """Extract 82-dim O1 feature vector from simulator `(State, StackController)` for battle `b`
     with exact 1:1 sim-vs-live parity (clamped hp/mp, unified alive/routing/ammo/large/map_half, real fire deltas)."""
@@ -619,6 +622,8 @@ def extract_o1_from_sim(
     if tracker is not None:
         dmg_o15, dmg_e15, bat_d30, bat_r30 = tracker.fire_deltas(float(ctrl.sec), own_u, en_u)
         t_since_c = tracker.note_contact(float(ctrl.sec), any_m_now)
+    elif first_contact_t is not None:
+        t_since_c = max(0.0, float(ctrl.sec) - float(first_contact_t))
     map_half = float(nav_map.map_half) if nav_map is not None else 512.0
 
     return _build_o1_vector(
@@ -1022,6 +1027,23 @@ def apply_roll_up_flank(
     return True
 
 
+def should_cancel_backwards(
+    maneuver_name: str,
+    z_target: Optional[Tuple[float, float, float]],
+    fc: Dict[str, Any],
+    facts: Dict[str, Any],
+) -> bool:
+    """Shared sim + live physical safety check: cancel a forward maneuver (ADVANCE_MIDRANGE / ASSAULT_FRONT /
+    PRESS_BATTERY) if its target zone would drag our army >10 m backwards away from its target centroid."""
+    if z_target is None or maneuver_name not in ("ADVANCE_MIDRANGE", "ASSAULT_FRONT", "PRESS_BATTERY"):
+        return False
+    ec = facts["battery_pos"] if (maneuver_name == "PRESS_BATTERY" and facts.get("battery_pos") is not None) else fc["Ec"]
+    c0 = fc["C"]
+    d_now = math.hypot(float(c0[0]) - float(ec[0]), float(c0[1]) - float(ec[1]))
+    d_zt = math.hypot(float(z_target[0]) - float(ec[0]), float(z_target[1]) - float(ec[1]))
+    return d_zt > d_now + 10.0
+
+
 def apply_o1_maneuver(
     ctrl: BR.StackController,
     st: S.State,
@@ -1046,14 +1068,18 @@ def apply_o1_maneuver(
     if name == "KEEP":
         return False
     nav_b = ctrl.level.nav[b] if b < len(ctrl.level.nav) else None
+    # Parity with bridge/companion/tactic_chain.py: check `f is None` BEFORE ROLL_UP_FLANK,
+    # while STILL allowing ROLL_UP_FLANK when `f["melee"]` is True (it uses only unengaged flankers!).
+    f = ctrl.level.facts(ctrl.wrap, raw, ctrl.setup.card, b, sec)
+    if f is None:
+        return False
     if name == "ROLL_UP_FLANK":
         ok_ru = apply_roll_up_flank(ctrl.wrap, raw, ctrl.setup.card, b, facts, ctrl.units, sec, nav_map=nav_b)
         if ok_ru:
             ctrl.moved_t[b] = True
         return ok_ru
 
-    f = ctrl.level.facts(ctrl.wrap, raw, ctrl.setup.card, b, sec)
-    if f is None or f["melee"]:
+    if f["melee"]:
         return False
     f4 = O4.enrich_facts_o4(ctrl.level, ctrl.wrap, raw, ctrl.setup.card, b, f)
     g = ctrl.level.geo
@@ -1064,10 +1090,17 @@ def apply_o1_maneuver(
     if name == "ADVANCE_MIDRANGE":
         own_rng = float(facts.get("own_eff_rng", 145.0)) or 145.0
         gap_m = max(45.0, own_rng - 40.0)
-        f4["lr"] = g._line(ctrl.wrap, fc, b, gap_m, mode="LR", own_rng=own_rng)
+        z_target = g._line(ctrl.wrap, fc, b, gap_m, mode="LR", own_rng=own_rng)
+        if should_cancel_backwards(name, z_target, fc, facts):
+            return False
+        f4["lr"] = z_target
         ctrl.level.apply(ctrl.wrap, raw, b, "LR", f4, ctrl.units, sec)
     elif name == "ASSAULT_FRONT":
         f4.pop("lm", None)
+        z_target = g._line(ctrl.wrap, fc, b, 0.0, mode="LM")
+        if should_cancel_backwards(name, z_target, fc, facts):
+            return False
+        f4["lm"] = z_target
         ctrl.level.apply(ctrl.wrap, raw, b, "LM", f4, ctrl.units, sec)
     elif name == "STOP_BRACE":
         ctrl.level.apply(ctrl.wrap, raw, b, "L0", f4, ctrl.units, sec)
@@ -1077,7 +1110,10 @@ def apply_o1_maneuver(
             return False
         fc_bat = _battery_fc(fc, bpos)
         own_rng = float(facts.get("own_eff_rng", 0.0))
-        f4["lr"] = g._line(ctrl.wrap, fc_bat, b, 30.0, mode="LR", own_rng=own_rng)
+        z_target = g._line(ctrl.wrap, fc_bat, b, 30.0, mode="LR", own_rng=own_rng)
+        if should_cancel_backwards(name, z_target, fc, facts):
+            return False
+        f4["lr"] = z_target
         ctrl.level.apply(ctrl.wrap, raw, b, "LR", f4, ctrl.units, sec)
     elif name == "HOLD_CREST":
         cxy = facts.get("crest_xy")
@@ -1653,6 +1689,11 @@ def label_o1_state_with_hysteresis(
     s_later = s_keep
     later_fired = [False]
     later_legal = True
+    snap_first_contact_t = (
+        float(start_sec) - float(facts.get("t_since_contact", 0.0))
+        if (bool(facts.get("had_contact")) and (float(facts.get("t_since_contact", 0.0)) > 0.0 or bool(facts.get("melee"))))
+        else None
+    )
     if best_m != 0 and (s_best - s_keep) > thr:
         st_l, ctrl_l = snap.clone()
         st0_l = st_l.clone()
@@ -1669,6 +1710,7 @@ def label_o1_state_with_hysteresis(
                         maneuver_age=maneuver_age + float(later_delay_s),
                         had_contact=had_contact,
                         crest_xy=facts.get("crest_xy"),
+                        first_contact_t=snap_first_contact_t,
                     )
                     leg_l = legal_o1_maneuvers(facts_l)
                     if leg_l[best_m]:
@@ -1779,12 +1821,18 @@ def label_o1_snapshot_batch(
                     if bool(st_cur.done[bi]):
                         continue
                     it = items[ii]
+                    fc_t = it.get("first_contact_t")
+                    if fc_t is None and bool(it["facts"].get("had_contact")):
+                        tsc0 = float(it["facts"].get("t_since_contact", 0.0))
+                        if tsc0 > 0.0 or bool(it["facts"].get("melee")):
+                            fc_t = float(batch_snap.sec) - tsc0
                     _, facts_l = extract_o1_from_sim(
                         st_cur, c_cur, bi,
                         doctrine=str(it.get("doctrine", "HOLD_CREST")),
                         maneuver_age=float(it.get("maneuver_age", 0.0)) + float(later_delay_s),
                         had_contact=bool(it.get("had_contact", False)),
                         crest_xy=it["facts"].get("crest_xy"),
+                        first_contact_t=fc_t,
                     )
                     if legal_o1_maneuvers(facts_l)[bm]:
                         apply_o1_maneuver(c_cur, st_cur, raw_cur, bi, bm, facts_l, sec_cur)
@@ -2154,7 +2202,7 @@ def run_o1_exam(
     *,
     o4_ckpt: str = "weights/operative/o0_4b/final.pt",
     n_pairs: int = 24,
-    limit_s: int = 420,
+    limit_s: int = 360,
     decide_every_s: int = 10,
     P: Any = None,
     device: str = "cpu",
@@ -2331,6 +2379,7 @@ def _collect_o1_trajectories_and_snapshots(
                         "doctrine": docs[b],
                         "maneuver_age": float(sec_cur - last_m_t[b]),
                         "had_contact": bool(had_c[b]),
+                        "first_contact_t": trackers[b].contact_start_sec,
                         "is_contact": bool(had_c[b] or facts["front_gap"] <= 150.0),
                     })
 
@@ -2440,6 +2489,23 @@ def _select_stratified_items(
     return out
 
 
+def _clip_live_to_sim_horizon(
+    live_by_b: Dict[str, np.ndarray],
+    sim_rows: np.ndarray,
+    *,
+    default_max_sec: float = 240.0,
+) -> Dict[str, np.ndarray]:
+    """Clip live battle rows to matched sim horizon (`sec <= sim_t_max`) so 240..600s live endgame tail
+    does not artificially trip `sec` OOR or inflate sim-vs-live drift."""
+    sim_max_c0 = float(sim_rows[:, 0].max()) if sim_rows.shape[0] > 0 else (float(default_max_sec) / 600.0)
+    cap_c0 = max(sim_max_c0, float(default_max_sec) / 600.0) + 1e-6
+    clipped: Dict[str, np.ndarray] = {}
+    for bid, arr in live_by_b.items():
+        sel = arr[:, 0] <= cap_c0
+        clipped[bid] = arr[sel] if bool(sel.any()) else arr[:1]
+    return clipped
+
+
 def main(argv: Optional[Sequence[str]] = None) -> None:
     ap = argparse.ArgumentParser(description="O1 compact 82-dim Operative branching trainer & exam")
     ap.add_argument("cmd", choices=("budget", "train", "wolf_exam", "exam"))
@@ -2454,6 +2520,8 @@ def main(argv: Optional[Sequence[str]] = None) -> None:
     ap.add_argument("--n-branch", type=int, default=0, help="Override Round-1 branch states (0 = auto)")
     ap.add_argument("--n-dagger", type=int, default=0, help="Override DAgger battles (0 = auto)")
     ap.add_argument("--n-dagger-states", type=int, default=0, help="Override DAgger branch states (0 = auto)")
+    ap.add_argument("--pilot-per-phase", type=int, default=8, help="Horizon pilot states per phase (march/contact)")
+    ap.add_argument("--exam-limit-s", type=int, default=360, help="24-pair exam rollout horizon in seconds")
     ap.add_argument("--device", default="cuda" if torch.cuda.is_available() else "cpu")
     args = ap.parse_args(argv)
 
@@ -2489,9 +2557,10 @@ def main(argv: Optional[Sequence[str]] = None) -> None:
         )
         print(f"[O1] Stage 1 done ({time.perf_counter() - t_all:.1f}s): sim_rows={sim_rows_1.shape[0]}", flush=True)
 
-        # 2. Astra #3 Batched Horizon Pilot (16 states: 8 march + 8 contact, 60/120/180s with matching-horizon thr)
-        print(f"[O1] Stage 2/7: batched horizon pilot (16 states to 180s)", flush=True)
-        pilot_rep = run_horizon_pilot_batched(snaps_1, n_march=8, n_contact=8, batch_size=128, compile=False)
+        # 2. Astra #3 Batched Horizon Pilot (march + contact, 60/120/180s with matching-horizon thr)
+        pp = max(2, int(args.pilot_per_phase))
+        print(f"[O1] Stage 2/7: batched horizon pilot ({2 * pp} states to 180s)", flush=True)
+        pilot_rep = run_horizon_pilot_batched(snaps_1, n_march=pp, n_contact=pp, batch_size=128, compile=False)
         H_use = int(pilot_rep["recommended_H"])
         thr_use = float(pilot_rep["thr"])
         # Re-scale branch/DAgger counts for actual chosen H_use so H=120 stays strictly within max_minutes!
@@ -2524,13 +2593,22 @@ def main(argv: Optional[Sequence[str]] = None) -> None:
         Q1 = np.stack([r["q"] for r in labeled_1], axis=0)
 
         # 4. Compute B1 FeatureMask on full diverse sim trajectories vs real live companion.jsonl runs
+        #    clipped to matched sim horizon (sec <= 240s / sim_t_max) with small-live-set persistence & matchup exemptions!
+        live_by_b_raw: Dict[str, np.ndarray] = {}
         live_by_b: Dict[str, np.ndarray] = {}
         live_all = None
         if args.live_dirs:
-            live_by_b = extract_live_o1_by_battle(args.live_dirs, P.units, max_runs=48)
-        if live_by_b:
+            live_by_b_raw = extract_live_o1_by_battle(args.live_dirs, P.units, max_runs=48)
+        if live_by_b_raw:
+            live_by_b = _clip_live_to_sim_horizon(live_by_b_raw, sim_rows_1)
+            pf_use = 0.50 if len(live_by_b) <= 4 else 0.30
             b1_res = B1.compute_mask(
-                sim_rows_1, live_by_b, binary_cols=O1_BINARY_COLS, col_names=O1_COL_NAMES
+                sim_rows_1,
+                live_by_b,
+                binary_cols=O1_BINARY_COLS,
+                col_names=O1_COL_NAMES,
+                persist_battle_frac=pf_use,
+                exempt_single_matchup_cols=O1_MATCHUP_EXEMPT_COLS,
             )
             b1_mask = b1_res["mask"]
             b1_mu = b1_res["mu"]
@@ -2538,6 +2616,7 @@ def main(argv: Optional[Sequence[str]] = None) -> None:
             b1_info = {
                 "mode": "sim_vs_live",
                 "n_battles": b1_res["n_battles"],
+                "persist_battle_frac": pf_use,
                 "n_sim": b1_res["n_sim"],
                 "n_live": b1_res["n_live"],
                 "n_alive": b1_res["n_alive"],
@@ -2593,15 +2672,24 @@ def main(argv: Optional[Sequence[str]] = None) -> None:
                 L_m = np.concatenate([L1, np.stack([r["legal"] for r in labeled_2], axis=0)], axis=0)
                 Q_m = np.concatenate([Q1, np.stack([r["q"] for r in labeled_2], axis=0)], axis=0)
                 # Refresh B1 mask with combined sim trajectories (base + DAgger!) before final distill
-                if live_by_b:
+                if live_by_b_raw:
+                    live_by_b = _clip_live_to_sim_horizon(live_by_b_raw, sim_rows_all)
+                    pf_use = 0.50 if len(live_by_b) <= 4 else 0.30
                     b1_res = B1.compute_mask(
-                        sim_rows_all, live_by_b, binary_cols=O1_BINARY_COLS, col_names=O1_COL_NAMES
+                        sim_rows_all,
+                        live_by_b,
+                        binary_cols=O1_BINARY_COLS,
+                        col_names=O1_COL_NAMES,
+                        persist_battle_frac=pf_use,
+                        exempt_single_matchup_cols=O1_MATCHUP_EXEMPT_COLS,
                     )
                     b1_mask = b1_res["mask"]
                     b1_mu = b1_res["mu"]
+                    live_all = np.concatenate(list(live_by_b.values()), axis=0)
                     b1_info = {
                         "mode": "sim_vs_live_merged",
                         "n_battles": b1_res["n_battles"],
+                        "persist_battle_frac": pf_use,
                         "n_sim": b1_res["n_sim"],
                         "n_live": b1_res["n_live"],
                         "n_alive": b1_res["n_alive"],
@@ -2625,17 +2713,8 @@ def main(argv: Optional[Sequence[str]] = None) -> None:
         exam_rep = None
         wolf_rep = None
         if not aborted:
-            print(f"[O1] Stage 6/7: B1 sim_live_gate + 24-pair 20x20 held-out exam vs O4", flush=True)
-            if live_all is not None:
-                gate_rep = B1.sim_live_gate(net_final, sim_rows_all, live_all, b1_mask, b1_mu, col_names=O1_COL_NAMES)
-            exam_rep = run_o1_exam(
-                net_final, tac_player, o4_ckpt=args.o4_ckpt, n_pairs=24, P=P, device=args.device, compile=False
-            )
-            print(f"[O1] Stage 7/7: wagging wolf exam ({time.perf_counter() - t_all:.1f}s)", flush=True)
-            wolf_rep = run_wagging_wolf_exam(
-                net_final, tac_player, n_scenes=8, P=P, device=args.device, compile=False
-            )
-            extra_meta = {
+            # SAVE final.pt + initial train_report.json BEFORE running final exams so timeout NEVER loses a trained model!
+            pre_meta = {
                 "H": H_use,
                 "thr": float(thr_use),
                 "budget": bud,
@@ -2643,6 +2722,35 @@ def main(argv: Optional[Sequence[str]] = None) -> None:
                 "b1": b1_info,
                 "round1": info_r1,
                 "round2_dagger": info_r2,
+                "sim_live_gate": None,
+                "exam": None,
+                "wolf_exam": None,
+            }
+            save_o1_branch(out_dir / "final.pt", net_final, extra=pre_meta)
+            save_o1_branch(out_dir / "o1_branch.pt", net_final, extra=pre_meta)
+            pre_report = {
+                "wall_s": round(time.perf_counter() - t_all, 2),
+                "aborted": aborted,
+                **pre_meta,
+                "thr": round(float(thr_use), 4),
+            }
+            (out_dir / "train_report.json").write_text(json.dumps(pre_report, indent=2), encoding="utf-8")
+            (out_dir / "report.json").write_text(json.dumps(pre_report, indent=2), encoding="utf-8")
+            print(f"[O1] Saved final.pt & initial train_report.json ({time.perf_counter() - t_all:.1f}s), starting exams...", flush=True)
+
+            print(f"[O1] Stage 6/7: B1 sim_live_gate + wagging wolf exam + 24-pair 20x20 held-out exam vs O4", flush=True)
+            if live_all is not None:
+                gate_rep = B1.sim_live_gate(net_final, sim_rows_all, live_all, b1_mask, b1_mu, col_names=O1_COL_NAMES)
+            wolf_rep = run_wagging_wolf_exam(
+                net_final, tac_player, n_scenes=8, P=P, device=args.device, compile=False
+            )
+            print(f"[O1] Wolf exam done ({time.perf_counter() - t_all:.1f}s): passed={wolf_rep.get('passed')} bat={wolf_rep.get('battery_response_le30s')}/{wolf_rep.get('battery_outranged_scenes')}", flush=True)
+            exam_rep = run_o1_exam(
+                net_final, tac_player, o4_ckpt=args.o4_ckpt, n_pairs=24, limit_s=int(args.exam_limit_s),
+                P=P, device=args.device, compile=False
+            )
+            extra_meta = {
+                **pre_meta,
                 "sim_live_gate": gate_rep,
                 "exam": exam_rep,
                 "wolf_exam": wolf_rep,
@@ -2664,6 +2772,7 @@ def main(argv: Optional[Sequence[str]] = None) -> None:
             "exam": exam_rep,
             "wolf_exam": wolf_rep,
         }
+        (out_dir / "train_report.json").write_text(json.dumps(report, indent=2), encoding="utf-8")
         (out_dir / "report.json").write_text(json.dumps(report, indent=2), encoding="utf-8")
         print(json.dumps(report, indent=2))
         return

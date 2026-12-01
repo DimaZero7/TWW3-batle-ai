@@ -1196,7 +1196,8 @@ class StrategistS1Branch(StrategistS3):
         if pre_plan.ridge_idx >= 0 and pre_plan.ridge_idx < len(cands) and bool(cands[pre_plan.ridge_idx].get("valid", False)):
             tok = cands[pre_plan.ridge_idx]
         else:
-            tok = next((c for c in cands if bool(c.get("valid", False))), fd["centre"]) if pre_plan.oblique_side != 0 else fd["centre"]
+            # OBLIQUE_LEFT/RIGHT and non-ridge plans anchor symmetrically on own_zone center (L<->R reflection invariant!)
+            tok = fd["centre"]
 
         nav_map = NAV.load_nav_map(doc.get("map"))
         use_corr = pre_plan.doctrine in ("HOLD_CREST", "REVERSE_SLOPE")

@@ -340,13 +340,15 @@ class OpScript:
                     return best_cx, best_cz, {}
 
         # Step 3: per-slot passable nudge for any remaining blocked slot, keeping >= 38 m min separation
+        # Respect max_fwd_off strictly so Step 3 can NEVER push a shooter forward ahead of G0!
         cx2, cz2 = best_cx, best_cz
         placed = {i: (s_map[i], f_map[i]) for i in sh_slots if i not in best_bad}
         overrides = {}
         min_sep_sq = 38.0 * 38.0
+        df_nudge = [df for df in (0.0, -12.0, 12.0, -24.0, 24.0, -36.0, 36.0, -48.0, 48.0, -60.0) if df <= max_fwd_off]
         nudge_steps = sorted(
             ((ds * ds + df * df, ds, df)
-             for df in (0.0, -12.0, 12.0, -24.0, 24.0, -36.0, 36.0, -48.0, 48.0, -60.0)
+             for df in df_nudge
              for ds in (0.0, -14.0, 14.0, -28.0, 28.0, -42.0, 42.0, -56.0, 56.0)
              if not (ds == 0.0 and df == 0.0)),
             key=lambda t: t[0],
@@ -522,6 +524,35 @@ class OpScript:
                     hz2=hz2, dz2=dz2, hw_map=hw_map, hd_map=hd_map,
                     max_fwd_off=0.0 if allow_ranged_retire else 15.0,
                 )
+                # Strict post-shift G2-behind-G0 invariant: EVERY G2 shooter's front edge (+4m) must sit
+                # >= 18.0 m behind G0's rear edge (min G0 unit f - 4m) along fwd=(s1, c1) BEFORE writing frames!
+                g0_base_f = zx0 * s1 + zz0 * c1
+                inf_sl = (tac.mine[r0] & ok_b & tac.fr_on[r0]).nonzero()[:, 0].tolist()
+                if inf_sl:
+                    g0_f_vals = [
+                        g0_base_f + (float(frames[ii][1]) if (frames and ii in frames) else float(tac.fr["f"][r0, ii].item()))
+                        for ii in inf_sl
+                    ]
+                    f_g0_rear = min(g0_f_vals) - 4.0
+                else:
+                    f_g0_rear = g0_base_f - 4.0
+                g2_limit_center_f = f_g0_rear - 18.0 - 4.0
+                g2_base_f = cx2 * s1 + cz2 * c1
+                cur_sf = {i: r2_overrides.get(i, (s_map[i], f_map[i])) for i in sh_sl}
+                max_g2_center_f = max(g2_base_f + nf for _, nf in cur_sf.values())
+                excess_f = max_g2_center_f - g2_limit_center_f
+                if excess_f > 0.0:
+                    cand_cx2, cand_cz2 = _clamp_pt(cx2 - excess_f * s1, cz2 - excess_f * c1, margin=28.0)
+                    if not any(
+                        self._pt_blocked_or_oob(cand_cx2 + ns * c1 + nf * s1, cand_cz2 - ns * s1 + nf * c1)
+                        for ns, nf in cur_sf.values()
+                    ):
+                        cx2, cz2 = cand_cx2, cand_cz2
+                        g2_base_f = cx2 * s1 + cz2 * c1
+                    max_nf = g2_limit_center_f - g2_base_f
+                    for i, (ns, nf) in cur_sf.items():
+                        if nf > max_nf:
+                            r2_overrides[i] = (ns, max_nf)
             g.cx[b, 2] = cx2
             g.cz[b, 2] = cz2
             g.heading[b, 2] = new_h0_deg
@@ -546,6 +577,28 @@ class OpScript:
                 tac.fr["s"][r0, i] = max(-hz + hw, min(hz - hw, s))           # (kept inside the zone)
                 tac.fr["f"][r0, i] = max(-dz_ + hd, min(dz_ - hd, f))
                 tac.fr_on[r0, i] = True
+        # Final post-apply clamp guarantee: even if tac.apply re-fitted frames, NO G2 shooter may ever
+        # project ahead of (f_g0_rear - 18.0 m) before units.write(tac)!
+        if tac.G >= 3 and bool(task[b, 2]):
+            r2 = r0 + 2
+            h0_f = float(tac.heading[r0].item()) * TR.DEG
+            c_f, s_f = math.cos(h0_f), math.sin(h0_f)
+            g0_cx_f, g0_cz_f = float(tac.cx[r0].item()), float(tac.cz[r0].item())
+            g2_cx_f, g2_cz_f = float(tac.cx[r2].item()), float(tac.cz[r2].item())
+            S_chk = raw[b]
+            ok_chk = (S_chk[:, TR.I["alive"]] > 0) & ~(S_chk[:, TR.I["r"]] > 0)
+            inf_chk = (tac.mine[r0] & ok_chk & tac.fr_on[r0]).nonzero()[:, 0].tolist()
+            sh_chk = (tac.mine[r2] & ok_chk & tac.fr_on[r2]).nonzero()[:, 0].tolist()
+            if sh_chk:
+                if inf_chk:
+                    f_g0_rear_f = min(g0_cx_f * s_f + g0_cz_f * c_f + float(tac.fr["f"][r0, ii].item()) for ii in inf_chk) - 4.0
+                else:
+                    f_g0_rear_f = g0_cx_f * s_f + g0_cz_f * c_f - 4.0
+                max_nf_f = (f_g0_rear_f - 18.0 - 4.0) - (g2_cx_f * s_f + g2_cz_f * c_f)
+                for ii in sh_chk:
+                    cur_nf = float(tac.fr["f"][r2, ii].item())
+                    if cur_nf > max_nf_f:
+                        tac.fr["f"][r2, ii] = max_nf_f
         # Sync G3 escort corners rigidly with translated G2 zone so escorts move in lockstep with shooters
         if getattr(side, "escort_group", False) and getattr(side, "escort", None) is not None and tac.G >= 4 and bool(task[b, 2]):
             from net.tactic import escort as ESC

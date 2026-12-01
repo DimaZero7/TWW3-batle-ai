@@ -24,6 +24,7 @@ import math
 from typing import Any, Dict, List, Mapping, Optional, Sequence, Tuple
 
 CORRIDOR_GAP_M = 18.0
+CORRIDOR_MIN_GAP_M = 16.0
 CORRIDOR_ANGLE_DEG = 9.0
 CORRIDOR_SHOOTER_BACK_M = 24.0
 BASTION_ANGLE_DEG = 15.0
@@ -124,22 +125,51 @@ def _row_coords_with_corridors(
     return xs, outer_half
 
 
-def _fit_row_within_span(xs: List[float], ws: Sequence[float], max_half: float, min_gap: float = 4.0) -> List[float]:
-    """If a row exceeds `[-max_half, +max_half]`, compress non-overlapping gaps gently to fit inside zone."""
+def _fit_row_within_span(
+    xs: List[float],
+    ws: Sequence[float],
+    max_half: float,
+    min_gap: float = 4.0,
+    corridor_gaps: Sequence[int] = (),
+    min_corridor_gap: float = CORRIDOR_MIN_GAP_M,
+) -> List[float]:
+    """If a row exceeds `[-max_half, +max_half]`, compress non-overlapping gaps gently to fit inside zone
+    while strictly preserving `>= min_corridor_gap` (16.0 m) on every corridor gap."""
     if not xs:
         return xs
     oh = max(abs(x) + float(w) / 2.0 for x, w in zip(xs, ws))
     if oh <= max_half or len(xs) <= 1:
         return xs
+    n_gaps = len(xs) - 1
+    corr_set = set(corridor_gaps)
     total_w = sum(float(w) for w in ws)
     avail_gaps = max(0.0, 2.0 * max_half - total_w)
-    cur_gaps = [xs[i + 1] - xs[i] - 0.5 * (float(ws[i]) + float(ws[i + 1])) for i in range(len(xs) - 1)]
-    sum_cur = sum(max(g, 0.0) for g in cur_gaps)
-    scale = (avail_gaps / sum_cur) if sum_cur > 1e-6 else 0.0
+    cur_gaps = [xs[i + 1] - xs[i] - 0.5 * (float(ws[i]) + float(ws[i + 1])) for i in range(n_gaps)]
+    floors = [float(min_corridor_gap) if i in corr_set else float(min_gap) for i in range(n_gaps)]
+    floor_sum = sum(floors)
+    extra_avail = max(0.0, avail_gaps - floor_sum)
+    cur_extras = [max(0.0, cur_gaps[i] - floors[i]) for i in range(n_gaps)]
+    # Prioritize corridor gaps up to their target width (e.g. 18m) before distributing excess to normal gaps
+    g_out = list(floors)
+    if extra_avail > 1e-6 and corr_set:
+        corr_want = sum(cur_extras[i] for i in corr_set if i < n_gaps)
+        if corr_want > 1e-6:
+            c_alloc = min(extra_avail, corr_want)
+            c_scale = c_alloc / corr_want
+            for i in corr_set:
+                if i < n_gaps:
+                    g_out[i] += cur_extras[i] * c_scale
+            extra_avail -= c_alloc
+    if extra_avail > 1e-6:
+        other_want = sum(cur_extras[i] for i in range(n_gaps) if i not in corr_set)
+        if other_want > 1e-6:
+            o_scale = min(1.0, extra_avail / other_want)
+            for i in range(n_gaps):
+                if i not in corr_set:
+                    g_out[i] += cur_extras[i] * o_scale
     out = [0.0]
-    for i in range(len(xs) - 1):
-        g_new = max(min_gap, max(cur_gaps[i], 0.0) * scale)
-        out.append(out[-1] + 0.5 * (float(ws[i]) + float(ws[i + 1])) + g_new)
+    for i in range(n_gaps):
+        out.append(out[-1] + 0.5 * (float(ws[i]) + float(ws[i + 1])) + g_out[i])
     mid = 0.5 * (out[0] + out[-1])
     return [x - mid for x in out]
 
@@ -259,8 +289,21 @@ def build_oblique_local(
     direct_sh = [u for u in shooter_units if u["direct"]]
     arch_sh = [u for u in shooter_units if not u["direct"]]
 
-    # Check if we also open an 18m corridor inside the strike wing (when >= 3 direct shooters & >= 2 strike units)
-    strike_corr_gap = (use_corridors and len(direct_sh) >= 3 and len(strike_r1) >= 2)
+    # Check if we also open an 18m corridor inside the strike wing (when >= 3 direct shooters & >= 2 strike units
+    # AND lateral span can comfortably hold a >= 16m corridor without compressing below CORRIDOR_MIN_GAP_M!)
+    est_front_w = (
+        sum(float(u["w"]) for u in ref_u)
+        + sum(float(u["w"]) for u in hinge_u)
+        + sum(float(u["w"]) for u in strike_r1)
+        + max(0, len(ref_u) + len(hinge_u) + len(strike_r1) - 2) * MELEE_GAP_M
+        + CORRIDOR_MIN_GAP_M
+    )
+    strike_corr_gap = (
+        use_corridors
+        and len(direct_sh) >= 3
+        and len(strike_r1) >= 2
+        and (est_front_w <= 2.0 * max_half_s - 8.0)
+    )
     strike_step_gap = CORRIDOR_GAP_M if strike_corr_gap else MELEE_GAP_M
 
     # Place hinge at s_hinge = 0.0 temporarily (we re-center the full formation after!)
@@ -301,7 +344,9 @@ def build_oblique_local(
             step = max(38.0 if g_use < 12.0 else 0.0, 0.5 * (float(strike_r1[i]["w"]) + float(strike_r1[i + 1]["w"])) + g_use)
             strike_xs.append(strike_xs[-1] + step)
             if strike_corr_gap and i == 0:
-                corridor_s_list.append(0.5 * (strike_xs[0] + strike_xs[1]))
+                right_edge_l = strike_xs[0] + 0.5 * float(strike_r1[0]["w"])
+                left_edge_r = strike_xs[1] - 0.5 * float(strike_r1[1]["w"])
+                corridor_s_list.append(0.5 * (right_edge_l + left_edge_r))
         for i, (u, sx) in enumerate(zip(strike_r1, strike_xs)):
             db_u = 0.0
             if strike_corr_gap and i == 0:
@@ -558,36 +603,67 @@ def apply_corridors_to_standard_rows(
 
     corr_gaps = choose_corridor_gaps(n1, len(direct_sh))
     ws1 = [float(u["w"]) for u in row1]
+    total_w1 = sum(ws1)
+    min_norm_gap = 4.0
 
-    # Special case: <= 2 direct shooters and no center corridor fits (e.g. n1 < 3) -> angled flank bastions (15 deg)
-    if not corr_gaps and len(direct_sh) <= 2:
-        r1_xs = list(m_coords[0][0])
-        m0_half = m_coords[0][1]
-        bastions = []
-        for idx_b, u in enumerate(direct_sh):
+    # Enforce minimum 16.0m corridor gap even when max_half_s is tight:
+    # reduce corridor count k -> k-1 -> ... -> 0 if units + 16m corridors + 4m normal gaps exceed 2*max_half_s!
+    if corr_gaps:
+        k_try = len(corr_gaps)
+        while k_try > 0:
+            cand_cg = choose_corridor_gaps(n1, k_try)
+            n_corr = len(cand_cg)
+            n_other = max(0, (n1 - 1) - n_corr)
+            min_span = total_w1 + n_corr * CORRIDOR_MIN_GAP_M + n_other * min_norm_gap
+            if min_span <= 2.0 * max_half_s + 1e-6:
+                corr_gaps = cand_cg
+                break
+            k_try -= 1
+        else:
+            corr_gaps = []
+
+    # Fallback when no center corridor fits with >= 16.0m gap:
+    # place up to 2 direct shooters as angled flank bastions (15 deg) if they fit outside Row 1 within max_half_s,
+    # otherwise leave all shooters cleanly in remaining_shooters behind Row 1 (NEVER narrow <16m corridors!).
+    if not corr_gaps:
+        r1_xs = _fit_row_within_span(list(m_coords[0][0]), ws1, max_half_s, min_gap=min_norm_gap)
+        m0_half = max((abs(x) + 0.5 * w for x, w in zip(r1_xs, ws1)), default=0.0)
+        bastions: List[Dict[str, Any]] = []
+        used_b = set()
+        for idx_b, u in enumerate(direct_sh[:2]):
             sgn = -1.0 if idx_b == 0 else 1.0
             wb = min(float(u["w"]), 30.0)
-            sb = sgn * min(max_half_s - 0.5 * wb - 4.0, m0_half + 0.5 * wb + 12.0)
-            bastions.append({
-                "unit": u, "s": sb, "f_rel_r1": -10.0,
-                "db": -sgn * BASTION_ANGLE_DEG, "w": wb,
-            })
+            s_min_clear = m0_half + 0.5 * wb + 6.0
+            s_max_zone = max_half_s - 0.5 * wb - 2.0
+            if s_min_clear <= s_max_zone + 1e-6:
+                sb = sgn * min(s_max_zone, m0_half + 0.5 * wb + 12.0)
+                bastions.append({
+                    "unit": u, "s": sb, "f_rel_r1": -10.0,
+                    "db": -sgn * BASTION_ANGLE_DEG, "w": wb,
+                })
+                used_b.add(u["id"])
+        rem_sh_fb = [u for u in direct_sh if u["id"] not in used_b] + arch_sh
         return {
             "r1_xs": r1_xs,
             "r1_dbs": [0.0] * n1,
             "r2_xs": m_coords[1][0] if len(m_coords) > 1 else [],
             "corridor_shooters": bastions,
-            "remaining_shooters": arch_sh,
+            "remaining_shooters": rem_sh_fb,
             "corridor_s": [],
         }
 
-    # Build Row 1 with clean 18 m corridors
+    # Build Row 1 with clean 18 m corridors (strictly preserving >= 16.0 m corridor gap under span fit!)
     r1_xs, _ = _row_coords_with_corridors(ws1, m_step_eff, melee_gap_m, corr_gaps, CORRIDOR_GAP_M)
-    r1_xs = _fit_row_within_span(r1_xs, ws1, max_half_s, min_gap=4.0)
+    r1_xs = _fit_row_within_span(
+        r1_xs, ws1, max_half_s, min_gap=min_norm_gap, corridor_gaps=corr_gaps, min_corridor_gap=CORRIDOR_MIN_GAP_M
+    )
     r1_dbs = [0.0] * n1
     corr_s: List[float] = []
     for g in corr_gaps:
-        corr_s.append(0.5 * (r1_xs[g] + r1_xs[g + 1]))
+        # Exact edge-to-edge gap midpoint (handles asymmetric neighbor infantry widths cleanly!)
+        right_edge_l = r1_xs[g] + 0.5 * ws1[g]
+        left_edge_r = r1_xs[g + 1] - 0.5 * ws1[g + 1]
+        corr_s.append(0.5 * (right_edge_l + left_edge_r))
         r1_dbs[g] = CORRIDOR_ANGLE_DEG
         r1_dbs[g + 1] = -CORRIDOR_ANGLE_DEG
 

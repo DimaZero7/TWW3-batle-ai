@@ -161,7 +161,7 @@ def plan_from_s1_action(
         base.doctrine = "HOLD_CREST"
         base.initial_op_ptr = "KEEP"
         base.deploy_front_edge = False
-        base.ridge_idx = 0
+        base.ridge_idx = -1
         base.reverse_slope_back_m = 0.0
         base.oblique_side = -1 if action_name == "OBLIQUE_LEFT" else 1
     base.plan_name = action_name

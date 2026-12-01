@@ -131,8 +131,11 @@ def _has_bypass_corridor(
     """Coarse 10 m grid BFS flood-fill confirming whether an enemy can walk around BEHIND the flank
     obstacle (`d > c_line_m`) from the enemy side (`f >= +150 m`) to our rear (`f <= -60 m`) without
     crossing our anchored line! Returns True if a bypass behind the obstacle exists (FALSE anchor)."""
-    # Lateral range covers from inside our outer wing (-20m inside tip) out to +160m past our wing tip
-    d_vals = np.arange(-20.0, 160.1, step_m)  # distance outward from wing tip
+    # Lateral range covers from inside our outer wing (-20m inside tip) out to full map bounds
+    # (>= 320m past wing tip) so open bypass corridors at 180m+ are ALWAYS detected.
+    map_span = math.hypot(grid["x_max"] - grid["x_min"], grid["z_max"] - grid["z_min"])
+    d_max = min(1100.0, max(320.0, map_span - half_width_m + 20.0))
+    d_vals = np.arange(-20.0, d_max + 0.1, step_m)  # distance outward from wing tip
     f_vals = np.arange(-80.0, 170.1, step_m)  # forward coordinate along facing
     nd, nf = len(d_vals), len(f_vals)
     s_grid = sigma * (half_width_m + d_vals)[:, None]
