@@ -159,10 +159,13 @@ class Level:
             skill = SKILLS.index("hold")
         else:
             raise ValueError(ptr)
-        g._apply(side, raw, b, zone, units, frames, verb=verb)
+        g._apply(side, raw, b, zone, units, frames, verb=verb, allow_ranged_retire=(ptr == "LS"))
         goal = g.goal[b]
         gl = (float(goal[0]), float(goal[1])) if goal is not None else (float(fc["C"][0]), float(fc["C"][1]))
-        self.order[b] = {"skill": int(skill), "ptr": ptr, "zone": tuple(float(v) for v in zone), "goal": gl, "born": float(sec)}
+        # Record actual clamped G0 zone from tac (in case rear-border guard shifted G0 forward to keep G2 behind!)
+        r0 = b * side.tac.G
+        z_final = (float(side.tac.cx[r0].item()), float(side.tac.cz[r0].item()), float(side.tac.heading[r0].item()))
+        self.order[b] = {"skill": int(skill), "ptr": ptr, "zone": z_final, "goal": gl, "born": float(sec)}
         self.moved[b] = True
 
     def lord(self, side, raw, b, f):

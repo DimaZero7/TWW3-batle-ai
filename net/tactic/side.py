@@ -149,12 +149,14 @@ class Side:
     """(module doc)"""
 
     def __init__(self, player, hygiene=True, device="cpu", group=False, group_player=None, ranged_group=False,
-                 escort_group=False, shooter_reeval=False):
+                 escort_group=False, shooter_reeval=False, shooter_calm=False):
         self.player, self.hygiene, self.device = player, hygiene, device
         self.group = bool(group)
         self.ranged_group = bool(ranged_group)
         self.escort_group = bool(escort_group)
         self.shooter_reeval = bool(shooter_reeval)
+        self.shooter_calm = bool(shooter_calm)
+        self._sh_los_blk = {}
         self.escort = None
         self.escort_order = None
         self.escort_face = None
@@ -462,6 +464,13 @@ class Side:
             if self.escort is not None:
                 own_all = own_all | self.escort
             u_leg, g_mask = SG.legal_ranged(full_raw, card, self.ranged, own_all, cap_expendable=self.shooter_reeval)
+            if self.shooter_calm:
+                if not hasattr(self, "_sh_los_blk") or self._sh_los_blk is None:
+                    self._sh_los_blk = {}
+                u_leg = SG.apply_los_hysteresis(
+                    u_leg, full_raw, card, self.tac, self.ranged, own_all, now, self._sh_los_blk
+                )
+                g_mask = u_leg.any(1)
             g2 = g.clone() if g is not None else self.groups0.clone()
             alive = full_raw[..., TR.I["alive"]] > 0
             B, G = self.tac.B, self.tac.G
@@ -473,8 +482,12 @@ class Side:
             task2 = torch.zeros_like(g2.on)
             task2[:, 2] = True
             self.tac.apply(g2, task2, task2.clone(), full_raw)
+            saved_prev = {} if self.shooter_calm else None
             if self.shooter_reeval:
-                SG.unlock_shooter_reeval(self.tac, full_raw, card, self.ranged, u_leg, now)
+                SG.unlock_shooter_reeval(
+                    self.tac, full_raw, card, self.ranged, u_leg, now,
+                    calm=self.shooter_calm, out_saved=saved_prev,
+                )
             self.tac.view_ranged = None
             self.tac.player = self.rplayer
             try:
@@ -482,6 +495,15 @@ class Side:
                     self.tac.tick(full_raw, card, bounds, now=now, sim=sim, rows=self._rows(2), unit_legal=u_leg)
             finally:
                 self.tac.player = self.player
+            if self.shooter_calm and saved_prev:
+                # Never drop to HOLD for 1 tick during re-evaluation when previous target is still legal!
+                for (bi, si), (sk, tg, sd, bn) in saved_prev.items():
+                    r2 = bi * G + 2
+                    if int(self.tac.tgt[r2, si].item()) < 0 and tg >= 0 and bool(u_leg[bi, si, tg].item()):
+                        self.tac.skill[r2, si] = sk
+                        self.tac.tgt[r2, si] = tg
+                        self.tac.side[r2, si] = sd
+                        self.tac.born[r2, si] = bn
         if self.escort_group and self.escort is not None and bool(self.escort.any()):
             from net.tactic import escort as ESC
             ESC.tick_escort(self, full_raw, card, now=now)

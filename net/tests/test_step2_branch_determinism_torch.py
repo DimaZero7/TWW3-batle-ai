@@ -241,7 +241,7 @@ def test_reverse_slope_battle_plan_and_deploy():
     bp = BP.plan_from_s1_action("REVERSE_SLOPE_1", own_u, en_u, P.units, task="hold")
     assert bp.doctrine == "REVERSE_SLOPE"
     assert bp.ridge_idx == 0
-    assert 25.0 <= bp.reverse_slope_back_m <= 35.0
+    assert 20.0 <= bp.reverse_slope_back_m <= 35.0
     assert bp.deploy_front_edge is False
 
     crest_tok = {"x": -150.0, "z": 0.0, "b": 90.0}
@@ -296,7 +296,7 @@ def test_s1_and_o1_unit_contracts():
     X_dom = np.stack([s["features"] for s in sc_tr], axis=0)
     L_dom = np.asarray([s["legal"] for s in sc_tr], dtype=bool)
     S_dom = np.full((4, S1B.N_ACTIONS), -1.0, dtype=np.float32)
-    S_dom[:, 6] = 1.0  # CLOSE_TO_MIDRANGE wins 100% > 80%
+    S_dom[:, S1B.ACTIONS.index("CLOSE_TO_MIDRANGE")] = 1.0  # CLOSE_TO_MIDRANGE wins 100% > 80%
     _, info_dom = S1B.train_s1_from_dataset(X_dom, L_dom, S_dom, sigma=0.04, epochs=5)
     assert info_dom["aborted"] is True
 
@@ -423,7 +423,7 @@ def test_audit_fixes_1_to_9():
     assert not bool(ctrl_k.moved_t[0].item())
 
     # Fix 7: +15s hysteresis KEEP clamps ALL maneuvers >= s_keep so 2nd-place cannot hijack argmax(q)
-    sc_hyst = np.array([0.0, 0.01, 0.12, 0.10, -0.05, 0.08, -0.02], dtype=np.float32)
+    sc_hyst = np.array([0.0, 0.01, 0.12, 0.10, -0.05, 0.08, -0.02, 0.09][:O1B.N_MANEUVERS], dtype=np.float32)
     leg_hyst = np.ones(O1B.N_MANEUVERS, dtype=bool)
     q_hyst = O1B._clamp_q_for_chosen(sc_hyst, leg_hyst, chosen=0, s_keep=0.0, thr=0.03)
     assert int(np.argmax(q_hyst)) == 0, f"Second-place hijacked argmax(q): {q_hyst}"

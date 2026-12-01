@@ -33,6 +33,9 @@ FAST_THREAT_RUN_NORM = 0.65      # speed >= 65
 SNIPER_RANGE_NORM = 0.40         # range >= 200m
 EXPENDABLE_FOCUS_CAP = 2         # max shooters on an expendable target when non-expendable targets are legal
 REEVAL_AGE_S = 10.0              # seconds before shooters can re-evaluate low-priority / shielded targets
+CALM_HOLD_S = 12.0               # calm mode: hold valid live target >= 12s unless wavering/HP threat/lost
+CALM_LOS_BLOCK_S = 3.0           # calm mode: tolerate brief <3s direct-fire LOS flicker before dropping target
+CALM_SCORE_RATIO = 1.35          # calm mode: require >=1.35x target score to switch targets
 
 _BLAST_CACHE = {}
 
@@ -300,11 +303,118 @@ def legal_ranged(raw, card, shooters, own_all, cap_expendable=False):
     return ok, ok.any(1)
 
 
-def unlock_shooter_reeval(tac, raw, card, shooters, unit_legal, now, min_age_s=REEVAL_AGE_S):
+def _calm_target_scores(raw_b, card_b, shooter_i):
+    """Per-enemy target priority score for calm shooter hysteresis (100% passport/state-driven)."""
+    I = TR.I
+    N = raw_b.shape[0]
+    hp = high_priority_threats(card_b)
+    exp = card_b[:, EXPENDABLE_COL] > 0.5
+    shld = card_b[:, SHIELD_COL] > 0.05
+    wav = (raw_b[:, I["w"]] > 0.5) & ~(raw_b[:, I["r"]] > 0)
+    sx, sz = float(raw_b[shooter_i, I["x"]].item()), float(raw_b[shooter_i, I["z"]].item())
+    rng = max(float(raw_b[shooter_i, I["range"]].item()), 50.0)
+    dx = raw_b[:, I["x"]].float() - sx
+    dz = raw_b[:, I["z"]].float() - sz
+    dist = torch.sqrt(dx * dx + dz * dz)
+    prox = 1.0 + 0.35 * (1.0 - (dist / rng).clamp(0.0, 1.0))
+    sc = torch.ones(N, dtype=torch.float32, device=raw_b.device) * prox
+    sc = torch.where(exp, sc * 0.55, sc)
+    sc = torch.where(shld & ~hp, sc * 0.80, sc)
+    sc = torch.where(hp & ~exp, sc * 2.10, sc)
+    sc = torch.where(wav, sc * 1.45, sc)
+    return sc
+
+
+def apply_los_hysteresis(unit_legal, raw, card, tac, shooters, own_all, now, los_blk_state, block_s=CALM_LOS_BLOCK_S):
+    """Calm mode LOS flicker tolerance: if a shooter's current live target is still alive, standing, visible,
+    in range, ammo > 0, and blast-safe, and ONLY blocked by direct-fire `line_closed_raw` for < `block_s` (3s),
+    keep it legal in `unit_legal` so 1-tick LOS flickers do not cause attack<->hold drops."""
+    if tac is None or tac.G < 3 or shooters is None or unit_legal is None or los_blk_state is None:
+        return unit_legal
+    I = TR.I
+    B, G = tac.B, tac.G
+    now = float(now)
+    direct = is_direct_fire(card)
+    x = raw[..., I["x"]].float()
+    z = raw[..., I["z"]].float()
+    alive = raw[..., I["alive"]] > 0
+    stand = alive & ~(raw[..., I["r"]] > 0) & ~(raw[..., I["s"]] > 0)
+    vis = raw[..., I["vis"]] > 0
+    rng = raw[..., I["range"]].float()
+    ammo_ok = raw[..., I["ammo"]].float() > 0
+    melee = raw[..., I["m"]] > 0
+    _, unsafe = blast_unsafe_targets(raw, card, shooters, own_all)
+    closed = line_closed_raw(raw, own_all)
+
+    out = unit_legal
+    cloned = False
+    for b in range(B):
+        r2 = b * G + 2
+        sh_sl = shooters[b].nonzero()[:, 0].tolist()
+        for i in sh_sl:
+            key = (b, i)
+            if int(tac.skill[r2, i].item()) != SC.ATTACK:
+                los_blk_state.pop(key, None)
+                continue
+            t_cur = int(tac.tgt[r2, i].item())
+            if t_cur < 0:
+                los_blk_state.pop(key, None)
+                continue
+            if bool(unit_legal[b, i, t_cur].item()):
+                los_blk_state.pop(key, None)
+                continue
+            # Restore ONLY when target was genuinely blocked by direct-fire LOS (`closed`), NEVER when capped by cap_expendable!
+            sh_valid = (
+                bool(stand[b, i].item())
+                and (not bool(melee[b, i].item()))
+                and bool(ammo_ok[b, i].item())
+                and bool(direct[b, i].item())
+                and bool(closed[b, i, t_cur].item())
+            )
+            t_valid = bool(stand[b, t_cur].item()) and bool(vis[b, t_cur].item()) and (not bool(unsafe[b, i, t_cur].item()))
+            if sh_valid and t_valid:
+                d_it = math.hypot(float(x[b, t_cur].item()) - float(x[b, i].item()),
+                                  float(z[b, t_cur].item()) - float(z[b, i].item()))
+                if d_it <= float(rng[b, i].item()):
+                    prev = los_blk_state.get(key)
+                    if prev is None or prev[0] != t_cur:
+                        los_blk_state[key] = (t_cur, now)
+                        t0 = now
+                    else:
+                        t0 = float(prev[1])
+                    if (now - t0) < float(block_s):
+                        if not cloned:
+                            out = unit_legal.clone()
+                            cloned = True
+                        out[b, i, t_cur] = True
+                    continue
+            los_blk_state.pop(key, None)
+    return out
+
+
+def unlock_shooter_reeval(
+    tac,
+    raw,
+    card,
+    shooters,
+    unit_legal,
+    now,
+    min_age_s=REEVAL_AGE_S,
+    calm=False,
+    out_saved=None,
+):
     """Controlled Group 2 shooter target re-evaluation (breaking the permanent ~fx.striking lock on trash):
     Clears stale/low-priority shooter targets in `tac` BEFORE TacticNet ticks so `head_free(fx)` unlocks
     and TacticNet itself re-aims onto high-priority threats (monsters, monstrous inf, fast flankers, snipers)
-    or unshielded targets! Zero forced targets — purely unlocks `~fx.striking`."""
+    or unshielded targets! Zero forced targets — purely unlocks `~fx.striking`.
+
+    When `calm=True` (Wave 2 Calm Shooter Hysteresis):
+      - Holds a valid live target in range & LOS for at least `CALM_HOLD_S` (12 s) UNLESS:
+          (a) a legal wavering enemy (`TS-2`) exists while current target is not wavering, OR
+          (b) a high-priority threat enters range while shooting an expendable/low-prio target AND
+              new target score >= 1.35x current!
+      - Records unlocked targets in `out_saved[(b, i)]` so caller restores them if TacticNet chooses KEEP
+        (preventing 1-tick attack->hold->attack drops whenever a legal target exists!)."""
     if tac is None or tac.G < 3 or shooters is None or unit_legal is None:
         return 0
     I = TR.I
@@ -312,9 +422,11 @@ def unlock_shooter_reeval(tac, raw, card, shooters, unit_legal, now, min_age_s=R
     hp_all = high_priority_threats(card)
     exp_all = card[..., EXPENDABLE_COL] > 0.5
     shld_all = card[..., SHIELD_COL] > 0.05
+    wav_all = (raw[..., I["w"]] > 0.5) & ~(raw[..., I["r"]] > 0)
     x = raw[..., I["x"]].float()
     z = raw[..., I["z"]].float()
     now = float(now)
+    hold_age_s = CALM_HOLD_S if calm else float(min_age_s)
     unlocked = 0
     for b in range(B):
         r2 = b * G + 2
@@ -322,6 +434,7 @@ def unlock_shooter_reeval(tac, raw, card, shooters, unit_legal, now, min_age_s=R
         hp_b = hp_all[b] & ~exp_all[b]
         exp_b = exp_all[b]
         shld_b = shld_all[b]
+        wav_b = wav_all[b]
         for i in sh_sl:
             if int(tac.skill[r2, i].item()) != SC.ATTACK:
                 continue
@@ -338,26 +451,59 @@ def unlock_shooter_reeval(tac, raw, card, shooters, unit_legal, now, min_age_s=R
             hp_leg = leg_i & hp_b
             has_hp = bool(hp_leg.any().item())
             should_unlock = False
-            # 1. Immediate unlock: shooting non-priority target while a high-priority threat is legally in range
-            if (not cur_is_hp) and has_hp:
-                should_unlock = True
-            # 2. Age-based re-eval (>= 10s): shooting expendable or shielded target when unshielded/non-exp is legal
-            elif age >= float(min_age_s) and (cur_is_exp or cur_is_shld):
-                better = leg_i & ~exp_b & (~shld_b | hp_b)
-                if bool(better.any().item()):
+
+            if calm:
+                if not bool(leg_i[t_cur].item()):
+                    continue
+                other_leg = leg_i.clone()
+                other_leg[t_cur] = False
+                if not bool(other_leg.any().item()):
+                    continue
+                scores = _calm_target_scores(raw[b], card[b], i)
+                cur_sc = float(scores[t_cur].item())
+                cur_is_wav = bool(wav_b[t_cur].item())
+                wav_other = other_leg & wav_b
+                hp_other = other_leg & hp_b
+                if (not cur_is_wav) and bool(wav_other.any().item()):
+                    # Exception (b): wavering TS-2 target available while current target is steady
                     should_unlock = True
-            # 3. Age-based re-eval (>= 10s): another high-priority threat is >= 25m closer than current target
-            elif age >= float(min_age_s) and cur_is_hp and has_hp:
-                d_cur = math.hypot(float(x[b, t_cur].item()) - float(x[b, i].item()),
-                                   float(z[b, t_cur].item()) - float(z[b, i].item()))
-                d_hp = min(
-                    math.hypot(float(x[b, j].item()) - float(x[b, i].item()),
-                               float(z[b, j].item()) - float(z[b, i].item()))
-                    for j in hp_leg.nonzero()[:, 0].tolist()
-                )
-                if d_hp + 25.0 < d_cur:
+                elif (not cur_is_hp) and bool(hp_other.any().item()):
+                    # Exception (c): high-prio threat enters range while shooting low-prio/expendable AND >= 1.35x score
+                    best_hp_sc = float(scores[hp_other].max().item())
+                    if best_hp_sc >= CALM_SCORE_RATIO * cur_sc:
+                        should_unlock = True
+                elif age >= hold_age_s:
+                    # After >= 12s hold: only unlock if another legal target is >= 1.35x higher priority
+                    best_other_sc = float(scores[other_leg].max().item())
+                    if best_other_sc >= CALM_SCORE_RATIO * cur_sc:
+                        should_unlock = True
+            else:
+                # Legacy behavior (exact V_shoot parity when calm=False)
+                if (not cur_is_hp) and has_hp:
                     should_unlock = True
+                elif age >= hold_age_s and (cur_is_exp or cur_is_shld):
+                    better = leg_i & ~exp_b & (~shld_b | hp_b)
+                    if bool(better.any().item()):
+                        should_unlock = True
+                elif age >= hold_age_s and cur_is_hp and has_hp:
+                    d_cur = math.hypot(float(x[b, t_cur].item()) - float(x[b, i].item()),
+                                       float(z[b, t_cur].item()) - float(z[b, i].item()))
+                    d_hp = min(
+                        math.hypot(float(x[b, j].item()) - float(x[b, i].item()),
+                                   float(z[b, j].item()) - float(z[b, i].item()))
+                        for j in hp_leg.nonzero()[:, 0].tolist()
+                    )
+                    if d_hp + 25.0 < d_cur:
+                        should_unlock = True
+
             if should_unlock:
+                if out_saved is not None:
+                    out_saved[(b, i)] = (
+                        int(tac.skill[r2, i].item()),
+                        int(tac.tgt[r2, i].item()),
+                        int(tac.side[r2, i].item()),
+                        float(tac.born[r2, i].item()),
+                    )
                 tac.tgt[r2, i] = -1
                 tac.skill[r2, i] = SC.HOLD
                 unlocked += 1

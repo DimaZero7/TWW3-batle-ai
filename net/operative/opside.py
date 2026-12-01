@@ -422,11 +422,13 @@ class OpScript:
                 break
         return best[0], best[1]
 
-    def _apply(self, side, raw, b, zone, units, frames=None, verb=None):
+    def _apply(self, side, raw, b, zone, units, frames=None, verb=None, allow_ranged_retire=False):
         """The zone of battle b through lower.Tacticians.apply(moved=True); frames {slot: (s, f)} (a HALT) written in
         the zone's axes; the members' 'last' order KEEP (a move) or HOLD (a HALT); the arrival's point.
         verb: optional decide.VERBS index written to g.verb[b, 0] (None preserves side.groups0.verb bit-for-bit).
-        Combined arms (G >= 3, ranged group 2): moves ranged group 2 rigidly with grp 0 so shooters advance with the line."""
+        Combined arms (G >= 3, ranged group 2): moves ranged group 2 rigidly with grp 0 so shooters stay strictly
+        behind infantry (and on allow_ranged_retire=True / LS crest & reverse-slope moves, ALWAYS pulls G2 back
+        to -45..-52 m behind G0 along line facing so G2 is NEVER left in front of G0!)."""
         from net.tactic import cfg as tcfg
         from net.tactic import decide as DC
         from sim import orders as O
@@ -464,27 +466,46 @@ class OpScript:
             c0, s0 = math.cos(old_h0), math.sin(old_h0)
             rx = float(g.cx[b, 2].item()) - old_cx
             rz = float(g.cz[b, 2].item()) - old_cz
-            s_rel = rx * c0 - rz * s0
             f_rel = rx * s0 + rz * c0
             # Keep Group 2 shooters centered directly behind Group 0 infantry (s_rel = 0.0) so repeated heading
             # adjustments or terrain nudges NEVER accumulate lateral drift leaving shooters outside the melee shield!
             s_rel = 0.0
-            f_rel = max(-75.0, min(-48.0, f_rel))
+            if allow_ranged_retire:
+                # LS (HOLD_CREST / RETIRE_REVERSE): strictly -45..-52 m behind G0 along line facing!
+                f_rel = max(-52.0, min(-45.0, f_rel))
+            else:
+                f_rel = max(-75.0, min(-48.0, f_rel))
             new_h0_deg = float(zone[2])
             new_h0 = new_h0_deg * TR.DEG
             c1, s1 = math.cos(new_h0), math.sin(new_h0)
-            cx2 = float(zone[0]) + s_rel * c1 + f_rel * s1
-            cz2 = float(zone[1]) - s_rel * s1 + f_rel * c1
-            # Never drag Group 2 shooters BACKWARDS away from the enemy on BOTH LM and LR/LS moves!
+            cx2 = zx0 + s_rel * c1 + f_rel * s1
+            cz2 = zz0 - s_rel * s1 + f_rel * c1
+            # For forward LR/LM moves, avoid dragging Group 2 backwards ONLY if old G2 remains strictly behind new G0
+            # (by >= 28 m); NEVER allow G2 to stay ahead of or on top of G0, and NEVER cancel retreat on LS!
             old_cx2, old_cz2 = float(g.cx[b, 2].item()), float(g.cz[b, 2].item())
-            if frames is None and ((cx2 - old_cx2) * s1 + (cz2 - old_cz2) * c1) < -10.0:
-                cx2, cz2 = old_cx2, old_cz2
-            if self.nav is not None:
-                cx2, cz2 = self.nav.clamp_xy(cx2, cz2, margin=45.0)
-            elif self.blocked is not None:
-                xb0, xb1, zb0, zb1 = self._map_bounds_xy(45.0)
-                cx2 = max(xb0, min(xb1, cx2))
-                cz2 = max(zb0, min(zb1, cz2))
+            old_behind_new = (old_cx2 - zx0) * s1 + (old_cz2 - zz0) * c1
+            if (not allow_ranged_retire) and frames is None and ((cx2 - old_cx2) * s1 + (cz2 - old_cz2) * c1) < -10.0:
+                if old_behind_new <= -28.0:
+                    cx2, cz2 = old_cx2, old_cz2
+            # Clamp G2 inside playable map bounds; if rear border prevents G2 from sitting >= 35 m behind G0,
+            # push G0 forward just enough along +facing so G0 stays strictly ahead of G2 inside map bounds!
+            def _clamp_pt(px, pz, margin=45.0):
+                if self.nav is not None:
+                    return self.nav.clamp_xy(px, pz, margin=margin)
+                if self.blocked is not None:
+                    xb0, xb1, zb0, zb1 = self._map_bounds_xy(margin)
+                    return max(xb0, min(xb1, px)), max(zb0, min(zb1, pz))
+                return px, pz
+
+            cx2, cz2 = _clamp_pt(cx2, cz2, margin=45.0)
+            g2_rel_fwd = (cx2 - zx0) * s1 + (cz2 - zz0) * c1
+            if allow_ranged_retire and g2_rel_fwd > -35.0:
+                # Rear map border pinched G2 against G0 -> shift G0 forward to preserve >= 45m G0-ahead-of-G2 margin
+                push_fwd = (-f_rel) - (-g2_rel_fwd)
+                zx0, zz0 = _clamp_pt(zx0 + push_fwd * s1, zz0 + push_fwd * c1, margin=45.0)
+                zone = (zx0, zz0, zh0)
+                g.cx[b, 0], g.cz[b, 0] = zx0, zz0
+                cx2, cz2 = _clamp_pt(zx0 + f_rel * s1, zz0 + f_rel * c1, margin=45.0)
             S_b = raw[b]
             ok_b = (S_b[:, TR.I["alive"]] > 0) & ~(S_b[:, TR.I["r"]] > 0)
             sh_sl = (tac.mine[r2] & ok_b & tac.fr_on[r2]).nonzero()[:, 0].tolist()
@@ -498,7 +519,8 @@ class OpScript:
                 hd_map = {i: float(tac.fr["hd"][r2, i].item()) for i in sh_sl}
                 cx2, cz2, r2_overrides = self._clear_ranged_zone(
                     cx2, cz2, new_h0_deg, sh_sl, s_map, f_map,
-                    hz2=hz2, dz2=dz2, hw_map=hw_map, hd_map=hd_map, max_fwd_off=15.0,
+                    hz2=hz2, dz2=dz2, hw_map=hw_map, hd_map=hd_map,
+                    max_fwd_off=0.0 if allow_ranged_retire else 15.0,
                 )
             g.cx[b, 2] = cx2
             g.cz[b, 2] = cz2
@@ -543,7 +565,7 @@ class OpScript:
             mem_reset = mem_reset | (tac.mine[r0 + 2] & ok & not_m)
         if getattr(side, "escort_group", False) and getattr(side, "escort", None) is not None and tac.G >= 4:
             st_e = (getattr(side, "_escort_state", None) or {}).get(b)
-            if st_e is None or not st_e.get("released", False):
+            if allow_ranged_retire or st_e is None or not st_e.get("released", False):
                 mem_reset = mem_reset | (tac.mine[r0 + 3] & ok & not_m)
         kind = O.HOLD if frames else O.KEEP
         units.intended.kind[b] = torch.where(mem_reset, torch.full_like(units.intended.kind[b], kind), units.intended.kind[b])

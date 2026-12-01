@@ -181,6 +181,7 @@ class StackController:
         ranged_group: bool = True,
         escort_group: bool = True,
         shooter_reeval: bool = True,
+        shooter_calm: bool = True,
         visible: bool = True,
         cad: Optional[cadence.Cadence] = None,
         tactic_every: Optional[int] = None,
@@ -224,6 +225,7 @@ class StackController:
             ranged_group=rg,
             escort_group=eg,
             shooter_reeval=shooter_reeval,
+            shooter_calm=shooter_calm,
         ).start(
             u["x"], u["z"], u["b"], mine_all, hide,
             ranged=ranged if rg else None,
@@ -235,7 +237,7 @@ class StackController:
 
         self.units = LW.Units(
             self.setup,
-            SC.Unit(idle_face_infantry=True, no_shooter_stack=True),
+            SC.Unit(idle_face_infantry=True, no_shooter_stack=True, shooter_calm=shooter_calm),
             unit_greedy=False,
             targets=False,
             still=True,
@@ -360,6 +362,17 @@ class BranchSnapshot:
         w.ranged_group = w_src.ranged_group
         w.escort_group = w_src.escort_group
         w.shooter_reeval = w_src.shooter_reeval
+        w.shooter_calm = getattr(w_src, "shooter_calm", False)
+        src_los = getattr(w_src, "_sh_los_blk", None)
+        if isinstance(src_los, dict):
+            w._sh_los_blk = {
+                (nb, si): tuple(val)
+                for nb, ob in enumerate(idx_list)
+                for (kb, si), val in src_los.items()
+                if kb == ob
+            }
+        else:
+            w._sh_los_blk = {}
         w.enemy_lord = w_src.enemy_lord
         w.post_leash_m = w_src.post_leash_m
         w.gplayer = _clone_player_state(w_src.gplayer, idx_list, B_src=B_src)
@@ -676,9 +689,13 @@ def build_showcase_batch(
     arena = json.loads(Path("tmp/showcase_20v20_arena.json").read_text(encoding="utf-8"))
     if map_name and map_name != "flat":
         meta = json.loads((Path("sim/maps") / map_name / "meta.json").read_text(encoding="utf-8"))
-        zs = meta.get("game_deployment_zones") or meta.get("deployment_zones")
-        oz = {"x": float(zs[0]["x"]), "z": float(zs[0]["z"]), "b": float(zs[0]["bearing_deg"])}
-        ez = {"x": float(zs[1]["x"]), "z": float(zs[1]["z"]), "b": float(zs[1]["bearing_deg"])}
+        zs = meta.get("game_deployment_zones")
+        if zs:
+            oz = {"x": float(zs[0]["x"]), "z": float(zs[0]["z"]), "b": float(zs[0]["bearing_deg"])}
+            ez = {"x": float(zs[1]["x"]), "z": float(zs[1]["z"]), "b": float(zs[1]["bearing_deg"])}
+        else:
+            oz = {"x": -184.0, "z": 0.0, "b": 90.0}
+            ez = {"x": 184.0, "z": 0.0, "b": 270.0}
     else:
         oz = {"x": -184.0, "z": 0.0, "b": 90.0}
         ez = {"x": 184.0, "z": 0.0, "b": 270.0}

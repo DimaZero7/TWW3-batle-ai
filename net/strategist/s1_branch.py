@@ -42,8 +42,10 @@ try:
 except Exception:
     pass
 
+from net.common import anchor as ANC
 from net.common import battle_plan as BP
 from net.common import branch_rollout as BR
+from net.common import formation as FM
 from net.common import sim_live_mask as B1
 from net.matchup import duel as DU
 from net.operative import nav as NAV
@@ -60,9 +62,9 @@ from sim import terrain
 from sim.params import load as load_params
 
 KIND_S1_BRANCH = "strategist_s1_branch_v1"
-ACTIONS = BP.S1_PLANS
+ACTIONS = BP.S2_PLANS
 N_ACTIONS = len(ACTIONS)  # 8
-REVERSE_BACK_M = BP.REVERSE_SLOPE_BACK_M  # 30.0 m (within 25-35 m)
+REVERSE_BACK_M = BP.REVERSE_SLOPE_BACK_M  # 22.0 m (relaxed so REVERSE_SLOPE_1 unlocks on hilly maps)
 LIMIT_S = 420
 EARLY_STOP_RATIO = 3.0
 
@@ -165,11 +167,16 @@ def map_zones(map_name: str, rng: Optional[random.Random] = None) -> Tuple[Dict[
     """Return (own_zone, enemy_zone) for captured or synthetic map."""
     if map_name in ("ksl_plains_01", "kho_wastes_01", "ksl_river_01"):
         meta = json.loads((Path("sim/maps") / map_name / "meta.json").read_text(encoding="utf-8"))
-        zs = meta.get("game_deployment_zones") or meta.get("deployment_zones")
-        oz = {"x": float(zs[0]["x"]), "z": float(zs[0]["z"]), "b": float(zs[0]["bearing_deg"]),
-              "front": float(zs[0]["width"]), "depth": float(zs[0]["depth"])}
-        ez = {"x": float(zs[1]["x"]), "z": float(zs[1]["z"]), "b": float(zs[1]["bearing_deg"]),
-              "front": float(zs[1]["width"]), "depth": float(zs[1]["depth"])}
+        zs = meta.get("game_deployment_zones")
+        if zs:
+            oz = {"x": float(zs[0]["x"]), "z": float(zs[0]["z"]), "b": float(zs[0]["bearing_deg"]),
+                  "front": float(zs[0]["width"]), "depth": float(zs[0]["depth"])}
+            ez = {"x": float(zs[1]["x"]), "z": float(zs[1]["z"]), "b": float(zs[1]["bearing_deg"]),
+                  "front": float(zs[1]["width"]), "depth": float(zs[1]["depth"])}
+            return oz, ez
+        # Standard WH3 custom-battle deployment zones when meta.json only has capture-scenario zones (e.g. kho_wastes_01)
+        oz = {"x": -184.0, "z": 0.0, "b": 90.0, "front": 416.0, "depth": 176.0}
+        ez = {"x": 184.0, "z": 0.0, "b": 270.0, "front": 416.0, "depth": 176.0}
         return oz, ez
     if SG.is_synth(map_name):
         pool, k, _ = SG.parse(map_name)
@@ -191,7 +198,7 @@ def _verify_final_layout(
     own_zone: Dict[str, float],
     *,
     min_dist_m: float = 8.0,
-    edge_margin_m: float = 6.0,
+    edge_margin_m: float = 4.0,
 ) -> bool:
     """Verify final deployed formation: every unit inside own_zone, unblocked on G, and pairwise distinct."""
     if not placed:
@@ -219,6 +226,88 @@ def _verify_final_layout(
     return True
 
 
+def _plan_anchor_info(fd: Dict[str, Any], G: Dict[str, Any], own_zone: Dict[str, float]) -> Dict[str, Any]:
+    """Compute geometric flank anchor descriptors on the primary crest (or zone center) for S2 features & Oblique slide."""
+    cands = fd.get("cands") or []
+    ref_tok = next((c for c in cands if bool(c.get("valid", False))), fd["centre"])
+    half_w = min(float(own_zone["front"]) * 0.35, 115.0)
+    return ANC.detect_flank_anchors(
+        G,
+        (float(ref_tok["x"]), float(ref_tok["z"])),
+        float(ref_tok["b"]),
+        half_w,
+    )
+
+
+def legal_plans_for_names(
+    plan_names: Sequence[str],
+    fd: Dict[str, Any],
+    G: Dict[str, Any],
+    own_zone: Dict[str, float],
+    *,
+    own_keys: Optional[Sequence[str]] = None,
+    passports: Optional[Dict[str, Any]] = None,
+    anchor_info: Optional[Dict[str, Any]] = None,
+) -> List[bool]:
+    """Geometry-only availability mask over any `plan_names` list (S2_PLANS or legacy S1_PLANS; ZERO tactical heuristics!):
+    - HOLD_CREST_k: ridge k exists and is geometrically valid.
+    - REVERSE_SLOPE_k: HOLD_CREST_k is valid AND the final clamped deployed formation passes `_verify_final_layout`
+      (`edge_margin_m=4.0`) AND sits meaningfully behind the ridge crest (`front_proj <= -8.0 m`).
+    - CLOSE_TO_MIDRANGE, ASSAULT: always geometrically available.
+    - OBLIQUE_LEFT / OBLIQUE_RIGHT (Astra #4 pure geometry mask — NEVER masked by ratio!):
+      `len(melee) >= 5` AND final layout passes `_verify_final_layout` with 0 errors."""
+    cands = fd.get("cands") or []
+    if own_keys is None or passports is None:
+        rep_keys = ["wh_main_emp_cha_general_0"] + ["wh_main_emp_inf_halberdiers"] * 7 + ["wh_main_emp_inf_handgunners"] * 4
+        rep_pass = passports if passports is not None else {
+            "wh_main_emp_inf_handgunners": {"missile": {"range_m": 145.0, "direct": True}},
+        }
+    else:
+        rep_keys = list(own_keys)
+        rep_pass = passports
+
+    melee_count = sum(
+        1 for k in rep_keys[1:]
+        if float(((rep_pass.get(k) or {}).get("missile") or {}).get("range_m") or 0.0) <= 0.0
+    )
+    if anchor_info is None:
+        anchor_info = _plan_anchor_info(fd, G, own_zone)
+    ref_tok = next((c for c in cands if bool(c.get("valid", False))), fd["centre"])
+
+    legal: List[bool] = []
+    for pname in plan_names:
+        if pname in ("CLOSE_TO_MIDRANGE", "ASSAULT"):
+            legal.append(True)
+        elif pname.startswith("HOLD_CREST_"):
+            k = int(pname.rsplit("_", 1)[1]) - 1
+            legal.append(k < len(cands) and bool(cands[k].get("valid", False)))
+        elif pname.startswith("REVERSE_SLOPE_"):
+            k = int(pname.rsplit("_", 1)[1]) - 1
+            if not (k < len(cands) and bool(cands[k].get("valid", False))):
+                legal.append(False)
+                continue
+            tok = cands[k]
+            placed_rev = _deploy_plan_units(rep_keys, rep_pass, own_zone, tok, pname, anchor_info=anchor_info)
+            if not _verify_final_layout(placed_rev, G, own_zone, edge_margin_m=4.0):
+                legal.append(False)
+                continue
+            rad = math.radians(float(tok["b"]))
+            sa, ca = math.sin(rad), math.cos(rad)
+            non_lord = [u for u in placed_rev if not u.get("general")] or placed_rev
+            fwd_projs = [(float(u["x"]) - float(tok["x"])) * sa + (float(u["z"]) - float(tok["z"])) * ca for u in non_lord]
+            front_proj = max(fwd_projs)
+            legal.append(front_proj <= -8.0)
+        elif pname in ("OBLIQUE_LEFT", "OBLIQUE_RIGHT"):
+            if melee_count < 5:
+                legal.append(False)
+                continue
+            placed_ob = _deploy_plan_units(rep_keys, rep_pass, own_zone, ref_tok, pname, anchor_info=anchor_info, G=G)
+            legal.append(_verify_final_layout(placed_ob, G, own_zone, edge_margin_m=4.0))
+        else:
+            legal.append(False)
+    return legal
+
+
 def legal_s1_plans(
     fd: Dict[str, Any],
     G: Dict[str, Any],
@@ -226,56 +315,21 @@ def legal_s1_plans(
     *,
     own_keys: Optional[Sequence[str]] = None,
     passports: Optional[Dict[str, Any]] = None,
+    anchor_info: Optional[Dict[str, Any]] = None,
 ) -> List[bool]:
-    """Geometry-only availability mask over the 8 S1 plans (ZERO tactical heuristics!).
-    - HOLD_CREST_k (0..2): ridge k exists and is geometrically valid (fits zone, passable).
-    - REVERSE_SLOPE_k (3..5): HOLD_CREST_k is valid AND the FINAL clamped deployed formation
-      stays inside own_zone, is completely passable on G, has distinct unit coordinates, and
-      remains meaningfully behind the ridge crest (>= 12 m behind tok along -facing).
-    - CLOSE_TO_MIDRANGE (6), ASSAULT (7): always geometrically available."""
-    cands = fd.get("cands") or []
-    legal = [False] * N_ACTIONS
-    legal[6] = True  # CLOSE_TO_MIDRANGE
-    legal[7] = True  # ASSAULT
-
-    # Representative 12-unit formation when caller didn't supply exact roster
-    if own_keys is None or passports is None:
-        rep_keys = ["wh_main_emp_cha_general_0"] + ["wh_main_emp_inf_halberdiers"] * 7 + ["wh_main_emp_inf_handgunners"] * 4
-        rep_pass = passports if passports is not None else {
-            "wh_main_emp_inf_handgunners": {"missile": {"range_m": 145.0}},
-        }
-    else:
-        rep_keys = list(own_keys)
-        rep_pass = passports
-
-    for k in range(3):
-        if k >= len(cands):
-            continue
-        tok = cands[k]
-        if not bool(tok.get("valid", False)):
-            continue
-        legal[k] = True  # HOLD_CREST_{k+1}
-        pname = f"REVERSE_SLOPE_{k + 1}"
-        placed_rev = _deploy_plan_units(rep_keys, rep_pass, own_zone, tok, pname)
-        if not _verify_final_layout(placed_rev, G, own_zone):
-            continue
-        # Ensure clamping did not push the reverse-slope formation back onto/ahead of the ridge crest
-        rad = math.radians(float(tok["b"]))
-        sa, ca = math.sin(rad), math.cos(rad)
-        non_lord = [u for u in placed_rev if not u.get("general")] or placed_rev
-        # Compare front-row melee center (or formation front) against crest token along crest facing
-        fwd_projs = [(float(u["x"]) - float(tok["x"])) * sa + (float(u["z"]) - float(tok["z"])) * ca for u in non_lord]
-        front_proj = max(fwd_projs)
-        if front_proj <= -12.0:
-            legal[3 + k] = True  # REVERSE_SLOPE_{k+1}
-    return legal
+    """Geometry-only availability mask over the 8 S2 plans (`ACTIONS`)."""
+    return legal_plans_for_names(
+        ACTIONS, fd, G, own_zone, own_keys=own_keys, passports=passports, anchor_info=anchor_info
+    )
 
 
-# ------------------------------------------------------------------ S1 compact features & reflection
+# ------------------------------------------------------------------ S2 compact features (56-dim) & reflection
 
 S1_GLOBAL_DIM = 20
 S1_RIDGE_DIM = 10
-S1_FEAT_DIM = S1_GLOBAL_DIM + 3 * S1_RIDGE_DIM  # 50 clean scalars
+S1_ANCHOR_DIM = 6
+S1_LEGACY_FEAT_DIM = S1_GLOBAL_DIM + 3 * S1_RIDGE_DIM  # 50 (S1 backward compat)
+S1_FEAT_DIM = S1_LEGACY_FEAT_DIM + S1_ANCHOR_DIM       # 56 clean scalars (S2: +6 anchor.py!)
 
 # Lateral `s` indices inside each ridge block (offset 0 within ridge block) for exact reflection!
 S1_BINARY_COLS = (0, 7, 13, 18, 19)  # task, own_art>0, en_art>0, own_fast>0, en_fast>0
@@ -292,6 +346,7 @@ S1_COL_NAMES = (
         for k in range(3)
         for nm in ("s", "f", "band", "band_p25", "rise60", "back20", "forest", "h_vs_cen", "rev_drop", "rev_pass")
     ),
+    "anchor_L", "anchor_R", "clearance_L", "clearance_R", "dh_flank_L", "dh_flank_R",
 )
 assert len(S1_COL_NAMES) == S1_FEAT_DIM
 
@@ -330,8 +385,9 @@ def extract_s1_features(
     own_zone: Dict[str, float],
     passports: Dict[str, Any],
     task: str = "hold",
+    anchor_info: Optional[Dict[str, Any]] = None,
 ) -> np.ndarray:
-    """Extract compact 50-dim S1 feature vector (20 global + 3 x 10 ridge descriptors)."""
+    """Extract compact 56-dim S2 feature vector (20 global + 3 x 10 ridge + 6 anchor.py descriptors)."""
     o_inf, o_rng, o_art, o_fast, o_erng, o_mrng = _army_summary(own_keys, passports)
     e_inf, e_rng, e_art, e_fast, e_erng, e_mrng = _army_summary(enemy_keys, passports)
     cen = fd["centre"]
@@ -377,7 +433,11 @@ def extract_s1_features(
         else:
             ridge_feats.extend([0.0] * S1_RIDGE_DIM)
 
-    vec = np.asarray(glob + ridge_feats, dtype=np.float32)
+    anc = anchor_info if anchor_info is not None else _plan_anchor_info(fd, G, own_zone)
+    anc_feats = [float(v) for v in anc["features"].tolist()]
+    assert len(anc_feats) == S1_ANCHOR_DIM
+
+    vec = np.asarray(glob + ridge_feats + anc_feats, dtype=np.float32)
     assert vec.shape == (S1_FEAT_DIM,)
     return vec
 
@@ -389,15 +449,15 @@ def reflect_s1_sample(
     q: Optional[np.ndarray] = None,
     s03_probs: Optional[np.ndarray] = None,
 ) -> Dict[str, Any]:
-    """Exact left-right reflection augmentation: negates lateral `s` and reverses ridge slots 0..n_valid-1
-    (keeping crest.find's ascending-`s` left-to-right ordering!)."""
+    """Exact left-right reflection augmentation for S2:
+      - Negates lateral `s` and reverses valid ridge slots 0..1 (keeping ascending-`s` left-to-right ordering)
+      - Swaps `(L <-> R)` in the 6 anchor features (`[50<->51, 52<->53, 54<->55]`)
+      - Swaps `OBLIQUE_LEFT (6) <-> OBLIQUE_RIGHT (7)` in actions/legal/scores/q/anchor!"""
     xr = x.copy()
-    valid_k = [k for k in range(3) if bool(legal[k])]
+    valid_k = [k for k in range(2) if bool(legal[k])]
     perm_k = [0, 1, 2]
-    if len(valid_k) >= 2:
-        rev_k = list(reversed(valid_k))
-        for dst_k, src_k in zip(valid_k, rev_k):
-            perm_k[dst_k] = src_k
+    if len(valid_k) == 2:
+        perm_k[0], perm_k[1] = 1, 0
 
     # Reorder ridge blocks & negate lateral `s` (offset 0 of each ridge block)
     for dst_k in range(3):
@@ -407,7 +467,15 @@ def reflect_s1_sample(
         xr[b0_dst:b0_dst + S1_RIDGE_DIM] = x[b0_src:b0_src + S1_RIDGE_DIM]
         xr[b0_dst] = -xr[b0_dst]
 
-    act_perm = [perm_k[0], perm_k[1], perm_k[2], 3 + perm_k[0], 3 + perm_k[1], 3 + perm_k[2], 6, 7]
+    # Swap L <-> R in anchor block (50..55)
+    if xr.shape[-1] >= S1_FEAT_DIM:
+        a0 = S1_LEGACY_FEAT_DIM
+        xr[a0], xr[a0 + 1] = x[a0 + 1], x[a0]
+        xr[a0 + 2], xr[a0 + 3] = x[a0 + 3], x[a0 + 2]
+        xr[a0 + 4], xr[a0 + 5] = x[a0 + 5], x[a0 + 4]
+
+    # S2_PLANS: 0:HC1, 1:HC2, 2:RS1, 3:RS2, 4:CLOSE, 5:ASSAULT, 6:OBL_L, 7:OBL_R
+    act_perm = [perm_k[0], perm_k[1], 2 + perm_k[0], 2 + perm_k[1], 4, 5, 7, 6]
     out: Dict[str, Any] = {"x": xr, "legal": legal[act_perm].copy()}
     if scores is not None:
         out["scores"] = scores[act_perm].copy()
@@ -446,9 +514,10 @@ def save_s1_branch(path: str | Path, net: StratBranchNet, extra: Optional[Dict[s
     p = Path(path)
     p.parent.mkdir(parents=True, exist_ok=True)
     tmp = str(p) + ".part"
+    meta = {"plan_names": list(ACTIONS), **(extra or {})}
     with open(tmp, "wb") as fh:
         torch.save({"kind": KIND_S1_BRANCH, "in_dim": net.in_dim, "n_actions": net.n_actions,
-                    "net": net.state_dict(), **(extra or {})}, fh)
+                    "net": net.state_dict(), **meta}, fh)
         fh.flush()
         os.fsync(fh.fileno())
     os.replace(tmp, str(p))
@@ -464,19 +533,25 @@ def restore_s1_branch(path: str | Path, device: str = "cpu") -> Tuple[StratBranc
 
 
 def s0_3_anchor_probs(s03_logits_4: np.ndarray, legal_8: np.ndarray, eps: float = 0.02) -> np.ndarray:
-    """Map S0-3 4-way probabilities (0=KEEP, 1..3=crest 1..3) onto 8 S1 actions:
-    KEEP -> CLOSE_TO_MIDRANGE (6), crest k -> HOLD_CREST_k (k-1), smoothed over legal actions."""
+    """Map S0-3 4-way probabilities (0=KEEP, 1..3=crest 1..3) onto 8 S2 actions:
+    KEEP -> CLOSE_TO_MIDRANGE, crest 1..2 -> HOLD_CREST_1..2, smoothed over legal actions."""
     lg = np.asarray(s03_logits_4, dtype=np.float64)
     lg = lg - np.max(lg)
     p4 = np.exp(lg)
     p4 = p4 / max(p4.sum(), 1e-12)
     p8 = np.zeros(N_ACTIONS, dtype=np.float64)
-    p8[6] = p4[0]
+    close_idx = ACTIONS.index("CLOSE_TO_MIDRANGE")
+    p8[close_idx] = p4[0]
     for k in range(min(3, len(p4) - 1)):
-        if bool(legal_8[k]):
-            p8[k] = p4[1 + k]
+        hc_name = f"HOLD_CREST_{k + 1}"
+        if hc_name in ACTIONS:
+            hi = ACTIONS.index(hc_name)
+            if bool(legal_8[hi]):
+                p8[hi] = p4[1 + k]
+            else:
+                p8[close_idx] += p4[1 + k]
         else:
-            p8[6] += p4[1 + k]
+            p8[close_idx] += p4[1 + k]
     leg_f = np.asarray(legal_8, dtype=np.float64)
     n_leg = max(leg_f.sum(), 1.0)
     p8 = (1.0 - eps) * (p8 * leg_f) + eps * (leg_f / n_leg)
@@ -668,19 +743,42 @@ def _deploy_plan_units(
     own_zone: Dict[str, float],
     tok: Dict[str, Any],
     plan_name: str,
+    *,
+    anchor_info: Optional[Dict[str, Any]] = None,
+    G: Optional[Dict[str, Any]] = None,
 ) -> List[Dict[str, Any]]:
-    """Lay out `keys` (lord first) inside `own_zone` according to one of the 8 S1 plans.
+    """Lay out `keys` (lord first) inside `own_zone` according to one of the S2/S1 plans using the shared
+    `net/common/formation.py` geometry (Oblique Order + 18m Direct-Fire Corridors + Compact Reverse Slope).
     Guarantees: every unit strictly inside `own_zone`, pairwise distinct coordinates (ZERO stacking),
-    and rigid formation clamping matching bridge/companion/deploy.py."""
+    and rigid formation clamping matching `bridge/companion/deploy.py`."""
     lord_k = keys[0]
     rest = list(keys[1:])
-    melee = [k for k in rest if float(((passports.get(k) or {}).get("missile") or {}).get("range_m") or 0.0) <= 0.0]
-    ranged = [k for k in rest if float(((passports.get(k) or {}).get("missile") or {}).get("range_m") or 0.0) > 0.0]
+    melee_u: List[Dict[str, Any]] = []
+    ranged_u: List[Dict[str, Any]] = []
+    for idx_u, uk in enumerate(rest):
+        at = FM.unit_passport_attrs(uk, passports)
+        rec = {
+            "id": idx_u + 1, "key": uk, "w": at["default_w"],
+            "shielded": at["shielded"], "anti_large": at["anti_large"],
+            "bvl": at["bvl"], "ap": at["ap"], "direct": at["direct"],
+            "range_m": at["range_m"], "slot_no": idx_u + 1,
+        }
+        if at["ranged"]:
+            ranged_u.append(rec)
+        else:
+            melee_u.append(rec)
+    lord_at = FM.unit_passport_attrs(lord_k, passports)
+    lord_rec = [{"id": 0, "key": lord_k, "w": lord_at["default_w"], "slot_no": 0}]
+    key_by_id = {0: lord_k, **{idx_u + 1: uk for idx_u, uk in enumerate(rest)}}
 
     zb = float(own_zone["b"])
     zx, zz = float(own_zone["x"]), float(own_zone["z"])
-    half_f = float(own_zone["front"]) / 2.0 - 12.0
-    half_d = float(own_zone["depth"]) / 2.0 - 12.0
+    is_rev = plan_name.startswith("REVERSE_SLOPE_")
+    is_obl = plan_name in ("OBLIQUE_LEFT", "OBLIQUE_RIGHT")
+    use_corridors = is_rev or plan_name.startswith("HOLD_CREST_") or is_obl
+    edge_pad_d = 8.0 if is_rev else 12.0
+    half_f = float(own_zone["front"]) / 2.0 - 10.0
+    half_d = float(own_zone["depth"]) / 2.0 - edge_pad_d
     zrad = math.radians(zb)
     cz, sz = math.cos(zrad), math.sin(zrad)
 
@@ -688,7 +786,7 @@ def _deploy_plan_units(
         anc_b = zb
         anc_x = zx + (half_d - 22.0) * sz
         anc_z = zz + (half_d - 22.0) * cz
-    elif plan_name.startswith("REVERSE_SLOPE_"):
+    elif is_rev:
         rev = BP.reverse_slope_token(tok, back_m=REVERSE_BACK_M)
         anc_x, anc_z, anc_b = float(rev["x"]), float(rev["z"]), float(rev["b"])
     else:
@@ -697,49 +795,137 @@ def _deploy_plan_units(
     def _build_at(cx: float, cz_p: float, heading: float) -> List[Dict[str, Any]]:
         rad = math.radians(heading)
         ca, sa = math.cos(rad), math.sin(rad)
-        max_row_span = max(2.0 * (half_f - 18.0), 40.0)
+        max_half_s = max(half_f - 12.0, 40.0)
 
-        def _place_row(u_keys: List[str], f_off: float, step_m: float, stagger: float = 0.0) -> List[Dict[str, Any]]:
-            res = []
-            k_n = len(u_keys)
-            if k_n == 0:
-                return res
-            eff_step = step_m
-            if k_n > 1 and (k_n - 1) * eff_step + 2.0 * abs(stagger) > max_row_span:
-                eff_step = max(22.0, (max_row_span - 2.0 * abs(stagger)) / (k_n - 1))
-            for i, uk in enumerate(u_keys):
-                s_c = (i - (k_n - 1) / 2.0) * eff_step + stagger
-                ux = cx + s_c * ca + f_off * sa
-                uz = cz_p - s_c * sa + f_off * ca
-                res.append({"key": uk, "x": ux, "z": uz, "b": heading, "general": False})
-            return res
+        if is_obl and len(melee_u) >= 3:
+            ob_side = -1 if plan_name == "OBLIQUE_LEFT" else 1
+            items, _ = FM.build_oblique_local(
+                melee_u, ranged_u, lord_rec, [],
+                oblique_side=ob_side,
+                max_half_s=max_half_s,
+                anchor_info=anchor_info,
+                use_corridors=True,
+            )
+            # Keep Row 1 strike front near anchor (f=0) while shifting gently if deep
+            placed_ob: List[Dict[str, Any]] = []
+            # Ensure lord first
+            items_sorted = sorted(items, key=lambda it: (0 if it["id"] == 0 else 1, it["id"]))
+            for it in items_sorted:
+                ux = cx + it["s"] * ca + it["f"] * sa
+                uz = cz_p - it["s"] * sa + it["f"] * ca
+                placed_ob.append({
+                    "key": key_by_id[it["id"]],
+                    "x": ux, "z": uz,
+                    "b": (heading + float(it["db"])) % 360.0,
+                    "general": (it["id"] == 0),
+                })
+            return placed_ob
 
-        placed: List[Dict[str, Any]] = []
-        m1 = melee[:min(6, (len(melee) + 1) // 2)] if len(melee) > 6 else melee
-        m2 = melee[len(m1):]
-        placed.extend(_place_row(m1, 0.0, 42.0))
+        # Standard / Reverse Slope / Close / Assault
+        # Role-split melee into Row 1 & Row 2
+        n_m = len(melee_u)
+        m1 = melee_u[:min(6, (n_m + 2) // 2)] if n_m > 6 else list(melee_u)
+        m2 = melee_u[len(m1):]
+        ws1 = [float(u["w"]) for u in m1]
+        ws2 = [float(u["w"]) for u in m2]
+        m_step = 40.0
+        r1_xs, r1_oh = FM._row_coords_with_corridors(ws1, m_step, FM.MELEE_GAP_M, [])
+        r1_xs = FM._fit_row_within_span(r1_xs, ws1, max_half_s)
+        r1_dbs = [0.0] * len(m1)
+        r2_xs: List[float] = []
+        if m2:
+            if len(r1_xs) > 1:
+                mids = [0.5 * (r1_xs[i] + r1_xs[i + 1]) for i in range(len(r1_xs) - 1)]
+                step_est = (r1_xs[-1] - r1_xs[0]) / max(len(r1_xs) - 1, 1)
+                if len(m2) <= len(mids):
+                    idxs = [int(round(i * (len(mids) - 1) / max(len(m2) - 1, 1))) for i in range(len(m2))]
+                    for j in range(1, len(idxs)):
+                        if idxs[j] <= idxs[j - 1]:
+                            idxs[j] = min(len(mids) - 1, idxs[j - 1] + 1)
+                    r2_xs = [mids[idx] for idx in idxs]
+                else:
+                    r2_xs = list(mids)
+                    lo_s, hi_s, tog = r1_xs[0] - 0.5 * step_est, r1_xs[-1] + 0.5 * step_est, 0
+                    while len(r2_xs) < len(m2):
+                        if tog % 2 == 0:
+                            r2_xs.insert(0, lo_s); lo_s -= m_step
+                        else:
+                            r2_xs.append(hi_s); hi_s += m_step
+                        tog += 1
+            else:
+                r2_xs, _ = FM._row_coords_with_corridors(ws2, m_step, FM.MELEE_GAP_M, [])
+            r2_xs = FM._fit_row_within_span(r2_xs, ws2, max_half_s)
+
+        corr_sh_items: List[Dict[str, Any]] = []
+        rem_sh = list(ranged_u)
+        if use_corridors and m1 and ranged_u:
+            m_rows = [m1, m2] if m2 else [m1]
+            m_coords = [(r1_xs, r1_oh)] + ([(r2_xs, max((abs(x) + w / 2.0 for x, w in zip(r2_xs, ws2)), default=0.0))] if m2 else [])
+            cres = FM.apply_corridors_to_standard_rows(
+                m_rows, m_coords, ranged_u, max_half_s=max_half_s, m_step_eff=m_step, melee_gap_m=FM.MELEE_GAP_M
+            )
+            r1_xs = cres["r1_xs"]
+            r1_dbs = cres["r1_dbs"]
+            if m2:
+                r2_xs = cres["r2_xs"]
+            corr_sh_items = cres["corridor_shooters"]
+            rem_sh = cres["remaining_shooters"]
+
+        # Compact depth spacing for REVERSE_SLOPE so 20v20 fits 22m behind crest without clamping forward!
+        m2_step = 24.0 if is_rev else 34.0
+        sh_gap = 20.0 if is_rev else 32.0
+        r2_step = 22.0 if is_rev else 32.0
+
+        local_items: List[Dict[str, Any]] = []
+        for u, sx, db_u in zip(m1, r1_xs, r1_dbs):
+            local_items.append({"id": u["id"], "s": sx, "f": 0.0, "db": db_u, "w": float(u["w"]), "prio": 0})
         cur_f = 0.0
         if m2:
-            cur_f -= 34.0
-            placed.extend(_place_row(m2, cur_f, 42.0, stagger=21.0))
-        lord_f = -18.0 if not m2 else -17.0
-        lord_s = 0.0 if (len(m1) % 2 == 1 or not m1) else -21.0
-        placed.insert(0, {
-            "key": lord_k,
-            "x": cx + lord_s * ca + lord_f * sa,
-            "z": cz_p - lord_s * sa + lord_f * ca,
-            "b": heading,
-            "general": True,
-        })
-        if ranged:
-            sh_gap = 26.0 if plan_name.startswith("REVERSE_SLOPE_") else 34.0
-            r1 = ranged[:min(5, (len(ranged) + 1) // 2)] if len(ranged) > 5 else ranged
-            r2 = ranged[len(r1):]
-            cur_f -= sh_gap
-            placed.extend(_place_row(r1, cur_f, 38.0))
-            if r2:
-                cur_f -= 32.0
-                placed.extend(_place_row(r2, cur_f, 38.0))
+            cur_f -= m2_step
+            for u, sx in zip(m2, r2_xs):
+                local_items.append({"id": u["id"], "s": sx, "f": cur_f, "db": 0.0, "w": float(u["w"]), "prio": 1})
+        for cs_it in corr_sh_items:
+            u = cs_it["unit"]
+            f_cs = -20.0 if is_rev else float(cs_it["f_rel_r1"])
+            local_items.append({"id": u["id"], "s": float(cs_it["s"]), "f": f_cs, "db": float(cs_it["db"]), "w": float(cs_it["w"]), "prio": 2})
+
+        lord_f = -14.0 if is_rev else (-17.0 if m2 else -18.0)
+        lord_s = 0.0 if (len(m1) % 2 == 1 or not m1) else -20.0
+        # Keep lord clear of corridor shooters at f ~ -24
+        if any(abs(lord_s - float(cs["s"])) < 18.0 for cs in corr_sh_items):
+            lord_s = (r1_xs[0] if r1_xs else -30.0)
+        local_items.append({"id": 0, "s": lord_s, "f": lord_f, "db": 0.0, "w": float(lord_rec[0]["w"]), "prio": 2})
+
+        if rem_sh:
+            r1 = rem_sh[:min(5, (len(rem_sh) + 1) // 2)] if len(rem_sh) > 5 else rem_sh
+            r2 = rem_sh[len(r1):]
+            if corr_sh_items:
+                min_cs_f = min((-20.0 if is_rev else float(cs["f_rel_r1"])) for cs in corr_sh_items)
+                cur_f = min(cur_f, min_cs_f) - sh_gap
+            else:
+                cur_f -= sh_gap
+            for r_row in (r1, r2):
+                if not r_row:
+                    continue
+                ws_r = [min(float(u["w"]), 32.0) for u in r_row]
+                xs_r, _ = FM._row_coords_with_corridors(ws_r, 38.0, FM.SHOOTER_GAP_M, [])
+                xs_r = FM._fit_row_within_span(xs_r, ws_r, max_half_s)
+                for u, sx, wr in zip(r_row, xs_r, ws_r):
+                    local_items.append({"id": u["id"], "s": sx, "f": cur_f, "db": 0.0, "w": wr, "prio": 2})
+                cur_f -= r2_step
+
+        FM._resolve_overlaps_local(local_items, max_half_s=max_half_s, depth_clear_m=13.0 if is_rev else 15.0)
+        local_items.sort(key=lambda it: (0 if it["id"] == 0 else 1, it["id"]))
+        placed: List[Dict[str, Any]] = []
+        for it in local_items:
+            ux = cx + it["s"] * ca + it["f"] * sa
+            uz = cz_p - it["s"] * sa + it["f"] * ca
+            placed.append({
+                "key": key_by_id[it["id"]],
+                "x": ux, "z": uz,
+                "b": (heading + float(it["db"])) % 360.0,
+                "general": (it["id"] == 0),
+            })
         return placed
 
     def _clamp_rigid(placed: List[Dict[str, Any]]) -> Tuple[List[Dict[str, Any]], bool]:
@@ -766,6 +952,62 @@ def _deploy_plan_units(
     if not fits and abs((anc_b - zb + 180.0) % 360.0 - 180.0) > 1e-3:
         placed = _build_at(anc_x, anc_z, zb)
         placed, _ = _clamp_rigid(placed)
+
+    # If terrain ground `G` is provided and any unit in OBLIQUE_* landed on a local rock/bank,
+    # search rigid (df, ds) shifts strictly inside own_zone (preferring smallest shift) for 0 blocked units!
+    if G is not None and is_obl:
+        def _n_blk(pl):
+            return sum(1 for u in pl if int(CR._node(G, "blk", u["x"], u["z"])) != 0)
+
+        if _n_blk(placed) > 0:
+            best_pl = placed
+            best_cnt = _n_blk(placed)
+            shifts = sorted(
+                ((ds * ds + df * df, ds, df)
+                 for df in (0.0, 20.0, 40.0, 60.0, -20.0, -40.0)
+                 for ds in (0.0, -20.0, 20.0, -40.0, 40.0, -60.0, 60.0, -80.0, 80.0, -100.0, 100.0)),
+                key=lambda t: t[0],
+            )
+            for _, ds, df in shifts:
+                dx_sh = ds * cz + df * sz
+                dz_sh = -ds * sz + df * cz
+                cand = [dict(u, x=float(u["x"]) + dx_sh, z=float(u["z"]) + dz_sh) for u in placed]
+                cand, _ = _clamp_rigid(cand)
+                cnt = _n_blk(cand)
+                if cnt < best_cnt:
+                    best_cnt = cnt
+                    best_pl = cand
+                    if cnt == 0:
+                        break
+            placed = best_pl
+            # Step 2: if 1-2 isolated units still touch a rock/tree inside own_zone, nudge ONLY those units
+            # to the nearest passable point inside own_zone with >= 10 m separation from every other unit!
+            if _n_blk(placed) > 0:
+                nudge_steps = sorted(
+                    ((ds * ds + df * df, ds, df)
+                     for df in (0.0, -10.0, 10.0, -20.0, 20.0, -30.0, 30.0, -40.0, 40.0, -50.0, 50.0)
+                     for ds in (0.0, -10.0, 10.0, -20.0, 20.0, -30.0, 30.0, -40.0, 40.0, -50.0, 50.0)
+                     if not (ds == 0.0 and df == 0.0)),
+                    key=lambda t: t[0],
+                )
+                for ui_idx, u in enumerate(placed):
+                    if int(CR._node(G, "blk", u["x"], u["z"])) == 0:
+                        continue
+                    ux0, uz0 = float(u["x"]), float(u["z"])
+                    for _, ds, df in nudge_steps:
+                        nx = ux0 + ds * cz + df * sz
+                        nz = uz0 - ds * sz + df * cz
+                        sl = (nx - zx) * cz - (nz - zz) * sz
+                        fl = (nx - zx) * sz + (nz - zz) * cz
+                        if abs(sl) > half_f or abs(fl) > half_d:
+                            continue
+                        if int(CR._node(G, "blk", nx, nz)) != 0:
+                            continue
+                        if any((nx - float(o["x"])) ** 2 + (nz - float(o["z"])) ** 2 < 625.0
+                               for oi, o in enumerate(placed) if oi != ui_idx):
+                            continue
+                        u["x"], u["z"] = nx, nz
+                        break
     return placed
 
 
@@ -810,8 +1052,9 @@ def generate_s1_scenes(
         G = SG.ground(mp)
         n_find = min(max(len(own_k) - 1, 1), 10)
         fd = CR.find(G, oz, n_find)
-        legal = legal_s1_plans(fd, G, oz, own_keys=own_k, passports=P.units)
-        feats = extract_s1_features(own_k, en_k, fd, G, oz, P.units, task=arch["task"])
+        anc = _plan_anchor_info(fd, G, oz)
+        legal = legal_s1_plans(fd, G, oz, own_keys=own_k, passports=P.units, anchor_info=anc)
+        feats = extract_s1_features(own_k, en_k, fd, G, oz, P.units, task=arch["task"], anchor_info=anc)
         en_script = random.Random(scene_seed + 99).choice(["ai_like", "human", "hold_shoot"])
         scenes.append({
             "scene_id": i,
@@ -829,6 +1072,7 @@ def generate_s1_scenes(
             "own_zone": oz,
             "enemy_zone": ez,
             "fd": fd,
+            "anchor": anc,
             "legal": legal,
             "features": feats,
         })
@@ -941,9 +1185,14 @@ def evaluate_scene_plans(
                 if pname.startswith("HOLD_CREST_") or pname.startswith("REVERSE_SLOPE_"):
                     rk = int(pname.rsplit("_", 1)[1]) - 1
                     tok = cands[rk] if rk < len(cands) else sc["fd"]["centre"]
+                elif pname in ("OBLIQUE_LEFT", "OBLIQUE_RIGHT"):
+                    tok = next((c for c in cands if bool(c.get("valid", False))), sc["fd"]["centre"])
                 else:
                     tok = sc["fd"]["centre"]
-                own_u = _deploy_plan_units(sc["own_keys"], P.units, sc["own_zone"], tok, pname)
+                own_u = _deploy_plan_units(
+                    sc["own_keys"], P.units, sc["own_zone"], tok, pname,
+                    anchor_info=sc.get("anchor"), G=SG.ground(sc["map"]),
+                )
                 en_u = _deploy_plan_units(sc["en_keys"], P.units, sc["enemy_zone"], {"x": sc["enemy_zone"]["x"], "z": sc["enemy_zone"]["z"], "b": sc["enemy_zone"]["b"]}, "HOLD_CREST_1")
                 armies.append({
                     "attacker": 1 if sc["task"] == "destroy" else 2,
@@ -1265,12 +1514,14 @@ def run_s1_exam(
                 [{"n": f"e_{j}", "key": k} for j, k in enumerate(sc["en_keys"])],
                 P.units, task=sc["task"],
             )
+            close_idx = ACTIONS.index("CLOSE_TO_MIDRANGE")
+            assault_idx = ACTIONS.index("ASSAULT")
             if bp.doctrine == "CLOSE_TO_MIDRANGE":
-                df = 6
+                df = close_idx
             elif bp.doctrine == "ASSAULT":
-                df = 7
+                df = assault_idx
             else:
-                df = 0 if sc["legal"][0] else 6
+                df = 0 if sc["legal"][0] else close_idx
             net_picks.append(pk)
             def_picks.append(df)
             if i < n_allplans:
@@ -1364,7 +1615,8 @@ def main(argv: Optional[Sequence[str]] = None) -> None:
 
         # 1. Noise calibration sigma on 16 scenes
         n_noise = min(bud["n_noise_pairs"], len(scenes))
-        noise_lists = [[0 if scenes[i]["legal"][0] else 6] for i in range(n_noise)]
+        close_idx = ACTIONS.index("CLOSE_TO_MIDRANGE")
+        noise_lists = [[0 if scenes[i]["legal"][0] else close_idx] for i in range(n_noise)]
         na = evaluate_scene_plans(scenes[:n_noise], noise_lists, tac_player, P=P, device=args.device, compile=False, seed_offset=0)
         nb = evaluate_scene_plans(scenes[:n_noise], noise_lists, tac_player, P=P, device=args.device, compile=False, seed_offset=100000)
         ndiffs = [na[i][noise_lists[i][0]] - nb[i][noise_lists[i][0]] for i in range(n_noise)]

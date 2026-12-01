@@ -69,8 +69,9 @@ MANEUVERS = (
     "STOP_BRACE",
     "PRESS_BATTERY",
     "RETIRE_REVERSE",
+    "ROLL_UP_FLANK",
 )
-N_MANEUVERS = len(MANEUVERS)  # 7
+N_MANEUVERS = len(MANEUVERS)  # 8 (O2 positional operative: +ROLL_UP_FLANK)
 MACRO_DIM = 50
 UNIT_COLS = 8
 DEEPSETS_DIM = 4 * UNIT_COLS  # 32 (own mean+max + enemy mean+max)
@@ -175,6 +176,7 @@ class O1Tracker:
         self.bat_n0: int = 0
         self.prev_sec: Optional[float] = None
         self.prev_pos: Dict[str, Tuple[float, float, bool, bool]] = {}
+        self.contact_start_sec: Optional[float] = None
 
     def clone(self) -> "O1Tracker":
         t = O1Tracker()
@@ -182,7 +184,16 @@ class O1Tracker:
         t.own_n0, t.en_n0, t.bat_n0 = self.own_n0, self.en_n0, self.bat_n0
         t.prev_sec = self.prev_sec
         t.prev_pos = dict(self.prev_pos)
+        t.contact_start_sec = self.contact_start_sec
         return t
+
+    def note_contact(self, sec: float, any_melee: bool) -> float:
+        """Record first melee contact second and return `t_since_contact` (0.0 before first contact)."""
+        if any_melee and self.contact_start_sec is None:
+            self.contact_start_sec = float(sec)
+        if self.contact_start_sec is None:
+            return 0.0
+        return max(0.0, float(sec) - float(self.contact_start_sec))
 
     def velocity_for(self, uid: str, x: float, z: float, mv: bool, melee: bool, alive: bool, sec: float) -> Tuple[float, float]:
         """Compute finite-difference (vx, vz) matching bridge/companion/unit_input.py:121-125."""
@@ -277,18 +288,21 @@ def _build_o1_vector(
     en_units: List[Dict[str, float]],
     crest_xy: Optional[Tuple[float, float]] = None,
     nav_map: Optional[NAV.NavMap] = None,
+    ground_G: Optional[Dict[str, Any]] = None,
+    t_since_contact: float = 0.0,
     dmg_in_own_15: float = 0.0,
     dmg_in_en_15: float = 0.0,
     bat_dmg_dealt_30: float = 0.0,
     bat_dmg_recv_30: float = 0.0,
     map_half: float = 512.0,
 ) -> Tuple[np.ndarray, Dict[str, Any]]:
-    """Shared pure-NumPy 82-dim O1 feature builder used identically by simulator rollouts AND live companion logs!
+    """Shared pure-NumPy 82-dim O1/O2 feature builder used identically by simulator rollouts AND live companion logs!
 
     Each unit dict in `own_units`/`en_units` has:
       x, z, vx, vz, hp, mp, alive, routing, melee, firing, ammo_frac, rng, run, cls5 (0..4), height, cost
-    Returns `(feat_82 [82] float32, facts dict for geometry-only legal mask)`.
-    """
+    Returns `(feat_82 [82] float32, facts dict for geometry-only legal mask)`."""
+    if nav_map is None and ground_G is not None:
+        nav_map = NAV.nav_map_from_ground(ground_G, map_half=map_half)
     # 1. Progress (7)
     doc_oh = [1.0 if doctrine == d else 0.0 for d in BP.DOCTRINES]
     prog = [min(sec / 600.0, 2.0), *doc_oh, min(maneuver_age / 60.0, 5.0), 1.0 if had_contact else 0.0]
@@ -478,8 +492,14 @@ def _build_o1_vector(
             float(np.mean([bz for _, bz, _ in e_bats])),
         )
 
+    enemy_routed_any = any(bool(u["routing"]) for u in en_units if u["alive"]) or (
+        bool(had_contact) and any(not bool(u["alive"]) for u in en_units)
+    )
     facts = {
         "melee": any_melee,
+        "had_contact": bool(had_contact or any_melee),
+        "t_since_contact": float(t_since_contact),
+        "enemy_routed_any": bool(enemy_routed_any),
         "has_crest": has_crest,
         "has_battery": has_battery,
         "enemy_near_150": enemy_near_150,
@@ -498,12 +518,15 @@ def _build_o1_vector(
 
 
 def legal_o1_maneuvers(facts: Dict[str, Any]) -> List[bool]:
-    """Geometry/fact availability mask over the 7 O1 maneuvers (ZERO tactical heuristics/overrides!)."""
+    """Geometry/fact availability mask over the 8 O2 maneuvers (ZERO tactical heuristics/overrides!)."""
     melee = bool(facts.get("melee", False))
     has_crest = bool(facts.get("has_crest", False))
     has_bat = bool(facts.get("has_battery", False))
     near_150 = bool(facts.get("enemy_near_150", False))
     has_rng = int(facts.get("own_ranged_n", 0)) > 0
+    had_c = bool(facts.get("had_contact", False))
+    t_since_c = float(facts.get("t_since_contact", 0.0))
+    en_rout = bool(facts.get("enemy_routed_any", False))
     return [
         True,                                 # 0: KEEP
         has_crest and (not melee),            # 1: HOLD_CREST
@@ -512,6 +535,7 @@ def legal_o1_maneuvers(facts: Dict[str, Any]) -> List[bool]:
         near_150 and (not melee),             # 4: STOP_BRACE
         has_bat and (not melee),              # 5: PRESS_BATTERY
         has_crest and (not melee),            # 6: RETIRE_REVERSE
+        had_c and (t_since_c >= 25.0 or en_rout),  # 7: ROLL_UP_FLANK (G3 + unengaged outer melee)
     ]
 
 
@@ -538,6 +562,19 @@ def extract_o1_from_sim(
     u = st.u
     P = ctrl.P
     nav_map = ctrl.level.nav[b] if b < len(ctrl.level.nav) else None
+    ground_G = None
+    if nav_map is None and b < len(getattr(ctrl, "map_names", [])):
+        mp_b = ctrl.map_names[b]
+        if mp_b and mp_b != "flat":
+            nav_map = NAV.load_nav_map(mp_b)
+            if nav_map is None:
+                try:
+                    from net.strategist import s1_ground as SG
+                    if SG.is_synth(str(mp_b)):
+                        ground_G = SG.ground(str(mp_b))
+                        nav_map = NAV.nav_map_from_ground(ground_G)
+                except Exception:
+                    ground_G = None
     own_u, en_u = [], []
     N = st.N
     for i in range(N):
@@ -577,19 +614,24 @@ def extract_o1_from_sim(
         (own_u if sd == 1 else en_u).append(rec)
 
     dmg_o15 = dmg_e15 = bat_d30 = bat_r30 = 0.0
+    any_m_now = any(u["alive"] and (not u["routing"]) and u["melee"] for u in own_u)
+    t_since_c = 0.0
     if tracker is not None:
         dmg_o15, dmg_e15, bat_d30, bat_r30 = tracker.fire_deltas(float(ctrl.sec), own_u, en_u)
+        t_since_c = tracker.note_contact(float(ctrl.sec), any_m_now)
     map_half = float(nav_map.map_half) if nav_map is not None else 512.0
 
     return _build_o1_vector(
         sec=float(ctrl.sec),
         doctrine=doctrine,
         maneuver_age=maneuver_age,
-        had_contact=had_contact,
+        had_contact=had_contact or any_m_now,
         own_units=own_u,
         en_units=en_u,
         crest_xy=crest_xy,
         nav_map=nav_map,
+        ground_G=ground_G,
+        t_since_contact=t_since_c,
         dmg_in_own_15=dmg_o15,
         dmg_in_en_15=dmg_e15,
         bat_dmg_dealt_30=bat_d30,
@@ -664,20 +706,24 @@ def extract_o1_from_live_doc(
         (own_u if sd == 1 else en_u).append(rec)
 
     dmg_o15 = dmg_e15 = bat_d30 = bat_r30 = 0.0
+    any_m_now = any(u["alive"] and (not u["routing"]) and u["melee"] for u in own_u)
+    t_since_c = 0.0
     if tracker is not None:
         tracker.commit_positions(t_s, pos_map)
         dmg_o15, dmg_e15, bat_d30, bat_r30 = tracker.fire_deltas(t_s, own_u, en_u)
+        t_since_c = tracker.note_contact(t_s, any_m_now)
     map_half = float(nav_map.map_half) if nav_map is not None else 512.0
 
     return _build_o1_vector(
         sec=t_s,
         doctrine=doctrine,
         maneuver_age=maneuver_age,
-        had_contact=had_contact,
+        had_contact=had_contact or any_m_now,
         own_units=own_u,
         en_units=en_u,
         crest_xy=crest_xy,
         nav_map=nav_map,
+        t_since_contact=t_since_c,
         dmg_in_own_15=dmg_o15,
         dmg_in_en_15=dmg_e15,
         bat_dmg_dealt_30=bat_d30,
@@ -796,6 +842,186 @@ def _battery_fc(fc: Dict[str, Any], battery_pos: Tuple[float, float]) -> Dict[st
     return fc_bat
 
 
+def _safe_ls_zone(
+    cxy: Tuple[float, float],
+    facts: Dict[str, Any],
+    *,
+    back_m: float = 0.0,
+    nav_map: Optional[NAV.NavMap] = None,
+    map_half: float = 512.0,
+) -> Tuple[float, float, float]:
+    """Compute safe `(x, z, heading_deg)` for `HOLD_CREST` (`back_m=0`) or `RETIRE_REVERSE` (`back_m=22m`),
+    guaranteeing:
+      1. G0 ALWAYS faces the enemy (never backwards 170 deg even if crest is near/past enemy!).
+      2. G2 shooters (`-48 m` behind G0) have room before the map rear border (clamped inside playable bounds)."""
+    cx0, cz0 = float(facts["cx"]), float(facts["cz"])
+    ex, ez = float(facts["ex"]), float(facts["ez"])
+    h_ce = math.degrees(math.atan2(ex - cx0, ez - cz0)) % 360.0
+    h_deg = math.degrees(math.atan2(ex - float(cxy[0]), ez - float(cxy[1]))) % 360.0
+    # Never face backwards relative to our own line->enemy axis!
+    ang_diff = abs((h_deg - h_ce + 180.0) % 360.0 - 180.0)
+    if ang_diff > 90.0:
+        h_deg = h_ce
+
+    if back_m > 0.0:
+        rx, rz = SDP.reverse_slope_shift(float(cxy[0]), float(cxy[1]), h_deg, back_m=float(back_m))
+    else:
+        rx, rz = float(cxy[0]), float(cxy[1])
+
+    margin = 45.0
+    if nav_map is not None:
+        x0, x1, z0, z1 = nav_map.bounds(margin=margin)
+    else:
+        x0, x1, z0, z1 = -float(map_half) + margin, float(map_half) - margin, -float(map_half) + margin, float(map_half) - margin
+
+    rx = max(x0, min(x1, rx))
+    rz = max(z0, min(z1, rz))
+    # Ensure G2 (-48m behind G0 along -h_deg) fits inside playable rear border; shift G0 forward if pinched!
+    hr = math.radians(h_deg)
+    sn, cs = math.sin(hr), math.cos(hr)
+    g2_back_m = 48.0
+    g2x, g2z = rx - g2_back_m * sn, rz - g2_back_m * cs
+    # Push forward along +h_deg until G2 sits cleanly inside [x0, x1] x [z0, z1]
+    push = 0.0
+    if g2x < x0 and sn > 1e-3:
+        push = max(push, (x0 - g2x) / sn)
+    elif g2x > x1 and sn < -1e-3:
+        push = max(push, (x1 - g2x) / sn)
+    if g2z < z0 and cs > 1e-3:
+        push = max(push, (z0 - g2z) / cs)
+    elif g2z > z1 and cs < -1e-3:
+        push = max(push, (z1 - g2z) / cs)
+    if push > 0.0:
+        rx = max(x0, min(x1, rx + push * sn))
+        rz = max(z0, min(z1, rz + push * cs))
+
+    # Always face from final (rx, rz) directly toward the enemy (ex, ez) so G0 NEVER faces backwards
+    # and G2 (-48 m along -h_final) is ALWAYS strictly further from the enemy than G0!
+    h_final = math.degrees(math.atan2(ex - rx, ez - rz)) % 360.0
+    return float(rx), float(rz), float(h_final)
+
+
+def apply_roll_up_flank(
+    side: Any,
+    raw: torch.Tensor,
+    card: torch.Tensor,
+    b: int,
+    facts: Dict[str, Any],
+    units: Any,
+    sec: float,
+    nav_map: Optional[NAV.NavMap] = None,
+) -> bool:
+    """Shared O2 `ROLL_UP_FLANK` executor (100% identical in simulator AND `bridge/companion/tactic_chain.py`!):
+    Uses EXISTING `G3` flank guards + up to 2 unengaged (`m == 0`) outer `G0` strike-wing melee units
+    (NO new `g4` bridge group; NEVER pulls engaged melee out of combat — respects 25s disengage lock!).
+    Advances selected unengaged units +45 m forward & +25 m inward around the winning/open flank toward
+    the nearest engaged enemy flank unit or exposed enemy battery."""
+    from net.tactic import orders as OR
+    from net.unit import scripts as SC
+    tac = side.tac
+    if tac is None:
+        return False
+    I = TR.I
+    S_b = raw[b]
+    alive = S_b[:, I["alive"]] > 0
+    routing = (S_b[:, I["r"]] > 0) | (S_b[:, I["s"]] > 0)
+    stand = alive & ~routing
+    melee = S_b[:, I["m"]] > 0
+    vis = S_b[:, I["vis"]] > 0
+    x = S_b[:, I["x"]].float()
+    z = S_b[:, I["z"]].float()
+    unit_side = S_b[:, I["side"]].round().long()
+
+    r0 = b * tac.G
+    own_g0 = tac.mine[r0] & stand
+    has_g3 = getattr(side, "escort_group", False) and getattr(side, "escort", None) is not None and tac.G >= 4
+    r3 = r0 + 3
+    own_g3 = (tac.mine[r3] & stand) if has_g3 else torch.zeros_like(stand)
+    own_all = own_g0 | own_g3
+    if not bool(own_all.any()):
+        return False
+
+    own_sd = int(unit_side[own_all.nonzero()[0, 0]].item())
+    en_all = (unit_side != own_sd) & (unit_side > 0)
+    en_stand = en_all & stand & vis
+    en_slots = en_stand.nonzero()[:, 0].tolist()
+    if not en_slots:
+        return False
+
+    cx, cz = float(facts["cx"]), float(facts["cz"])
+    ux, uz = float(facts["ux"]), float(facts["uz"])
+    rx_v, rz_v = uz, -ux  # +s right vector
+
+    def _s_of(slot: int) -> float:
+        return (float(x[slot].item()) - cx) * rx_v + (float(z[slot].item()) - cz) * rz_v
+
+    # Pick winning/open flank side (-1 left or +1 right) by local standing ratio + enemy routs
+    o_l = sum(1 for i in own_all.nonzero()[:, 0].tolist() if _s_of(i) < 0.0)
+    o_r = sum(1 for i in own_all.nonzero()[:, 0].tolist() if _s_of(i) >= 0.0)
+    e_l = sum(1 for j in en_slots if _s_of(j) < 0.0)
+    e_r = sum(1 for j in en_slots if _s_of(j) >= 0.0)
+    er_l = sum(1 for j in (en_all & alive & routing).nonzero()[:, 0].tolist() if _s_of(j) < 0.0)
+    er_r = sum(1 for j in (en_all & alive & routing).nonzero()[:, 0].tolist() if _s_of(j) >= 0.0)
+    score_l = (o_l + 1.0) / (e_l + 1.0) + 0.5 * er_l
+    score_r = (o_r + 1.0) / (e_r + 1.0) + 0.5 * er_r
+    win_sgn = -1.0 if score_l > score_r else 1.0
+
+    # Select unengaged (`~melee`) units on the winning flank: G3 first + up to 2 outer unengaged G0 melee
+    sel_units: List[Tuple[int, int]] = []  # (group_row, unit_slot)
+    if has_g3:
+        g3_free = [i for i in (own_g3 & ~melee).nonzero()[:, 0].tolist()]
+        g3_side = [i for i in g3_free if (win_sgn * _s_of(i) >= -15.0)]
+        for i in (g3_side or g3_free):
+            sel_units.append((r3, i))
+    g0_free = [i for i in (own_g0 & ~melee).nonzero()[:, 0].tolist() if win_sgn * _s_of(i) >= -5.0]
+    g0_free.sort(key=lambda i: win_sgn * _s_of(i), reverse=True)
+    for i in g0_free[:2]:
+        sel_units.append((r0, i))
+
+    if not sel_units:
+        return False
+
+    # Target: nearest engaged enemy flank unit on win_sgn side, OR exposed enemy battery (range >= 200m), else outer enemy
+    non_lord_en = [j for j in en_slots if float(card[b, j, 36].item()) < 0.5] or en_slots
+    engaged_en = [j for j in non_lord_en if bool(melee[j].item())]
+    bat_en = [j for j in non_lord_en if float(S_b[j, I["range"]].item()) >= 200.0]
+    pool_t = engaged_en or bat_en or non_lord_en
+
+    # Pick flank target furthest toward winning flank (`win_sgn * s`), preferring engaged enemies & batteries
+    best_tgt = max(pool_t, key=lambda j: win_sgn * _s_of(j))
+    approach_code = 1 if win_sgn < 0.0 else 2  # walk around target's exposed flank
+
+    # Update frames (+45m forward & +25m inward around winning flank) and assign flank ATTACK ONLY to unengaged units
+    changed_slots = []
+    for r_grp, ui in sel_units:
+        ux_i, uz_i = float(x[ui].item()), float(z[ui].item())
+        wx = ux_i + 45.0 * ux - win_sgn * 25.0 * rx_v
+        wz = uz_i + 45.0 * uz - win_sgn * 25.0 * rz_v
+        if nav_map is not None:
+            wx, wz = nav_map.clamp_xy(wx, wz, margin=45.0)
+        gh = math.radians(float(tac.heading[r_grp].item()))
+        gc, gs = math.cos(gh), math.sin(gh)
+        gdx, gdz = wx - float(tac.cx[r_grp].item()), wz - float(tac.cz[r_grp].item())
+        ls = gdx * gc - gdz * gs
+        lf = gdx * gs + gdz * gc
+        tac.fr["s"][r_grp, ui] = ls
+        tac.fr["f"][r_grp, ui] = lf
+        tac.fr_on[r_grp, ui] = True
+        tac.skill[r_grp, ui] = SC.ATTACK
+        tac.tgt[r_grp, ui] = int(best_tgt)
+        tac.side[r_grp, ui] = OR.AXIS
+        tac.approach[r_grp, ui] = int(approach_code)
+        tac.born[r_grp, ui] = float(sec)
+        changed_slots.append(ui)
+
+    if units is not None:
+        units.write(tac)
+        # Reset intended ONLY for the unengaged roll-up units (NEVER disturb engaged frontline units!)
+        for ui in changed_slots:
+            units.intended.kind[b, ui] = O.KEEP
+    return True
+
+
 def apply_o1_maneuver(
     ctrl: BR.StackController,
     st: S.State,
@@ -805,26 +1031,34 @@ def apply_o1_maneuver(
     facts: Dict[str, Any],
     sec: int,
 ) -> bool:
-    """Turn O1 maneuver index (0..6) into a zone update via `ctrl.level` — pure geometry, ZERO tactical overrides.
-    All 7 maneuvers are strictly distinct:
+    """Turn O2 maneuver index (0..7) into a zone/flank update — pure geometry, ZERO tactical overrides.
+    All 8 maneuvers are strictly distinct:
       0 KEEP            : no-op (returns False)
-      1 HOLD_CREST      : LS to crest_xy facing enemy (verb='hold')
+      1 HOLD_CREST      : LS to crest_xy facing enemy (verb='hold', G2 strictly behind G0)
       2 ADVANCE_MIDRANGE: LR to max(45, own_eff_rng - 40) from main enemy front (verb='hold')
       3 ASSAULT_FRONT   : LM (verb='destroy', gap=0) onto main enemy cluster fc
       4 STOP_BRACE      : L0 halt in place (verb='hold')
       5 PRESS_BATTERY   : LR (verb='hold', gap=30m) directed specifically at enemy battery cluster fc_bat
-      6 RETIRE_REVERSE  : LS 30m behind crest_xy on reverse slope (verb='hold')
-    Returns True ONLY when a zone update actually executed (NEVER sets moved_t on a melee/unseen/missing no-op!)."""
+      6 RETIRE_REVERSE  : LS 22m behind crest_xy on reverse slope (verb='hold', G2 strictly behind G0)
+      7 ROLL_UP_FLANK   : advance G3 + unengaged outer G0 melee +45m fwd / +25m inward around winning flank
+    Returns True ONLY when an update actually executed (NEVER sets moved_t on a no-op!)."""
     name = MANEUVERS[int(maneuver_idx)]
     if name == "KEEP":
         return False
+    nav_b = ctrl.level.nav[b] if b < len(ctrl.level.nav) else None
+    if name == "ROLL_UP_FLANK":
+        ok_ru = apply_roll_up_flank(ctrl.wrap, raw, ctrl.setup.card, b, facts, ctrl.units, sec, nav_map=nav_b)
+        if ok_ru:
+            ctrl.moved_t[b] = True
+        return ok_ru
+
     f = ctrl.level.facts(ctrl.wrap, raw, ctrl.setup.card, b, sec)
     if f is None or f["melee"]:
         return False
     f4 = O4.enrich_facts_o4(ctrl.level, ctrl.wrap, raw, ctrl.setup.card, b, f)
     g = ctrl.level.geo
     g.blocked = ctrl.level.blocked[b]
-    g.nav = ctrl.level.nav[b]
+    g.nav = nav_b
     fc = f4["fc"]
 
     if name == "ADVANCE_MIDRANGE":
@@ -849,16 +1083,13 @@ def apply_o1_maneuver(
         cxy = facts.get("crest_xy")
         if cxy is None:
             return False
-        h_deg = math.degrees(math.atan2(facts["ex"] - cxy[0], facts["ez"] - cxy[1])) % 360.0
-        f4["ls"] = (float(cxy[0]), float(cxy[1]), h_deg)
+        f4["ls"] = _safe_ls_zone(cxy, facts, back_m=0.0, nav_map=nav_b)
         ctrl.level.apply(ctrl.wrap, raw, b, "LS", f4, ctrl.units, sec)
     elif name == "RETIRE_REVERSE":
         cxy = facts.get("crest_xy")
         if cxy is None:
             return False
-        h_deg = math.degrees(math.atan2(facts["ex"] - cxy[0], facts["ez"] - cxy[1])) % 360.0
-        rx, rz = SDP.reverse_slope_shift(cxy[0], cxy[1], h_deg, back_m=BP.REVERSE_SLOPE_BACK_M)
-        f4["ls"] = (float(rx), float(rz), h_deg)
+        f4["ls"] = _safe_ls_zone(cxy, facts, back_m=BP.REVERSE_SLOPE_BACK_M, nav_map=nav_b)
         ctrl.level.apply(ctrl.wrap, raw, b, "LS", f4, ctrl.units, sec)
     else:
         return False
@@ -900,6 +1131,7 @@ def save_o1_branch(path: str | Path, net: OpBranchNet, extra: Optional[Dict[str,
     tmp = str(p) + ".part"
     with open(tmp, "wb") as fh:
         torch.save({"kind": KIND_O1_BRANCH, "in_dim": net.in_dim, "n_actions": net.n_actions,
+                    "maneuvers": list(MANEUVERS[:net.n_actions]),
                     "net": net.state_dict(), **(extra or {})}, fh)
         fh.flush()
         os.fsync(fh.fileno())
@@ -1601,31 +1833,50 @@ def train_o1_from_dataset(
     warmup_probs: Optional[np.ndarray] = None,
     b1_mask: Optional[np.ndarray] = None,
     b1_mu: Optional[np.ndarray] = None,
-    epochs: int = 60,
+    epochs: int = 180,
     lr: float = 1e-3,
     kl_weight: float = 0.2,
+    class_weight_cap: float = 3.0,
     device: str = "cpu",
     seed: int = 42,
     max_dominance: float = 0.80,
 ) -> Tuple[OpBranchNet, Dict[str, Any]]:
-    """Distill compact 82-dim OpBranchNet with soft CE + reflection aug + 0.2*KL warmup anchor + B1 mask."""
+    """Distill compact 82-dim OpBranchNet (O2: 8 maneuvers) with inverse-sqrt class weighting (<= 3.0x),
+    soft CE + reflection aug + 0.2*KL warmup anchor + B1 mask."""
+    n_act = int(q_targets.shape[1])
+    man_names = MANEUVERS[:n_act]
     top_labs = [int(np.argmax(q_targets[i])) for i in range(X.shape[0])]
-    counts = {MANEUVERS[k]: int(sum(1 for w in top_labs if w == k)) for k in range(N_MANEUVERS)}
+    counts = {man_names[k]: int(sum(1 for w in top_labs if w == k)) for k in range(n_act)}
     top_share = max(counts.values()) / max(len(top_labs), 1)
     if top_share > max_dominance:
-        return OpBranchNet().to(device), {
+        return OpBranchNet(in_dim=X.shape[1], n_actions=n_act).to(device), {
             "aborted": True,
             "reason": f"single_maneuver_dominance:{top_share:.3f}>{max_dominance:.2f}",
             "label_counts": counts,
         }
 
+    # Inverse-sqrt class weights (capped <= class_weight_cap, mean-normalized to 1.0) so rare high-value
+    # maneuvers (ADVANCE_MIDRANGE / PRESS_BATTERY / RETIRE_REVERSE / ROLL_UP_FLANK) train crisply!
+    n_tot = max(len(top_labs), 1)
+    present_k = max(sum(1 for v in counts.values() if v > 0), 1)
+    cls_w = np.ones(n_act, dtype=np.float32)
+    for k in range(n_act):
+        ck = counts[man_names[k]]
+        if ck > 0:
+            raw_w = math.sqrt(n_tot / (present_k * float(ck)))
+            cls_w[k] = float(min(max(raw_w, 1.0), float(class_weight_cap)))
+    sample_w = np.asarray([cls_w[lb] for lb in top_labs], dtype=np.float32)
+    sample_w = sample_w / max(float(sample_w.mean()), 1e-6)
+
     X_aug = np.concatenate([X, reflect_o1_features(X)], axis=0)
     L_aug = np.concatenate([legal, legal], axis=0)
     Q_aug = np.concatenate([q_targets, q_targets], axis=0)
+    W_aug = np.concatenate([sample_w, sample_w], axis=0)
 
     Xt = torch.tensor(X_aug, dtype=torch.float32, device=device)
     Lt = torch.tensor(L_aug, dtype=torch.bool, device=device)
     Qt = torch.tensor(Q_aug, dtype=torch.float32, device=device)
+    Wt = torch.tensor(W_aug, dtype=torch.float32, device=device)
 
     has_warm = warmup_X is not None and len(warmup_X) > 0
     if has_warm:
@@ -1634,7 +1885,7 @@ def train_o1_from_dataset(
         WP = torch.tensor(warmup_probs, dtype=torch.float32, device=device)
 
     torch.manual_seed(seed)
-    net = OpBranchNet(in_dim=X.shape[1], n_actions=N_MANEUVERS).to(device)
+    net = OpBranchNet(in_dim=X.shape[1], n_actions=n_act).to(device)
     if b1_mask is not None and b1_mu is not None:
         net.b1.set_mask(b1_mask, b1_mu)
 
@@ -1644,7 +1895,8 @@ def train_o1_from_dataset(
     for _ in range(int(epochs)):
         logits = net(Xt, Lt)
         log_p = F.log_softmax(logits, dim=-1)
-        ce = -(Qt * torch.where(Lt, log_p, torch.zeros_like(log_p))).sum(-1).mean()
+        ce_per = -(Qt * torch.where(Lt, log_p, torch.zeros_like(log_p))).sum(-1)
+        ce = (ce_per * Wt).mean()
         loss = ce
         if has_warm:
             w_lg = net(WX, WL)
@@ -1660,12 +1912,14 @@ def train_o1_from_dataset(
     with torch.no_grad():
         pred = net(Xt[:X.shape[0]], Lt[:X.shape[0]]).argmax(-1).cpu().numpy()
         agree = float(np.mean(pred == np.argmax(q_targets, axis=-1)))
-        pred_counts = {MANEUVERS[k]: int(np.sum(pred == k)) for k in range(N_MANEUVERS)}
+        pred_counts = {man_names[k]: int(np.sum(pred == k)) for k in range(n_act)}
 
     return net.eval(), {
         "aborted": False,
         "n_states": int(X.shape[0]),
         "params": net.param_count(),
+        "epochs": int(epochs),
+        "class_weights": {man_names[k]: round(float(cls_w[k]), 3) for k in range(n_act)},
         "label_counts": counts,
         "pred_counts": pred_counts,
         "top_share": round(top_share, 4),
@@ -1765,7 +2019,7 @@ def run_wagging_wolf_exam(
             had_contact[b] = had_contact[b] or bool(facts["melee"])
             if facts["has_battery"] and facts["outranged"] and first_threat_sec[b] is None:
                 first_threat_sec[b] = int(sec_cur)
-            leg = legal_o1_maneuvers(facts)
+            leg = legal_o1_maneuvers(facts)[:int(net.n_actions)]
             xt = torch.tensor(vec[None], dtype=torch.float32, device=device)
             lt = torch.tensor([leg], dtype=torch.bool, device=device)
             act = int(net(xt, lt)[0].argmax().item())
@@ -1845,13 +2099,14 @@ def _build_o1_scene_batch(
         doc_i = _scene_doctrine(sc, P.units)
         cxy = _scene_crest_xy(sc)
         # Deploy according to doctrine so sim training covers all 4 doctrines & crest/reverse-slope/front-edge!
+        rs1_idx = S1B.ACTIONS.index("REVERSE_SLOPE_1")
         if doc_i == "CLOSE_TO_MIDRANGE":
             pname = "CLOSE_TO_MIDRANGE"
             tok = sc["fd"]["centre"]
         elif doc_i == "ASSAULT":
             pname = "ASSAULT"
             tok = sc["fd"]["centre"]
-        elif sc["legal"][3] and (i % 3 == 0):
+        elif sc["legal"][rs1_idx] and (i % 3 == 0):
             doc_i = "REVERSE_SLOPE"
             pname = "REVERSE_SLOPE_1"
             tok = sc["fd"]["cands"][0]
@@ -1939,7 +2194,7 @@ def run_o1_exam(
                 tracker=trackers[b],
             )
             had_c[b] = had_c[b] or bool(facts["melee"])
-            leg = legal_o1_maneuvers(facts)
+            leg = legal_o1_maneuvers(facts)[:int(net.n_actions)]
             act = int(net(torch.tensor(vec[None], dtype=torch.float32, device=device),
                           torch.tensor([leg], dtype=torch.bool, device=device))[0].argmax().item())
             o1_act_counts[MANEUVERS[act]] += 1
@@ -2131,30 +2386,57 @@ def _select_stratified_items(
     snaps_by_sec: Dict[int, Tuple[BR.BranchSnapshot, List[Dict[str, Any]], List[str]]],
     target_n: int,
 ) -> Dict[int, List[Dict[str, Any]]]:
-    """Select up to `target_n` items across captured snapshot timestamps, balanced across timestamps
-    and prioritizing rich non-melee decision states (outranged / battery / crest / approach)."""
+    """Select up to `target_n` items across captured snapshot timestamps:
+      - Reserves ~25% specifically for outranged-battery opening states (`sec <= 30`, `outranged & has_battery`)
+        to eliminate the `wolf_exam` 0/8 anti-battery deficit!
+      - Balances remaining quota across march, contact, and post-contact (`ROLL_UP_FLANK`-legal) timestamps."""
     secs = sorted(snaps_by_sec.keys())
     if not secs or target_n <= 0:
         return {}
-    per_sec = max(1, int(math.ceil(target_n / len(secs))))
     out: Dict[int, List[Dict[str, Any]]] = {}
+    used_keys: set = set()
     tot = 0
+
+    # 1. Reserve ~25% specifically for t=0..30s outranged-battery opening states
+    bat_quota = max(1, int(round(0.25 * target_n)))
+    bat_cands: List[Tuple[int, Dict[str, Any]]] = []
     for s in secs:
+        if s > 30:
+            continue
         _, items, _ = snaps_by_sec[s]
-        # Sort so diverse high-signal states (outranged, battery, crest, march/contact mix) come first
+        for it in items:
+            if bool(it["facts"].get("outranged")) and bool(it["facts"].get("has_battery")):
+                bat_cands.append((s, it))
+    for s, it in bat_cands[:bat_quota]:
+        out.setdefault(s, []).append(it)
+        used_keys.add((s, it["b"]))
+        tot += 1
+
+    # 2. Fill remaining quota evenly across all timestamps (prioritizing roll-up, crest, battery, contact mix)
+    rem = max(0, target_n - tot)
+    per_sec = max(1, int(math.ceil(rem / len(secs)))) if rem > 0 else 0
+    for s in secs:
+        if tot >= target_n:
+            break
+        _, items, _ = snaps_by_sec[s]
+        avail = [it for it in items if (s, it["b"]) not in used_keys]
         ranked = sorted(
-            items,
+            avail,
             key=lambda it: (
-                int(bool(it["facts"].get("outranged"))) + int(bool(it["facts"].get("has_battery")))
-                + int(bool(it["facts"].get("has_crest"))) + int(bool(it["facts"].get("enemy_near_150"))),
+                int(bool(it["facts"].get("had_contact")) and (float(it["facts"].get("t_since_contact", 0.0)) >= 25.0 or bool(it["facts"].get("enemy_routed_any"))))
+                + int(bool(it["facts"].get("outranged")))
+                + int(bool(it["facts"].get("has_battery")))
+                + int(bool(it["facts"].get("has_crest")))
+                + int(bool(it["facts"].get("enemy_near_150"))),
                 -it["b"],
             ),
             reverse=True,
         )
         take = min(len(ranked), per_sec, max(0, target_n - tot))
-        if take > 0:
-            out[s] = ranked[:take]
-            tot += take
+        for it in ranked[:take]:
+            out.setdefault(s, []).append(it)
+            used_keys.add((s, it["b"]))
+            tot += 1
     return out
 
 
@@ -2198,12 +2480,12 @@ def main(argv: Optional[Sequence[str]] = None) -> None:
             o4_net, _ = O4.restore_o4(args.o4_ckpt, args.device)
             o4_net.eval()
 
-        # 1. Base rollouts (36 battles, 20x20)
+        # 1. Base rollouts (36 battles, 20x20; >= 25% outranged-battery opening snapshots at t=10..25s + post-contact 115..160s)
         print(f"[O1] Stage 1/7: base rollouts (n_base={n_base}, r20={args.r20}, max_min={args.max_minutes})", flush=True)
         base_scenes = S1B.generate_s1_scenes(n_base, split="train", per_side=20, seed=510000)
         sim_rows_1, snaps_1 = _collect_o1_trajectories_and_snapshots(
             base_scenes, tac_player, P, args.device,
-            policy_net=None, o4_net=o4_net, snap_secs=(15, 50, 90, 140), limit_s=240, compile=False,
+            policy_net=None, o4_net=o4_net, snap_secs=(10, 25, 65, 115, 160), limit_s=240, compile=False,
         )
         print(f"[O1] Stage 1 done ({time.perf_counter() - t_all:.1f}s): sim_rows={sim_rows_1.shape[0]}", flush=True)
 
@@ -2279,10 +2561,10 @@ def main(argv: Optional[Sequence[str]] = None) -> None:
                 "all_decision_cols_alive": all(bool(b1_mask[c]) for c in O1_DECISION_COLS),
             }
 
-        # 5. Distill Round 1
+        # 5. Distill Round 1 (180 epochs + inverse-sqrt class weights <= 3.0x)
         print(f"[O1] Stage 4/7: B1 mask (alive={b1_info['n_alive']}/82, decision_alive={b1_info['all_decision_cols_alive']}) & Distill Round 1", flush=True)
         net_r1, info_r1 = train_o1_from_dataset(
-            X1, L1, Q1, b1_mask=b1_mask, b1_mu=b1_mu, epochs=60, device=args.device, seed=42
+            X1, L1, Q1, b1_mask=b1_mask, b1_mu=b1_mu, epochs=180, device=args.device, seed=42
         )
         print(f"[O1] Stage 4 done ({time.perf_counter() - t_all:.1f}s): r1_aborted={info_r1.get('aborted')} counts={info_r1.get('label_counts')}", flush=True)
 
@@ -2332,7 +2614,7 @@ def main(argv: Optional[Sequence[str]] = None) -> None:
                         ],
                     }
                 net_final, info_r2 = train_o1_from_dataset(
-                    X_m, L_m, Q_m, b1_mask=b1_mask, b1_mu=b1_mu, epochs=80, device=args.device, seed=43
+                    X_m, L_m, Q_m, b1_mask=b1_mask, b1_mu=b1_mu, epochs=180, device=args.device, seed=43
                 )
             print(f"[O1] Stage 5 done ({time.perf_counter() - t_all:.1f}s): labeled_2={len(labeled_2)} r2_aborted={info_r2.get('aborted') if info_r2 else None}", flush=True)
         else:

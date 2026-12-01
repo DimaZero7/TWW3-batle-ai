@@ -20,7 +20,17 @@ S1_PLANS = (
     "CLOSE_TO_MIDRANGE",
     "ASSAULT",
 )
-REVERSE_SLOPE_BACK_M = 30.0  # 25-35 m behind selected ridge crest facing enemy
+S2_PLANS = (
+    "HOLD_CREST_1",
+    "HOLD_CREST_2",
+    "REVERSE_SLOPE_1",
+    "REVERSE_SLOPE_2",
+    "CLOSE_TO_MIDRANGE",
+    "ASSAULT",
+    "OBLIQUE_LEFT",
+    "OBLIQUE_RIGHT",
+)
+REVERSE_SLOPE_BACK_M = 22.0  # 20-25 m behind selected ridge crest facing enemy
 
 LONG_RANGE_MIN_M = 200.0
 OUTRANGE_DIFF_M = 40.0
@@ -49,6 +59,8 @@ class BattlePlan:
     reverse_slope_back_m: float = 0.0
     plan_name: str = ""
     crest_xy: Optional[List[float]] = None
+    oblique_side: int = 0
+    oblique_ratio: float = 0.0
 
     def to_dict(self) -> Dict[str, Any]:
         return asdict(self)
@@ -56,10 +68,14 @@ class BattlePlan:
     @classmethod
     def from_dict(cls, data: Mapping[str, Any]) -> "BattlePlan":
         groups_raw = data.get("groups") or {}
-        groups = {
+        groups: Dict[str, List[str]] = {
             k: list(groups_raw.get(k) or [])
             for k in ("infantry", "ranged", "escort", "lord")
         }
+        for k, v in groups_raw.items():
+            ks = str(k)
+            if ks not in groups:
+                groups[ks] = list(v or [])
         cxy_raw = data.get("crest_xy")
         cxy = [float(cxy_raw[0]), float(cxy_raw[1])] if (isinstance(cxy_raw, (list, tuple)) and len(cxy_raw) >= 2) else None
         return cls(
@@ -78,6 +94,8 @@ class BattlePlan:
             reverse_slope_back_m=float(data.get("reverse_slope_back_m", 0.0)),
             plan_name=str(data.get("plan_name", "")),
             crest_xy=cxy,
+            oblique_side=int(data.get("oblique_side", 0)),
+            oblique_ratio=float(data.get("oblique_ratio", 0.0)),
         )
 
 
@@ -107,10 +125,12 @@ def plan_from_s1_action(
     escort_names: Optional[Iterable[str]] = None,
     back_m: float = REVERSE_SLOPE_BACK_M,
 ) -> BattlePlan:
-    """Convert one of the 8 S1_PLANS actions into a concrete BattlePlan contract."""
-    if action_name not in S1_PLANS:
-        raise ValueError(f"Unknown S1 action {action_name!r}, expected one of {S1_PLANS}")
+    """Convert any S1_PLANS or S2_PLANS action into a concrete BattlePlan contract."""
+    valid_all = set(S1_PLANS) | set(S2_PLANS)
+    if action_name not in valid_all:
+        raise ValueError(f"Unknown S1/S2 action {action_name!r}, expected one of {S2_PLANS} or {S1_PLANS}")
     base = assess_battle_plan(own_units, enemy_units, passports, task=task, escort_names=escort_names)
+    base.oblique_side = 0
     if action_name.startswith("HOLD_CREST_"):
         k = int(action_name.rsplit("_", 1)[1]) - 1
         base.doctrine = "HOLD_CREST"
@@ -137,9 +157,19 @@ def plan_from_s1_action(
         base.deploy_front_edge = True
         base.ridge_idx = -1
         base.reverse_slope_back_m = 0.0
+    elif action_name in ("OBLIQUE_LEFT", "OBLIQUE_RIGHT"):
+        base.doctrine = "HOLD_CREST"
+        base.initial_op_ptr = "KEEP"
+        base.deploy_front_edge = False
+        base.ridge_idx = 0
+        base.reverse_slope_back_m = 0.0
+        base.oblique_side = -1 if action_name == "OBLIQUE_LEFT" else 1
     base.plan_name = action_name
-    base.reason = f"s1_plan:{action_name}"
+    base.reason = f"s2_plan:{action_name}" if action_name in ("OBLIQUE_LEFT", "OBLIQUE_RIGHT") else f"s1_plan:{action_name}"
     return base
+
+
+plan_from_s2_action = plan_from_s1_action
 
 
 def _unit_name(u: Mapping[str, Any]) -> str:

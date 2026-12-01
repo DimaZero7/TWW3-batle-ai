@@ -192,17 +192,32 @@ def _is_large_melee_card(card_b, j):
 
 def sync_escort_to_ranged_zone(side, raw, b):
     """Immediately translate G3 escort corner frames rigidly to match Group 2's newly shifted zone
-    (called right after Operative LR/LM shifts Group 2 so escorts march in lockstep with shooters)."""
+    (or Group 0's flanks when G3 is already released), so escorts always relocate in lockstep with G0/G2."""
     tac = side.tac
     if tac is None or tac.G < 4 or getattr(side, "escort", None) is None:
         return
     st = (getattr(side, "_escort_state", None) or {}).get(b)
-    if st is None or st.get("released", False):
+    if st is None:
         return
-    r2 = b * tac.G + 2
-    r3 = b * tac.G + 3
+    r0 = b * tac.G
+    r2 = r0 + 2
+    r3 = r0 + 3
     S = raw[b]
     alive = S[:, TR.I["alive"]] > 0
+    if st.get("released", False):
+        h0 = float(tac.heading[r0].item())
+        cx0, cz0 = float(tac.cx[r0].item()), float(tac.cz[r0].item())
+        tac.cx[r3] = cx0
+        tac.cz[r3] = cz0
+        tac.heading[r3] = h0
+        for wi, ei in enumerate(st["wings"]):
+            sgn = -1.0 if wi == 0 else 1.0
+            tac.fr["s"][r3, ei] = sgn * 80.0
+            tac.fr["f"][r3, ei] = -10.0
+            tac.fr["hw"][r3, ei] = FRAME_HALF_M
+            tac.fr["hd"][r3, ei] = FRAME_HALF_M
+            tac.fr_on[r3, ei] = bool(alive[ei].item())
+        return
     routing = (S[:, TR.I["r"]] > 0) | (S[:, TR.I["s"]] > 0)
     sh_mask = side.ranged[b] if getattr(side, "ranged", None) is not None else torch.zeros_like(alive)
     sh_sl = (sh_mask & alive & ~routing & tac.fr_on[r2]).nonzero()[:, 0].tolist()

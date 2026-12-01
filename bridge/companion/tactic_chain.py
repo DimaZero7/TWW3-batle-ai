@@ -197,14 +197,14 @@ class TacticChain:
             )
             eg = bool(escort_mask.any())
         self.side = TS.Side(PN.NetPlayer(self.net, greedy=self.greedy), self.hygiene, dev,
-                            group=grp, ranged_group=rg, escort_group=eg, shooter_reeval=True).start(
+                            group=grp, ranged_group=rg, escort_group=eg, shooter_reeval=True, shooter_calm=True).start(
                                 x, z, b, mine, hide, ranged=ranged if rg else None,
                                 escort=escort_mask if eg else None, escort_order=esc_order if eg else None)
         inf_m = (mine & ~ranged & ~escort_mask) if (rg and eg) else ((mine & ~ranged) if rg else mine)
         self.members = [n for i, n in enumerate(self.names) if bool(inf_m[0, i])]
         N = r.shape[1]
         self.units = GameUnits(r[..., :TR.BASE], self.keys, self.card, self.P,
-                               SC.Unit(idle_face_infantry=True, no_shooter_stack=True),
+                               SC.Unit(idle_face_infantry=True, no_shooter_stack=True, shooter_calm=True),
                                targets=False, still=True, aim=True, lords=hide)
         self.units.gate = reissue.Gate(1, N, dev)
         _frame0(self.units, self.units.setup.own)
@@ -405,7 +405,9 @@ class TacticChain:
         while self.op_next_s <= sec:
             self.op_next_s += 10
 
-        had_contact = bool(getattr(self.op_level, "had_contact", [False])[0])
+        had_contact = bool(getattr(self.op_level, "had_contact", [False])[0]) or (
+            self.o1_tracker is not None and self.o1_tracker.contact_start_sec is not None
+        )
         nav_map = self.op_level.nav[0] if hasattr(self.op_level, "nav") else None
         if self._last_doc is not None:
             vec, facts = O1B.extract_o1_from_live_doc(
@@ -450,7 +452,8 @@ class TacticChain:
                 tracker=self.o1_tracker,
             )
 
-        leg = O1B.legal_o1_maneuvers(facts)
+        n_act = int(getattr(self.op_net, "n_actions", O1B.N_MANEUVERS))
+        leg = O1B.legal_o1_maneuvers(facts)[:n_act]
         xt = torch.tensor(vec[None], dtype=torch.float32, device=self.device)
         lt = torch.tensor([leg], dtype=torch.bool, device=self.device)
         act = int(self.op_net(xt, lt)[0].argmax().item())
@@ -464,12 +467,13 @@ class TacticChain:
             "STOP_BRACE": "L0",
             "PRESS_BATTERY": "LR",
             "RETIRE_REVERSE": "LS",
+            "ROLL_UP_FLANK": "ROLL_UP_FLANK",
         }
         net_ptr = _man_to_ptr[net_man]
         exec_man = net_man
         op_reason = "o1_net"
 
-        # BattlePlan t=0 opening phase (from Strategist S1 plan; NEVER overrides O1 after t=10s!)
+        # BattlePlan t=0 opening phase (from Strategist S1/S2 plan; NEVER overrides O1/O2 after t=10s!)
         f4 = O4.enrich_facts_o4(self.op_level, self.side, r, self.card, 0, f)
         g = self.op_level.geo
         g.blocked = self.op_level.blocked[0]
@@ -493,14 +497,23 @@ class TacticChain:
                 ptr = "LM"
                 op_reason = f"battle_plan:{plan_doctrine}"
 
-        # Pure physical safety hygiene ONLY: melee lock + no-backwards-drag on forward maneuvers
-        masked = (ptr is not None) and bool(f["melee"])
+        # Pure physical safety hygiene ONLY: melee lock for army zone shifts (ROLL_UP_FLANK uses ONLY unengaged G3 + outer G0!)
+        masked = (ptr is not None) and (exec_man != "ROLL_UP_FLANK") and bool(f["melee"])
         if masked:
             ptr = None
             exec_man = "KEEP"
             op_reason = "melee_masked"
 
-        if ptr is not None:
+        if exec_man == "ROLL_UP_FLANK" and ptr is not None:
+            ok_ru = O1B.apply_roll_up_flank(self.side, r, self.card, 0, facts, self.units, sec, nav_map=nav_map)
+            if ok_ru:
+                self.o1_last_m = O1B.MANEUVERS.index("ROLL_UP_FLANK")
+                self.o1_last_m_t = float(sec)
+            else:
+                ptr = None
+                exec_man = "KEEP"
+                op_reason = "no_free_flankers"
+        elif ptr is not None:
             # Compute target zone matching o1_branch.apply_o1_maneuver bit-for-bit
             z_target = None
             if exec_man == "ADVANCE_MIDRANGE":
@@ -529,17 +542,14 @@ class TacticChain:
                     exec_man = "KEEP"
                     op_reason = "no_crest"
                 else:
-                    h_deg = _math.degrees(_math.atan2(facts["ex"] - crest_xy[0], facts["ez"] - crest_xy[1])) % 360.0
-                    f4["ls"] = (float(crest_xy[0]), float(crest_xy[1]), h_deg)
+                    f4["ls"] = O1B._safe_ls_zone(crest_xy, facts, back_m=0.0, nav_map=nav_map)
             elif exec_man == "RETIRE_REVERSE":
                 if crest_xy is None:
                     ptr = None
                     exec_man = "KEEP"
                     op_reason = "no_crest"
                 else:
-                    h_deg = _math.degrees(_math.atan2(facts["ex"] - crest_xy[0], facts["ez"] - crest_xy[1])) % 360.0
-                    rx, rz = SDP.reverse_slope_shift(crest_xy[0], crest_xy[1], h_deg, back_m=BP.REVERSE_SLOPE_BACK_M)
-                    f4["ls"] = (float(rx), float(rz), h_deg)
+                    f4["ls"] = O1B._safe_ls_zone(crest_xy, facts, back_m=BP.REVERSE_SLOPE_BACK_M, nav_map=nav_map)
 
             # Physical safety: no-backwards-drag on forward maneuvers (never blocks HOLD_CREST / RETIRE_REVERSE / STOP_BRACE)
             if ptr is not None and exec_man in ("ADVANCE_MIDRANGE", "ASSAULT_FRONT", "PRESS_BATTERY") and z_target is not None:
@@ -552,10 +562,10 @@ class TacticChain:
                     exec_man = "KEEP"
                     op_reason = "backwards_cancel"
 
-        if ptr is not None:
-            self.op_level.apply(self.side, r, 0, ptr, f4, self.units, sec)
-            self.o1_last_m = O1B.MANEUVERS.index(exec_man)
-            self.o1_last_m_t = float(sec)
+            if ptr is not None:
+                self.op_level.apply(self.side, r, 0, ptr, f4, self.units, sec)
+                self.o1_last_m = O1B.MANEUVERS.index(exec_man)
+                self.o1_last_m_t = float(sec)
 
         ranged_followed = False
         cur_ord = self.op_level.order[0]

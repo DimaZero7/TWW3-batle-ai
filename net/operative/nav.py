@@ -380,11 +380,35 @@ def _find_map_folder(terrain_path: Optional[str]) -> Optional[Any]:
     return None
 
 
-@lru_cache(maxsize=16)
-def load_nav_map(terrain_path: Optional[str]) -> Optional[NavMap]:
-    """Load and cache NavMap(passable.npz + heights.npz) for a terrain path or map name. Returns None on flat maps."""
-    if not terrain_path:
+def nav_map_from_ground(G: Optional[Dict[str, Any]], map_half: float = 512.0) -> Optional[NavMap]:
+    """Construct a `NavMap` directly from a `crest.ground()` / `s1_ground.ground()` dict `G`
+    (so synthetic maps compute real `corr_w`, `slope_u`, and elevation instead of pinning flat defaults!)."""
+    if not isinstance(G, dict):
         return None
+    x0 = float(G.get("x0", -map_half))
+    z0 = float(G.get("z0", -map_half))
+    st = float(G.get("step", 1.0))
+    blk = G.get("blk")
+    h = G.get("h")
+    blocked = (np.asarray(blk, dtype=np.uint8), x0, z0, st) if blk is not None else None
+    heights = (np.asarray(h, dtype=np.float32), x0, z0, st) if h is not None else None
+    if blocked is None and heights is None:
+        return None
+    return NavMap(blocked=blocked, heights=heights, map_half=map_half)
+
+
+@lru_cache(maxsize=32)
+def load_nav_map(terrain_path: Optional[str]) -> Optional[NavMap]:
+    """Load and cache NavMap(passable.npz + heights.npz) for a terrain path, map name, or synthetic s1_ground map.
+    Returns None on flat maps."""
+    if not terrain_path or terrain_path == "flat":
+        return None
+    try:
+        from net.strategist import s1_ground as SG
+        if SG.is_synth(str(terrain_path)):
+            return nav_map_from_ground(SG.ground(str(terrain_path)))
+    except Exception:
+        pass
     try:
         folder = _find_map_folder(terrain_path)
         if folder is None:
