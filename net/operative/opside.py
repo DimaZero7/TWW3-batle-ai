@@ -102,6 +102,7 @@ class OpScript:
         self.marched = [False] * B
         self.lord_pt = [None] * B
         self.flags = [dict(no_sally=False, halt_stood=False) for _ in range(B)]
+        self._last_g2_follow_t = [None] * B
         self.next_t = float(self.c["start_s"])
         self.notes = []
 
@@ -424,6 +425,132 @@ class OpScript:
                 break
         return best[0], best[1]
 
+    def _enemy_heading_deg(self, raw, b, ref_x, ref_z, fallback_deg, own_side, visible=True):
+        """Return a heading guaranteed to face toward standing enemies (never > 90 deg backwards)."""
+        I = TR.I
+        S = raw[b]
+        ok = (S[:, I["alive"]] > 0) & ~(S[:, I["r"]] > 0)
+        foe = ok & (S[:, I["side"]].round().long() != own_side) & (S[:, I["side"]] > 0)
+        if visible:
+            foe_vis = foe & (S[:, I["vis"]] > 0)
+            if bool(foe_vis.any()):
+                foe = foe_vis
+        if not bool(foe.any()):
+            return float(fallback_deg) % 360.0
+        ex = float(S[foe, I["x"]].float().mean().item())
+        ez = float(S[foe, I["z"]].float().mean().item())
+        dx, dz = ex - float(ref_x), ez - float(ref_z)
+        if math.hypot(dx, dz) < 1e-3:
+            return float(fallback_deg) % 360.0
+        h_en = math.degrees(math.atan2(dx, dz)) % 360.0
+        ang_err = abs((float(fallback_deg) - h_en + 180.0) % 360.0 - 180.0)
+        return h_en if ang_err > 90.0 else (float(fallback_deg) % 360.0)
+
+    def _g2_should_freeze(self, side, raw, b, cx2_new, cz2_new, zx0, zz0, h0_deg, allow_ranged_retire, frames=None):
+        """Group-level G2 zone stability deadband (shared by sim & live):
+        Keep G2's existing zone/positions frozen so shooters stand still and fire full volleys when:
+          - not a forced retire/crest move (`allow_ranged_retire=False`),
+          - no standing G2 shooter is in melee and nearest visible enemy to any G2 shooter > 45 m,
+          - at least one standing G2 shooter is already inside firing range of a visible standing enemy,
+          - proposed new G2 zone shifts by < 28 m from current G2 zone,
+          - G0 is within 80 m of current G2 and current G2 remains strictly behind G0 by >= 18 m,
+          - current G2 heading already faces toward the enemy (within 55 deg of h0_deg)."""
+        if allow_ranged_retire:
+            return False
+        tac = side.tac
+        r0 = b * tac.G
+        r2 = r0 + 2
+        if not bool(tac.fr_on[r2].any()):
+            return False
+        I = TR.I
+        S = raw[b]
+        ok = (S[:, I["alive"]] > 0) & ~(S[:, I["r"]] > 0)
+        sh_ok = tac.mine[r2] & ok
+        if not bool(sh_ok.any()):
+            return False
+        if bool((sh_ok & (S[:, I["m"]] > 0)).any()):
+            return False
+        sh_sl = (sh_ok & tac.fr_on[r2]).nonzero()[:, 0].tolist()
+        if not sh_sl:
+            return False
+        cur_cx2 = float(tac.cx[r2].item())
+        cur_cz2 = float(tac.cz[r2].item())
+        cur_h2 = float(tac.heading[r2].item())
+        if abs((cur_h2 - float(h0_deg) + 180.0) % 360.0 - 180.0) > 55.0:
+            return False
+        # Compute true world-space centroids of current G2 frames vs proposed G2 & new G0 frames
+        # (independent of zfit tile-padding offset between tac.cx and unit frame centers!)
+        hr = float(h0_deg) * TR.DEG
+        c1, s1 = math.cos(hr), math.sin(hr)
+        hr2 = cur_h2 * TR.DEG
+        c2, s2 = math.cos(hr2), math.sin(hr2)
+        g2_cur_pts = [
+            (
+                cur_cx2 + float(tac.fr["s"][r2, j].item()) * c2 + float(tac.fr["f"][r2, j].item()) * s2,
+                cur_cz2 - float(tac.fr["s"][r2, j].item()) * s2 + float(tac.fr["f"][r2, j].item()) * c2,
+            )
+            for j in sh_sl
+        ]
+        g2_new_pts = [
+            (
+                float(cx2_new) + float(tac.fr["s"][r2, j].item()) * c1 + float(tac.fr["f"][r2, j].item()) * s1,
+                float(cz2_new) - float(tac.fr["s"][r2, j].item()) * s1 + float(tac.fr["f"][r2, j].item()) * c1,
+            )
+            for j in sh_sl
+        ]
+        g2_cur_mx = sum(p[0] for p in g2_cur_pts) / len(g2_cur_pts)
+        g2_cur_mz = sum(p[1] for p in g2_cur_pts) / len(g2_cur_pts)
+        g2_new_mx = sum(p[0] for p in g2_new_pts) / len(g2_new_pts)
+        g2_new_mz = sum(p[1] for p in g2_new_pts) / len(g2_new_pts)
+        if math.hypot(g2_new_mx - g2_cur_mx, g2_new_mz - g2_cur_mz) >= 28.0:
+            return False
+
+        inf_sl = (tac.mine[r0] & ok & tac.fr_on[r0]).nonzero()[:, 0].tolist()
+        if inf_sl:
+            g0_new_pts = [
+                (
+                    float(zx0) + (float(frames[ii][0]) if (frames and ii in frames) else float(tac.fr["s"][r0, ii].item())) * c1
+                    + (float(frames[ii][1]) if (frames and ii in frames) else float(tac.fr["f"][r0, ii].item())) * s1,
+                    float(zz0) - (float(frames[ii][0]) if (frames and ii in frames) else float(tac.fr["s"][r0, ii].item())) * s1
+                    + (float(frames[ii][1]) if (frames and ii in frames) else float(tac.fr["f"][r0, ii].item())) * c1,
+                )
+                for ii in inf_sl
+            ]
+            g0_mx = sum(p[0] for p in g0_new_pts) / len(g0_new_pts)
+            g0_mz = sum(p[1] for p in g0_new_pts) / len(g0_new_pts)
+            f_g0_rear = min(px * s1 + pz * c1 for px, pz in g0_new_pts) - 4.0
+        else:
+            g0_mx, g0_mz = float(zx0), float(zz0)
+            f_g0_rear = g0_mx * s1 + g0_mz * c1 - 4.0
+        max_g2_front = max(px * s1 + pz * c1 + 4.0 for px, pz in g2_cur_pts)
+        # Verify current G2 frames stay strictly behind new G0 rear edge by >= 18 m AND not lagging > 80 m edge-to-edge
+        # (using edge gap instead of centroid-to-centroid so deep 2-row G0+G2 grids don't defeat the 28m deadband!).
+        if max_g2_front > f_g0_rear - 18.0:
+            return False
+        if (f_g0_rear - max_g2_front) > 80.0:
+            return False
+        lat_gap = abs((g0_mx - g2_cur_mx) * c1 - (g0_mz - g2_cur_mz) * s1)
+        if lat_gap > 80.0:
+            return False
+
+        own_side = int(round(float(S[sh_sl[0], I["side"]].item())))
+        foe = ok & (S[:, I["side"]].round().long() != own_side) & (S[:, I["side"]] > 0) & (S[:, I["vis"]] > 0)
+        if not bool(foe.any()):
+            return False
+        sx = S[sh_ok, I["x"]].float()
+        sz = S[sh_ok, I["z"]].float()
+        srng = S[sh_ok, I["range"]].float()
+        sammo = S[sh_ok, I["ammo"]].float() > 0
+        ex = S[foe, I["x"]].float()
+        ez = S[foe, I["z"]].float()
+        dist = torch.sqrt((sx[:, None] - ex[None, :]) ** 2 + (sz[:, None] - ez[None, :]) ** 2)
+        if float(dist.min().item()) <= 45.0:
+            return False
+        any_in_range = bool(((dist <= srng[:, None]) & sammo[:, None]).any().item())
+        if not any_in_range:
+            return False
+        return True
+
     def _apply(self, side, raw, b, zone, units, frames=None, verb=None, allow_ranged_retire=False):
         """The zone of battle b through lower.Tacticians.apply(moved=True); frames {slot: (s, f)} (a HALT) written in
         the zone's axes; the members' 'last' order KEEP (a move) or HOLD (a HALT); the arrival's point.
@@ -459,6 +586,7 @@ class OpScript:
         task[b, 0] = True
         r0 = b * tac.G
         r2_overrides = {}
+        g2_frozen = False
         if tac.G >= 3 and bool(g.on[b, 2]):
             # Combined-arms ranged group: rigid translation + rotation behind infantry group 0, always verb='hold'.
             # Rotating the offset (old_cx2 - old_cx0, old_cz2 - old_cz0) keeps shooters rigidly BEHIND G0 even when
@@ -476,18 +604,25 @@ class OpScript:
                 # LS (HOLD_CREST / RETIRE_REVERSE): strictly -45..-52 m behind G0 along line facing!
                 f_rel = max(-52.0, min(-45.0, f_rel))
             else:
-                f_rel = max(-75.0, min(-48.0, f_rel))
+                # Cohesive forward firing standoff: ~45-58 m behind G0 center (never lagging 75m+ behind G0!)
+                f_rel = max(-58.0, min(-45.0, f_rel))
             new_h0_deg = float(zone[2])
+            S_b0 = raw[b]
+            ok_b0 = (S_b0[:, TR.I["alive"]] > 0) & ~(S_b0[:, TR.I["r"]] > 0)
+            sh_any0 = (tac.mine[r2] & ok_b0).nonzero()[:, 0].tolist()
+            if sh_any0:
+                own_sd0 = int(round(float(S_b0[sh_any0[0], TR.I["side"]].item())))
+                new_h0_deg = self._enemy_heading_deg(raw, b, zx0, zz0, new_h0_deg, own_sd0, visible=True)
             new_h0 = new_h0_deg * TR.DEG
             c1, s1 = math.cos(new_h0), math.sin(new_h0)
             cx2 = zx0 + s_rel * c1 + f_rel * s1
             cz2 = zz0 - s_rel * s1 + f_rel * c1
             # For forward LR/LM moves, avoid dragging Group 2 backwards ONLY if old G2 remains strictly behind new G0
-            # (by >= 28 m); NEVER allow G2 to stay ahead of or on top of G0, and NEVER cancel retreat on LS!
+            # (by >= 28 m) AND still within cohesive 75 m follow distance; NEVER allow G2 to stay ahead of G0!
             old_cx2, old_cz2 = float(g.cx[b, 2].item()), float(g.cz[b, 2].item())
             old_behind_new = (old_cx2 - zx0) * s1 + (old_cz2 - zz0) * c1
             if (not allow_ranged_retire) and frames is None and ((cx2 - old_cx2) * s1 + (cz2 - old_cz2) * c1) < -10.0:
-                if old_behind_new <= -28.0:
+                if -75.0 <= old_behind_new <= -28.0:
                     cx2, cz2 = old_cx2, old_cz2
             # Clamp G2 inside playable map bounds; if rear border prevents G2 from sitting >= 35 m behind G0,
             # push G0 forward just enough along +facing so G0 stays strictly ahead of G2 inside map bounds!
@@ -508,6 +643,7 @@ class OpScript:
                 zone = (zx0, zz0, zh0)
                 g.cx[b, 0], g.cz[b, 0] = zx0, zz0
                 cx2, cz2 = _clamp_pt(zx0 + f_rel * s1, zz0 + f_rel * c1, margin=45.0)
+
             S_b = raw[b]
             ok_b = (S_b[:, TR.I["alive"]] > 0) & ~(S_b[:, TR.I["r"]] > 0)
             sh_sl = (tac.mine[r2] & ok_b & tac.fr_on[r2]).nonzero()[:, 0].tolist()
@@ -553,14 +689,20 @@ class OpScript:
                     for i, (ns, nf) in cur_sf.items():
                         if nf > max_nf:
                             r2_overrides[i] = (ns, max_nf)
-            g.cx[b, 2] = cx2
-            g.cz[b, 2] = cz2
-            g.heading[b, 2] = new_h0_deg
-            g.verb[b, 2] = DC.VERBS.index("hold")
-            task[b, 2] = True
-            side.groups0.cx[b, 2] = g.cx[b, 2]
-            side.groups0.cz[b, 2] = g.cz[b, 2]
-            side.groups0.heading[b, 2] = g.heading[b, 2]
+            # Group-level G2 stability deadband (evaluated on FINAL clamped cx2, cz2!): if G2 is already firing
+            # cleanly, unthreatened, strictly behind G0, and final shift < 28m, keep G2 frozen so volleys finish!
+            if self._g2_should_freeze(side, raw, b, cx2, cz2, zx0, zz0, new_h0_deg, allow_ranged_retire, frames=frames):
+                g2_frozen = True
+                r2_overrides = {}
+            else:
+                g.cx[b, 2] = cx2
+                g.cz[b, 2] = cz2
+                g.heading[b, 2] = new_h0_deg
+                g.verb[b, 2] = DC.VERBS.index("hold")
+                task[b, 2] = True
+                side.groups0.cx[b, 2] = g.cx[b, 2]
+                side.groups0.cz[b, 2] = g.cz[b, 2]
+                side.groups0.heading[b, 2] = g.heading[b, 2]
         task = task & g.on
         tac.apply(g, task, task.clone(), side.hidden(raw))
         if r2_overrides:
@@ -614,22 +756,25 @@ class OpScript:
         not_m = ~(S[:, TR.I["m"]] > 0)
         mem = tac.mine[r0] & ok
         mem_reset = (mem & not_m)
-        if tac.G >= 3 and bool(g.on[b, 2]):
-            mem_reset = mem_reset | (tac.mine[r0 + 2] & ok & not_m)
-        if getattr(side, "escort_group", False) and getattr(side, "escort", None) is not None and tac.G >= 4:
+        # NEVER wipe G2 shooters' `intended` memory to O.KEEP (preserving shooter_calm last-order hysteresis!).
+        # Shooters already received updated `units.area` via `units.write(tac)`.
+        if getattr(side, "escort_group", False) and getattr(side, "escort", None) is not None and tac.G >= 4 and not g2_frozen:
             st_e = (getattr(side, "_escort_state", None) or {}).get(b)
             if allow_ranged_retire or st_e is None or not st_e.get("released", False):
                 mem_reset = mem_reset | (tac.mine[r0 + 3] & ok & not_m)
-        kind = O.HOLD if frames else O.KEEP
-        units.intended.kind[b] = torch.where(mem_reset, torch.full_like(units.intended.kind[b], kind), units.intended.kind[b])
+        # NEVER overwrite units.intended.kind to O.HOLD (which falsely trips scripts.py's `last.kind == HOLD` latch
+        # and freezes walking infantry/halberds mid-path facing 159-172 deg backwards!). Always reset to O.KEEP only;
+        # reissue.Gate tracks the real last-sent order in `gate.last`.
+        units.intended.kind[b] = torch.where(mem_reset, torch.full_like(units.intended.kind[b], O.KEEP), units.intended.kind[b])
         if bool(mem.any()):
             self.goal[b] = torch.stack([units.area["x"][b][mem].mean(), units.area["z"][b][mem].mean()])
 
-    def follow_ranged_on_lm(self, side, raw, card, b, units, own_rng=0.0, visible=False):
-        """Combined-arms LM shooter escort (G >= 3, ranged_group active): advances Group 2's zone forward behind
-        advancing/fighting infantry so shooters stay ~45-55m behind infantry (inside ~0.70 * own_rng of the enemy
-        front, never ahead of infantry and never closer than 55m to the enemy front), preventing the 170-200m
-        infantry/shooter split during LM assaults. Returns True if Group 2's zone was updated."""
+    def follow_ranged_on_lm(self, side, raw, card, b, units, own_rng=0.0, visible=False, sec=None):
+        """Combined-arms cohesive shooter follow (G >= 3, ranged_group active): advances Group 2's zone forward
+        behind advancing/fighting G0 infantry (on ASSAULT_FRONT, PRESS_BATTERY, ADVANCE_MIDRANGE, or whenever
+        unengaged G2 lags > 75m behind G0!) so shooters stay at optimal firing standoff (~45-55m behind G0's
+        rear edge, clamped strictly >= 18m behind G0 rear and >= 55m from enemy front, facing enemy), while
+        respecting the 28m stability deadband when shooters are already firing cleanly inside range."""
         from net.tactic import decide as DC
         from net.tactic import side as TS
         from sim import orders as O
@@ -647,6 +792,9 @@ class OpScript:
         sh_ok = side.ranged[b] & ok & (S[:, I["ammo"]] > 0)
         if not bool(inf_ok.any()) or not bool(sh_ok.any()):
             return False
+        # Do not force-relocate G2 while any shooter is actively fighting in melee
+        if bool((sh_ok & (S[:, I["m"]] > 0)).any()):
+            return False
         own_side = int(round(float(S[inf_ok.nonzero()[0, 0], I["side"]])))
         lord = card[b, :, TS.LORD_CARD] > 0.5 if card is not None else torch.zeros_like(ok)
         en_ok = ok & (S[:, I["side"]].round().long() != own_side) & (S[:, I["side"]] > 0) & ~lord
@@ -656,6 +804,29 @@ class OpScript:
             return False
 
         x, z = S[:, I["x"]].float(), S[:, I["z"]].float()
+        # Check nearest enemy threat to shooters AND whether shooters are already firing in range
+        dist_se = torch.sqrt((x[sh_ok][:, None] - x[en_ok][None, :]) ** 2 + (z[sh_ok][:, None] - z[en_ok][None, :]) ** 2)
+        min_en_sh = float(dist_se.min().item())
+        if min_en_sh <= 45.0:
+            return False
+        # Do not march shooters forward while a fast enemy (speed >= 6.5) is threatening within 120 m!
+        if card is not None:
+            fast_en = en_ok & (card[b, :, 5] >= 0.65 - 1e-4)
+            if bool(fast_en.any()):
+                d_fast = torch.sqrt((x[sh_ok][:, None] - x[fast_en][None, :]) ** 2 + (z[sh_ok][:, None] - z[fast_en][None, :]) ** 2)
+                if float(d_fast.min().item()) <= 120.0:
+                    return False
+        sh_rng_t = S[sh_ok, I["range"]].float()
+        any_in_range = bool((dist_se <= sh_rng_t[:, None]).any().item())
+        any_firing = bool((sh_ok & (S[:, I["fire"]] > 0)).any().item())
+        # Enforce >= 30s cooldown between G2 zone shifts while shooters are already in range or actively firing
+        if sec is not None and (any_in_range or any_firing):
+            while len(self._last_g2_follow_t) <= b:
+                self._last_g2_follow_t.append(None)
+            last_ft = self._last_g2_follow_t[b]
+            if last_ft is not None and (float(sec) - float(last_ft)) < 30.0:
+                return False
+
         inf_cx, inf_cz = float(x[inf_ok].mean()), float(z[inf_ok].mean())
         en_cx, en_cz = float(x[en_ok].mean()), float(z[en_ok].mean())
         dx, dz = en_cx - inf_cx, en_cz - inf_cz
@@ -669,31 +840,54 @@ class OpScript:
         fr, dp, bb = S[:, I["front"]].float(), S[:, I["depth"]].float(), S[:, I["b"]].float()
         ext = extent(fr, dp, bb, ux, uz)
         en_front = float((along - ext)[en_ok].min())
-        inf_rear = float(torch.quantile(along[inf_ok], 0.25).item())
+        inf_rear = float(torch.quantile(along[inf_ok], 0.25).item()) - 4.0
+        # Anchor inf_rear against G0 assigned frames too so routing front infantry never makes rear jump forward!
+        inf_fr_sl = (inf_ok & tac.fr_on[r0]).nonzero()[:, 0].tolist()
+        if inf_fr_sl:
+            h0_rad = float(tac.heading[r0].item()) * TR.DEG
+            c0_f, s0_f = math.cos(h0_rad), math.sin(h0_rad)
+            g0x_f, g0z_f = float(tac.cx[r0].item()), float(tac.cz[r0].item())
+            fr_al = [
+                ((g0x_f + float(tac.fr["s"][r0, ii].item()) * c0_f + float(tac.fr["f"][r0, ii].item()) * s0_f) - inf_cx) * ux
+                + ((g0z_f - float(tac.fr["s"][r0, ii].item()) * s0_f + float(tac.fr["f"][r0, ii].item()) * c0_f) - inf_cz) * uz
+                for ii in inf_fr_sl
+            ]
+            inf_fr_rear = float(torch.quantile(torch.tensor(fr_al, dtype=torch.float32), 0.25).item()) - 4.0
+            if abs(inf_fr_rear - inf_rear) <= 60.0:
+                inf_rear = min(inf_rear, inf_fr_rear)
         sh_front_cur = float(along[sh_ok].max())
+        sh_med_cur = float(along[sh_ok].median().item())
 
-        # Already comfortably in range (front shooter row <= 95m from enemy front, back row <= 143m): don't disrupt fire!
-        eff_rng = float(own_rng) if own_rng > 0.0 else 145.0
-        comfort_m = min(0.70 * eff_rng, 95.0)
-        if (en_front - sh_front_cur) <= comfort_m:
+        eff_rng = float(own_rng) if own_rng > 0.0 else float(sh_rng_t.min().item() or 145.0)
+        comfort_m = min(0.80 * eff_rng, 115.0)
+        lag_from_g0 = inf_rear - sh_med_cur
+        front_lag = inf_rear - sh_front_cur
+        # Trigger follow if G2 lags > 75m behind G0 rear (or front row > 65m behind G0 rear) OR median shooters out of range!
+        lagging_behind_g0 = (lag_from_g0 > 75.0) or (front_lag > 65.0)
+        out_of_comfort = (en_front - sh_med_cur) > comfort_m
+        if any_firing and not lagging_behind_g0:
+            return False
+        if (not lagging_behind_g0) and (not out_of_comfort):
             return False
 
-        # Target front shooter row: ~45m behind infantry centroid, strictly behind rearmost infantry (-20m),
-        # and never closer than 55m to the enemy front!
-        target_front = min(-45.0, inf_rear - 20.0, en_front - 55.0)
-        # Compare against BOTH actual shooter front AND current Group 2 assigned frames' front so we NEVER
-        # pull shooters backwards if LR/LM already placed their frames ahead!
+        # Target front shooter row: ~45m behind G0's rear edge (clamped strictly >= 18m behind G0 rear
+        # so front_edge = target_front + 4m <= inf_rear - 18m, and >= 55m from enemy front!)
+        target_front = min(inf_rear - 45.0, inf_rear - 22.0, en_front - 55.0)
+        # Ensure G2 center never lags > 75m behind G0 rear when enemy is far enough ahead
         s2, f2 = tac.fr["s"][r2][sh_ok], tac.fr["f"][r2][sh_ok]
+        ms2, mf2 = float(s2.mean()), float(f2.mean())
+        sh_front_off = float((f2 - mf2).max())
+        if (inf_rear - (target_front - sh_front_off)) > 75.0 and (en_front - 55.0) > target_front:
+            target_front = min(inf_rear - 22.0, en_front - 55.0, inf_rear - 75.0 + sh_front_off)
+
         cur_cx2, cur_cz2, cur_h2 = float(tac.cx[r2].item()), float(tac.cz[r2].item()), float(tac.heading[r2].item()) * TR.DEG
         cc2, cs2 = math.cos(cur_h2), math.sin(cur_h2)
         cur_fx = cur_cx2 + s2 * cc2 + f2 * cs2
         cur_fz = cur_cz2 - s2 * cs2 + f2 * cc2
         cur_frame_front = float(((cur_fx - inf_cx) * ux + (cur_fz - inf_cz) * uz).max().item())
-        if (target_front - sh_front_cur) < 18.0 or (target_front - cur_frame_front) < 15.0:
+        if (target_front - sh_front_cur) < 15.0 or (target_front - cur_frame_front) < 15.0:
             return False
 
-        ms2, mf2 = float(s2.mean()), float(f2.mean())
-        sh_front_off = float((f2 - mf2).max())
         # Place Group 2's frames centroid so its front row sits at target_front along u
         cen_along = target_front - sh_front_off
         h_rad = h_deg * TR.DEG
@@ -715,10 +909,14 @@ class OpScript:
             hd_map = {i: float(tac.fr["hd"][r2, i].item()) for i in sh_sl}
             cx2, cz2, r2_overrides = self._clear_ranged_zone(
                 cx2, cz2, h_deg, sh_sl, s_map, f_map,
-                hz2=hz2, dz2=dz2, hw_map=hw_map, hd_map=hd_map, max_fwd_off=15.0,
+                hz2=hz2, dz2=dz2, hw_map=hw_map, hd_map=hd_map, max_fwd_off=0.0,
             )
 
-        if math.hypot(cx2 - cur_cx2, cz2 - cur_cz2) < 15.0 and not r2_overrides:
+        shift_m = math.hypot(cx2 - cur_cx2, cz2 - cur_cz2)
+        # Keep 28m group-level deadband ALWAYS active while shooters are already in range (prevent 10s jitter!)
+        if any_in_range and shift_m < 28.0:
+            return False
+        if shift_m < 15.0 and not r2_overrides:
             return False
 
         B = tac.B
@@ -740,6 +938,13 @@ class OpScript:
                 tac.fr["s"][r2, i] = ns
                 tac.fr["f"][r2, i] = nf
                 tac.fr_on[r2, i] = True
+        # Strict post-apply G2-behind-G0 invariant (f_g2_unit_front <= f_g0_rear - 18.0 m)
+        g2_base_f = float(tac.cx[r2].item()) * ux + float(tac.cz[r2].item()) * uz
+        g0_rear_world_f = (inf_cx * ux + inf_cz * uz) + inf_rear
+        max_nf_w = (g0_rear_world_f - 18.0 - 4.0) - g2_base_f
+        for ii in sh_sl:
+            if float(tac.fr["f"][r2, ii].item()) > max_nf_w:
+                tac.fr["f"][r2, ii] = max_nf_w
         if getattr(side, "escort_group", False) and getattr(side, "escort", None) is not None and tac.G >= 4:
             from net.tactic import escort as ESC
             ESC.sync_escort_to_ranged_zone(side, raw, b)
@@ -748,15 +953,19 @@ class OpScript:
             if getattr(side, "escort_group", False) and getattr(side, "escort", None) is not None and tac.G >= 4:
                 from net.tactic import escort as ESC
                 ESC.apply_escort_facing(side, units)
-            # Only reset shooters (and unreleased escorts) not already in melee so they jog smoothly into the advanced line
-            sh_reset = tac.mine[r2] & ok & ~(S[:, I["m"]] > 0)
+            # Do NOT wipe G2 shooters' `intended` memory (preserves shooter_calm last-order hysteresis!).
+            # Only reset unreleased escorts so they jog smoothly into the new corner posts.
             if getattr(side, "escort_group", False) and getattr(side, "escort", None) is not None and tac.G >= 4:
                 st_e = (getattr(side, "_escort_state", None) or {}).get(b)
                 if st_e is None or not st_e.get("released", False):
-                    sh_reset = sh_reset | (tac.mine[r0 + 3] & ok & ~(S[:, I["m"]] > 0))
-            units.intended.kind[b] = torch.where(
-                sh_reset, torch.full_like(units.intended.kind[b], O.KEEP), units.intended.kind[b]
-            )
+                    esc_reset = tac.mine[r0 + 3] & ok & ~(S[:, I["m"]] > 0)
+                    units.intended.kind[b] = torch.where(
+                        esc_reset, torch.full_like(units.intended.kind[b], O.KEEP), units.intended.kind[b]
+                    )
+        if sec is not None:
+            while len(self._last_g2_follow_t) <= b:
+                self._last_g2_follow_t.append(None)
+            self._last_g2_follow_t[b] = float(sec)
         return True
 
     def step(self, side, raw, card, sec, units=None):

@@ -141,7 +141,7 @@ def plan_from_s1_action(
     elif action_name.startswith("REVERSE_SLOPE_"):
         k = int(action_name.rsplit("_", 1)[1]) - 1
         base.doctrine = "REVERSE_SLOPE"
-        base.initial_op_ptr = "KEEP"
+        base.initial_op_ptr = "LS"
         base.deploy_front_edge = False
         base.ridge_idx = k
         base.reverse_slope_back_m = float(back_m)
@@ -153,7 +153,7 @@ def plan_from_s1_action(
         base.reverse_slope_back_m = 0.0
     elif action_name == "ASSAULT":
         base.doctrine = "ASSAULT"
-        base.initial_op_ptr = "LS"
+        base.initial_op_ptr = "LM"
         base.deploy_front_edge = True
         base.ridge_idx = -1
         base.reverse_slope_back_m = 0.0
@@ -253,11 +253,11 @@ def assess_battle_plan(
         reason = "enemy_outranges_we_win_midrange"
     elif task == "destroy":
         doctrine = "ASSAULT"
-        initial_op_ptr = "LS"
+        initial_op_ptr = "LM"
         reason = "task_destroy"
     elif outranged_pre:
         doctrine = "ASSAULT"
-        initial_op_ptr = "LS"
+        initial_op_ptr = "LM"
         reason = "enemy_outranges_melee_army"
     else:
         doctrine = "HOLD_CREST"

@@ -497,11 +497,17 @@ def _build_o1_vector(
     enemy_routed_any = any(bool(u["routing"]) for u in en_units if u["alive"]) or (
         bool(had_contact) and any(not bool(u["alive"]) for u in en_units)
     )
+    own_free_flankers_n = sum(
+        1 for u in o_st
+        if (not bool(u["melee"])) and (not bool(u.get("is_lord", False))) and (float(u["rng"]) <= 0.0)
+    )
     facts = {
         "melee": any_melee,
         "had_contact": bool(had_contact or any_melee),
         "t_since_contact": float(t_since_contact),
         "enemy_routed_any": bool(enemy_routed_any),
+        "has_free_flanker": own_free_flankers_n >= 1,
+        "own_free_flankers_n": own_free_flankers_n,
         "has_crest": has_crest,
         "has_battery": has_battery,
         "enemy_near_150": enemy_near_150,
@@ -519,6 +525,81 @@ def _build_o1_vector(
     return feat, facts
 
 
+def _g3_released_for_rollup(
+    side: Any,
+    b: int,
+    en_fast_active: bool = False,
+    has_standing_g2: bool = True,
+) -> bool:
+    """True iff G3 escort is allowed to join ROLL_UP_FLANK:
+    NEVER allow G3 when standing G2 shooters exist AND `en_fast_active` is True (even if cached `released=True`!)."""
+    has_g3 = getattr(side, "escort_group", False) and getattr(side, "escort", None) is not None and side.tac.G >= 4
+    if not has_g3:
+        return False
+    if has_standing_g2 and en_fast_active:
+        return False
+    st_e = (getattr(side, "_escort_state", None) or {}).get(b)
+    if st_e is not None:
+        return bool(st_e.get("released", False))
+    return (not en_fast_active) or (not has_standing_g2)
+
+
+def has_free_flankers_on_state(side: Any, st: S.State, b: int) -> bool:
+    """Side-effect-free `State` equivalent of `has_free_flankers_on_side` (never touches `seer.prev`).
+    NEVER counts G3 escorts while standing G2 shooters exist and non-shattered enemy fast units remain!"""
+    tac = getattr(side, "tac", None)
+    if tac is None:
+        return False
+    u = st.u
+    alive = (u["men"][b] > 0) & (u["hp"][b] > 0) & ~u["gone"][b]
+    stand = alive & ~u["r"][b]
+    melee = u["m"][b]
+    unit_side = u["side"][b]
+    en_vis = (unit_side == 2) & stand & u["vis"][b]
+    if not bool(en_vis.any().item()):
+        return False
+    en_fast_active = bool(((unit_side == 2) & alive & ~u["s"][b] & (u["run"][b] >= 6.5 - 1e-4)).any().item())
+    r0 = b * tac.G
+    free_g0 = tac.mine[r0] & stand & ~melee
+    has_g2_stand = bool((tac.mine[r0 + 2] & stand).any().item()) if tac.G >= 3 else False
+    g3_ok = _g3_released_for_rollup(side, b, en_fast_active=en_fast_active, has_standing_g2=has_g2_stand)
+    free_g3 = (tac.mine[r0 + 3] & stand & ~melee) if g3_ok else torch.zeros_like(stand)
+    return bool((free_g0 | free_g3).any().item())
+
+
+def has_free_flankers_on_side(side: Any, raw: torch.Tensor, b: int) -> bool:
+    """Exact shared sim+live check matching `apply_roll_up_flank`: True iff at least 1 standing unengaged
+    (`alive & ~routing & ~melee`) flanker exists in G0 melee (or released G3 escort when no enemy fast units
+    remain) AND at least 1 visible standing enemy."""
+    tac = getattr(side, "tac", None)
+    if tac is None:
+        return False
+    I = TR.I
+    S_b = raw[b]
+    alive = S_b[:, I["alive"]] > 0
+    routing = (S_b[:, I["r"]] > 0) | (S_b[:, I["s"]] > 0)
+    stand = alive & ~routing
+    melee = S_b[:, I["m"]] > 0
+    r0 = b * tac.G
+    own_g0 = tac.mine[r0] & stand
+    has_g3 = getattr(side, "escort_group", False) and getattr(side, "escort", None) is not None and tac.G >= 4
+    own_any = own_g0 | ((tac.mine[r0 + 3] & stand) if has_g3 else torch.zeros_like(stand))
+    if not bool(own_any.any().item()):
+        return False
+    unit_side = S_b[:, I["side"]].round().long()
+    own_sd = int(unit_side[own_any.nonzero()[0, 0]].item())
+    en_all = (unit_side != own_sd) & (unit_side > 0)
+    en_vis = en_all & stand & (S_b[:, I["vis"]] > 0)
+    if not bool(en_vis.any().item()):
+        return False
+    en_fast_active = bool((en_all & alive & ~(S_b[:, I["s"]] > 0) & (S_b[:, I["run"]] >= 6.5 - 1e-4)).any().item())
+    has_g2_stand = bool((tac.mine[r0 + 2] & stand).any().item()) if tac.G >= 3 else False
+    g3_ok = _g3_released_for_rollup(side, b, en_fast_active=en_fast_active, has_standing_g2=has_g2_stand)
+    free_g0 = own_g0 & ~melee
+    free_g3 = (tac.mine[r0 + 3] & stand & ~melee) if g3_ok else torch.zeros_like(stand)
+    return bool((free_g0 | free_g3).any().item())
+
+
 def legal_o1_maneuvers(facts: Dict[str, Any]) -> List[bool]:
     """Geometry/fact availability mask over the 8 O2 maneuvers (ZERO tactical heuristics/overrides!)."""
     melee = bool(facts.get("melee", False))
@@ -529,15 +610,16 @@ def legal_o1_maneuvers(facts: Dict[str, Any]) -> List[bool]:
     had_c = bool(facts.get("had_contact", False))
     t_since_c = float(facts.get("t_since_contact", 0.0))
     en_rout = bool(facts.get("enemy_routed_any", False))
+    has_flanker = bool(facts.get("has_free_flanker", True))
     return [
-        True,                                 # 0: KEEP
-        has_crest and (not melee),            # 1: HOLD_CREST
-        has_rng and (not melee),              # 2: ADVANCE_MIDRANGE
-        not melee,                            # 3: ASSAULT_FRONT
-        near_150 and (not melee),             # 4: STOP_BRACE
-        has_bat and (not melee),              # 5: PRESS_BATTERY
-        has_crest and (not melee),            # 6: RETIRE_REVERSE
-        had_c and (t_since_c >= 25.0 or en_rout),  # 7: ROLL_UP_FLANK (G3 + unengaged outer melee)
+        True,                                                 # 0: KEEP
+        has_crest and (not melee),                            # 1: HOLD_CREST
+        has_rng and (not melee),                              # 2: ADVANCE_MIDRANGE
+        not melee,                                            # 3: ASSAULT_FRONT
+        near_150 and (not melee),                             # 4: STOP_BRACE
+        has_bat and (not melee),                              # 5: PRESS_BATTERY
+        has_crest and (not melee),                            # 6: RETIRE_REVERSE
+        had_c and has_flanker and (t_since_c >= 25.0 or en_rout),  # 7: ROLL_UP_FLANK (requires >=1 free flanker!)
     ]
 
 
@@ -610,6 +692,7 @@ def extract_o1_from_sim(
             "firing": bool(u["fire"][b, i].item()),
             "ammo_frac": min(1.0, max(0.0, float(u["a"][b, i].item()) / ammo0)) if ammo0 > 0.0 else 0.0,
             "rng": rng, "run": run,
+            "is_lord": is_lord,
             "cls5": _unit_class_5(caste, rng, run, is_lord, large),
             "height": h_i,
             "cost": float(u["cost"][b, i].item()),
@@ -626,7 +709,7 @@ def extract_o1_from_sim(
         t_since_c = max(0.0, float(ctrl.sec) - float(first_contact_t))
     map_half = float(nav_map.map_half) if nav_map is not None else 512.0
 
-    return _build_o1_vector(
+    feat, facts = _build_o1_vector(
         sec=float(ctrl.sec),
         doctrine=doctrine,
         maneuver_age=maneuver_age,
@@ -643,6 +726,10 @@ def extract_o1_from_sim(
         bat_dmg_recv_30=bat_r30,
         map_half=map_half,
     )
+    # Sync exact ROLL_UP_FLANK free-flanker availability with side.tac (side-effect-free, never touches seer!)
+    if getattr(ctrl, "wrap", None) is not None and getattr(ctrl.wrap, "tac", None) is not None:
+        facts["has_free_flanker"] = bool(facts["has_free_flanker"]) and has_free_flankers_on_state(ctrl.wrap, st, b)
+    return feat, facts
 
 
 def extract_o1_from_live_doc(
@@ -704,6 +791,7 @@ def extract_o1_from_live_doc(
             "firing": bool(u.get("fire", False)),
             "ammo_frac": min(1.0, max(0.0, a_val / ammo0)) if ammo0 > 0.0 else 0.0,
             "rng": rng, "run": run,
+            "is_lord": is_lord,
             "cls5": _unit_class_5(caste, rng, run, is_lord, large),
             "height": h_i,
             "cost": float(p.get("cost") or 500.0),
@@ -872,6 +960,9 @@ def _safe_ls_zone(
         rx, rz = SDP.reverse_slope_shift(float(cxy[0]), float(cxy[1]), h_deg, back_m=float(back_m))
     else:
         rx, rz = float(cxy[0]), float(cxy[1])
+        if nav_map is not None and nav_map.has_terrain:
+            start_h = nav_map.height_at(cx0, cz0)
+            rx, rz, _ = nav_map.avoid_pit_xy(rx, rz, h_deg, start_h=start_h)
 
     margin = 45.0
     if nav_map is not None:
@@ -971,17 +1062,34 @@ def apply_roll_up_flank(
     score_r = (o_r + 1.0) / (e_r + 1.0) + 0.5 * er_r
     win_sgn = -1.0 if score_l > score_r else 1.0
 
-    # Select unengaged (`~melee`) units on the winning flank: G3 first + up to 2 outer unengaged G0 melee
-    sel_units: List[Tuple[int, int]] = []  # (group_row, unit_slot)
-    if has_g3:
-        g3_free = [i for i in (own_g3 & ~melee).nonzero()[:, 0].tolist()]
-        g3_side = [i for i in g3_free if (win_sgn * _s_of(i) >= -15.0)]
-        for i in (g3_side or g3_free):
-            sel_units.append((r3, i))
-    g0_free = [i for i in (own_g0 & ~melee).nonzero()[:, 0].tolist() if win_sgn * _s_of(i) >= -5.0]
-    g0_free.sort(key=lambda i: win_sgn * _s_of(i), reverse=True)
-    for i in g0_free[:2]:
-        sel_units.append((r0, i))
+    # Select unengaged (`~melee`) units on the winning flank: up to 2 outer unengaged G0 melee FIRST,
+    # and G3 escorts ONLY when G3 is released (no active enemy fast units remain — NEVER pull G3 off shooters!).
+    en_fast_active = bool((en_all & alive & ~(S_b[:, I["s"]] > 0) & (S_b[:, I["run"]] >= 6.5 - 1e-4)).any().item())
+    has_g2_stand = bool((tac.mine[r0 + 2] & stand).any().item()) if tac.G >= 3 else False
+    use_g3 = _g3_released_for_rollup(side, b, en_fast_active=en_fast_active, has_standing_g2=has_g2_stand)
+
+    def _pick_on_side(sgn_use: float) -> List[Tuple[int, int]]:
+        picked: List[Tuple[int, int]] = []
+        g0_free = [i for i in (own_g0 & ~melee).nonzero()[:, 0].tolist() if sgn_use * _s_of(i) >= -5.0]
+        g0_free.sort(key=lambda i: sgn_use * _s_of(i), reverse=True)
+        for i in g0_free[:2]:
+            picked.append((r0, i))
+        if use_g3:
+            g3_free = [i for i in (own_g3 & ~melee).nonzero()[:, 0].tolist()]
+            g3_side = [i for i in g3_free if (sgn_use * _s_of(i) >= -15.0)]
+            for i in (g3_side or g3_free):
+                picked.append((r3, i))
+        return picked
+
+    sel_units = _pick_on_side(win_sgn)
+    if not sel_units:
+        win_sgn = -win_sgn
+        sel_units = _pick_on_side(win_sgn)
+    if not sel_units:
+        g0_any = [i for i in (own_g0 & ~melee).nonzero()[:, 0].tolist()]
+        g0_any.sort(key=lambda i: abs(_s_of(i)), reverse=True)
+        for i in g0_any[:2]:
+            sel_units.append((r0, i))
 
     if not sel_units:
         return False
@@ -1132,6 +1240,65 @@ def apply_o1_maneuver(
 
     ctrl.moved_t[b] = True
     return True
+
+
+def step_o1_ranged_follow(
+    level: Any,
+    side: Any,
+    raw: torch.Tensor,
+    card: torch.Tensor,
+    b: int,
+    units: Any,
+    facts: Dict[str, Any],
+    *,
+    exec_man: str = "",
+    sec: Optional[float] = None,
+) -> bool:
+    """Shared sim+live cohesive G2 follow after an operative decision step:
+    runs `follow_ranged_on_lm` whenever our current operative order is forward (`LM` / `LR` / `ASSAULT_FRONT` /
+    `PRESS_BATTERY` / `ADVANCE_MIDRANGE`) or after contact (`ptr != 'LS'`), keeping G2 shooters cleanly behind G0."""
+    cur_ord = level.order[b] if b < len(level.order) else None
+    cur_ptr = cur_ord.get("ptr") if isinstance(cur_ord, dict) else None
+    should_follow = (
+        cur_ptr in ("LM", "LR")
+        or exec_man in ("ASSAULT_FRONT", "PRESS_BATTERY", "ADVANCE_MIDRANGE")
+        or (bool(facts.get("had_contact", False)) and cur_ptr != "LS")
+    )
+    if not should_follow:
+        return False
+    g = level.geo
+    g.blocked = level.blocked[b] if b < len(level.blocked) else None
+    g.nav = level.nav[b] if hasattr(level, "nav") and b < len(level.nav) else None
+    return bool(g.follow_ranged_on_lm(
+        side, raw, card, b, units,
+        own_rng=float(facts.get("own_eff_rng", 0.0)),
+        visible=bool(getattr(level, "visible", True)),
+        sec=sec,
+    ))
+
+
+def _branch_ranged_follow_tick(
+    c_cur: BR.StackController,
+    st_cur: S.State,
+    raw_cur: torch.Tensor,
+    bi: int,
+    base_facts: Dict[str, Any],
+    had_c_list: List[bool],
+    exec_man: str,
+    sec_cur: int,
+) -> None:
+    """Keep G2 shooters following G0 inside branch rollouts (100% parity with exam & live `tactic_chain.py`)."""
+    if bool(st_cur.done[bi]):
+        return
+    if not had_c_list[bi]:
+        u = st_cur.u
+        if bool(((u["side"][bi] == 1) & (u["men"][bi] > 0) & ~u["gone"][bi] & ~u["r"][bi] & u["m"][bi]).any().item()):
+            had_c_list[bi] = True
+    f_rf = {"had_contact": had_c_list[bi], "own_eff_rng": float(base_facts.get("own_eff_rng", 0.0))}
+    step_o1_ranged_follow(
+        c_cur.level, c_cur.wrap, raw_cur, c_cur.setup.card, bi, c_cur.units, f_rf,
+        exec_man=exec_man, sec=float(sec_cur),
+    )
 
 
 # ------------------------------------------------------------------ O1 Network (~28k params)
@@ -1355,12 +1522,18 @@ def run_horizon_pilot(
         reads: Dict[int, List[float]] = {}
         start_sec = ctrl_b.sec
         fired = [False]
+        had_c_b = [bool(facts.get("had_contact", False))] * len(leg_idx)
 
         def _fork_op(st_cur, c_cur, raw_cur, sec_cur):
             if sec_cur >= start_sec and not fired[0]:
                 fired[0] = True
                 for bi, m_idx in enumerate(leg_idx):
-                    apply_o1_maneuver(c_cur, st_cur, raw_cur, bi, m_idx, facts, sec_cur)
+                    ok_m = apply_o1_maneuver(c_cur, st_cur, raw_cur, bi, m_idx, facts, sec_cur) if m_idx != 0 else False
+                    exec_m = MANEUVERS[m_idx] if ok_m else "KEEP"
+                    _branch_ranged_follow_tick(c_cur, st_cur, raw_cur, bi, facts, had_c_b, exec_m, sec_cur)
+            elif sec_cur > start_sec and (sec_cur - start_sec) % 10 == 0:
+                for bi in range(len(leg_idx)):
+                    _branch_ranged_follow_tick(c_cur, st_cur, raw_cur, bi, facts, had_c_b, "KEEP", sec_cur)
 
         def _watch(sec_now, st_cur, _c):
             dt = sec_now - start_sec
@@ -1502,8 +1675,16 @@ def run_horizon_pilot_batched(
                 if dt >= h_s and h_s not in n_reads:
                     n_reads[h_s] = BR.trade_score(st_cur, st0).detach().cpu().tolist()
 
+        had_c_n = [bool(it["facts"].get("had_contact", False)) for it in n_items for _ in range(2)]
+        facts_n = [it["facts"] for it in n_items for _ in range(2)]
+
+        def _noise_op(st_cur, c_cur, raw_cur, sec_cur):
+            if sec_cur >= s0 and (sec_cur - s0) % 10 == 0:
+                for bi in range(len(idx_n)):
+                    _branch_ranged_follow_tick(c_cur, st_cur, raw_cur, bi, facts_n[bi], had_c_n, "KEEP", sec_cur)
+
         efn_n = _make_o1_enemy_fn([en_nms0[b] for b in idx_n])
-        BR.rollout_seconds(st_p, ctrl_p, efn_n, 180, compile=compile, watch_cb=_watch_n)
+        BR.rollout_seconds(st_p, ctrl_p, efn_n, 180, compile=compile, op_cb=_noise_op, watch_cb=_watch_n)
         ran_s = ctrl_p.sec - s0
         for h_s in (60, 120, 180):
             if h_s <= ran_s:
@@ -1549,12 +1730,19 @@ def run_horizon_pilot_batched(
             start_sec = ctrl_b.sec
             fired = [False]
             c_reads: Dict[int, List[float]] = {}
+            had_c_p = [bool(sel_items[li]["facts"].get("had_contact", False)) for li, _, _ in chunk]
 
             def _fork_cb(st_cur, c_cur, raw_cur, sec_cur):
                 if sec_cur >= start_sec and not fired[0]:
                     fired[0] = True
                     for bi, (li, _, m_idx) in enumerate(chunk):
-                        apply_o1_maneuver(c_cur, st_cur, raw_cur, bi, m_idx, sel_items[li]["facts"], sec_cur)
+                        f_li = sel_items[li]["facts"]
+                        ok_m = apply_o1_maneuver(c_cur, st_cur, raw_cur, bi, m_idx, f_li, sec_cur) if m_idx != 0 else False
+                        exec_m = MANEUVERS[m_idx] if ok_m else "KEEP"
+                        _branch_ranged_follow_tick(c_cur, st_cur, raw_cur, bi, f_li, had_c_p, exec_m, sec_cur)
+                elif sec_cur > start_sec and (sec_cur - start_sec) % 10 == 0:
+                    for bi, (li, _, _) in enumerate(chunk):
+                        _branch_ranged_follow_tick(c_cur, st_cur, raw_cur, bi, sel_items[li]["facts"], had_c_p, "KEEP", sec_cur)
 
             def _watch_p(sec_now, st_cur, _c):
                 dt = sec_now - start_sec
@@ -1666,12 +1854,18 @@ def label_o1_state_with_hysteresis(
     st0 = st_b.clone()
     start_sec = ctrl_b.sec
     fired = [False]
+    had_c_f = [bool(facts.get("had_contact", False))] * len(leg_idx)
 
     def _fork_op(st_cur, c_cur, raw_cur, sec_cur):
         if sec_cur >= start_sec and not fired[0]:
             fired[0] = True
             for bi, m_idx in enumerate(leg_idx):
-                apply_o1_maneuver(c_cur, st_cur, raw_cur, bi, m_idx, facts, sec_cur)
+                ok_m = apply_o1_maneuver(c_cur, st_cur, raw_cur, bi, m_idx, facts, sec_cur) if m_idx != 0 else False
+                exec_m = MANEUVERS[m_idx] if ok_m else "KEEP"
+                _branch_ranged_follow_tick(c_cur, st_cur, raw_cur, bi, facts, had_c_f, exec_m, sec_cur)
+        elif sec_cur > start_sec and (sec_cur - start_sec) % 10 == 0:
+            for bi in range(len(leg_idx)):
+                _branch_ranged_follow_tick(c_cur, st_cur, raw_cur, bi, facts, had_c_f, "KEEP", sec_cur)
 
     BR.rollout_seconds(st_b, ctrl_b, enemy_fn, H, compile=compile, op_cb=_fork_op)
     assert fired[0] or bool(st_b.done.all()), f"Fork callback never fired at start_sec={start_sec}"
@@ -1697,7 +1891,9 @@ def label_o1_state_with_hysteresis(
     if best_m != 0 and (s_best - s_keep) > thr:
         st_l, ctrl_l = snap.clone()
         st0_l = st_l.clone()
-        later_sec = ctrl_l.sec + later_delay_s
+        start_sec_l = ctrl_l.sec
+        later_sec = start_sec_l + later_delay_s
+        had_c_l = [bool(facts.get("had_contact", False))]
 
         def _later_op(st_cur, c_cur, raw_cur, sec_cur):
             nonlocal later_legal
@@ -1713,10 +1909,15 @@ def label_o1_state_with_hysteresis(
                         first_contact_t=snap_first_contact_t,
                     )
                     leg_l = legal_o1_maneuvers(facts_l)
+                    ok_l = False
                     if leg_l[best_m]:
-                        apply_o1_maneuver(c_cur, st_cur, raw_cur, 0, best_m, facts_l, sec_cur)
+                        ok_l = apply_o1_maneuver(c_cur, st_cur, raw_cur, 0, best_m, facts_l, sec_cur)
                     else:
                         later_legal = False
+                    exec_l = MANEUVERS[best_m] if ok_l else "KEEP"
+                    _branch_ranged_follow_tick(c_cur, st_cur, raw_cur, 0, facts_l, had_c_l, exec_l, sec_cur)
+            elif sec_cur >= start_sec_l and (sec_cur - start_sec_l) % 10 == 0:
+                _branch_ranged_follow_tick(c_cur, st_cur, raw_cur, 0, facts, had_c_l, "KEEP", sec_cur)
 
         BR.rollout_seconds(st_l, ctrl_l, enemy_fn, H, compile=compile, op_cb=_later_op)
         assert later_fired[0] or bool(st_l.done[0]) or H <= later_delay_s, (
@@ -1780,13 +1981,20 @@ def label_o1_snapshot_batch(
         st0 = st_b.clone()
         start_sec = ctrl_b.sec
         fired = [False]
+        had_c_fb = [bool(items[ii]["facts"].get("had_contact", False)) for ii, _, _ in chunk]
         efn = _make_o1_enemy_fn([enemy_names_orig[b] for b in idx_orig])
 
         def _fork_cb(st_cur, c_cur, raw_cur, sec_cur):
             if sec_cur >= start_sec and not fired[0]:
                 fired[0] = True
                 for bi, (ii, _, m_idx) in enumerate(chunk):
-                    apply_o1_maneuver(c_cur, st_cur, raw_cur, bi, m_idx, items[ii]["facts"], sec_cur)
+                    f_ii = items[ii]["facts"]
+                    ok_m = apply_o1_maneuver(c_cur, st_cur, raw_cur, bi, m_idx, f_ii, sec_cur) if m_idx != 0 else False
+                    exec_m = MANEUVERS[m_idx] if ok_m else "KEEP"
+                    _branch_ranged_follow_tick(c_cur, st_cur, raw_cur, bi, f_ii, had_c_fb, exec_m, sec_cur)
+            elif sec_cur > start_sec and (sec_cur - start_sec) % 10 == 0:
+                for bi, (ii, _, _) in enumerate(chunk):
+                    _branch_ranged_follow_tick(c_cur, st_cur, raw_cur, bi, items[ii]["facts"], had_c_fb, "KEEP", sec_cur)
 
         BR.rollout_seconds(st_b, ctrl_b, efn, H, compile=compile, op_cb=_fork_cb)
         assert fired[0] or bool(st_b.done.all()), f"Batched fork callback never fired at start_sec={start_sec}"
@@ -1810,8 +2018,10 @@ def label_o1_snapshot_batch(
         idx_orig = [b for _, b, _ in chunk]
         st_l, ctrl_l = batch_snap.gather(idx_orig)
         st0_l = st_l.clone()
-        later_sec = ctrl_l.sec + later_delay_s
+        start_sec_lb = ctrl_l.sec
+        later_sec = start_sec_lb + later_delay_s
         later_fired = [False]
+        had_c_lb = [bool(items[ii]["facts"].get("had_contact", False)) for ii, _, _ in chunk]
         efn = _make_o1_enemy_fn([enemy_names_orig[b] for b in idx_orig])
 
         def _later_cb(st_cur, c_cur, raw_cur, sec_cur):
@@ -1834,8 +2044,14 @@ def label_o1_snapshot_batch(
                         crest_xy=it["facts"].get("crest_xy"),
                         first_contact_t=fc_t,
                     )
+                    ok_l = False
                     if legal_o1_maneuvers(facts_l)[bm]:
-                        apply_o1_maneuver(c_cur, st_cur, raw_cur, bi, bm, facts_l, sec_cur)
+                        ok_l = apply_o1_maneuver(c_cur, st_cur, raw_cur, bi, bm, facts_l, sec_cur)
+                    exec_l = MANEUVERS[bm] if ok_l else "KEEP"
+                    _branch_ranged_follow_tick(c_cur, st_cur, raw_cur, bi, facts_l, had_c_lb, exec_l, sec_cur)
+            elif sec_cur >= start_sec_lb and (sec_cur - start_sec_lb) % 10 == 0:
+                for bi, (ii, _, _) in enumerate(chunk):
+                    _branch_ranged_follow_tick(c_cur, st_cur, raw_cur, bi, items[ii]["facts"], had_c_lb, "KEEP", sec_cur)
 
         BR.rollout_seconds(st_l, ctrl_l, efn, H, compile=compile, op_cb=_later_cb)
         assert later_fired[0] or bool(st_l.done.all()) or H <= later_delay_s, (
@@ -2078,6 +2294,10 @@ def run_wagging_wolf_exam(
                     switches[b] += 1
                     last_m[b] = act
                     last_m_t[b] = sec_cur
+            step_o1_ranged_follow(
+                c_cur.level, c_cur.wrap, raw_cur, c_cur.setup.card, b, c_cur.units, facts,
+                exec_man=MANEUVERS[act] if executed else "KEEP", sec=float(sec_cur),
+            )
             # Check uphill ASSAULT_FRONT or PRESS_BATTERY without range advantage
             if executed and MANEUVERS[act] in ("ASSAULT_FRONT", "PRESS_BATTERY") and facts["h_diff"] < -3.0 and (facts["own_eff_rng"] <= facts["enemy_max_rng"]):
                 uphill_assaults += 1
@@ -2164,11 +2384,12 @@ def _build_o1_scene_batch(
         else:
             pname = "HOLD_CREST_1"
             tok = sc["fd"]["centre"]
-        own_u = S1B._deploy_plan_units(sc["own_keys"], P.units, sc["own_zone"], tok, pname)
+        G_sc = S1B.SG.ground(sc["map"])
+        own_u = S1B._deploy_plan_units(sc["own_keys"], P.units, sc["own_zone"], tok, pname, G=G_sc)
         en_u = S1B._deploy_plan_units(
             sc["en_keys"], P.units, sc["enemy_zone"],
             {"x": sc["enemy_zone"]["x"], "z": sc["enemy_zone"]["z"], "b": sc["enemy_zone"]["b"]},
-            "HOLD_CREST_1",
+            "HOLD_CREST_1", G=G_sc,
         )
         armies.append({
             "attacker": 1 if sc["task"] == "destroy" else 2,
@@ -2246,10 +2467,16 @@ def run_o1_exam(
             act = int(net(torch.tensor(vec[None], dtype=torch.float32, device=device),
                           torch.tensor([leg], dtype=torch.bool, device=device))[0].argmax().item())
             o1_act_counts[MANEUVERS[act]] += 1
+            exec_man = "KEEP"
             if act != 0:
                 if apply_o1_maneuver(c_cur, st_cur, raw_cur, b, act, facts, sec_cur):
                     last_m[b] = act
                     last_m_t[b] = sec_cur
+                    exec_man = MANEUVERS[act]
+            step_o1_ranged_follow(
+                c_cur.level, c_cur.wrap, raw_cur, c_cur.setup.card, b, c_cur.units, facts,
+                exec_man=exec_man, sec=float(sec_cur),
+            )
 
     BR.rollout_seconds(st_a, ctrl_a, en_a, limit_s, compile=compile, op_cb=_o1_cb, early_stop_ratio=3.0)
     sc_o1 = BR.trade_score(st_a).detach().cpu().numpy()
@@ -2400,8 +2627,14 @@ def _collect_o1_trajectories_and_snapshots(
                         torch.tensor(vec[None], dtype=torch.float32, device=device),
                         torch.tensor([leg], dtype=torch.bool, device=device),
                     )[0].argmax().item())
+                    exec_man = "KEEP"
                     if act != 0 and apply_o1_maneuver(c_cur, st_cur, raw_cur, b, act, facts, sec_cur):
                         last_m_t[b] = sec_cur
+                        exec_man = MANEUVERS[act]
+                    step_o1_ranged_follow(
+                        c_cur.level, c_cur.wrap, raw_cur, c_cur.setup.card, b, c_cur.units, facts,
+                        exec_man=exec_man, sec=float(sec_cur),
+                    )
                 else:
                     # Base rollout driver: O4 (or teacher) to expose realistic march/midrange/contact states
                     f = c_cur.level.facts(c_cur.wrap, raw_cur, card_c, b, sec_cur)
@@ -2511,7 +2744,7 @@ def main(argv: Optional[Sequence[str]] = None) -> None:
     ap.add_argument("cmd", choices=("budget", "train", "wolf_exam", "exam"))
     ap.add_argument("--r20", type=float, default=135.0)
     ap.add_argument("--H", type=int, default=60)
-    ap.add_argument("--max-minutes", type=float, default=35.0)
+    ap.add_argument("--max-minutes", type=float, default=45.0)
     ap.add_argument("--out", default="tmp/step2/o1")
     ap.add_argument("--ckpt", default="")
     ap.add_argument("--o4-ckpt", default="weights/operative/o0_4b/final.pt")
@@ -2537,6 +2770,12 @@ def main(argv: Optional[Sequence[str]] = None) -> None:
         t_all = time.perf_counter()
         out_dir = Path(args.out)
         out_dir.mkdir(parents=True, exist_ok=True)
+        disc = S1B.discover_captured_maps()
+        print(
+            f"[O1] Captured maps: train={disc['train']} exam={disc['exam']} "
+            f"with_trees={disc['with_trees']} skipped_forest={disc['skipped_forest']}",
+            flush=True,
+        )
         bud = compute_o1_budget(args.r20, H=args.H, max_minutes=args.max_minutes)
         n_base = args.n_base if args.n_base > 0 else max(12, bud["n_base_battles"])
         n_branch = args.n_branch if args.n_branch > 0 else max(32, bud["n_branch_states"])
@@ -2760,6 +2999,7 @@ def main(argv: Optional[Sequence[str]] = None) -> None:
 
         report = {
             "wall_s": round(time.perf_counter() - t_all, 2),
+            "captured_maps": disc,
             "aborted": aborted,
             "H": H_use,
             "thr": round(float(thr_use), 4),

@@ -452,6 +452,7 @@ class TacticChain:
                 tracker=self.o1_tracker,
             )
 
+        facts["has_free_flanker"] = bool(facts.get("has_free_flanker", True)) and O1B.has_free_flankers_on_side(self.side, r, 0)
         n_act = int(getattr(self.op_net, "n_actions", O1B.N_MANEUVERS))
         leg = O1B.legal_o1_maneuvers(facts)[:n_act]
         xt = torch.tensor(vec[None], dtype=torch.float32, device=self.device)
@@ -563,14 +564,9 @@ class TacticChain:
                 self.o1_last_m = O1B.MANEUVERS.index(exec_man)
                 self.o1_last_m_t = float(sec)
 
-        ranged_followed = False
-        cur_ord = self.op_level.order[0]
-        if cur_ord is not None and cur_ord.get("ptr") == "LM":
-            ranged_followed = self.op_level.geo.follow_ranged_on_lm(
-                self.side, r, self.card, 0, self.units,
-                own_rng=float(facts.get("own_eff_rng", 0.0)),
-                visible=self.op_level.visible,
-            )
+        ranged_followed = O1B.step_o1_ranged_follow(
+            self.op_level, self.side, r, self.card, 0, self.units, facts, exec_man=exec_man, sec=float(sec),
+        )
 
         lord = {}
         if not (self.lord_script is not None and self.lord_mode == "group"):
@@ -724,10 +720,10 @@ class TacticChain:
             op_reason = "melee_masked"
         if ptr is not None:
             self.op_level.apply(self.side, r, 0, ptr, f_en, self.units, sec)
-        # Combined-arms LM shooter escort: advance Group 2 shooters behind infantry (including during melee!)
+        # Combined-arms cohesive shooter escort: advance Group 2 behind advancing/fighting infantry on LM/LR!
         ranged_followed = False
         cur_ord = self.op_level.order[0]
-        if cur_ord is not None and cur_ord.get("ptr") == "LM":
+        if cur_ord is not None and cur_ord.get("ptr") in ("LM", "LR"):
             self.op_level.geo.blocked = self.op_level.blocked[0]
             self.op_level.geo.nav = self.op_level.nav[0] if hasattr(self.op_level, "nav") else None
             ranged_followed = self.op_level.geo.follow_ranged_on_lm(

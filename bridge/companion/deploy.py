@@ -761,6 +761,8 @@ class StrategistS3:
                 m_back_push = push_m if (len(m_rows) > 1 and not is_rev) else 0.0
                 s_front_push = push_m if (len(s_rows) > 1 and not is_rev) else 0.0
                 shoot_gap_m = (18.0 if is_rev else (14.0 + m_back_push + s_front_push)) if m_rows else 0.0
+                if corridor_shooters and not is_rev:
+                    shoot_gap_m = max(shoot_gap_m, 35.0)
                 min_cs_f = min(s_f_vals) if s_f_vals else cur_f
                 base_f = min(cur_f, min_cs_f)
                 cur_f = (base_f - shoot_gap_m) if (m_rows or s_f_vals) else 0.0
@@ -879,29 +881,29 @@ class StrategistS3:
                             best_places = cand_p
                     places = best_places
             places, _ = clamp_into_zone(places)
-            return places
-
-        anc_x, anc_z, anc_b = float(tok["x"]), float(tok["z"]), float(tok["b"])
-        if reverse_slope_back_m > 0.0:
-            anc_x, anc_z = DP.reverse_slope_shift(anc_x, anc_z, anc_b, back_m=float(reverse_slope_back_m))
-        places = build_at(anc_x, anc_z, anc_b)
-        places, fits = clamp_into_zone(places)
-        if not fits:
-            # A turned 20-unit wide line exceeded the rotated zone corners: align facing to zone bearing
-            places = build_at(anc_x, anc_z, zb)
-            places, _ = clamp_into_zone(places)
-        if oblique_side in (-1, 1) and nav_map is not None and nav_map.has_terrain:
-            # Clear local rocks/riverbanks inside own_zone with smallest rigid shift (matching sim _deploy_plan_units!)
+        else:
+            anc_x, anc_z, anc_b = float(tok["x"]), float(tok["z"]), float(tok["b"])
+            if reverse_slope_back_m > 0.0:
+                anc_x, anc_z = DP.reverse_slope_shift(anc_x, anc_z, anc_b, back_m=float(reverse_slope_back_m))
+            places = build_at(anc_x, anc_z, anc_b)
+            places, fits = clamp_into_zone(places)
+            if not fits:
+                # A turned 20-unit wide line exceeded the rotated zone corners: align facing to zone bearing
+                places = build_at(anc_x, anc_z, zb)
+                places, _ = clamp_into_zone(places)
+        if nav_map is not None and nav_map.has_terrain:
+            # Clear local rocks/riverbanks inside own_zone with smallest rigid shift + per-unit nudge for ALL plans!
             def _n_blk_p(pl):
                 return sum(1 for p in pl.values() if nav_map.is_blocked_pt(p[0], p[1], r_m=2.0, margin=8.0))
 
             if _n_blk_p(places) > 0:
                 best_p = places
                 best_cnt = _n_blk_p(places)
+                df_cands = (0.0, -20.0, -40.0) if reverse_slope_back_m > 0.0 else (0.0, 20.0, 40.0, 60.0, -20.0, -40.0, -60.0)
                 shifts = sorted(
                     ((ds * ds + df * df, ds, df)
-                     for df in (0.0, 20.0, 40.0, 60.0, -20.0, -40.0)
-                     for ds in (0.0, -20.0, 20.0, -40.0, 40.0, -60.0, 60.0, -80.0, 80.0, -100.0, 100.0)),
+                     for df in df_cands
+                     for ds in (0.0, -20.0, 20.0, -40.0, 40.0, -60.0, 60.0, -80.0, 80.0, -100.0, 100.0, -120.0, 120.0)),
                     key=lambda t: t[0],
                 )
                 for _, ds, df in shifts:
@@ -913,39 +915,44 @@ class StrategistS3:
                         if cnt == 0:
                             break
                 places = best_p
-                # Step 2: if 1-2 isolated units still touch a rock/tree inside own_zone, nudge ONLY those units
-                # to the nearest passable point inside own_zone with >= 10 m separation (matching s1_branch.py!).
-                if _n_blk_p(places) > 0:
+                # Step 2: if 1-2 isolated units still touch a rock/tree inside own_zone (oblique or non-front),
+                # nudge ONLY those units to the nearest passable point inside own_zone without breaking Row 1!
+                if _n_blk_p(places) > 0 and oblique_side in (-1, 1):
                     zrad = math.radians(zb)
                     cz_z, sz_z = math.cos(zrad), math.sin(zrad)
                     zx0, zz0 = float(own_zone["x"]), float(own_zone["z"])
                     hs_n, hf_n = zf / 2.0 - edge_pad - 10.0, zd / 2.0 - edge_pad - 10.0
                     nudge_steps = sorted(
                         ((ds * ds + df * df, ds, df)
-                         for df in (0.0, -10.0, 10.0, -20.0, 20.0, -30.0, 30.0, -40.0, 40.0, -50.0, 50.0)
-                         for ds in (0.0, -10.0, 10.0, -20.0, 20.0, -30.0, 30.0, -40.0, 40.0, -50.0, 50.0)
+                         for df in (0.0, -10.0, 10.0, -20.0, 20.0, -30.0, 30.0, -40.0, 40.0, -50.0, 50.0, -60.0, 60.0)
+                         for ds in (0.0, -10.0, 10.0, -20.0, 20.0, -30.0, 30.0, -40.0, 40.0, -50.0, 50.0, -60.0, 60.0)
                          if not (ds == 0.0 and df == 0.0)),
                         key=lambda t: t[0],
                     )
                     places = dict(places)
                     for nm in list(places.keys()):
                         ux0, uz0, ub0, uw0 = places[nm]
-                        if not nav_map.is_blocked_pt(ux0, uz0, r_m=2.0, margin=8.0):
+                        if not nav_map.is_blocked_pt(ux0, uz0, r_m=0.0, margin=4.0):
                             continue
-                        for _, ds, df in nudge_steps:
-                            nx = ux0 + ds * cz_z + df * sz_z
-                            nz = uz0 - ds * sz_z + df * cz_z
-                            sl = (nx - zx0) * cz_z - (nz - zz0) * sz_z
-                            fl = (nx - zx0) * sz_z + (nz - zz0) * cz_z
-                            if abs(sl) > hs_n or abs(fl) > hf_n:
-                                continue
-                            if nav_map.is_blocked_pt(nx, nz, r_m=2.0, margin=8.0):
-                                continue
-                            if any((nx - op[0]) ** 2 + (nz - op[1]) ** 2 < 625.0
-                                   for onm, op in places.items() if onm != nm):
-                                continue
-                            places[nm] = (nx, nz, ub0, uw0)
-                            break
+                        placed_ok = False
+                        for min_d2 in (1296.0, 625.0, 144.0):
+                            for _, ds, df in nudge_steps:
+                                nx = ux0 + ds * cz_z + df * sz_z
+                                nz = uz0 - ds * sz_z + df * cz_z
+                                sl = (nx - zx0) * cz_z - (nz - zz0) * sz_z
+                                fl = (nx - zx0) * sz_z + (nz - zz0) * cz_z
+                                if abs(sl) > hs_n or abs(fl) > hf_n:
+                                    continue
+                                if nav_map.is_blocked_pt(nx, nz, r_m=2.0, margin=8.0):
+                                    continue
+                                if any((nx - op[0]) ** 2 + (nz - op[1]) ** 2 < min_d2
+                                       for onm, op in places.items() if onm != nm):
+                                    continue
+                                places[nm] = (nx, nz, ub0, uw0)
+                                placed_ok = True
+                                break
+                            if placed_ok:
+                                break
         return places
 
     @torch.no_grad()
@@ -1063,6 +1070,7 @@ class StrategistS3:
             deploy_front_edge=pre_plan.deploy_front_edge,
             nav_map=nav_map,
             reverse_slope_back_m=pre_plan.reverse_slope_back_m,
+            use_corridors=True,
         )
         escort_names = list(getattr(self, "_last_escort", []) or [])
         battle_plan = BP.assess_battle_plan(
@@ -1200,7 +1208,9 @@ class StrategistS1Branch(StrategistS3):
             tok = fd["centre"]
 
         nav_map = NAV.load_nav_map(doc.get("map"))
-        use_corr = pre_plan.doctrine in ("HOLD_CREST", "REVERSE_SLOPE")
+        # Enable 18m direct-fire corridors on ALL plans (HOLD_CREST, REVERSE_SLOPE, OBLIQUE, CLOSE_TO_MIDRANGE, ASSAULT)
+        # whenever direct-fire shooters exist (matches s1_branch.py 100%).
+        use_corr = True
         places = self._layout_points(
             tok,
             mz,

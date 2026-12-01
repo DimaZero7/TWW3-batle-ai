@@ -134,7 +134,7 @@ def test_1_battle_plan_doctrines_front_edge_and_t0_opening(monkeypatch):
         task="destroy",
     )
     assert bp_assault.doctrine == "ASSAULT"
-    assert bp_assault.initial_op_ptr == "LS"
+    assert bp_assault.initial_op_ptr == "LM"
     assert bp_assault.deploy_front_edge is True
 
 

@@ -75,12 +75,12 @@ ARCHETYPES_TRAIN: List[Dict[str, Any]] = [
     {"name": "tr_balanced_hold",      "own": "emp", "en": "skv", "own_rng": 0.37, "own_art": 0, "own_fast": 0, "en_rng": 0.30, "en_art": 2, "en_fast": 2, "task": "hold"},
     {"name": "tr_gunline_vs_rush",    "own": "emp", "en": "skv", "own_rng": 0.47, "own_art": 2, "own_fast": 0, "en_rng": 0.15, "en_art": 0, "en_fast": 4, "task": "hold"},
     {"name": "tr_outranged_vs_art",   "own": "emp", "en": "skv", "own_rng": 0.37, "own_art": 0, "own_fast": 2, "en_rng": 0.35, "en_art": 3, "en_fast": 1, "task": "hold"},
-    {"name": "tr_midrange_vs_skv",    "own": "emp", "en": "skv", "own_rng": 0.42, "own_art": 0, "own_fast": 2, "en_rng": 0.35, "en_art": 0, "en_fast": 2, "task": "hold"},
-    {"name": "tr_art_duel",           "own": "emp", "en": "skv", "own_rng": 0.37, "own_art": 3, "own_fast": 2, "en_rng": 0.30, "en_art": 2, "en_fast": 2, "task": "hold"},
-    {"name": "tr_heavy_inf_attack",   "own": "emp", "en": "skv", "own_rng": 0.37, "own_art": 1, "own_fast": 2, "en_rng": 0.30, "en_art": 0, "en_fast": 1, "task": "destroy"},
+    {"name": "tr_midrange_vs_skv",    "own": "emp", "en": "skv", "own_rng": 0.42, "own_art": 0, "own_fast": 2, "en_rng": 0.35, "en_art": 0, "en_fast": 2, "task": "hold", "rng_mode": "arch"},
+    {"name": "tr_art_duel",           "own": "emp", "en": "skv", "own_rng": 0.37, "own_art": 3, "own_fast": 2, "en_rng": 0.30, "en_art": 2, "en_fast": 2, "task": "hold", "rng_mode": "arch"},
+    {"name": "tr_heavy_inf_attack",   "own": "emp", "en": "skv", "own_rng": 0.00, "own_art": 0, "own_fast": 3, "en_rng": 0.30, "en_art": 0, "en_fast": 1, "task": "destroy"},
     {"name": "tr_cav_wing_hold",      "own": "emp", "en": "skv", "own_rng": 0.37, "own_art": 1, "own_fast": 4, "en_rng": 0.25, "en_art": 0, "en_fast": 3, "task": "hold"},
-    {"name": "tr_def_vs_horde",       "own": "emp", "en": "skv", "own_rng": 0.37, "own_art": 0, "own_fast": 3, "en_rng": 0.10, "en_art": 0, "en_fast": 3, "task": "hold"},
-    {"name": "tr_xbow_hill_def",      "own": "emp", "en": "emp", "own_rng": 0.47, "own_art": 1, "own_fast": 1, "en_rng": 0.30, "en_art": 0, "en_fast": 2, "task": "hold"},
+    {"name": "tr_def_vs_horde",       "own": "emp", "en": "skv", "own_rng": 0.37, "own_art": 0, "own_fast": 3, "en_rng": 0.10, "en_art": 0, "en_fast": 3, "task": "hold", "rng_mode": "arch"},
+    {"name": "tr_xbow_hill_def",      "own": "emp", "en": "emp", "own_rng": 0.47, "own_art": 1, "own_fast": 1, "en_rng": 0.30, "en_art": 0, "en_fast": 2, "task": "hold", "rng_mode": "arch"},
     {"name": "tr_outranged_emp_art",  "own": "emp", "en": "emp", "own_rng": 0.37, "own_art": 0, "own_fast": 2, "en_rng": 0.35, "en_art": 3, "en_fast": 2, "task": "hold"},
     {"name": "tr_skv_horde_attack",   "own": "emp", "en": "skv", "own_rng": 0.42, "own_art": 1, "own_fast": 1, "en_rng": 0.20, "en_art": 0, "en_fast": 3, "task": "destroy"},
     {"name": "tr_skirmish_counter",   "own": "emp", "en": "skv", "own_rng": 0.52, "own_art": 0, "own_fast": 2, "en_rng": 0.40, "en_art": 2, "en_fast": 2, "task": "hold"},
@@ -98,6 +98,7 @@ UNIT_POOLS = {
         "lord": "wh_main_emp_cha_general_0",
         "inf": ["wh_main_emp_inf_halberdiers", "wh_main_emp_inf_spearmen_1", "wh_main_emp_inf_swordsmen", "wh_main_emp_inf_greatswords"],
         "rng": ["wh_main_emp_inf_handgunners", "wh_main_emp_inf_crossbowmen", "wh2_dlc13_emp_inf_huntsmen_0"],
+        "rng_arch": ["wh_main_emp_inf_crossbowmen", "wh2_dlc13_emp_inf_huntsmen_0"],
         "rng_held": ["wh3_dlc25_emp_inf_nuln_ironsides", "wh3_dlc25_emp_inf_hochland_long_rifles", "wh_main_emp_inf_crossbowmen"],
         "art": ["wh_main_emp_art_mortar", "wh_main_emp_art_great_cannon"],
         "fast": ["wh_main_emp_cav_empire_knights", "wh_main_emp_cav_reiksguard"],
@@ -130,7 +131,7 @@ def build_roster_for_archetype(
     if scene_seed is None:
         scene_seed = rng.randint(0, 2**31 - 1)
 
-    def _one(fac: str, rng_share: float, art_20: int, fast_20: int, side_salt: int) -> List[str]:
+    def _one(fac: str, rng_share: float, art_20: int, fast_20: int, side_salt: int, rng_mode: str = "") -> List[str]:
         srng = random.Random(int(scene_seed) * 17 + side_salt)
         pool = UNIT_POOLS[fac]
         n_non_lord = max(per_side - 1, 1)
@@ -139,7 +140,12 @@ def build_roster_for_archetype(
         n_fast = min(int(round(fast_20 * scale)), max(n_non_lord // 3, 0))
         n_rng = min(int(round(rng_share * n_non_lord)), max(n_non_lord - n_art - n_fast - 2, 0))
         n_inf = max(n_non_lord - n_art - n_fast - n_rng, 0)
-        rk = pool["rng_held"] if held else pool["rng"]
+        if held:
+            rk = pool["rng_held"]
+        elif rng_mode == "arch" and "rng_arch" in pool:
+            rk = pool["rng_arch"]
+        else:
+            rk = pool["rng"]
         fk = pool["fast_held"] if held else pool["fast"]
         # Draw fixed per-category offsets ONCE so 12x12 and 20x20 pick identical proportional archetypes
         inf_off = srng.randint(0, len(pool["inf"]) - 1)
@@ -158,17 +164,105 @@ def build_roster_for_archetype(
         return keys[:per_side]
 
     return (
-        _one(arch["own"], arch["own_rng"], arch["own_art"], arch["own_fast"], 1),
+        _one(arch["own"], arch["own_rng"], arch["own_art"], arch["own_fast"], 1, rng_mode=str(arch.get("rng_mode", ""))),
         _one(arch["en"], arch["en_rng"], arch["en_art"], arch["en_fast"], 2),
     )
 
 
+_MAP_BLOCKED_CACHE: Dict[str, float] = {}
+_MAP_FOREST_CACHE: Dict[str, float] = {}
+SIM_MAPS_ROOT = Path(__file__).resolve().parents[2] / "sim" / "maps"
+HELD_OUT_EXAM_MAPS = ("kho_wastes_01", "ksl_river_01", "brt_hills_01", "emp_grasslands_01")
+
+
+def discover_captured_maps(
+    max_train_blocked: float = 0.30,
+    max_no_trees_forest: float = 0.15,
+) -> Dict[str, List[str]]:
+    """Dynamically discover all valid captured maps in `sim/maps/` (heights.npz + passable.npz + meta.json).
+    Anchored to repo-root `SIM_MAPS_ROOT` (never cwd-relative!).
+    Returns disjoint `{"train": [...], "exam": [...], "flooded": [...], "with_trees": [...], "skipped_forest": [...]}`:
+      - Maps lacking `trees.npz` with `ground_share.forest > max_no_trees_forest` (0.15) are skipped so
+        heavily forested maps without trunk collision data never skew training or exams.
+      - `HELD_OUT_EXAM_MAPS` stay strictly in `exam`.
+      - Flooded/swamp maps (`blocked_share > max_train_blocked`, e.g. `ksl_river_01`) are excluded from `train`.
+      - All other normal captured maps are deterministically split so ~75% feed `train` and held-out maps stay disjoint."""
+    root = SIM_MAPS_ROOT
+    train_maps: List[str] = []
+    exam_maps: List[str] = []
+    flooded_maps: List[str] = []
+    trees_maps: List[str] = []
+    skipped_forest: List[str] = []
+    if not root.is_dir():
+        return {
+            "train": ["ksl_plains_01"],
+            "exam": list(HELD_OUT_EXAM_MAPS),
+            "flooded": [],
+            "with_trees": [],
+            "skipped_forest": [],
+        }
+    extra_normal: List[str] = []
+    for sub in sorted(root.iterdir()):
+        if not sub.is_dir():
+            continue
+        if not ((sub / "heights.npz").is_file() and (sub / "passable.npz").is_file() and (sub / "meta.json").is_file()):
+            continue
+        nm = sub.name
+        has_trees = (sub / "trees.npz").is_file()
+        if has_trees:
+            trees_maps.append(nm)
+        if nm not in _MAP_FOREST_CACHE:
+            try:
+                meta_j = json.loads((sub / "meta.json").read_text(encoding="utf-8"))
+                _MAP_FOREST_CACHE[nm] = float((meta_j.get("ground_share") or {}).get("forest", 0.0))
+            except Exception:
+                _MAP_FOREST_CACHE[nm] = 0.0
+        fsh = _MAP_FOREST_CACHE[nm]
+        if (not has_trees) and fsh > max_no_trees_forest:
+            skipped_forest.append(nm)
+            continue
+        if nm not in _MAP_BLOCKED_CACHE:
+            try:
+                blk = np.load(sub / "passable.npz")["blocked"]
+                _MAP_BLOCKED_CACHE[nm] = float((blk > 0).mean())
+            except Exception:
+                _MAP_BLOCKED_CACHE[nm] = 1.0
+        bsh = _MAP_BLOCKED_CACHE[nm]
+        if nm in HELD_OUT_EXAM_MAPS:
+            exam_maps.append(nm)
+            if bsh > max_train_blocked:
+                flooded_maps.append(nm)
+        elif bsh > max_train_blocked:
+            flooded_maps.append(nm)
+        elif nm == "ksl_plains_01":
+            train_maps.append(nm)
+        else:
+            extra_normal.append(nm)
+    for idx_m, nm in enumerate(extra_normal):
+        if len(exam_maps) < 3 and len(extra_normal) >= 4 and (idx_m % 4 == 3):
+            exam_maps.append(nm)
+        else:
+            train_maps.append(nm)
+    if not train_maps:
+        train_maps = ["ksl_plains_01"]
+    if not exam_maps:
+        exam_maps = [m for m in HELD_OUT_EXAM_MAPS if m not in skipped_forest] or list(HELD_OUT_EXAM_MAPS)
+    return {
+        "train": train_maps,
+        "exam": exam_maps,
+        "flooded": flooded_maps,
+        "with_trees": trees_maps,
+        "skipped_forest": skipped_forest,
+    }
+
+
 def map_zones(map_name: str, rng: Optional[random.Random] = None) -> Tuple[Dict[str, float], Dict[str, float]]:
-    """Return (own_zone, enemy_zone) for captured or synthetic map."""
-    if map_name in ("ksl_plains_01", "kho_wastes_01", "ksl_river_01"):
-        meta = json.loads((Path("sim/maps") / map_name / "meta.json").read_text(encoding="utf-8"))
+    """Return (own_zone, enemy_zone) for any captured map in `sim/maps/` or synthetic map."""
+    meta_path = SIM_MAPS_ROOT / str(map_name) / "meta.json"
+    if (not SG.is_synth(map_name)) and meta_path.is_file():
+        meta = json.loads(meta_path.read_text(encoding="utf-8"))
         zs = meta.get("game_deployment_zones")
-        if zs:
+        if zs and len(zs) >= 2:
             oz = {"x": float(zs[0]["x"]), "z": float(zs[0]["z"]), "b": float(zs[0]["bearing_deg"]),
                   "front": float(zs[0]["width"]), "depth": float(zs[0]["depth"])}
             ez = {"x": float(zs[1]["x"]), "z": float(zs[1]["z"]), "b": float(zs[1]["bearing_deg"]),
@@ -301,7 +395,7 @@ def legal_plans_for_names(
                 legal.append(False)
                 continue
             tok = cands[k]
-            placed_rev = _deploy_plan_units(rep_keys, rep_pass, own_zone, tok, pname, anchor_info=anchor_info)
+            placed_rev = _deploy_plan_units(rep_keys, rep_pass, own_zone, tok, pname, anchor_info=anchor_info, G=G)
             if not _verify_final_layout(placed_rev, G, own_zone, edge_margin_m=4.0):
                 legal.append(False)
                 continue
@@ -861,7 +955,9 @@ def _deploy_plan_units(
     zx, zz = float(own_zone["x"]), float(own_zone["z"])
     is_rev = plan_name.startswith("REVERSE_SLOPE_")
     is_obl = plan_name in ("OBLIQUE_LEFT", "OBLIQUE_RIGHT")
-    use_corridors = is_rev or plan_name.startswith("HOLD_CREST_") or is_obl
+    # Enable 18m direct-fire corridors on ALL plans (HOLD_CREST, REVERSE_SLOPE, OBLIQUE, CLOSE_TO_MIDRANGE, ASSAULT)
+    # whenever direct-fire shooters exist (apply_corridors_to_standard_rows cleanly no-ops if none exist).
+    use_corridors = True
     edge_pad_f = 4.0
     edge_pad_d = 4.0
     half_f = float(own_zone["front"]) / 2.0 - edge_pad_f
@@ -1051,19 +1147,58 @@ def _deploy_plan_units(
         if fits_retry or not fits:
             placed, fits = placed_retry, fits_retry
 
-    # If terrain ground `G` is provided and any unit in OBLIQUE_* landed on a local rock/bank,
-    # search rigid (df, ds) shifts strictly inside own_zone (preferring smallest shift) for 0 blocked units!
-    if G is not None and is_obl:
+    # Passability check & repair for ALL plans when terrain ground `G` is provided!
+    # 1. For front-edge plans (`CLOSE_TO_MIDRANGE`, `ASSAULT`), search laterally clearest free corridor along the
+    #    front edge (matching `bridge/companion/deploy.py:859-880`).
+    # 2. For ALL plans (`ASSAULT`, `CLOSE_TO_MIDRANGE`, `HOLD_CREST`, `REVERSE_SLOPE`, `OBLIQUE`), if any unit
+    #    lands on a blocked cell, search smallest rigid (ds, df) shift inside own_zone and per-unit passable nudge.
+    if G is not None:
         def _n_blk(pl):
             return sum(1 for u in pl if int(CR._node(G, "blk", u["x"], u["z"])) != 0)
+
+        if plan_name in ("CLOSE_TO_MIDRANGE", "ASSAULT"):
+            # Search lateral shifts along front edge for 0-blocked footprint + clearest forward corridor
+            s_vals = [(float(u["x"]) - zx) * cz - (float(u["z"]) - zz) * sz for u in placed]
+            hs_vals = [_unit_half_extents(u, zb)[0] for u in placed]
+            s_lo_p = min(sv - hsv for sv, hsv in zip(s_vals, hs_vals))
+            s_hi_p = max(sv + hsv for sv, hsv in zip(s_vals, hs_vals))
+            ds_min = -half_f - s_lo_p
+            ds_max = half_f - s_hi_p
+            if ds_max >= ds_min:
+                raw_ds = [0.0, -30.0, 30.0, -60.0, 60.0, -90.0, 90.0, -120.0, 120.0, -150.0, 150.0, ds_min, ds_max]
+                cand_ds = sorted({round(max(ds_min, min(ds_max, d)), 1) for d in raw_ds})
+                best_key = None
+                best_pl = placed
+                for ds in cand_ds:
+                    dx_sh = ds * cz
+                    dz_sh = -ds * sz
+                    cand = [dict(u, x=float(u["x"]) + dx_sh, z=float(u["z"]) + dz_sh) for u in placed]
+                    cand, _ = _clamp_rigid(cand)
+                    n_b = _n_blk(cand)
+                    # Sample 5 forward rays x 6 steps (30..180m) ahead of formation center to score corridor passability
+                    cx_c = sum(float(u["x"]) for u in cand) / max(len(cand), 1)
+                    cz_c = sum(float(u["z"]) for u in cand) / max(len(cand), 1)
+                    corr_blk = 0
+                    for ray_s in (-60.0, -30.0, 0.0, 30.0, 60.0):
+                        for fwd_d in (30.0, 60.0, 90.0, 120.0, 150.0, 180.0):
+                            rx_s = cx_c + ray_s * cz + fwd_d * sz
+                            rz_s = cz_c - ray_s * sz + fwd_d * cz
+                            if int(CR._node(G, "blk", rx_s, rz_s)) != 0:
+                                corr_blk += 1
+                    key = (n_b, corr_blk, abs(ds))
+                    if best_key is None or key < best_key:
+                        best_key = key
+                        best_pl = cand
+                placed = best_pl
 
         if _n_blk(placed) > 0:
             best_pl = placed
             best_cnt = _n_blk(placed)
+            df_cands = (0.0, -20.0, -40.0) if is_rev else (0.0, 20.0, 40.0, 60.0, -20.0, -40.0, -60.0)
             shifts = sorted(
                 ((ds * ds + df * df, ds, df)
-                 for df in (0.0, 20.0, 40.0, 60.0, -20.0, -40.0)
-                 for ds in (0.0, -20.0, 20.0, -40.0, 40.0, -60.0, 60.0, -80.0, 80.0, -100.0, 100.0)),
+                 for df in df_cands
+                 for ds in (0.0, -20.0, 20.0, -40.0, 40.0, -60.0, 60.0, -80.0, 80.0, -100.0, 100.0, -120.0, 120.0, -150.0, 150.0)),
                 key=lambda t: t[0],
             )
             for _, ds, df in shifts:
@@ -1078,13 +1213,13 @@ def _deploy_plan_units(
                     if cnt == 0:
                         break
             placed = best_pl
-            # Step 2: if 1-2 isolated units still touch a rock/tree inside own_zone, nudge ONLY those units
-            # to the nearest passable point inside own_zone with >= 10 m separation from every other unit!
+            # Step 2: if isolated units still touch a rock/cliff inside own_zone, nudge ONLY those units
+            # to the nearest passable point inside own_zone (preferring >= 25m separation, falling back to >= 12m)!
             if _n_blk(placed) > 0:
                 nudge_steps = sorted(
                     ((ds * ds + df * df, ds, df)
-                     for df in (0.0, -10.0, 10.0, -20.0, 20.0, -30.0, 30.0, -40.0, 40.0, -50.0, 50.0)
-                     for ds in (0.0, -10.0, 10.0, -20.0, 20.0, -30.0, 30.0, -40.0, 40.0, -50.0, 50.0)
+                     for df in (0.0, -10.0, 10.0, -20.0, 20.0, -30.0, 30.0, -40.0, 40.0, -50.0, 50.0, -60.0, 60.0, -80.0, 80.0)
+                     for ds in (0.0, -10.0, 10.0, -20.0, 20.0, -30.0, 30.0, -40.0, 40.0, -50.0, 50.0, -60.0, 60.0, -80.0, 80.0)
                      if not (ds == 0.0 and df == 0.0)),
                     key=lambda t: t[0],
                 )
@@ -1093,20 +1228,25 @@ def _deploy_plan_units(
                         continue
                     ux0, uz0 = float(u["x"]), float(u["z"])
                     hs_u, hf_u = _unit_half_extents(u, zb)
-                    for _, ds, df in nudge_steps:
-                        nx = ux0 + ds * cz + df * sz
-                        nz = uz0 - ds * sz + df * cz
-                        sl = (nx - zx) * cz - (nz - zz) * sz
-                        fl = (nx - zx) * sz + (nz - zz) * cz
-                        if abs(sl) + hs_u > half_f or abs(fl) + hf_u > half_d:
-                            continue
-                        if int(CR._node(G, "blk", nx, nz)) != 0:
-                            continue
-                        if any((nx - float(o["x"])) ** 2 + (nz - float(o["z"])) ** 2 < 625.0
-                               for oi, o in enumerate(placed) if oi != ui_idx):
-                            continue
-                        u["x"], u["z"] = nx, nz
-                        break
+                    nudged = False
+                    for min_d2 in (625.0, 144.0):
+                        for _, ds, df in nudge_steps:
+                            nx = ux0 + ds * cz + df * sz
+                            nz = uz0 - ds * sz + df * cz
+                            sl = (nx - zx) * cz - (nz - zz) * sz
+                            fl = (nx - zx) * sz + (nz - zz) * cz
+                            if abs(sl) + hs_u > half_f or abs(fl) + hf_u > half_d:
+                                continue
+                            if int(CR._node(G, "blk", nx, nz)) != 0:
+                                continue
+                            if any((nx - float(o["x"])) ** 2 + (nz - float(o["z"])) ** 2 < min_d2
+                                   for oi, o in enumerate(placed) if oi != ui_idx):
+                                continue
+                            u["x"], u["z"] = nx, nz
+                            nudged = True
+                            break
+                        if nudged:
+                            break
     return placed
 
 
@@ -1124,17 +1264,28 @@ def generate_s1_scenes(
     archs = ARCHETYPES_TRAIN if split == "train" else ARCHETYPES_HELD
     held = split != "train"
 
+    disc = discover_captured_maps()
     if split == "train":
-        # Train maps: ksl_plains_01 + synthetic families ridge / none / shift
-        train_maps = ["ksl_plains_01"] * 4
+        # Train maps: dynamically discovered normal captured maps (excluding flooded >30% blocked) + synth ridge/shift/none
+        cap_tr = disc["train"]
+        train_maps = []
+        # Repeat captured real maps so they make up >= 40% of training scenes even with 12 synth entries
+        rep_cap = max(2, int(math.ceil(16 / max(len(cap_tr), 1))))
+        for _ in range(rep_cap):
+            train_maps.extend(cap_tr)
         for k in range(12):
             train_maps.append(SG.name("train", k, "ridge"))
             train_maps.append(SG.name("train", k, "shift"))
             if k % 3 == 0:
                 train_maps.append(SG.name("train", k, "none"))
     else:
-        # Held-out exam maps: kho_wastes_01, ksl_river_01 + synthetic family low
-        train_maps = ["kho_wastes_01"] * 4 + ["ksl_river_01"] * 4 + [SG.name("held", k, "low") for k in range(8)]
+        # Held-out exam maps: disjoint captured exam maps (down-weighting flooded swamp maps) + synthetic family low
+        cap_ex = disc["exam"]
+        flooded = set(disc["flooded"])
+        train_maps = []
+        for mp_e in cap_ex:
+            train_maps.extend([mp_e] * (2 if mp_e in flooded else 4))
+        train_maps.extend([SG.name("held", k, "low") for k in range(8)])
 
     synth_to_reg = [m for m in set(train_maps) if SG.is_synth(m)]
     if synth_to_reg:
@@ -1276,23 +1427,32 @@ def evaluate_scene_plans(
             atts = []
             en_names = []
             init_ptrs = []
+            crest_xys = []
             bids = []
             for si, pi in chunk:
                 sc = scenes[si]
                 pname = ACTIONS[pi]
                 cands = sc["fd"].get("cands") or []
+                cxy_i = None
                 if pname.startswith("HOLD_CREST_") or pname.startswith("REVERSE_SLOPE_"):
                     rk = int(pname.rsplit("_", 1)[1]) - 1
                     tok = cands[rk] if rk < len(cands) else sc["fd"]["centre"]
+                    if rk < len(cands) and bool(cands[rk].get("valid", False)):
+                        cxy_i = (float(cands[rk]["x"]), float(cands[rk]["z"]))
                 elif pname in ("OBLIQUE_LEFT", "OBLIQUE_RIGHT"):
                     tok = sc["fd"]["centre"]
                 else:
                     tok = sc["fd"]["centre"]
+                G_sc = SG.ground(sc["map"])
                 own_u = _deploy_plan_units(
                     sc["own_keys"], P.units, sc["own_zone"], tok, pname,
-                    anchor_info=sc.get("anchor"), G=SG.ground(sc["map"]),
+                    anchor_info=sc.get("anchor"), G=G_sc,
                 )
-                en_u = _deploy_plan_units(sc["en_keys"], P.units, sc["enemy_zone"], {"x": sc["enemy_zone"]["x"], "z": sc["enemy_zone"]["z"], "b": sc["enemy_zone"]["b"]}, "HOLD_CREST_1")
+                en_u = _deploy_plan_units(
+                    sc["en_keys"], P.units, sc["enemy_zone"],
+                    {"x": sc["enemy_zone"]["x"], "z": sc["enemy_zone"]["z"], "b": sc["enemy_zone"]["b"]},
+                    "HOLD_CREST_1", G=G_sc,
+                )
                 armies.append({
                     "attacker": 1 if sc["task"] == "destroy" else 2,
                     "sides": {
@@ -1303,7 +1463,15 @@ def evaluate_scene_plans(
                 maps.append(sc["map"])
                 atts.append(1 if sc["task"] == "destroy" else 0)
                 en_names.append(sc["enemy_script"])
-                init_ptrs.append("LR" if pname == "CLOSE_TO_MIDRANGE" else ("LS" if pname == "ASSAULT" else "KEEP"))
+                if pname == "CLOSE_TO_MIDRANGE":
+                    init_ptrs.append("LR")
+                elif pname == "ASSAULT":
+                    init_ptrs.append("LM")
+                elif pname.startswith("REVERSE_SLOPE_"):
+                    init_ptrs.append("LS")
+                else:
+                    init_ptrs.append("KEEP")
+                crest_xys.append(cxy_i)
                 bids.append(int(sc["seed"]) + int(seed_offset))
 
             st = scenario.build(armies, P, device=device, per_side=per_side)
@@ -1320,12 +1488,46 @@ def evaluate_scene_plans(
 
             def _opening_cb(st_cur, c_cur, raw_cur, sec_cur):
                 if sec_cur <= 5:
+                    from net.operative import o1_branch as O1B
                     for b_i, ptr in enumerate(init_ptrs):
-                        if opening_done[b_i] or ptr not in ("LR", "LS"):
+                        if opening_done[b_i] or ptr not in ("LR", "LS", "LM"):
                             continue
                         f = c_cur.level.facts(c_cur.wrap, raw_cur, c_cur.setup.card, b_i, sec_cur)
                         if f is not None and not f["melee"]:
                             f4 = O4.enrich_facts_o4(c_cur.level, c_cur.wrap, raw_cur, c_cur.setup.card, b_i, f)
+                            g_op = c_cur.level.geo
+                            g_op.blocked = c_cur.level.blocked[b_i]
+                            g_op.nav = c_cur.level.nav[b_i] if b_i < len(c_cur.level.nav) else None
+                            fc_i = f4["fc"]
+                            if ptr == "LM":
+                                f4["lm"] = g_op._line(c_cur.wrap, fc_i, b_i, 0.0, mode="LM")
+                            elif ptr == "LR":
+                                from net.tactic import raw as TR
+                                S_bi = raw_cur[b_i]
+                                I_tr = TR.I
+                                own_sh_m = (
+                                    (S_bi[:, I_tr["side"]] == 1)
+                                    & (S_bi[:, I_tr["alive"]] > 0)
+                                    & ~(S_bi[:, I_tr["r"]] > 0)
+                                    & (S_bi[:, I_tr["range"]] > 0)
+                                    & (S_bi[:, I_tr["ammo"]] > 0)
+                                )
+                                own_rng_i = (
+                                    float(S_bi[own_sh_m, I_tr["range"]].min().item())
+                                    if bool(own_sh_m.any())
+                                    else 145.0
+                                )
+                                gap_m = max(45.0, own_rng_i - 40.0)
+                                f4["lr"] = g_op._line(c_cur.wrap, fc_i, b_i, gap_m, mode="LR", own_rng=own_rng_i)
+                            elif ptr == "LS" and crest_xys[b_i] is not None:
+                                cx_i, cz_i = float(fc_i["C"][0]), float(fc_i["C"][1])
+                                ex_i, ez_i = float(fc_i["Ec"][0]), float(fc_i["Ec"][1])
+                                f4["ls"] = O1B._safe_ls_zone(
+                                    crest_xys[b_i],
+                                    {"cx": cx_i, "cz": cz_i, "ex": ex_i, "ez": ez_i},
+                                    back_m=REVERSE_BACK_M,
+                                    nav_map=g_op.nav,
+                                )
                             c_cur.level.apply(c_cur.wrap, raw_cur, b_i, ptr, f4, c_cur.units, sec_cur)
                             c_cur.moved_t[b_i] = True
                             opening_done[b_i] = True
@@ -1719,6 +1921,12 @@ def main(argv: Optional[Sequence[str]] = None) -> None:
         print(json.dumps(rep, indent=2))
     elif args.cmd == "train":
         t_all = time.perf_counter()
+        disc = discover_captured_maps()
+        print(
+            f"[S2] Captured maps: train={disc['train']} exam={disc['exam']} "
+            f"with_trees={disc['with_trees']} skipped_forest={disc['skipped_forest']}",
+            flush=True,
+        )
         bud = compute_s1_budget(
             args.r12, args.r20, max_minutes=args.max_minutes,
             n_transfer_scenes=0 if args.skip_transfer else 6,
@@ -1779,18 +1987,20 @@ def main(argv: Optional[Sequence[str]] = None) -> None:
             raise FileNotFoundError("S0-3 anchor checkpoint (weights/strategist/s0_3/final.pt) not found!")
         s03_anc = compute_s03_anchor_for_scenes(scenes, s03_path, P=P, device=args.device, legal_override=L)
 
-        # 5. B1 FeatureMask (sim dead-col + OOR check against real live runs; never mute valid pre-battle
-        # geometry just because historical live runs only covered 1-2 maps!)
+        # 5. B1 FeatureMask on symmetric reflected training distribution `[X, X_ref]` (matching exact StratBranchNet
+        #    training inputs so L<->R anchor/ridge features stay symmetrically alive!)
         b1_info: Dict[str, Any]
         live_rows_all = None
-        std_sim = X.std(axis=0)
+        X_ref_rows = [reflect_s1_sample(X[i], L[i])["x"] for i in range(X.shape[0])]
+        X_sym = np.concatenate([X, np.stack(X_ref_rows, axis=0)], axis=0) if X_ref_rows else X
+        std_sim = X_sym.std(axis=0)
         b1_mask = std_sim >= 1e-6
-        b1_mu = X.mean(axis=0).astype(np.float32)
+        b1_mu = X_sym.mean(axis=0).astype(np.float32)
         if args.live_dirs:
             live_by_b = extract_live_s1_by_battle(args.live_dirs, P.units, max_runs=48)
             if live_by_b:
                 b1_res = B1.compute_mask(
-                    X, live_by_b, binary_cols=S1_BINARY_COLS, col_names=S1_COL_NAMES
+                    X_sym, live_by_b, binary_cols=S1_BINARY_COLS, col_names=S1_COL_NAMES
                 )
                 live_rows_all = np.concatenate(list(live_by_b.values()), axis=0)
                 # For pre-battle S1 (1 row per battle): mute dead_sim and genuine persistent OOR on same-scale runs
@@ -1872,6 +2082,7 @@ def main(argv: Optional[Sequence[str]] = None) -> None:
 
         report = {
             "wall_s": round(time.perf_counter() - t_all, 2),
+            "captured_maps": disc,
             "sigma": round(float(sigma), 4),
             "s03_ckpt": str(s03_path),
             "opening_exec_total": n_exec_tot,

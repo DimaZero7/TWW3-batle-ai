@@ -261,9 +261,24 @@ class Unit:
         # to the enemy at its side (sim.json contact.push_keep_facing, turn.face_melee_why), the default does not
         off = (torch.remainder(_c(raw, "b") - course + 180.0, 360.0) - 180.0).abs()
         arrived = (dist <= reissue.MOVE_M) & (off <= reissue.FACE_DEG)
+        reface_hold = None
         if last is not None:
-            arrived = arrived | (last.kind == O.HOLD)
+            firing_rng = (_c(raw, "range") > 0) & (_c(raw, "fire") > 0)
+            # Never override an explicit HOLD facing (`last.face >= 0`, e.g. from `idle_turn` or `side_on` reflexes)
+            # OR an infantry unit already facing an approaching threat within TURN_S reach!
+            n_ref = f.nearest(f.foe)
+            facing_threat = (
+                (n_ref >= 0) & f.coming(n_ref) & (f.gap_to(n_ref) <= f.reach(n_ref, TURN_S))
+                & (f.off_front(n_ref) <= FRONT_DEG)
+            )
+            arrived = arrived | (
+                (last.kind == O.HOLD)
+                & ((off <= FRONT_DEG) | f.melee | firing_rng | (last.face >= 0) | facing_threat)
+            )
+            reface_hold = base & in_frame & ~arrived & (last.kind == O.HOLD) & ~f.melee & (off > FRONT_DEG)
         o = _set(o, base & in_frame & arrived, O.HOLD, x=x, z=z, run=False, face=-1.0)
+        if reface_hold is not None:
+            o = _set(o, reface_hold, O.HOLD, x=x, z=z, run=False, face=course)
         # melee_still: in melee, nobody touching - stand as it is
         o = _set(o, base & f.melee & (j < 0), O.HOLD, x=x, z=z, run=False, face=-1.0)
         if self.taken:
@@ -308,7 +323,13 @@ class Unit:
         if bool((att_go & is_rng & ammo_ok & ~f.melee).any()):
             tc = tgt.clamp(min=0)
             d_tgt = torch.sqrt((x.gather(1, tc) - x) ** 2 + (z.gather(1, tc) - z) ** 2)
-            too_far = att_go & is_rng & ammo_ok & ~f.melee & (d_tgt > rng_val)
+            if self.shooter_calm and last is not None:
+                # Calm mode range-edge hysteresis: do not flip ATTACK <-> MOVE on 1-2m boundary jitter
+                same_att = (last.kind == O.ATTACK) & (last.target == tgt)
+                eff_lim = torch.where(same_att, rng_val + 12.0, rng_val)
+                too_far = att_go & is_rng & ammo_ok & ~f.melee & (d_tgt > eff_lim)
+            else:
+                too_far = att_go & is_rng & ammo_ok & ~f.melee & (d_tgt > rng_val)
             if self.shooter_calm:
                 # Calm mode: hold quietly in frame without rotating HOLD(face=bearing) spam as distant enemy walks
                 keep_f = last.face if (last is not None) else torch.full_like(x, -1.0)
@@ -321,7 +342,8 @@ class Unit:
             if self.no_shooter_stack:
                 # Zero shooter stacking: while marching outside its firing frame (~in_frame) AND either far from
                 # its frame (>22m) or crowded near another standing friendly shooter (<24m), keep O.MOVE to its
-                # assigned frame instead of stopping mid-choke to shoot — UNLESS an enemy is dangerously close (<=75m).
+                # assigned frame instead of stopping mid-choke to shoot — UNLESS an enemy is dangerously close (<=75m)
+                # or (in calm mode) the shooter is already actively firing (`last.kind == O.ATTACK`).
                 sh_att = att_go & is_rng & ammo_ok & ~f.melee & ~too_far
                 if bool((sh_att & ~in_frame).any()):
                     B_n, N_n = x.shape
@@ -332,7 +354,12 @@ class Unit:
                     big = torch.full_like(d_cc, 1e9)
                     d_ally_sh = torch.where(ally_sh, d_cc, big).amin(2)
                     d_near_en = torch.where(f.foe, d_cc, big).amin(2)
-                    keep_move = sh_att & ~in_frame & ((dist > 22.0) | (d_ally_sh < 24.0)) & (d_near_en > 75.0)
+                    already_firing = (
+                        (last.kind == O.ATTACK)
+                        if (self.shooter_calm and last is not None)
+                        else torch.zeros_like(own)
+                    )
+                    keep_move = sh_att & ~in_frame & ~already_firing & ((dist > 22.0) | (d_ally_sh < 24.0)) & (d_near_en > 75.0)
                     o = _set(o, keep_move, O.MOVE, x=ar["x"], z=ar["z"], run=run_to, face=course)
         # attack round the target's flank (drill T0-2; module doc 'attack'): WALK to P, then the attack above
         ap = order.get("approach")
@@ -352,7 +379,7 @@ class Unit:
         # the reflexes
         if self.turn:
             n = f.nearest(f.foe)
-            standing_in = base & (skill != COUNTER) & in_frame & ~f.melee & (n >= 0)
+            standing_in = base & (skill != COUNTER) & in_frame & ~f.melee & ~(is_rng & (_c(raw, "fire") > 0)) & (n >= 0)
             side_on = standing_in & f.coming(n) & (f.gap_to(n) <= f.reach(n, TURN_S)) & (f.off_front(n) > FRONT_DEG)
             o = _set(o, side_on, O.HOLD, x=x, z=z, run=False, face=f.bearing(n))
         # retreat reflex ('Укрыться') for loaded shooters out of melee:
@@ -383,27 +410,39 @@ class Unit:
             enter_wd = can_wd & ~screened & f.coming(n_r) & (gap_nr <= r_enter)
             was_wd = (last.kind == O.WITHDRAW) if last is not None else torch.zeros_like(own)
             stay_wd = can_wd & ~screened & was_wd & (gap_nr < r_exit)
+            if self.shooter_calm and last is not None:
+                # Anti-flicker withdraw commitment: if shooter is mid-withdraw and ANY standing foe is still
+                # <= 42m (even if briefly touching an ally `m=1`) and shooter hasn't reached last withdraw point,
+                # finish the withdraw smoothly instead of ping-ponging WITHDRAW <-> ATTACK every second!
+                n_any = f.nearest(f.foe)
+                still_moving_wd = ((last.x - x) ** 2 + (last.z - z) ** 2) > (10.0 ** 2)
+                hold_wd = own & is_rng & ammo_ok & ~f.melee & was_wd & still_moving_wd & (n_any >= 0) & (f.gap_to(n_any) <= 42.0)
+                stay_wd = stay_wd | hold_wd
             threat = enter_wd | stay_wd
             if bool(threat.any()):
-                nc = n_r.clamp(min=0)
+                n_use = torch.where(n_r >= 0, n_r, f.nearest(f.foe))
+                nc = n_use.clamp(min=0)
                 wx, wz = x - x.gather(1, nc), z - z.gather(1, nc)
                 wn = torch.sqrt(wx * wx + wz * wz).clamp(min=1e-6)
                 dst_x, dst_z = x + wx / wn * wd_dist, z + wz / wn * wd_dist
+                wd_face = f.bearing(n_use)
                 if last is not None:
                     keep_pt = stay_wd & ((last.x - x) ** 2 + (last.z - z) ** 2 > reissue.MOVE_M ** 2)
                     dst_x = torch.where(keep_pt, last.x, dst_x)
                     dst_z = torch.where(keep_pt, last.z, dst_z)
-                o = _set(o, threat, O.WITHDRAW, x=dst_x, z=dst_z, run=True, face=-1.0)
-        # idle ranged facing reflex: after WITHDRAW / target loss, turn stationary non-firing shooter on HOLD
-        # toward the nearest live seen enemy whenever off-front >= threshold (30 deg legacy; 45 deg in shooter_calm,
-        # preserving last.face on HOLD so HOLD(face=b) -> HOLD(face=-1) never emits a duplicate order!).
+                    wd_face = torch.where(keep_pt & (last.face >= 0), last.face, wd_face)
+                o = _set(o, threat, O.WITHDRAW, x=dst_x, z=dst_z, run=True, face=wd_face)
+        # idle ranged facing reflex: after WITHDRAW / target loss / zone shift, turn stationary non-firing shooter
+        # on HOLD toward the nearest live seen enemy whenever off-front >= threshold (30 deg legacy; 45 deg in
+        # shooter_calm, and ALWAYS turn if facing >= 60 deg backwards regardless of distance!).
         if bool((own & is_rng & ~f.melee & (o.kind == O.HOLD) & (o.face < 0)).any()):
             n_s = f.nearest(f.foe)
             turn_deg = 45.0 if self.shooter_calm else 30.0
-            near_ok = (f.gap_to(n_s) <= rng_val + 40.0) if self.shooter_calm else torch.ones_like(own)
+            off_s = f.off_front(n_s)
+            near_ok = ((f.gap_to(n_s) <= rng_val + 40.0) | (off_s >= 60.0)) if self.shooter_calm else torch.ones_like(own)
             idle_turn = (own & is_rng & ~f.melee & (o.kind == O.HOLD) & (o.face < 0)
                          & ~(_c(raw, "fire") > 0) & ~(_c(raw, "mv") > 0)
-                         & (n_s >= 0) & near_ok & (f.off_front(n_s) >= turn_deg))
+                         & (n_s >= 0) & near_ok & (off_s >= turn_deg))
             o = _set(o, idle_turn, O.HOLD, x=x, z=z, run=False, face=f.bearing(n_s))
             if self.shooter_calm and last is not None:
                 # Preserve last HOLD facing when staying on HOLD to prevent HOLD(face=b) <-> HOLD(face=-1) flip!
@@ -413,7 +452,7 @@ class Unit:
         # infantry toward nearest seen enemy (>= 45 deg off-front), or toward honest last-seen forest-entry bearing
         # (forest_face) when no closer visible enemy (<= 120m) demands facing. Yields to turn reflex & contact ATTACK.
         if self.idle_face_infantry:
-            inf_cand = (own & ~is_rng & (skill == HOLD) & in_frame & ~f.melee
+            inf_cand = (own & ~is_rng & (skill == HOLD) & ~f.melee
                         & (o.kind == O.HOLD) & (o.face < 0) & ~(_c(raw, "mv") > 0) & (j < 0))
             if bool(inf_cand.any()):
                 n_s = f.nearest(f.foe)

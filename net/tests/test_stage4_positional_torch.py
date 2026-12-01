@@ -545,3 +545,444 @@ def test_8_astra_must_fix_regressions(tmp_path, monkeypatch):
     m_res = B1.compute_mask(sim_b, live3, binary_cols=[1], persist_battle_frac=0.50, exempt_single_matchup_cols=[0, 1])
     assert m_res["mask"].tolist() == [False, True, True, False], f"Unexpected small-set B1 mask: {m_res['reasons']}"
     assert m_res["reasons"][0] == "dead_sim" and m_res["reasons"][3] == "oor_persistent"
+
+
+def test_9_battle_polish_and_positional_fixes(tmp_path, monkeypatch):
+    """Verifies all 5 live-battle polish & positional-intelligence fixes (7 checks):
+      1. ASSAULT -> initial_op_ptr='LM' (no backward LS stutter!), ONLY REVERSE_SLOPE_* -> 'LS'.
+      2. Cohesive G2 shooter follow on LR/LM (18m <= gap(G0_rear, G2_front) <= 75m, facing enemy).
+      3. Group-level 28m G2 deadband keeps firing G2 frozen on small zone jitter.
+      4. 18m direct-fire corridors enabled on ASSAULT & CLOSE_TO_MIDRANGE when handgunners exist (sim & live).
+      5. Valley/pit avoidance steers away from a -25m pit onto higher flank ground.
+      6. ROLL_UP_FLANK masked out when all G0/G3 melee are engaged (no free flankers).
+      7. anchor_L/R genuinely non-zero on real maps (ksl_plains_01, kho_wastes_01) & disjoint multi-map discovery.
+    """
+    from bridge.companion import deploy as DP
+    from bridge.companion.tactic_chain import TacticChain
+    from net.common import anchor as ANC
+    from net.common import battle_plan as BP
+    from net.common import branch_rollout as BR
+    from net.operative import nav as NAV
+    from net.operative import o1_branch as O1B
+    from net.strategist import crest as CR
+    from net.strategist import s1_branch as S1B
+    from net.tactic import ckpt as TC
+    from sim.params import load as load_params
+
+    P = load_params()
+    doc_plains = _make_map_doc("ksl_plains_01")
+    own_u = [u for u in doc_plains["units"] if u["side"] == 1]
+    en_u = [u for u in doc_plains["units"] if u["side"] == 2]
+
+    # 1. ASSAULT sets initial_op_ptr='LM' (NEVER 'LS'!), ONLY REVERSE_SLOPE_* -> 'LS', HOLD_CREST/OBLIQUE -> 'KEEP'
+    bp_ass = BP.plan_from_s1_action("ASSAULT", own_u, en_u, P.units, task="hold")
+    bp_cls = BP.plan_from_s1_action("CLOSE_TO_MIDRANGE", own_u, en_u, P.units, task="hold")
+    bp_hc = BP.plan_from_s1_action("HOLD_CREST_1", own_u, en_u, P.units, task="hold")
+    bp_ob = BP.plan_from_s1_action("OBLIQUE_LEFT", own_u, en_u, P.units, task="hold")
+    bp_rs = BP.plan_from_s1_action("REVERSE_SLOPE_1", own_u, en_u, P.units, task="hold")
+    assert bp_ass.initial_op_ptr == "LM" and bp_ass.initial_op_ptr != "LS"
+    assert bp_cls.initial_op_ptr == "LR"
+    assert bp_hc.initial_op_ptr == "KEEP"
+    assert bp_ob.initial_op_ptr == "KEEP"
+    assert bp_rs.initial_op_ptr == "LS"
+
+    tac_ckpt = Path("weights/tactic/s4_c1_v2/final.pt")
+    if tac_ckpt.is_file():
+        monkeypatch.setenv("BAI_RANGED_GROUP", "1")
+        tac_net, _, _ = TC.restore(str(tac_ckpt), "cpu")
+        o2_net = O1B.OpBranchNet(n_actions=O1B.N_MANEUVERS).eval()
+        plans_ass = {doc_plains["batch"]: bp_ass.to_dict()}
+        ch_ass = TacticChain(tac_net.eval(), greedy=True, device="cpu", op_net=o2_net, op_kind=O1B.KIND_O1_BRANCH, plans=plans_ass)
+        ch_ass.decide(dict(doc_plains, t=0))
+        notes_a = ch_ass.log_extra().get("op") or []
+        assert notes_a and notes_a[0]["o1_maneuver"] == "ASSAULT_FRONT" and notes_a[0]["exec_ptr"] == "LM", (
+            f"ASSAULT opening must execute ASSAULT_FRONT/LM, got {notes_a}"
+        )
+
+    # 2. G2 shooters cohesively follow G0 (18m <= gap(G0_rear, G2_front) <= 75m, facing enemy)
+    tac_p = _load_tac_player("cpu")
+    st, card, maps = BR.build_showcase_batch(1, per_side=20, map_name="ksl_plains_01", P=P, device="cpu", attacker=1)
+    u = st.u
+    own1 = (u["side"][0] == 1) & (u["men"][0] > 0)
+    is_sh = own1 & (u["range"][0] > 0)
+    is_mel = own1 & ~is_sh & ~u["lord"][0]
+    en2 = (u["side"][0] == 2) & (u["men"][0] > 0)
+    # Place G0 advanced to x=+50, enemy at x=+160, while G2 stranded 150m behind G0 at x=-100 facing backwards (270 deg)!
+    # Align Z around 0 so the army-enemy axis is cleanly +X (90 deg) regardless of map deployment orientation.
+    mel_idx = is_mel.nonzero()[:, 0].tolist()
+    sh_idx = is_sh.nonzero()[:, 0].tolist()
+    en_idx = en2.nonzero()[:, 0].tolist()
+    for k, i in enumerate(mel_idx):
+        u["x"][0, i] = 50.0
+        u["z"][0, i] = (k - len(mel_idx) / 2.0) * 14.0
+    for k, i in enumerate(sh_idx):
+        u["x"][0, i] = -100.0
+        u["z"][0, i] = (k - len(sh_idx) / 2.0) * 14.0
+        u["b"][0, i] = 270.0
+    for k, i in enumerate(en_idx):
+        u["x"][0, i] = 160.0
+        u["z"][0, i] = (k - len(en_idx) / 2.0) * 12.0
+    u["vis"][0, en2] = True
+    ctrl = BR.StackController(st, card, P, tac_p, att=[1], map_names=maps, visible=True)
+    raw = ctrl.seer.raw(st)
+    ctrl.tick_tactic(st, raw)
+    # Set current order to LR (like after PRESS_BATTERY / ADVANCE_MIDRANGE!) and verify step_o1_ranged_follow advances G2!
+    ctrl.level.order[0] = {"skill": 0, "ptr": "LR", "zone": (50.0, 0.0, 90.0), "goal": (50.0, 0.0), "born": 0.0}
+    _, facts_f = O1B.extract_o1_from_sim(st, ctrl, 0)
+    followed = O1B.step_o1_ranged_follow(ctrl.level, ctrl.wrap, raw, card, 0, ctrl.units, facts_f, exec_man="ADVANCE_MIDRANGE")
+    assert followed is True, "G2 shooters stranded 150m behind G0 on LR MUST follow G0 cohesively!"
+    tac = ctrl.tac
+    h2 = float(tac.heading[2].item())
+    assert abs((h2 - 90.0 + 180.0) % 360.0 - 180.0) < 25.0, f"G2 must face enemy (~90 deg), got {h2:.1f}"
+    r2_sl = (tac.mine[2] & tac.fr_on[2]).nonzero()[:, 0].tolist()
+    g0_rear_x = 50.0 - 4.0
+    g2_cx_new = float(tac.cx[2].item())
+    g2_front_x = max(g2_cx_new + float(tac.fr["f"][2, j].item()) + 4.0 for j in r2_sl)
+    gap_g0_g2 = g0_rear_x - g2_front_x
+    assert 17.9 <= gap_g0_g2 <= 75.0, f"Expected 18m <= gap(G0_rear, G2_front) <= 75m, got {gap_g0_g2:.1f}m"
+
+    # 3. Group-level 28m G2 stability deadband freezes G2 on small (<28m) jitter when firing & safe
+    st3, card3, maps3 = BR.build_showcase_batch(1, per_side=20, map_name="ksl_plains_01", P=P, device="cpu", attacker=2)
+    u3 = st3.u
+    own3 = (u3["side"][0] == 1) & (u3["men"][0] > 0)
+    sh3 = own3 & (u3["range"][0] > 0)
+    mel3 = own3 & ~sh3 & ~u3["lord"][0]
+    en3 = (u3["side"][0] == 2) & (u3["men"][0] > 0)
+    # Place G0 at x=+10, G2 cleanly behind G0 at x=-50, enemies at x=+70 (in 145m firing range & >45m safe!)
+    mel3_idx = mel3.nonzero()[:, 0].tolist()
+    sh3_idx = sh3.nonzero()[:, 0].tolist()
+    en3_idx = en3.nonzero()[:, 0].tolist()
+    for k, i in enumerate(mel3_idx):
+        u3["x"][0, i] = 10.0
+        u3["z"][0, i] = (k - len(mel3_idx) / 2.0) * 14.0
+    for k, i in enumerate(sh3_idx):
+        u3["x"][0, i] = -50.0
+        u3["z"][0, i] = (k - len(sh3_idx) / 2.0) * 14.0
+    for k, i in enumerate(en3_idx):
+        u3["x"][0, i] = 70.0
+        u3["z"][0, i] = (k - len(en3_idx) / 2.0) * 12.0
+    u3["b"][0, own3] = 90.0
+    u3["vis"][0, en3] = True
+    ctrl3 = BR.StackController(st3, card3, P, tac_p, att=[0], map_names=maps3, visible=True)
+    raw3 = ctrl3.seer.raw(st3)
+    ctrl3.tick_tactic(st3, raw3)
+    # Establish valid non-overlapping G0/G2 zones via an initial move, then apply a small +14m G0 jitter:
+    ctrl3.level.geo._apply(ctrl3.wrap, raw3, 0, (10.0, 0.0, 90.0), ctrl3.units, allow_ranged_retire=False)
+    g2_before = (float(ctrl3.tac.cx[2].item()), float(ctrl3.tac.cz[2].item()))
+    # Small +14m G0 zone jitter: G2 proposed shift is <28m -> G2 MUST stay frozen!
+    ctrl3.level.geo._apply(ctrl3.wrap, raw3, 0, (float(ctrl3.tac.cx[0].item()) + 14.0, float(ctrl3.tac.cz[0].item()), 90.0), ctrl3.units, allow_ranged_retire=False)
+    g2_after = (float(ctrl3.tac.cx[2].item()), float(ctrl3.tac.cz[2].item()))
+    assert math.hypot(g2_after[0] - g2_before[0], g2_after[1] - g2_before[1]) < 1e-3, (
+        f"28m deadband failed to freeze firing G2 on 14m jitter: {g2_before} -> {g2_after}"
+    )
+
+    # 4. 18m direct-fire corridors enabled on ASSAULT & CLOSE_TO_MIDRANGE when handgunners exist (sim & live)
+    oz_p, _ = S1B.map_zones("ksl_plains_01")
+    G_p = CR.ground("ksl_plains_01")
+    fd_p = CR.find(G_p, oz_p, 10)
+    own_keys_20 = [u_i["key"] for u_i in own_u]
+    for pname in ("ASSAULT", "CLOSE_TO_MIDRANGE"):
+        placed_sim = S1B._deploy_plan_units(own_keys_20, P.units, oz_p, fd_p["centre"], pname, G=G_p)
+        # Inward +-9 deg angled Row 1 melee proves 18m Mini-Chevron corridors were built!
+        angled = [
+            u_i for u_i in placed_sim
+            if (not u_i["general"])
+            and abs((float(u_i["b"]) - float(oz_p["b"]) + 180.0) % 360.0 - 180.0) >= 8.0
+        ]
+        assert len(angled) >= 2, f"Expected 18m corridors (+-9 deg flankers) on {pname} in sim, got {len(angled)}"
+
+        # Verify live bridge StrategistS1Branch ALSO enables corridors on ASSAULT & CLOSE_TO_MIDRANGE!
+        net_p = S1B.StratBranchNet(in_dim=S1B.S1_FEAT_DIM, n_actions=S1B.N_ACTIONS).eval()
+        with torch.no_grad():
+            net_p.head.weight.zero_()
+            net_p.head.bias.zero_()
+            net_p.head.bias[S1B.ACTIONS.index(pname)] = 10.0
+        ck_p = tmp_path / f"s2_corr_{pname}.pt"
+        S1B.save_s1_branch(ck_p, net_p)
+        strat_p = DP.make(str(ck_p), task="hold", device="cpu")
+        _, rec_p = strat_p.decide(doc_plains)
+        assert rec_p["plan_name"] == pname and rec_p["errors"] == 0
+        angled_live = [
+            nm for nm, pl in rec_p["places"].items()
+            if (not nm.endswith("_lord"))
+            and abs((float(pl[2]) - float(oz_p["b"]) + 180.0) % 360.0 - 180.0) >= 8.0
+        ]
+        assert len(angled_live) >= 2, f"Expected 18m corridors on {pname} in live deploy.py, got {angled_live}"
+
+    # 5. Pit avoidance steers away from a -25m lowland pit onto higher flank ground (both LR and LM!)
+    H_pit = np.full((1025, 1025), 220.0, dtype=np.float64)
+    B_pit = np.zeros((1025, 1025), dtype=np.uint8)
+    # Create a -25m deep river pit across center z in [-65..+65] (iz=447..577), x in [-60..+120] (ix=452..632),
+    # while flanks z <= -75 and z >= +75 sit on elevated +10m ridges (230m)!
+    H_pit[447:578, 452:633] = 195.0
+    H_pit[340:440, 452:633] = 230.0
+    H_pit[585:685, 452:633] = 230.0
+    nav_pit = NAV.NavMap(blocked=(B_pit, -512.0, -512.0, 1.0), heights=(H_pit, -512.0, -512.0, 1.0))
+    for mode in ("LR", "LM"):
+        rx, rz, _, info_pit = nav_pit.refine_zone(
+            (-180.0, 0.0), (20.0, 0.0, 90.0), (200.0, 0.0),
+            [-40.0, 0.0, 40.0], [0.0, 0.0, 0.0], mode=mode,
+        )
+        assert nav_pit.height_at(rx, rz) >= 215.0, (
+            f"Pit avoidance ({mode}) failed to escape -25m pit (h={nav_pit.height_at(rx, rz):.1f} at ({rx:.1f},{rz:.1f}), info={info_pit})"
+        )
+        assert abs(rz) >= 60.0, f"Expected lateral flank shift around pit ({mode}), got z={rz:.1f}"
+
+    # 6. ROLL_UP_FLANK is masked out when NO free G0 flankers exist while enemy fast units keep G3 on guard!
+    st6, card6, maps6 = BR.build_showcase_batch(1, per_side=20, map_name="ksl_plains_01", P=P, device="cpu", attacker=1)
+    ctrl6 = BR.StackController(st6, card6, P, tac_p, att=[1], map_names=maps6, visible=True)
+    raw6 = ctrl6.seer.raw(st6)
+    ctrl6.tick_tactic(st6, raw6)
+    # Engage ALL G0 melee units (`m = True`), leaving G3 escorts free while enemy fast units are alive ->
+    # G3 MUST stay on shooter guard and NOT be grabbed by ROLL_UP_FLANK!
+    g0_m = ctrl6.tac.mine[0].nonzero()[:, 0].tolist()
+    for si in g0_m:
+        st6.u["m"][0, si] = True
+    st6.u["vis"][0, st6.u["side"][0] == 2] = True
+    tr6 = O1B.O1Tracker()
+    tr6.contact_start_sec = 0.0
+    ctrl6.sec = 40
+    _, facts6 = O1B.extract_o1_from_sim(st6, ctrl6, 0, had_contact=True, tracker=tr6)
+    assert facts6["has_free_flanker"] is False
+    assert O1B.legal_o1_maneuvers(facts6)[O1B.MANEUVERS.index("ROLL_UP_FLANK")] is False
+
+    # 7. anchor_L/R genuinely non-zero on real maps & reflected S2 training features (NOT dead_sim!) + 10-map split
+    for mp in ("ksl_plains_01", "kho_wastes_01"):
+        oz_m, _ = S1B.map_zones(mp)
+        G_m = CR.ground(mp)
+        fd_m = CR.find(G_m, oz_m, 10)
+        anc_m = S1B._plan_anchor_info(fd_m, G_m, oz_m)
+        assert max(anc_m["anchor_L"], anc_m["anchor_R"]) > 0.0, f"Expected non-zero flank anchor on {mp}, got {anc_m}"
+    disc = S1B.discover_captured_maps()
+    assert set(disc["train"]).isdisjoint(set(disc["exam"])), f"Train/exam map pools overlap: {disc}"
+    assert "ksl_river_01" not in disc["train"], "Flooded ksl_river_01 (>30% blocked) must not enter train pool!"
+    assert len(disc["train"]) >= 4 and len(disc["exam"]) >= 3, f"Expected active multi-map split: {disc}"
+    for m_for in ("emp_forest_01", "emp_grasslands_01", "ksl_mountains_01"):
+        assert m_for in disc["skipped_forest"], f"Forested map {m_for} (>15% forest without trees.npz) must be skipped: {disc}"
+    sc_tr = S1B.generate_s1_scenes(12, split="train", per_side=12)
+    X_tr = np.stack([s["features"] for s in sc_tr], axis=0)
+    X_sym = np.concatenate([X_tr, np.stack([S1B.reflect_s1_sample(s["features"], np.asarray(s["legal"], dtype=bool))["x"] for s in sc_tr], axis=0)], axis=0)
+    assert float(X_sym[:, 50].std()) > 1e-4 and float(X_sym[:, 51].std()) > 1e-4, "anchor_L/R must NOT be dead_sim!"
+    assert float(X_sym[:, 5].std()) > 1e-4, "own_eff_rng (col 5) must NOT be dead_sim!"
+
+    # 8. Opus P0/P1 catches: HOLD latch does not freeze unit facing 160 deg backwards, WITHDRAW sets face toward threat,
+    #    and actively firing shooter is excluded from `turn` reflex.
+    from net.unit import scripts as SC
+    from net.unit import view as V
+    from sim import orders as O
+    Iv = V.I
+    raw_u = torch.zeros((1, 2, len(V.RAW)))
+    raw_u[0, 0, Iv["side"]] = 1.0; raw_u[0, 0, Iv["alive"]] = 1.0
+    raw_u[0, 0, Iv["front"]] = 30.0; raw_u[0, 0, Iv["depth"]] = 8.0
+    raw_u[0, 1, Iv["side"]] = 2.0; raw_u[0, 1, Iv["alive"]] = 1.0; raw_u[0, 1, Iv["vis"]] = 1.0
+    raw_u[0, 1, Iv["front"]] = 30.0; raw_u[0, 1, Iv["depth"]] = 8.0
+    ar_u = {"x": torch.zeros((1, 2)), "z": torch.zeros((1, 2)), "b": torch.zeros((1, 2)),
+            "front": torch.full((1, 2), 48.0), "depth": torch.full((1, 2), 48.0)}
+    own_u2 = torch.tensor([[True, False]])
+    last_h = O.hold(1, 2, "cpu")
+    last_h.kind[0, 0] = O.HOLD
+    # 8a: Infantry in frame, last.kind==HOLD, facing 165 deg backwards while course=0 -> MUST emit HOLD(face=0.0)!
+    raw_u[0, 0, Iv["b"]] = 165.0
+    raw_u[0, 1, Iv["z"]] = 120.0
+    o_reface = SC.Unit(shooter_calm=True).intend(
+        raw_u, {"skill": torch.tensor([[SC.HOLD, SC.HOLD]]), "area": ar_u,
+                "target": torch.tensor([[-1, -1]], dtype=torch.long),
+                "pace": torch.zeros((1, 2), dtype=torch.long), "last": last_h}, own_u2,
+    )
+    assert int(o_reface.kind[0, 0]) == O.HOLD and abs(float(o_reface.face[0, 0]) - 0.0) < 1e-3, (
+        f"Backwards unit stuck on HOLD latch must reface to course=0, got kind={int(o_reface.kind[0, 0])} face={float(o_reface.face[0, 0])}"
+    )
+    # 8b: Actively firing shooter on HOLD with side-approaching enemy (gap=45m: outside 38m withdraw, inside turn reach)
+    #     -> MUST NOT be interrupted by `turn` reflex!
+    raw_f = raw_u.clone()
+    raw_f[0, 0, Iv["range"]] = 145.0; raw_f[0, 0, Iv["ammo"]] = 20.0; raw_f[0, 0, Iv["fire"]] = 1.0; raw_f[0, 0, Iv["b"]] = 0.0
+    raw_f[0, 1, Iv["x"]] = 75.0; raw_f[0, 1, Iv["z"]] = 0.0; raw_f[0, 1, Iv["vx"]] = -6.0; raw_f[0, 1, Iv["run"]] = 6.0
+    o_nof = SC.Unit(shooter_calm=True).intend(
+        raw_f, {"skill": torch.tensor([[SC.HOLD, SC.HOLD]]), "area": ar_u,
+                "target": torch.tensor([[-1, -1]], dtype=torch.long),
+                "pace": torch.zeros((1, 2), dtype=torch.long), "last": last_h}, own_u2,
+    )
+    assert int(o_nof.kind[0, 0]) == O.HOLD and float(o_nof.face[0, 0]) < 0.0, (
+        f"Actively firing shooter must NOT be turned by reflex! kind={int(o_nof.kind[0, 0])} face={float(o_nof.face[0, 0])}"
+    )
+    # 8c: WITHDRAW reflex sets face toward threat (bearing ~0 deg) instead of -1!
+    raw_w = raw_u.clone()
+    raw_w[0, 0, Iv["range"]] = 145.0; raw_w[0, 0, Iv["ammo"]] = 20.0; raw_w[0, 0, Iv["b"]] = 0.0
+    raw_w[0, 1, Iv["z"]] = 35.0; raw_w[0, 1, Iv["vz"]] = -5.0  # closing at gap=27m <= 38m
+    o_wd = SC.Unit(shooter_calm=True).intend(
+        raw_w, {"skill": torch.tensor([[SC.ATTACK, SC.HOLD]]), "area": ar_u,
+                "target": torch.tensor([[1, -1]], dtype=torch.long),
+                "pace": torch.zeros((1, 2), dtype=torch.long), "last": last_h}, own_u2,
+    )
+    assert int(o_wd.kind[0, 0]) == O.WITHDRAW and abs(float(o_wd.face[0, 0]) - 0.0) < 1.0, (
+        f"WITHDRAW must set face toward threat (~0 deg), got kind={int(o_wd.kind[0, 0])} face={float(o_wd.face[0, 0])}"
+    )
+
+
+def test_pre_gpu_8_fixes_unit_verification():
+    """Verify all pre-GPU review fixes:
+      1. Passability on gen_mountains_01 and ksl_mountains_01 for ASSAULT & CLOSE_TO_MIDRANGE (0 blocked centers).
+      2. idle_turn (shooter) and side_on (infantry) hold facing across 4 ticks without oscillating back to course.
+      3. avoid_pit_xy across ALL 10 captured maps: 5-point formation footprint always passable + start_h only.
+      4. G3 never released into ROLL_UP_FLANK while standing G2 shooters exist AND en_fast_active (even if released=True),
+         and shattered fast enemies excluded in State variant.
+      5. Lord ATTACK gate parity (hp >= 0.65 and n35 >= 2 in mode='group') in BOTH lord.py and lord_script.py."""
+    from bridge.companion import lord_script as LS
+    from net.common import branch_rollout as BR
+    from net.operative import nav as NAV
+    from net.operative import o1_branch as O1B
+    from net.strategist import crest as CR
+    from net.strategist import s1_branch as S1B
+    from net.tactic import pin as PN
+    from net.unit import lord as LD
+    from net.unit import scripts as SC
+    from net.unit import view as V
+    from sim import orders as O
+    from sim.params import load as load_params
+
+    P = load_params()
+
+    # 1. Passability on gen_mountains_01 & ksl_mountains_01 for ASSAULT and CLOSE_TO_MIDRANGE (12x12 and 20x20)
+    keys_12 = ["wh_main_emp_cha_general_0"] + ["wh_main_emp_inf_halberdiers"] * 7 + ["wh_main_emp_inf_handgunners"] * 4
+    keys_20 = ["wh_main_emp_cha_general_0"] + ["wh_main_emp_inf_halberdiers"] * 13 + ["wh_main_emp_inf_handgunners"] * 6
+    for mp in ("gen_mountains_01", "ksl_mountains_01"):
+        oz_m, _ = S1B.map_zones(mp)
+        G_m = CR.ground(mp)
+        fd_m = CR.find(G_m, oz_m, 10)
+        for keys_u in (keys_12, keys_20):
+            for pname in ("ASSAULT", "CLOSE_TO_MIDRANGE", "HOLD_CREST_1"):
+                pl = S1B._deploy_plan_units(keys_u, P.units, oz_m, fd_m["centre"], pname, G=G_m)
+                n_blk = sum(1 for u in pl if int(CR._node(G_m, "blk", u["x"], u["z"])) != 0)
+                assert n_blk == 0, f"{mp} {pname} ({len(keys_u)}u) had {n_blk} unit centers in blocked cells!"
+
+    # 2. Multi-tick idle_turn (shooter) & side_on (infantry): ZERO oscillation back to frame course=0!
+    Iv = V.I
+    ar_u = {"x": torch.zeros((1, 2)), "z": torch.zeros((1, 2)), "b": torch.zeros((1, 2)),
+            "front": torch.full((1, 2), 48.0), "depth": torch.full((1, 2), 48.0)}
+    own_u2 = torch.tensor([[True, False]])
+    unit_sc = SC.Unit(shooter_calm=True)
+
+    # 2a: Calm shooter idle_turn toward enemy at +x (bearing 90 deg) -> must stay at 90 deg for 4 ticks!
+    raw_s = torch.zeros((1, 2, len(V.RAW)))
+    raw_s[0, 0, Iv["side"]] = 1.0; raw_s[0, 0, Iv["alive"]] = 1.0
+    raw_s[0, 0, Iv["front"]] = 30.0; raw_s[0, 0, Iv["depth"]] = 8.0
+    raw_s[0, 0, Iv["range"]] = 145.0; raw_s[0, 0, Iv["ammo"]] = 20.0; raw_s[0, 0, Iv["b"]] = 0.0
+    raw_s[0, 1, Iv["side"]] = 2.0; raw_s[0, 1, Iv["alive"]] = 1.0; raw_s[0, 1, Iv["vis"]] = 1.0
+    raw_s[0, 1, Iv["front"]] = 30.0; raw_s[0, 1, Iv["depth"]] = 8.0
+    raw_s[0, 1, Iv["x"]] = 120.0; raw_s[0, 1, Iv["z"]] = 0.0
+    last_s = O.hold(1, 2, "cpu"); last_s.kind[0, 0] = O.HOLD
+    for tick in range(4):
+        o_s = unit_sc.intend(
+            raw_s, {"skill": torch.tensor([[SC.HOLD, SC.HOLD]]), "area": ar_u,
+                    "target": torch.tensor([[-1, -1]], dtype=torch.long),
+                    "pace": torch.zeros((1, 2), dtype=torch.long), "last": last_s}, own_u2,
+        )
+        assert int(o_s.kind[0, 0]) == O.HOLD
+        assert abs(float(o_s.face[0, 0]) - 90.0) < 1.0, f"Shooter idle_turn oscillated on tick {tick}: face={float(o_s.face[0, 0])}"
+        raw_s[0, 0, Iv["b"]] = 90.0
+        last_s = o_s
+
+    # 2b: Infantry side_on toward approaching enemy at +x (bearing 90 deg, gap=45m, closing) -> ZERO flip back to course=0!
+    raw_i = torch.zeros((1, 2, len(V.RAW)))
+    raw_i[0, 0, Iv["side"]] = 1.0; raw_i[0, 0, Iv["alive"]] = 1.0
+    raw_i[0, 0, Iv["front"]] = 30.0; raw_i[0, 0, Iv["depth"]] = 8.0; raw_i[0, 0, Iv["b"]] = 0.0
+    raw_i[0, 1, Iv["side"]] = 2.0; raw_i[0, 1, Iv["alive"]] = 1.0; raw_i[0, 1, Iv["vis"]] = 1.0
+    raw_i[0, 1, Iv["front"]] = 30.0; raw_i[0, 1, Iv["depth"]] = 8.0
+    raw_i[0, 1, Iv["x"]] = 65.0; raw_i[0, 1, Iv["z"]] = 0.0; raw_i[0, 1, Iv["vx"]] = -6.0; raw_i[0, 1, Iv["run"]] = 6.0
+    last_i = O.hold(1, 2, "cpu"); last_i.kind[0, 0] = O.HOLD
+    for tick in range(4):
+        o_i = unit_sc.intend(
+            raw_i, {"skill": torch.tensor([[SC.HOLD, SC.HOLD]]), "area": ar_u,
+                    "target": torch.tensor([[-1, -1]], dtype=torch.long),
+                    "pace": torch.zeros((1, 2), dtype=torch.long), "last": last_i}, own_u2,
+        )
+        assert int(o_i.kind[0, 0]) == O.HOLD
+        # Tick 0 turns to 90 deg; ticks 1..3 hold facing (-1.0 or 90.0) and NEVER emit course=0.0!
+        f_val = float(o_i.face[0, 0])
+        assert f_val < 0.0 or abs(f_val - 90.0) < 1.0, f"Infantry side_on oscillated on tick {tick}: face={f_val}"
+        raw_i[0, 0, Iv["b"]] = 90.0
+        last_i = o_i
+
+    # 3. avoid_pit_xy across ALL 10 captured maps: 5-point formation footprint ALWAYS passable + start_h only!
+    all_maps = sorted(p.name for p in S1B.SIM_MAPS_ROOT.iterdir() if p.is_dir() and (p / "heights.npz").is_file())
+    assert len(all_maps) >= 10
+    fp_s = (-60.0, -30.0, 0.0, 30.0, 60.0)
+    fp_f = (0.0, 0.0, 0.0, 0.0, 0.0)
+    for mp in all_maps:
+        nm = NAV.load_nav_map(mp)
+        assert nm is not None and nm.has_terrain
+        x0, x1, z0, z1 = nm.bounds(margin=60.0)
+        xs = np.linspace(x0, x1, 9)
+        zs = np.linspace(z0, z1, 9)
+        for gx in xs:
+            for gz in zs:
+                h_pt = nm.height_at(float(gx), float(gz))
+                # Trigger pit relative to start_h = h_pt + 20m
+                nx, nz, moved = nm.avoid_pit_xy(float(gx), float(gz), 90.0, start_h=h_pt + 20.0)
+                if moved:
+                    assert not nm.frames_blocked(nx, nz, 90.0, fp_s, fp_f, r_m=6.0), (
+                        f"avoid_pit_xy pushed 5-pt wing into blocked terrain on {mp}: ({gx:.1f},{gz:.1f}) -> ({nx:.1f},{nz:.1f})"
+                    )
+                # When start_h == h_pt (NOT a pit relative to start_h, even if below map_mean!), MUST NOT move!
+                _, _, moved_same = nm.avoid_pit_xy(float(gx), float(gz), 90.0, start_h=h_pt)
+                assert not moved_same, f"avoid_pit_xy moved despite h == start_h on {mp} (map_mean leak!)"
+
+    # 4. G3 released vs en_fast_active + shattered fast enemy exclusion in State variant
+    st4, card4, maps4 = BR.build_showcase_batch(1, per_side=20, map_name="ksl_plains_01", P=P, device="cpu", attacker=1)
+    ctrl4 = BR.StackController(st4, card4, P, PN.PLAYERS["TEACH"](), att=[1], map_names=maps4, visible=True)
+    raw4 = ctrl4.seer.raw(st4)
+    ctrl4.tick_tactic(st4, raw4)
+    # Engage all G0 melee so only G3 could possibly provide a free flanker
+    for si in ctrl4.tac.mine[0].nonzero()[:, 0].tolist():
+        st4.u["m"][0, si] = True
+    st4.u["vis"][0, st4.u["side"][0] == 2] = True
+    # Force stale cached released=True while standing G2 shooters & active enemy fast unit exist!
+    ctrl4.wrap._escort_state[0]["released"] = True
+    raw4b = ctrl4.seer.raw(st4)
+    assert O1B.has_free_flankers_on_state(ctrl4.wrap, st4, 0) is False, "State variant must block G3 when G2 stands & en_fast_active!"
+    assert O1B.has_free_flankers_on_side(ctrl4.wrap, raw4b, 0) is False, "Raw variant must block G3 when G2 stands & en_fast_active!"
+    # Shatter all fast enemies (`s=True, r=True`) -> both State & raw variants MUST agree that G3 is now free!
+    fast_en = (st4.u["side"][0] == 2) & (st4.u["run"][0] >= 6.5 - 1e-4)
+    st4.u["s"][0, fast_en] = True
+    st4.u["r"][0, fast_en] = True
+    raw4c = ctrl4.seer.raw(st4)
+    assert O1B.has_free_flankers_on_state(ctrl4.wrap, st4, 0) is True
+    assert O1B.has_free_flankers_on_side(ctrl4.wrap, raw4c, 0) is True
+
+    # 5. Lord ATTACK gate parity (`hp >= 0.65 and n35 >= 2` in mode='group') in BOTH lord.py and lord_script.py
+    names_l = ["u0_lord", "u1", "u2", "e0"]
+    keys_l = ["wh_main_emp_cha_general_0", "wh_main_emp_inf_halberdiers", "wh_main_emp_inf_halberdiers", "wh_main_emp_inf_halberdiers"]
+    sides_l = [1, 1, 1, 2]
+    for hp_val, ally2_x, expect_attack in [(0.60, 10.0, False), (0.80, 80.0, False), (0.80, 10.0, True)]:
+        doc_l = {
+            "batch": "b0", "map": "flat", "t": 10000, "move": 11, "abilities_used": {}, "abilities_count": {},
+            "units": [
+                {"n": "u0_lord", "key": keys_l[0], "side": 1, "x": 0.0, "z": 0.0, "b": 90.0, "hp": hp_val, "men": 1, "ow": 4.0, "m": False, "w": False, "r": False, "s": False, "mv": False, "t": None, "v": True, "fx": {}},
+                {"n": "u1", "key": keys_l[1], "side": 1, "x": 10.0, "z": 0.0, "b": 90.0, "hp": 1.0, "men": 100, "ow": 30.0, "m": False, "w": False, "r": False, "s": False, "mv": False, "t": None, "v": True, "fx": {}},
+                {"n": "u2", "key": keys_l[2], "side": 1, "x": ally2_x, "z": 0.0, "b": 90.0, "hp": 1.0, "men": 100, "ow": 30.0, "m": False, "w": False, "r": False, "s": False, "mv": False, "t": None, "v": True, "fx": {}},
+                {"n": "e0", "key": keys_l[3], "side": 2, "x": 60.0, "z": 0.0, "b": 270.0, "hp": 1.0, "men": 100, "ow": 30.0, "m": False, "w": False, "r": False, "s": False, "mv": False, "t": None, "v": True, "fx": {}},
+            ],
+        }
+        ls_g = LS.LordScript(names_l, keys_l, sides_l, mode="group", buttons=False)
+        lo_g, _ = ls_g.decide(doc_l, [], cmd="e0", engaged=False, members=["u1", "u2"])
+        from bridge.companion import tactic_input as TI
+        seer_l = TI.TacticSeer(device="cpu", allow_flat=True)
+        r_l = seer_l.raw(doc_l)
+        raw_l, tgt_l, a_on_l, a_cd_l = LD.lord_inputs_doc(doc_l, names_l, r_l)
+        ex_g = LD.T2(torch.tensor([0]), [keys_l[0]], LD.rank_of_names(names_l), "cpu", buttons=False, mode="group")
+        d_g = ex_g.decide(
+            raw_l, tgt_l, a_on_l, a_cd_l,
+            torch.full((1, 4), O.KEEP, dtype=torch.long),
+            torch.tensor([10.0]), torch.tensor([True]),
+            cmd=torch.tensor([3], dtype=torch.long),
+            members=torch.tensor([[False, True, True, False]]),
+            m_known=torch.tensor([True]),
+        )
+        b_is_att = (lo_g["kind"] == "attack")
+        t_is_att = (int(d_g["kind"][0]) == O.ATTACK)
+        assert b_is_att == expect_attack and t_is_att == expect_attack, (
+            f"Lord ATTACK gate mismatch (hp={hp_val}, ally2_x={ally2_x}): bridge={lo_g['kind']} torch={int(d_g['kind'][0])} expected_attack={expect_attack}"
+        )
+
+
+

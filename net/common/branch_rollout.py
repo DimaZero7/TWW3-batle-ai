@@ -260,6 +260,8 @@ class StackController:
         self.moved_t = torch.zeros(B, dtype=torch.bool, device=dev)
         self.axes_b: Dict[int, Any] = {}
         self.extra_state: List[Dict[str, Any]] = [{} for _ in range(B)]
+        self._ticked_sec: int = -1
+        self._ticked_raw: Optional[torch.Tensor] = None
 
     def tick_tactic(self, st: S.State, raw: torch.Tensor) -> None:
         self.wrap.tick(raw, self.setup.card, self.bounds, now=float(self.sec), sim=st)
@@ -506,6 +508,10 @@ class BranchSnapshot:
         geo.marched = [bool(geo_s.marched[i]) for i in idx_list]
         geo.lord_pt = [copy.deepcopy(geo_s.lord_pt[i]) for i in idx_list]
         geo.flags = [copy.deepcopy(geo_s.flags[i]) for i in idx_list]
+        geo._last_g2_follow_t = [
+            geo_s._last_g2_follow_t[i] if i < len(getattr(geo_s, "_last_g2_follow_t", ())) else None
+            for i in idx_list
+        ]
         geo.notes = []
         lv.geo = geo
 
@@ -533,6 +539,9 @@ class BranchSnapshot:
         dst.moved_t = src.moved_t[idx].clone()
         dst.axes_b = {nb: copy.deepcopy(src.axes_b[ob]) for nb, ob in enumerate(idx_list) if ob in src.axes_b}
         dst.extra_state = [copy.deepcopy(src.extra_state[i]) for i in idx_list]
+        dst._ticked_sec = int(getattr(src, "_ticked_sec", -1))
+        src_tr = getattr(src, "_ticked_raw", None)
+        dst._ticked_raw = None if src_tr is None else src_tr[idx.to(src_tr.device)].clone()
         return dst
 
 
@@ -585,11 +594,22 @@ def step_second(
     P = ctrl.P
     steps = round(1.0 / P.dt)
     sec = ctrl.sec
-    raw = ctrl.seer.raw(st)
-    if sec % ctrl.t_every == 0:
-        ctrl.tick_tactic(st, raw)
+    if getattr(ctrl, "_ticked_sec", -1) == sec and getattr(ctrl, "_ticked_raw", None) is not None:
+        raw = ctrl._ticked_raw
+    else:
+        raw = ctrl.seer.raw(st)
+        if sec % ctrl.t_every == 0:
+            ctrl.tick_tactic(st, raw)
+        elif getattr(ctrl.wrap, "escort_group", False) and getattr(ctrl.wrap, "escort", None) is not None and ctrl.wrap.applied:
+            # 1s fast-threat reaction for G3 escort (100% parity with bridge/companion/tactic_chain.py!)
+            ESC.tick_escort(ctrl.wrap, raw, ctrl.setup.card, now=float(sec))
+            ctrl.units.write(ctrl.tac)
+            ESC.apply_escort_facing(ctrl.wrap, ctrl.units)
+        ctrl._ticked_sec = sec
+        ctrl._ticked_raw = raw
     if op_cb is not None:
         op_cb(st, ctrl, raw, sec)
+    ctrl._ticked_raw = None
     ctrl.second(st)
 
     side = st.u["side"]

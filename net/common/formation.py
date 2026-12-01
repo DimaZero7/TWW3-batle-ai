@@ -12,7 +12,8 @@ Implements Wave 2 positional deployment geometry (100% passport-driven, zero har
      - Anchor slide: when `anchor >= 0.5` on the refused flank, slides formation so wing tip sits `8-15 m`
        from the anchor edge (and shifts escorts to the open wing).
   2. 18 m Direct-Fire Firing Corridors (Mini-Chevron):
-     - Active on `HOLD_CREST_*`, `REVERSE_SLOPE_*`, and `OBLIQUE_*` (NOT `ASSAULT`).
+     - Active on `HOLD_CREST_*`, `REVERSE_SLOPE_*`, `OBLIQUE_*`, `CLOSE_TO_MIDRANGE`, AND `ASSAULT`
+       whenever direct-fire shooters exist!
      - Opens `k = min(n_direct, max(1, (n1 - 1) // 2))` clean `18 m` edge-to-edge corridors in Row 1,
        places direct-fire shooters `24 m` behind each corridor throat, vacates Row 2 melee slots behind
        corridors (moving them to flank/strike support), and angles flanking Row 1 melee `9 deg` inward.

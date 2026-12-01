@@ -52,14 +52,17 @@ BVL_MIN = 6.0
 MIN_SHOOTERS = 2
 MIN_MELEE = 6
 
-INTERCEPT_SHOOTER_M = 100.0  # intercept fast/large threats entering within 100 m of any standing shooter
-INTERCEPT_SELF_M = 65.0      # or within 65 m of escort itself (while still <= CHASE_LEASH_M of shooters)
+INTERCEPT_SHOOTER_M = 115.0  # intercept fast/large threats entering within 115 m of any standing shooter
+INTERCEPT_APPROACH_M = 135.0 # early intercept fast/large threats <= 135 m actively closing toward shooters (>= 2 m/s)
+INTERCEPT_SELF_M = 70.0      # or within 70 m of escort itself (while still <= CHASE_LEASH_M of shooters)
 INF_EMERGENCY_SHOOTER_M = 45.0  # while fast enemies are alive, only intercept regular infantry <= 45 m from a shooter
-CHASE_LEASH_M = 115.0        # anti-bait leash: drop chase if target flees > 115 m from nearest standing shooter
+CHASE_LEASH_M = 140.0        # anti-bait leash: drop chase if target flees > 140 m from nearest standing shooter
 WING_SPLIT_M = 20.0          # opposite-wing exclusion margin when opposite escort is standing & closer
+CENTER_EMERGENCY_M = 75.0    # fast/large threat <= 75 m of shooters overrides opposite-wing split exclusion
 OUTWARD_DEG = 35.0           # outward corner guard angle (+-35 deg from shooter group heading)
 POST_HYST_M = 14.0           # corner post update hysteresis to avoid order jitter
-CORNER_MARGIN_M = 12.0       # lateral clearance outside standing shooter box edge
+CORNER_MARGIN_M = 8.0        # tighter lateral clearance outside standing shooter box edge for faster intercept
+POST_FWD_OFF_M = 8.0         # slightly forward of shooter median row so halberds meet chargers BEFORE G2!
 FRAME_HALF_M = 24.0          # 48 m x 48 m escort guard frame
 
 
@@ -237,14 +240,15 @@ def sync_escort_to_ranged_zone(side, raw, b):
     tac.heading[r3] = h2
     if getattr(side, "escort_face", None) is None or side.escort_face.shape != (tac.B, tac.N):
         side.escort_face = torch.full((tac.B, tac.N), -1.0, dtype=torch.float32, device=tac.dev)
+    f_post = f_med + POST_FWD_OFF_M
     for wi, ei in enumerate(st["wings"]):
         sgn = -1.0 if wi == 0 else 1.0
         ps = s_left if wi == 0 else s_right
-        wx, wz = _local_to_world(ps, f_med, cx2, cz2, h2)
+        wx, wz = _local_to_world(ps, f_post, cx2, cz2, h2)
         st["post_xy"][ei] = (wx, wz)
         side.escort_face[b, ei] = (h2 + sgn * OUTWARD_DEG) % 360.0
         tac.fr["s"][r3, ei] = ps
-        tac.fr["f"][r3, ei] = f_med
+        tac.fr["f"][r3, ei] = f_post
         tac.fr["hw"][r3, ei] = FRAME_HALF_M
         tac.fr["hd"][r3, ei] = FRAME_HALF_M
         tac.fr_on[r3, ei] = bool(alive[ei].item())
@@ -377,6 +381,7 @@ def tick_escort(side, raw, card, now=0.0):
 
             s_left = max(-190.0, s_min - CORNER_MARGIN_M - 4.0)
             s_right = min(190.0, s_max + CORNER_MARGIN_M + 4.0)
+            f_post = f_med + POST_FWD_OFF_M
 
             tac.cx[r3] = anchor_cx
             tac.cz[r3] = anchor_cz
@@ -389,7 +394,7 @@ def tick_escort(side, raw, card, now=0.0):
             for wi, ei in enumerate(wings):
                 sgn = -1.0 if wi == 0 else 1.0
                 ps = s_left if wi == 0 else s_right
-                wx, wz = _local_to_world(ps, f_med, anchor_cx, anchor_cz, h2)
+                wx, wz = _local_to_world(ps, f_post, anchor_cx, anchor_cz, h2)
                 out_b = (h2 + sgn * OUTWARD_DEG) % 360.0
                 wing_info[ei] = (sgn, wx, wz, out_b)
                 side.escort_face[b, ei] = out_b
@@ -406,21 +411,38 @@ def tick_escort(side, raw, card, now=0.0):
                 tac.fr["hd"][r3, ei] = FRAME_HALF_M
                 tac.fr_on[r3, ei] = bool(alive[ei].item())
 
-            # Precompute enemy distances to nearest standing shooter & lateral wing offset
+            # Precompute enemy distances & closing velocity toward nearest standing shooter & lateral wing offset
+            vx = S[:, I["vx"]].float()
+            vz = S[:, I["vz"]].float()
             d_sh_map = {}
+            best_sh_map = {}
+            close_sh_map = {}
             s_en_map = {}
-            fast_or_monster_set = set()
+            fast_en_set = set()
+            monster_en_set = set()
             ranged_en_set = set()
             for j in foe_slots:
                 jx, jz = float(x[j].item()), float(z[j].item())
-                d_sh_map[j] = min(math.hypot(jx - float(x[si].item()), jz - float(z[si].item())) for si in sh_idx)
+                jvx, jvz = float(vx[j].item()), float(vz[j].item())
+                best_si = min(sh_idx, key=lambda si: math.hypot(jx - float(x[si].item()), jz - float(z[si].item())))
+                dx_s, dz_s = float(x[best_si].item()) - jx, float(z[best_si].item()) - jz
+                d_min_j = math.hypot(dx_s, dz_s)
+                d_sh_map[j] = d_min_j
+                best_sh_map[j] = best_si
+                close_sh_map[j] = ((jvx * dx_s + jvz * dz_s) / max(d_min_j, 1e-3))
                 s_en_map[j] = _world_to_local(jx, jz, sh_cx, sh_cz, h2)[0]
-                if float(card_c[b, j, FAST_CARD_COL].item()) >= (FAST_RUN_MS / 10.0) - 1e-4 or _is_large_melee_card(card_c[b], j):
-                    fast_or_monster_set.add(j)
+                if float(card_c[b, j, FAST_CARD_COL].item()) >= (FAST_RUN_MS / 10.0) - 1e-4:
+                    fast_en_set.add(j)
+                elif _is_large_melee_card(card_c[b], j):
+                    monster_en_set.add(j)
                 if float(card_c[b, j, RANGED_CARD_COL].item()) > 0.5:
                     ranged_en_set.add(j)
 
-            # Split-sector intercept + anti-bait chase leash per escort
+            # Count visible fast threats within 140m of shooters (for 1-escort-per-threat deduplication!)
+            vis_fast_near = [j for j in fast_en_set if d_sh_map[j] <= CHASE_LEASH_M]
+            claimed_targets = set()
+
+            # Split-sector intercept + anti-bait chase leash + path-intercept bracing per escort
             for wi, ei in enumerate(wings):
                 if not bool(stand[ei].item()):
                     tac.skill[r3, ei] = SC.HOLD
@@ -445,22 +467,41 @@ def tick_escort(side, raw, card, now=0.0):
                         tac.tgt[r3, ei] = -1
                         cur_t = -1
 
-                # Build split-sector threat candidates (anti-distraction: while active fast enemies live,
-                # only intercept priority-0 fast/large threats at 100m, or regular infantry directly <=45m of a shooter!)
+                # Build priority threat candidates:
+                #   prio 0: FREE fast unit (F, ~melee) — top priority!
+                #   prio 1: FREE large/monstrous unit (X, ~melee) or engaged fast unit touching shooters (<= 50m)
+                #   prio 2: other melee threats directly next to shooters (<= INF_EMERGENCY_SHOOTER_M 45m)
+                # Engaged frontline monsters (> 45m from shooters) are IGNORED while fast enemies live so halberds
+                # don't walk into the main brawl and leave shooters naked!
                 cands = []
                 for j in foe_slots:
                     d_sh = d_sh_map[j]
                     if d_sh > CHASE_LEASH_M:
                         continue
-                    prio = 0 if j in fast_or_monster_set else (1 if j not in ranged_en_set else 2)
+                    j_in_melee = bool(melee[j].item())
+                    is_fast_j = j in fast_en_set
+                    is_mon_j = j in monster_en_set
+                    if is_fast_j and (not j_in_melee):
+                        prio = 0
+                    elif (is_mon_j and (not j_in_melee)) or (is_fast_j and d_sh <= 50.0):
+                        prio = 1
+                    elif j not in ranged_en_set:
+                        prio = 2
+                    else:
+                        prio = 3
                     d_self = math.hypot(float(x[j].item()) - ex, float(z[j].item()) - ez)
-                    if active_fast and prio > 0:
+                    early_fast = is_fast_j and (not j_in_melee) and (d_sh <= INTERCEPT_APPROACH_M) and (close_sh_map[j] >= 2.0)
+                    if active_fast and prio >= 2:
                         if d_sh > INF_EMERGENCY_SHOOTER_M:
                             continue
-                    elif not (d_sh <= INTERCEPT_SHOOTER_M or d_self <= INTERCEPT_SELF_M):
+                    elif not (d_sh <= INTERCEPT_SHOOTER_M or early_fast or (d_self <= INTERCEPT_SELF_M and prio <= 1)):
+                        continue
+                    # 1 escort per threat: skip already-claimed target if another threat exists (or if threat > 60m)
+                    if j in claimed_targets and (len(vis_fast_near) >= 2 or d_sh > 60.0):
                         continue
                     # Split-sector anti-exploit: do not cross to opposite wing when opposite escort is free & closer
-                    if other_ok and (sgn * s_en_map[j] < -WING_SPLIT_M):
+                    # UNLESS a fast threat penetrated within CENTER_EMERGENCY_M (75m) and isn't already claimed!
+                    if other_ok and (sgn * s_en_map[j] < -WING_SPLIT_M) and not (is_fast_j and d_sh <= CENTER_EMERGENCY_M and j not in claimed_targets):
                         d_other = math.hypot(float(x[j].item()) - ox, float(z[j].item()) - oz)
                         if d_other + 5.0 < d_self:
                             continue
@@ -471,15 +512,37 @@ def tick_escort(side, raw, card, now=0.0):
                     best_j = cands[0][3]
                     # Keep current valid fast/monster target unless a much closer priority threat (< d_sh - 15m) appears
                     if cur_t >= 0 and cur_t in d_sh_map and any(c[3] == cur_t for c in cands):
-                        cur_prio = 0 if cur_t in fast_or_monster_set else (1 if cur_t not in ranged_en_set else 2)
-                        if cur_prio <= cands[0][0] and d_sh_map[cur_t] <= cands[0][1] + 15.0:
+                        cur_c = next(c for c in cands if c[3] == cur_t)
+                        if cur_c[0] <= cands[0][0] and d_sh_map[cur_t] <= cands[0][1] + 15.0:
                             best_j = cur_t
-                    if int(tac.skill[r3, ei].item()) != SC.ATTACK or int(tac.tgt[r3, ei].item()) != best_j:
-                        tac.skill[r3, ei] = SC.ATTACK
-                        tac.tgt[r3, ei] = best_j
-                        tac.side[r3, ei] = OR.AXIS
-                        tac.approach[r3, ei] = 0
-                        tac.born[r3, ei] = now
+                    claimed_targets.add(best_j)
+                    d_self_best = math.hypot(float(x[best_j].item()) - ex, float(z[best_j].item()) - ez)
+                    d_sh_best = d_sh_map[best_j]
+                    # Path-intercept bracing: if fast threat is still > 35m away from escort AND > 35m from shooters,
+                    # step onto the intercept point ~25m in front of the threatened shooter facing the threat (SC.HOLD
+                    # to brace!) instead of chasing behind a faster unit; commit SC.ATTACK once within <= 35m!
+                    if (best_j in fast_en_set) and d_self_best > 35.0 and d_sh_best > 35.0:
+                        si_t = best_sh_map[best_j]
+                        sh_x, sh_z = float(x[si_t].item()), float(z[si_t].item())
+                        tx_j, tz_j = float(x[best_j].item()), float(z[best_j].item())
+                        vdx, vdz = tx_j - sh_x, tz_j - sh_z
+                        vn = max(math.hypot(vdx, vdz), 1e-3)
+                        step_d = min(25.0, 0.5 * vn)
+                        ix_w, iz_w = sh_x + step_d * (vdx / vn), sh_z + step_d * (vdz / vn)
+                        ls_i, lf_i = _world_to_local(ix_w, iz_w, anchor_cx, anchor_cz, h2)
+                        tac.fr["s"][r3, ei] = ls_i
+                        tac.fr["f"][r3, ei] = lf_i
+                        tac.fr_on[r3, ei] = True
+                        side.escort_face[b, ei] = math.degrees(math.atan2(vdx, vdz)) % 360.0
+                        tac.skill[r3, ei] = SC.HOLD
+                        tac.tgt[r3, ei] = -1
+                    else:
+                        if int(tac.skill[r3, ei].item()) != SC.ATTACK or int(tac.tgt[r3, ei].item()) != best_j:
+                            tac.skill[r3, ei] = SC.ATTACK
+                            tac.tgt[r3, ei] = best_j
+                            tac.side[r3, ei] = OR.AXIS
+                            tac.approach[r3, ei] = 0
+                            tac.born[r3, ei] = now
                 else:
                     tac.skill[r3, ei] = SC.HOLD
                     tac.tgt[r3, ei] = -1

@@ -34,7 +34,8 @@ SNIPER_RANGE_NORM = 0.40         # range >= 200m
 EXPENDABLE_FOCUS_CAP = 2         # max shooters on an expendable target when non-expendable targets are legal
 REEVAL_AGE_S = 10.0              # seconds before shooters can re-evaluate low-priority / shielded targets
 CALM_HOLD_S = 12.0               # calm mode: hold valid live target >= 12s unless wavering/HP threat/lost
-CALM_LOS_BLOCK_S = 3.0           # calm mode: tolerate brief <3s direct-fire LOS flicker before dropping target
+CALM_LOS_BLOCK_S = 8.0           # calm mode: tolerate <8s direct-fire LOS flicker (bridges 5s tactic tick cleanly!)
+CALM_RANGE_HYST_M = 12.0         # calm mode: +12m range hysteresis on existing target (aligned with unit/scripts.py!)
 CALM_SCORE_RATIO = 1.35          # calm mode: require >=1.35x target score to switch targets
 
 _BLAST_CACHE = {}
@@ -363,19 +364,29 @@ def apply_los_hysteresis(unit_legal, raw, card, tac, shooters, own_all, now, los
             if bool(unit_legal[b, i, t_cur].item()):
                 los_blk_state.pop(key, None)
                 continue
-            # Restore ONLY when target was genuinely blocked by direct-fire LOS (`closed`), NEVER when capped by cap_expendable!
-            sh_valid = (
+            # Restore when:
+            #   (a) existing target drifted 1..CALM_RANGE_HYST_M (12m) past range (matching scripts.py +12m hysteresis!), OR
+            #   (b) direct-fire LOS (`closed`) flickered for < block_s (8s) while within range + 12m!
+            # NEVER restore when capped by cap_expendable!
+            sh_base_ok = (
                 bool(stand[b, i].item())
                 and (not bool(melee[b, i].item()))
                 and bool(ammo_ok[b, i].item())
-                and bool(direct[b, i].item())
-                and bool(closed[b, i, t_cur].item())
             )
             t_valid = bool(stand[b, t_cur].item()) and bool(vis[b, t_cur].item()) and (not bool(unsafe[b, i, t_cur].item()))
-            if sh_valid and t_valid:
+            if sh_base_ok and t_valid:
                 d_it = math.hypot(float(x[b, t_cur].item()) - float(x[b, i].item()),
                                   float(z[b, t_cur].item()) - float(z[b, i].item()))
-                if d_it <= float(rng[b, i].item()):
+                rng_i = float(rng[b, i].item())
+                is_closed = bool(direct[b, i].item()) and bool(closed[b, i, t_cur].item())
+                if (not is_closed) and (rng_i < d_it <= rng_i + CALM_RANGE_HYST_M):
+                    los_blk_state.pop(key, None)
+                    if not cloned:
+                        out = unit_legal.clone()
+                        cloned = True
+                    out[b, i, t_cur] = True
+                    continue
+                if is_closed and d_it <= rng_i + CALM_RANGE_HYST_M:
                     prev = los_blk_state.get(key)
                     if prev is None or prev[0] != t_cur:
                         los_blk_state[key] = (t_cur, now)

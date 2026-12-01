@@ -15,6 +15,7 @@ import numpy as np
 
 SAFE_EDGE_MARGIN_M = 45.0
 VALLEY_DROP_THRESH_M = 8.0
+PIT_DROP_THRESH_M = 12.0
 
 
 class NavMap:
@@ -48,8 +49,10 @@ class NavMap:
             self._h_arr = np.asarray(H, dtype=np.float32)
             self._hx0, self._hz0, self._hst = float(hx0), float(hz0), float(hst)
             self._hh, self._hw = self._h_arr.shape
+            self._h_mean = float(self._h_arr.mean())
         else:
             self._h_arr = None
+            self._h_mean = 0.0
 
     @property
     def has_terrain(self) -> bool:
@@ -225,6 +228,51 @@ class NavMap:
             "score": float(score),
         }
 
+    def avoid_pit_xy(
+        self,
+        x: float,
+        z: float,
+        heading_deg: float,
+        start_h: Optional[float] = None,
+        s_off: Sequence[float] = (),
+        f_off: Sequence[float] = (),
+        r_m: float = 6.0,
+        margin: float = SAFE_EDGE_MARGIN_M,
+    ) -> Tuple[float, float, bool]:
+        """If `(x, z)` sits in a deep lowland pit relative to `start_h` (`h < start_h - 12m`, NEVER `map_mean`!),
+        search lateral/ridge offsets `+-40..120m` and pick the highest ground whose full formation footprint
+        (passed `(s_off, f_off)` or default 5-point lateral span `+-60m`) is passable."""
+        cx, cz = self.clamp_xy(x, z, margin=margin)
+        if self._h_arr is None or start_h is None:
+            return cx, cz, False
+        h_cur = self.height_at(cx, cz)
+        if h_cur >= float(start_h) - PIT_DROP_THRESH_M:
+            return cx, cz, False
+        rad = math.radians(float(heading_deg))
+        ux, uz = math.sin(rad), math.cos(rad)
+        rx, rz = math.cos(rad), -math.sin(rad)
+        fp_s = tuple(s_off) if (s_off and f_off) else (-60.0, -30.0, 0.0, 30.0, 60.0)
+        fp_f = tuple(f_off) if (s_off and f_off) else (0.0, 0.0, 0.0, 0.0, 0.0)
+        best_xy = (cx, cz)
+        best_score = h_cur
+        for ds in (-120.0, -90.0, -60.0, -40.0, 40.0, 60.0, 90.0, 120.0):
+            for df in (-40.0, -20.0, 0.0, 20.0):
+                tx = cx + ds * rx + df * ux
+                tz = cz + ds * rz + df * uz
+                ccx, ccz = self.clamp_xy(tx, tz, margin=margin)
+                if abs(ccx - tx) > 6.0 or abs(ccz - tz) > 6.0:
+                    continue
+                if self.frames_blocked(ccx, ccz, heading_deg, fp_s, fp_f, r_m=r_m, margin=margin):
+                    continue
+                hc = self.height_at(ccx, ccz)
+                # Prefer highest passable ground with light lateral distance tie-break
+                sc = hc - 0.02 * abs(ds) - 0.02 * abs(df)
+                if sc > best_score:
+                    best_score = sc
+                    best_xy = (ccx, ccz)
+        moved = math.hypot(best_xy[0] - cx, best_xy[1] - cz) > 1.0
+        return best_xy[0], best_xy[1], moved
+
     def refine_zone(
         self,
         start_xy: Tuple[float, float],
@@ -242,7 +290,8 @@ class NavMap:
         Samples a compact (df, ds) grid around nominal_zone (<2ms CPU):
           - Rejects OOB / blocked formation footprints and backwards drags behind start_xy.
           - Strongly avoids cliffs bisecting the march corridor.
-          - Scores elevation advantage & strongly penalizes valley traps (>8m below both start & enemy).
+          - Strongly avoids deep lowland pits (`h < start_h - 12m` or `h < map_mean - 12m`), expanding
+            lateral/ridge search to `+-40..120m` to pick high flank/crest ground over river valleys!
         """
         zx0, zz0, h0_deg = float(nominal_zone[0]), float(nominal_zone[1]), float(nominal_zone[2])
         zx0, zz0 = self.clamp_xy(zx0, zz0, margin=margin)
@@ -264,11 +313,21 @@ class NavMap:
         h_start = self.height_at(sx, sz)
         h_ec = self.height_at(ex, ez)
         h_ref = min(h_start, h_ec)
+        h_nom = float(
+            self.heights_at(
+                zx0 + s_arr * math.cos(rad0) + f_arr * math.sin(rad0),
+                zz0 - s_arr * math.sin(rad0) + f_arr * math.cos(rad0),
+            ).mean()
+        )
+        nom_in_pit = (self._h_arr is not None) and (h_nom < h_start - PIT_DROP_THRESH_M)
 
-        # Quick nominal check: decide whether to include wider +-90m lateral lanes around wide cliffs
+        # Quick nominal check: expand lateral search to +-120m when nominal target sits in a deep pit or cliff!
         nom_st = self.corridor_stats((sx, sz), (zx0, zz0), h0_deg, half_w=half_w, n_rays=7, step_m=10.0, r_m=4.0, margin=20.0)
         nom_blk = self.frames_blocked(zx0, zz0, h0_deg, s_off, f_off, r_m=r_m, margin=margin)
-        if mode == "LM":
+        if nom_in_pit:
+            df_grid = (-60.0, -40.0, -20.0, 0.0, 20.0, 40.0)
+            ds_grid = (-120.0, -90.0, -60.0, -40.0, 0.0, 40.0, 60.0, 90.0, 120.0)
+        elif mode == "LM":
             df_grid = (0.0, -20.0, -40.0)
             ds_grid = (0.0, -30.0, 30.0, -60.0, 60.0) if (nom_st["cliff_bisects"] or nom_blk) else (0.0, -30.0, 30.0)
         else:
@@ -282,6 +341,7 @@ class NavMap:
         best_score = -1e18
         best_res = None
         min_fwd_allowed = -8.0 if d_nom_fwd <= 12.0 else max(0.0, min(12.0, d_nom_fwd * 0.25))
+        max_ec_slack = 30.0 if nom_in_pit else 10.0
 
         for df in df_grid:
             for ds in ds_grid:
@@ -295,7 +355,7 @@ class NavMap:
                 if fwd_prog < min_fwd_allowed:
                     continue
                 d_cand_ec = math.hypot(ex - cx_c, ez - cz_c)
-                if d_cand_ec > d_start_ec + 10.0:
+                if d_cand_ec > d_start_ec + max_ec_slack:
                     continue
                 # Face Ec from candidate if shifted laterally > 25m
                 if abs(ds) >= 25.0 and d_cand_ec > 25.0:
@@ -315,17 +375,21 @@ class NavMap:
                 cst = self.corridor_stats((sx, sz), (cx_c, cz_c), h_c, half_w=half_w, n_rays=7, step_m=10.0, r_m=4.0, margin=20.0)
                 corridor_pen = -260.0 * cst["bisect_frac"] - 180.0 * cst["blocked_frac"]
 
-                # Elevation scoring: reward ridge/high ground, strongly penalize valley trap (>8m below both start & Ec)
-                elev_score = 1.6 * (h_cand - h_start)
+                # Elevation scoring: reward ridge/high ground, strongly penalize valley traps & deep pits
+                elev_score = 1.8 * (h_cand - h_start)
                 if h_cand < h_ref - VALLEY_DROP_THRESH_M:
                     elev_score -= 4.5 * ((h_ref - VALLEY_DROP_THRESH_M) - h_cand)
+                if self._h_arr is not None:
+                    pit_drop = max(0.0, (h_start - PIT_DROP_THRESH_M) - h_cand)
+                    if pit_drop > 0.0:
+                        elev_score -= 10.0 * pit_drop
 
                 # Range reach preference for LR: mildly prefer keeping shooters in range of target
                 rng_pen = 0.0
                 if mode == "LR" and own_rng > 0.0 and df < 0.0:
                     rng_pen = -0.35 * abs(df)
 
-                reg_pen = -0.08 * abs(ds) - 0.10 * abs(df)
+                reg_pen = -0.06 * abs(ds) - 0.08 * abs(df)
                 score = corridor_pen + elev_score + rng_pen + reg_pen
                 if score > best_score:
                     best_score = score
@@ -335,10 +399,12 @@ class NavMap:
                         h_c,
                         {
                             "refined": (abs(ds) > 1e-3 or abs(df) > 1e-3),
+                            "pit_avoided": bool(nom_in_pit and (h_cand > h_nom + 4.0)),
                             "ds": ds,
                             "df": df,
                             "h_start": round(h_start, 1),
                             "h_ec": round(h_ec, 1),
+                            "h_nom": round(h_nom, 1),
                             "h_cand": round(h_cand, 1),
                             "bisect_frac": round(cst["bisect_frac"], 3),
                             "blocked_frac": round(cst["blocked_frac"], 3),

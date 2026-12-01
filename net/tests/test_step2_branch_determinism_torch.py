@@ -287,7 +287,7 @@ def test_s1_and_o1_unit_contracts():
     assert len(sc_tr) == 4 and len(sc_ho) == 4
     assert all(s["features"].shape == (S1B.S1_FEAT_DIM,) for s in sc_tr)
     assert all(len(s["legal"]) == S1B.N_ACTIONS for s in sc_tr)
-    assert all(s["map"] in ("kho_wastes_01", "ksl_river_01") or ":low" in s["map"] for s in sc_ho)
+    assert all(s["map"] in set(S1B.HELD_OUT_EXAM_MAPS) or ":low" in s["map"] for s in sc_ho)
 
     bud_s1 = S1B.compute_s1_budget(r12=90.0, r20=40.0, max_minutes=30.0)
     assert bud_s1["fits_budget"] and bud_s1["total_est_min"] <= 30.0, bud_s1
@@ -515,3 +515,49 @@ def test_bridge_s1_and_o1_wiring_zero_overrides(tmp_path, monkeypatch):
         assert n["net_ptr"] == "KEEP" and n["exec_ptr"] == "KEEP"
         assert n["plan_doctrine"] == bp["doctrine"]
         assert n["crest_xy"] is not None
+
+
+def test_snapshot_capture_inside_op_cb_no_double_tick():
+    """Astra O2 catch: capturing BranchSnapshot INSIDE `op_cb` (both on a `sec % 5 == 0` tactic tick
+    AND on a `sec % 5 != 0` escort tick) and resuming with KEEP must NOT double-tick `seer.raw`,
+    `tick_tactic`, or `ESC.tick_escort` — proving `max|dHP| == 0.0` vs continuous uncloned rollout!"""
+    from net.common import branch_rollout as BR
+    from sim import battle as sim_battle
+    from sim.params import load as load_params
+
+    P = load_params()
+    tac_player = _load_tac_player("cpu")
+    enemy_fn = BR.make_enemy_fn(["nearest"])
+    sim_step = sim_battle.stepper("cpu", compile=False)
+
+    for cap_sec in (15, 16):
+        st_orig, card, maps = BR.build_showcase_batch(1, per_side=20, map_name="ksl_plains_01", P=P, device="cpu", attacker=1)
+        ctrl_orig = BR.StackController(st_orig, card, P, tac_player, att=[1], map_names=maps, visible=True)
+        captured = {}
+
+        def _cap_cb(st_cur, c_cur, raw_cur, sec_cur):
+            if sec_cur == cap_sec:
+                captured["snap"] = BR.BranchSnapshot.capture(st_cur, c_cur)
+
+        # Run continuous original rollout to cap_sec + 15s (capturing snapshot mid-tick at cap_sec!)
+        BR.rollout_seconds(st_orig, ctrl_orig, enemy_fn, cap_sec + 15, compile=False, op_cb=_cap_cb)
+        assert "snap" in captured
+        sig_orig = BR.controller_signature(st_orig, ctrl_orig, 0)
+
+        # Resume snapshot from inside op_cb at cap_sec for 15s (sec = cap_sec .. cap_sec + 14)
+        st_res, ctrl_res = captured["snap"].clone()
+        BR.rollout_seconds(st_res, ctrl_res, enemy_fn, 15, compile=False)
+        sig_res = BR.controller_signature(st_res, ctrl_res, 0)
+
+        assert sig_res["sec"] == sig_orig["sec"]
+        max_dhp = float((sig_orig["hp"] - sig_res["hp"]).abs().max().item())
+        max_dpos = max(
+            float((sig_orig["x"] - sig_res["x"]).abs().max().item()),
+            float((sig_orig["z"] - sig_res["z"]).abs().max().item()),
+        )
+        assert max_dhp == 0.0 and max_dpos == 0.0, (
+            f"Mid-tick op_cb snapshot double-ticked at sec={cap_sec}: max_dhp={max_dhp}, max_dpos={max_dpos}"
+        )
+        assert torch.equal(sig_orig["intended_kind"], sig_res["intended_kind"])
+        assert torch.equal(sig_orig["tac_skill"], sig_res["tac_skill"])
+

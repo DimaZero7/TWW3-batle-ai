@@ -236,6 +236,22 @@ def detect_flank_anchors(
 
         hard_cov = float(np.mean(c_hard <= 45.0))
         soft_cov = float(np.mean(c_soft <= 45.0))
+        near_f = (f_scan >= -40.0) & (f_scan <= 80.0)
+        soft_near_cov = float(np.mean(c_soft[near_f] <= 60.0))
+
+        # Flank height delta & steep flank slope coverage (cliff/ridge drop or wall next to wing tip)
+        s_hb = (sigma * (hw + d_hband))[:, None]
+        f_hb = f_hband[None, :]
+        h_band_grid = _sample_heights(grid, cx + s_hb * rx + f_hb * fx, cz + s_hb * rz + f_hb * fz)
+        h_flank = float(h_band_grid.mean())
+        dh = float(np.clip((h_flank - h_line) / 10.0, -5.0, 5.0))
+        steep_cov = 0.0
+        if grid["h"] is not None and h_band_grid.shape[0] >= 2:
+            d_step = float(d_hband[1] - d_hband[0])
+            rad_slope = np.abs(np.diff(h_band_grid, axis=0)) / max(d_step, 1.0)
+            drop_from_line = np.abs(h_band_grid - h_line)
+            steep_f = (rad_slope.max(axis=0) >= 0.30) | (drop_from_line.max(axis=0) >= 12.0)
+            steep_cov = float(np.mean(steep_f))
 
         false_anchor = False
         anchor_val = 0.0
@@ -245,20 +261,19 @@ def detect_flank_anchors(
                 false_anchor = True
             else:
                 anchor_val = 1.0
-        if anchor_val == 0.0 and (not false_anchor) and soft_cov >= 0.80:
-            # Soft anchor (forest / water ford)
-            anchor_val = 0.5
+        if anchor_val == 0.0 and (not false_anchor):
+            if soft_cov >= 0.80:
+                # Full soft anchor (continuous forest / water ford)
+                anchor_val = 0.5
+            elif soft_cov >= 0.35 or soft_near_cov >= 0.40 or steep_cov >= 0.45:
+                # Genuine partial soft / steep-slope flank anchor (natural WH3 cliffs, steep drops, forests)
+                eff_cov = max(soft_cov, soft_near_cov, steep_cov)
+                anchor_val = round(0.25 + 0.25 * min(1.0, eff_cov / 0.80), 3)
 
         clearance_m = float(np.min(c_hard))
         # Edge s near our line (f in [-30, +30]) for deploy anchor slide (use hard if hard anchor, else soft)
         c_line = float(np.min(c_hard[line_band_mask])) if anchor_val >= 1.0 else float(np.min(c_soft[line_band_mask]))
         anchor_edge_s = float(sigma * (hw + c_line))
-
-        # Flank height delta vs battle line
-        s_hb = (sigma * (hw + d_hband))[:, None]
-        f_hb = f_hband[None, :]
-        h_flank = float(_sample_heights(grid, cx + s_hb * rx + f_hb * fx, cz + s_hb * rz + f_hb * fz).mean())
-        dh = float(np.clip((h_flank - h_line) / 10.0, -5.0, 5.0))
 
         res_side[label] = {
             "anchor": anchor_val,
@@ -268,6 +283,7 @@ def detect_flank_anchors(
             "false_anchor": false_anchor,
             "hard_cov": round(hard_cov, 3),
             "soft_cov": round(soft_cov, 3),
+            "steep_cov": round(steep_cov, 3),
         }
 
     L, R = res_side["L"], res_side["R"]
