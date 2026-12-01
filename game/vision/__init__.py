@@ -21,8 +21,13 @@ def render(battle, out_dir, frames=6, size=360, cols=3, png=True, txt=True):
         im = draw.strip(fx, events.pick_frames(fx, n=frames), size=size, cols=cols, path=p)
         res["png"], res["tokens"]["image"] = str(p), draw.tokens(*im.size)
     if txt:
+        import json
         p = out_dir / f"{battle.name}.txt"
-        t = text.table(fx)
+        sc = text.scorecard(fx)
+        t = text.table(fx, sc=sc)
         p.write_text(t, encoding="utf-8")
+        sp = out_dir / f"{battle.name}.score.json"
+        sp.write_text(json.dumps(sc, ensure_ascii=False, indent=2), encoding="utf-8")
         res["txt"], res["tokens"]["text"] = str(p), text.tokens(t)
+        res["score"] = sc
     return res
