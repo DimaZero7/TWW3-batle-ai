@@ -56,6 +56,8 @@ from sim import orders as O
 KIND = "tactic_v2"
 KINDS = ("tactic_v2", "tactic_v3")
 DUMP_TICKS = 12          # the level's input dumped for the first 12 ticks (60 s: the approach and the first contact)
+DOC_EVERY_S = 5          # after dump_ticks, continue dumping compact state doc every 5 s (exact 15s/30s B1/O1 deltas)
+DOC_MAX_S = 600          # cap full-battle periodic doc dumps at 600 s to keep companion.jsonl compact
 
 
 def tick_record(tac):
@@ -947,8 +949,10 @@ class TacticChain:
         own = self.units.setup.own[0]
         row["inside"] = {self.names[i]: bool(self.inside[0, i].item())
                          for i in range(len(self.names)) if bool(own[i].item())}
-        if self.n_ticks <= self.dump_ticks:
-            row["doc"] = doc               # (every second's: the replay's velocities need the documents between ticks)
+        if self.n_ticks <= self.dump_ticks or (
+            self.dump_ticks > 0 and self.sec <= DOC_MAX_S and self.sec % DOC_EVERY_S == 0
+        ):
+            row["doc"] = doc               # (every 1s in dump_ticks; every DOC_EVERY_S s up to DOC_MAX_S for full-battle B1/O1)
         if rec is None:
             return row
         my = rec["my"][0].tolist()
