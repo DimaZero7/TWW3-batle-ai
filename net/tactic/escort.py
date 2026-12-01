@@ -65,8 +65,8 @@ POST_HYST_M = 14.0           # corner post update hysteresis to avoid order jitt
 INTERCEPT_HYST_M = 16.0      # path-intercept brace frame hysteresis to eliminate 1s jitter
 ESCORT_RUN_M = 15.0          # set PACE_FAST whenever escort frame is > 15 m away (run instead of 1.8 m/s walk)
 MONSTER_ENGAGED_SHOOTER_M = 80.0  # allow anti-large escorts to engage monsters <= 80 m of shooters even if in melee
-CORNER_MARGIN_M = 8.0        # tighter lateral clearance outside standing shooter box edge for faster intercept
-POST_FWD_OFF_M = 8.0         # slightly forward of shooter median row so halberds meet chargers BEFORE G2!
+CORNER_MARGIN_M = 16.0       # lateral clearance outside standing shooter box edge (20m total) to catch wide flanking wolves earlier
+POST_FWD_OFF_M = 12.0        # forward of shooter median row so halberds meet chargers further ahead of G2!
 FRAME_HALF_M = 24.0          # 48 m x 48 m escort guard frame
 MAP_BOUND_M = 480.0          # safe playable world coordinate bound [-480, 480] even on flat maps (nav=None)
 
@@ -593,11 +593,17 @@ def tick_escort(side, raw, card, now=0.0):
                     claimed_targets.add(best_j)
                     d_self_best = math.hypot(float(x[best_j].item()) - ex, float(z[best_j].item()) - ez)
                     d_sh_best = d_sh_map[best_j]
-                    # Path-intercept bracing: if fast threat is still > 65m away from escort AND > 75m from shooters,
-                    # run onto a hysteresis-stabilized intercept point ~25m in front of the threatened shooter facing
-                    # the threat (never retreating behind min(sh_f) - 12m); commit SC.ATTACK once <= 75m of shooters
-                    # OR <= 65m of escort!
-                    if (best_j in fast_en_set) and d_self_best > 65.0 and d_sh_best > 75.0:
+                    # Early-intercept direct SC.ATTACK commitment: commit immediately when threat is within <= 75m of
+                    # escort OR <= 85m of shooters OR a fast threat is <= 115m from shooters actively closing (>= 2 m/s),
+                    # giving halberds ~11s / 35m of full-speed run to meet charging wolves well outside G2.
+                    # Otherwise (distant / non-closing fast threat), run onto a hysteresis-stabilized path-intercept
+                    # brace frame ~25m in front of the threatened shooter (never retreating behind min(sh_f) - 12m).
+                    commit_attack = (
+                        d_self_best <= 75.0
+                        or d_sh_best <= 85.0
+                        or ((best_j in fast_en_set) and d_sh_best <= 115.0 and close_sh_map[best_j] >= 2.0)
+                    )
+                    if (best_j in fast_en_set) and not commit_attack:
                         si_t = best_sh_map[best_j]
                         sh_x, sh_z = float(x[si_t].item()), float(z[si_t].item())
                         tx_j, tz_j = float(x[best_j].item()), float(z[best_j].item())

@@ -3314,6 +3314,89 @@ def test_stage4_v5_calm_plant_feet_and_counterfire_hygiene():
     assert bool(u_leg_b1[0, 0, 4].item()) is False, "apply_los_hysteresis must NEVER restore (b) direct-fire melee-FF target!"
 
 
+def test_stage4_v6_escort_early_intercept_closing_fast_wolf():
+    """Verifies Stage 4 v6 surgical escort early-intercept upgrade in `net/tactic/escort.py`:
+      - CORNER_MARGIN_M == 16.0 (20m outside shooter wing edge), POST_FWD_OFF_M == 12.0.
+      - A fast wolf at 100m from shooters actively closing (>= 2.0 m/s) immediately commits SC.ATTACK
+        on the wing escort (NOT SC.HOLD path-intercept bracing!), whereas a stationary/non-closing wolf
+        at the exact same 100m distance stays on SC.HOLD bracing.
+    """
+    from net.common import branch_rollout as BR
+    from net.tactic import escort as ESC
+    from net.unit import scripts as SC
+    from sim import params as PR
+
+    assert ESC.CORNER_MARGIN_M == 16.0
+    assert ESC.POST_FWD_OFF_M == 12.0
+
+    P = PR.load()
+    tac_p = _load_tac_player("cpu")
+    st, card, maps = BR.build_showcase_batch(1, per_side=20, map_name="brt_hills_01", P=P, device="cpu", attacker=1)
+    u = st.u
+    own = (u["side"][0] == 1) & (u["men"][0] > 0)
+    sh = own & (u["range"][0] > 0)
+    mel = own & ~sh & ~u["lord"][0]
+    en = (u["side"][0] == 2) & (u["men"][0] > 0)
+    mel_sl = mel.nonzero()[:, 0].tolist()
+    sh_sl = sh.nonzero()[:, 0].tolist()
+    for k, i in enumerate(mel_sl):
+        u["x"][0, i] = 0.0
+        u["z"][0, i] = (k - 5.0) * 16.0
+    for k, i in enumerate(sh_sl):
+        u["x"][0, i] = -60.0
+        u["z"][0, i] = (k - 4.0) * 20.0
+    u["x"][0, en] = 280.0
+    u["z"][0, en] = 0.0
+    u["b"][0, own] = 90.0
+    u["vis"][0, en] = True
+
+    ctrl = BR.StackController(st, card, P, tac_p, att=[1], map_names=maps, visible=True)
+    raw0 = ctrl.seer.raw(st)
+    ctrl.tick_tactic(st, raw0)
+    assert ctrl.wrap.escort_group and ctrl.tac.G >= 4
+    wings = ctrl.wrap._escort_state[0]["wings"]
+    e0, e1 = wings[0], wings[1]
+    # Place escorts at corner posts near shooters (left e0 at z=+100, right e1 at z=-100)
+    u["x"][0, e0], u["z"][0, e0] = -48.0, 100.0
+    u["x"][0, e1], u["z"][0, e1] = -48.0, -100.0
+
+    fast_en = [j for j in en.nonzero()[:, 0].tolist() if float(u["run"][0, j].item()) >= 6.5]
+    assert fast_en
+    wolf = fast_en[0]
+
+    # Place wolf on right wing at exact 100m from nearest shooter (-60, -80) and > 75m from escort (-48, -100):
+    # shooter at (-60, -80), wolf at (+20, -140) -> d_sh = hypot(80, -60) = 100.0m, d_self = hypot(68, -40) = 78.9m > 75m!
+    # Note: seer.raw(st) derives (vx, vz) via shift_velocity from position delta across st.t ticks.
+    st.t.fill_(59.0)
+    u["x"][0, wolf], u["z"][0, wolf] = 20.0, -140.0
+    u["mv"][0, wolf] = False
+    ctrl.seer.raw(st)  # prime _vref
+
+    # 1. Non-closing wolf at 100m (close_sh = 0.0 < 2.0) -> still path-intercept brace SC.HOLD
+    st.t.fill_(60.0)
+    raw_still = ctrl.seer.raw(st)
+    ESC.tick_escort(ctrl.wrap, raw_still, card, now=60.0)
+    assert int(ctrl.tac.skill[3, e1].item()) == SC.HOLD, (
+        f"Non-closing wolf at 100m should brace (SC.HOLD), got skill={int(ctrl.tac.skill[3, e1].item())}"
+    )
+
+    # 2. Closing fast wolf at 100m (running 9.5 m/s toward (-60, -80) -> close_sh = +9.5 >= 2.0) -> IMMEDIATE SC.ATTACK!
+    st.t.fill_(61.0)
+    u["x"][0, wolf], u["z"][0, wolf] = 27.6, -145.7
+    u["mv"][0, wolf] = True
+    ctrl.seer.raw(st)  # prime _vref 1s before arrival at 100m
+    st.t.fill_(62.0)
+    u["x"][0, wolf], u["z"][0, wolf] = 20.0, -140.0
+    u["mv"][0, wolf] = True
+    raw_close = ctrl.seer.raw(st)
+    ESC.tick_escort(ctrl.wrap, raw_close, card, now=62.0)
+    assert int(ctrl.tac.skill[3, e1].item()) == SC.ATTACK and int(ctrl.tac.tgt[3, e1].item()) == wolf, (
+        f"Closing fast wolf at 100m (close_sh=9.5 >= 2.0) MUST immediately commit SC.ATTACK on wing escort e1={e1}! "
+        f"Got skill={int(ctrl.tac.skill[3, e1].item())}, tgt={int(ctrl.tac.tgt[3, e1].item())}"
+    )
+
+
+
 
 
 
