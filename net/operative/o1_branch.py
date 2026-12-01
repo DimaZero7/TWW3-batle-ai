@@ -2100,13 +2100,14 @@ def train_o1_from_dataset(
     epochs: int = 180,
     lr: float = 1e-3,
     kl_weight: float = 0.2,
-    class_weight_cap: float = 3.0,
+    class_weight_cap: float = 1.45,
     device: str = "cpu",
     seed: int = 42,
     max_dominance: float = 0.80,
 ) -> Tuple[OpBranchNet, Dict[str, Any]]:
-    """Distill compact 82-dim OpBranchNet (O2: 8 maneuvers) with inverse-sqrt class weighting (<= 3.0x),
-    soft CE + reflection aug + 0.2*KL warmup anchor + B1 mask."""
+    """Distill compact 82-dim OpBranchNet (O2: 8 maneuvers) with gentle calibrated class weighting
+    (`KEEP = 1.0`, active maneuvers `pow(freq_keep / freq_c, 0.25)` clamped to `[1.0, 1.45]`),
+    soft CE + reflection aug + 0.2*KL warmup anchor + B1 mask + mild KEEP bias calibration guard."""
     n_act = int(q_targets.shape[1])
     man_names = MANEUVERS[:n_act]
     top_labs = [int(np.argmax(q_targets[i])) for i in range(X.shape[0])]
@@ -2119,16 +2120,19 @@ def train_o1_from_dataset(
             "label_counts": counts,
         }
 
-    # Inverse-sqrt class weights (capped <= class_weight_cap, mean-normalized to 1.0) so rare high-value
-    # maneuvers (ADVANCE_MIDRANGE / PRESS_BATTERY / RETIRE_REVERSE / ROLL_UP_FLANK) train crisply!
+    # Gentle calibrated class weights: KEEP = 1.0, active maneuvers = clamp((freq_keep / freq_c)^0.25, 1.0, w_max=1.45)
+    # Prevents hyperactive KEEP collapse (O2 v2 79->29 bug) while still learning rare maneuvers crisply!
     n_tot = max(len(top_labs), 1)
-    present_k = max(sum(1 for v in counts.values() if v > 0), 1)
+    w_cap = max(1.0, float(class_weight_cap))
+    freq_keep = float(counts[man_names[0]]) / float(n_tot) if counts[man_names[0]] > 0 else (max(counts.values()) / float(n_tot))
     cls_w = np.ones(n_act, dtype=np.float32)
-    for k in range(n_act):
+    cls_w[0] = 1.0
+    for k in range(1, n_act):
         ck = counts[man_names[k]]
         if ck > 0:
-            raw_w = math.sqrt(n_tot / (present_k * float(ck)))
-            cls_w[k] = float(min(max(raw_w, 1.0), float(class_weight_cap)))
+            freq_c = float(ck) / float(n_tot)
+            raw_w = (max(freq_keep, 1e-6) / max(freq_c, 1e-6)) ** 0.25
+            cls_w[k] = float(min(max(raw_w, 1.0), w_cap))
     sample_w = np.asarray([cls_w[lb] for lb in top_labs], dtype=np.float32)
     sample_w = sample_w / max(float(sample_w.mean()), 1e-6)
 
@@ -2173,8 +2177,34 @@ def train_o1_from_dataset(
         opt.step()
         last_loss = float(loss.item())
 
+    # Mild KEEP logit-bias calibration guard: keeps pred(KEEP) within [0.75, 1.20] * label(KEEP)
+    # without touching relative rankings among active maneuvers!
+    keep_bias_delta = 0.0
     with torch.no_grad():
-        pred = net(Xt[:X.shape[0]], Lt[:X.shape[0]]).argmax(-1).cpu().numpy()
+        lg_orig = net(Xt[:X.shape[0]], Lt[:X.shape[0]])
+        pred = lg_orig.argmax(-1).cpu().numpy()
+        n_lab_keep = int(counts[man_names[0]])
+        n_pred_keep = int(np.sum(pred == 0))
+        if n_lab_keep >= 5 and (n_pred_keep < int(math.ceil(0.75 * n_lab_keep)) or n_pred_keep > int(math.floor(1.20 * n_lab_keep))):
+            target_keep = float(n_lab_keep)
+            lo_b, hi_b = (-2.0, 0.0) if n_pred_keep > target_keep else (0.0, 2.0)
+            best_d, best_err = 0.0, abs(n_pred_keep - target_keep)
+            for _ in range(20):
+                mid = 0.5 * (lo_b + hi_b)
+                lg_m = lg_orig.clone()
+                lg_m[:, 0] = lg_m[:, 0] + mid
+                cnt_m = int((lg_m.argmax(-1) == 0).sum().item())
+                err_m = abs(cnt_m - target_keep)
+                if err_m < best_err:
+                    best_err = err_m
+                    best_d = mid
+                if cnt_m < target_keep:
+                    lo_b = mid
+                else:
+                    hi_b = mid
+            net.head.bias[0] = net.head.bias[0] + float(best_d)
+            keep_bias_delta = float(best_d)
+            pred = net(Xt[:X.shape[0]], Lt[:X.shape[0]]).argmax(-1).cpu().numpy()
         agree = float(np.mean(pred == np.argmax(q_targets, axis=-1)))
         pred_counts = {man_names[k]: int(np.sum(pred == k)) for k in range(n_act)}
 
@@ -2183,7 +2213,9 @@ def train_o1_from_dataset(
         "n_states": int(X.shape[0]),
         "params": net.param_count(),
         "epochs": int(epochs),
+        "class_weight_cap": round(w_cap, 3),
         "class_weights": {man_names[k]: round(float(cls_w[k]), 3) for k in range(n_act)},
+        "keep_bias_delta": round(keep_bias_delta, 4),
         "label_counts": counts,
         "pred_counts": pred_counts,
         "top_share": round(top_share, 4),
@@ -2670,8 +2702,10 @@ def _select_stratified_items(
 ) -> Dict[int, List[Dict[str, Any]]]:
     """Select up to `target_n` items across captured snapshot timestamps:
       - Reserves ~25% specifically for outranged-battery opening states (`sec <= 30`, `outranged & has_battery`)
-        to eliminate the `wolf_exam` 0/8 anti-battery deficit!
-      - Balances remaining quota across march, contact, and post-contact (`ROLL_UP_FLANK`-legal) timestamps."""
+        so `wolf_exam` anti-battery response hits >= 6/8!
+      - Reserves ~18% (15-20%) specifically for post-contact `ROLL_UP_FLANK`-legal states
+        (`t_since_contact >= 25s` or `enemy_routed_any`, with `has_free_flanker == True`) when available!
+      - Balances remaining quota across march, contact, and late-battle timestamps."""
     secs = sorted(snaps_by_sec.keys())
     if not secs or target_n <= 0:
         return {}
@@ -2694,7 +2728,32 @@ def _select_stratified_items(
         used_keys.add((s, it["b"]))
         tot += 1
 
-    # 2. Fill remaining quota evenly across all timestamps (prioritizing roll-up, crest, battery, contact mix)
+    # 2. Reserve ~18% (15-20%) specifically for post-contact ROLL_UP_FLANK-legal states with free flankers!
+    ru_idx = MANEUVERS.index("ROLL_UP_FLANK")
+    ru_quota = min(max(0, target_n - tot), max(1, int(round(0.18 * target_n))))
+    ru_cands: List[Tuple[int, Dict[str, Any]]] = []
+    for s in secs:
+        _, items, _ = snaps_by_sec[s]
+        for it in items:
+            if (s, it["b"]) in used_keys:
+                continue
+            if legal_o1_maneuvers(it["facts"])[ru_idx]:
+                ru_cands.append((s, it))
+    # Prefer states where t_since_contact >= 25s (genuine post-contact flank roll-up windows)
+    ru_cands.sort(
+        key=lambda t: (
+            int(float(t[1]["facts"].get("t_since_contact", 0.0)) >= 25.0),
+            float(t[1]["facts"].get("t_since_contact", 0.0)),
+            -t[1]["b"],
+        ),
+        reverse=True,
+    )
+    for s, it in ru_cands[:ru_quota]:
+        out.setdefault(s, []).append(it)
+        used_keys.add((s, it["b"]))
+        tot += 1
+
+    # 3. Fill remaining quota evenly across all timestamps (prioritizing roll-up, crest, battery, contact mix)
     rem = max(0, target_n - tot)
     per_sec = max(1, int(math.ceil(rem / len(secs)))) if rem > 0 else 0
     for s in secs:
@@ -2705,7 +2764,7 @@ def _select_stratified_items(
         ranked = sorted(
             avail,
             key=lambda it: (
-                int(bool(it["facts"].get("had_contact")) and (float(it["facts"].get("t_since_contact", 0.0)) >= 25.0 or bool(it["facts"].get("enemy_routed_any"))))
+                int(legal_o1_maneuvers(it["facts"])[ru_idx])
                 + int(bool(it["facts"].get("outranged")))
                 + int(bool(it["facts"].get("has_battery")))
                 + int(bool(it["facts"].get("has_crest")))
@@ -2792,7 +2851,7 @@ def main(argv: Optional[Sequence[str]] = None) -> None:
         base_scenes = S1B.generate_s1_scenes(n_base, split="train", per_side=20, seed=510000)
         sim_rows_1, snaps_1 = _collect_o1_trajectories_and_snapshots(
             base_scenes, tac_player, P, args.device,
-            policy_net=None, o4_net=o4_net, snap_secs=(10, 25, 65, 115, 160), limit_s=240, compile=False,
+            policy_net=None, o4_net=o4_net, snap_secs=(10, 25, 70, 120, 165, 195), limit_s=240, compile=False,
         )
         print(f"[O1] Stage 1 done ({time.perf_counter() - t_all:.1f}s): sim_rows={sim_rows_1.shape[0]}", flush=True)
 
@@ -2895,7 +2954,7 @@ def main(argv: Optional[Sequence[str]] = None) -> None:
             dag_scenes = S1B.generate_s1_scenes(n_dag_b, split="train", per_side=20, seed=610000)
             sim_rows_2, snaps_2 = _collect_o1_trajectories_and_snapshots(
                 dag_scenes, tac_player, P, args.device,
-                policy_net=net_r1, o4_net=None, snap_secs=(20, 60, 100, 145), limit_s=240, compile=False,
+                policy_net=net_r1, o4_net=None, snap_secs=(20, 65, 115, 155, 190), limit_s=240, compile=False,
             )
             if sim_rows_2.shape[0] > 0:
                 sim_rows_all = np.concatenate([sim_rows_1, sim_rows_2], axis=0)

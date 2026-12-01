@@ -242,7 +242,7 @@ class Facts:
     """The level's facts at a tick (module doc). Rows k of rr [R, K]; my units g in slot order [R, G] (ctx.rows: their
     row). order {skill, tgt, side} [R, G] the orders in force (tgt: the battle's slot)."""
 
-    def __init__(self, rr, ctx, order, bind=None, lord_ok=None, ranged=None, unit_legal=None):
+    def __init__(self, rr, ctx, order, bind=None, lord_ok=None, ranged=None, unit_legal=None, inf_leash_ok=None):
         from sim import geometry
         c = cfg()
         x = rr["rows"]
@@ -251,6 +251,7 @@ class Facts:
         self.rr, self.ctx, self.order = rr, ctx, order
         self.ranged = ranged
         self.unit_legal = unit_legal
+        self.inf_leash_ok = inf_leash_ok
         self.mask = rr["mask"]
         self.slot = rr["slot"]
         # mt [R, K]: each row's ticks in melee (lower.Tacticians keeps it in the level's seat and sets it here; a tick
@@ -373,6 +374,8 @@ class Walk:
         sd = self.fx.g_side[:, g]                                                  # [R, K]
         held = self.held.gather(2, sd.clamp(min=0)[..., None])[..., 0]
         base = self.fx.valid & (self.count < self.cap) & ((sd == AXIS) | ~held)
+        if getattr(self.fx, "inf_leash_ok", None) is not None:
+            base = base & self.fx.inf_leash_ok[:, g]
         if self.fx.ranged is None:
             return base
         rng_ok = self.fx.valid & (self.count < 99)

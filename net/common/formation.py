@@ -730,3 +730,174 @@ def apply_corridors_to_standard_rows(
         "remaining_shooters": rem_sh,
         "corridor_s": corr_s,
     }
+
+
+def _g0_centers_and_ref(
+    g0_pts: Sequence[Tuple[float, float]],
+    own_zone: Dict[str, float],
+    height_at: Any,
+) -> Tuple[Tuple[float, float], Tuple[float, float], float, float, float, float]:
+    """Compute `(g0_front_xy, g0_all_xy, f_g0_front, f_g0_all, s_g0_front, h_ref)` in `own_zone` axes."""
+    zx, zz = float(own_zone["x"]), float(own_zone["z"])
+    zrad = math.radians(float(own_zone["b"]))
+    cz, sz = math.cos(zrad), math.sin(zrad)
+
+    g0_all_cx = sum(p[0] for p in g0_pts) / len(g0_pts)
+    g0_all_cz = sum(p[1] for p in g0_pts) / len(g0_pts)
+    g0_fs = [(p[0] - zx) * sz + (p[1] - zz) * cz for p in g0_pts]
+    max_f = max(g0_fs)
+    front_pts = [p for p, fv in zip(g0_pts, g0_fs) if fv >= max_f - 35.0] or list(g0_pts)
+    g0_fx = sum(p[0] for p in front_pts) / len(front_pts)
+    g0_fz = sum(p[1] for p in front_pts) / len(front_pts)
+
+    f_front = (g0_fx - zx) * sz + (g0_fz - zz) * cz
+    s_front = (g0_fx - zx) * cz - (g0_fz - zz) * sz
+    f_all = (g0_all_cx - zx) * sz + (g0_all_cz - zz) * cz
+    h_ref = min(float(height_at(g0_fx, g0_fz)), float(height_at(g0_all_cx, g0_all_cz)))
+    return (g0_fx, g0_fz), (g0_all_cx, g0_all_cz), f_front, f_all, s_front, h_ref
+
+
+def g2_cliff_split_counts(
+    g0_pts: Sequence[Tuple[float, float]],
+    g2_pts: Sequence[Tuple[float, float]],
+    own_zone: Dict[str, float],
+    seg_blocked: Any,
+    height_at: Any,
+    *,
+    max_drop_m: float = 15.0,
+) -> Tuple[int, int]:
+    """Count `(n_cliff_split, n_low)` among `G2` shooters relative to `G0` front-line & overall centers:
+      - `n_cliff_split`: any of 3 interior segment points `t in (0.25, 0.50, 0.75)` from `G2` to `G0` hits `blocked == 1`.
+      - `n_low`: `h_g2 < h_g0 - max_drop_m` (15m)."""
+    if not g0_pts or not g2_pts:
+        return 0, 0
+    (g0_fx, g0_fz), (g0_ax, g0_az), _, _, _, h_ref = _g0_centers_and_ref(g0_pts, own_zone, height_at)
+    n_split = 0
+    n_low = 0
+    for ux, uz in g2_pts:
+        hit = False
+        for gx, gz in ((g0_fx, g0_fz), (g0_ax, g0_az)):
+            for t in (0.25, 0.50, 0.75):
+                if seg_blocked(ux + t * (gx - ux), uz + t * (gz - uz)):
+                    hit = True
+                    break
+            if hit:
+                break
+        if hit:
+            n_split += 1
+        if float(height_at(ux, uz)) < h_ref - float(max_drop_m):
+            n_low += 1
+    return n_split, n_low
+
+
+def repair_g2_cliff_split(
+    g0_pts: Sequence[Tuple[float, float]],
+    g2_specs: Sequence[Tuple[Any, float, float, float, float]],
+    all_pts: Dict[Any, Tuple[float, ...]],
+    own_zone: Dict[str, float],
+    is_blocked: Any,
+    seg_blocked: Any,
+    height_at: Any,
+    *,
+    edge_pad: float = 4.0,
+    min_behind_m: float = 18.0,
+    max_drop_m: float = 15.0,
+) -> Dict[Any, Tuple[float, float]]:
+    """Shared sim+live geometric repair for `G2` shooters split from `G0` by an impassable cliff wall
+    or dropped > 15m below `G0` (e.g. `gen_mountains_01` `OBLIQUE_LEFT`):
+    nudges ONLY affected `G2` shooters onto the clear side of the cliff inside `own_zone`, strictly
+    `>= min_behind_m` (18m) behind `G0`, with zero rectangle overlaps and zero cliff barriers."""
+    if not g0_pts or not g2_specs:
+        return {}
+    zx, zz = float(own_zone["x"]), float(own_zone["z"])
+    zrad = math.radians(float(own_zone["b"]))
+    cz, sz = math.cos(zrad), math.sin(zrad)
+    half_f = float(own_zone["front"]) / 2.0 - float(edge_pad)
+    half_d = float(own_zone["depth"]) / 2.0 - float(edge_pad)
+
+    (g0_fx, g0_fz), (g0_ax, g0_az), f_front, f_all, s_front, h_ref = _g0_centers_and_ref(g0_pts, own_zone, height_at)
+    # Track every unit's (s_loc, f_loc, hs, hf) in own_zone axes for exact non-overlap checking
+    boxes_cur: Dict[Any, Tuple[float, float, float, float]] = {}
+    for oid, tup in all_pts.items():
+        ox, oz = float(tup[0]), float(tup[1])
+        os_loc = (ox - zx) * cz - (oz - zz) * sz
+        of_loc = (ox - zx) * sz + (oz - zz) * cz
+        ohs = float(tup[2]) if len(tup) >= 4 else 16.0
+        ohf = float(tup[3]) if len(tup) >= 4 else 6.0
+        boxes_cur[oid] = (os_loc, of_loc, ohs, ohf)
+    overrides: Dict[Any, Tuple[float, float]] = {}
+
+    def _seg_clear(nx: float, nz: float) -> bool:
+        for gx, gz in ((g0_fx, g0_fz), (g0_ax, g0_az)):
+            for t in (0.25, 0.50, 0.75):
+                if seg_blocked(nx + t * (gx - nx), nz + t * (gz - nz)):
+                    return False
+        return True
+
+    def _box_overlaps(uid_c: Any, sc: float, fc: float, hs_c: float, hf_c: float, pad_m: float) -> bool:
+        for oid, (os_l, of_l, ohs, ohf) in boxes_cur.items():
+            if oid == uid_c:
+                continue
+            if abs(sc - os_l) < (hs_c + ohs + pad_m) and abs(fc - of_l) < (hf_c + ohf + pad_m):
+                return True
+        return False
+
+    for uid, ux0, uz0, hs_u, hf_u in g2_specs:
+        bad_blk = bool(is_blocked(ux0, uz0))
+        bad_seg = not _seg_clear(ux0, uz0)
+        bad_low = float(height_at(ux0, uz0)) < h_ref - float(max_drop_m)
+        if not (bad_blk or bad_seg or bad_low):
+            continue
+
+        s0 = (ux0 - zx) * cz - (uz0 - zz) * sz
+        f_lim = min(f_front, f_all) - float(min_behind_m)
+        if f_lim < -half_d + hf_u:
+            f_lim = f_front - float(min_behind_m)
+        f_hi = min(half_d - hf_u, f_lim)
+        f_lo = -half_d + hf_u
+        s_lo = -half_f + hs_u
+        s_hi = half_f - hs_u
+        if f_hi < f_lo or s_hi < s_lo:
+            continue
+
+        # Build clean 10m candidate grid inside own_zone strictly behind G0
+        s_pref = 0.65 * s_front + 0.35 * s0
+        f_pref = max(f_lo, min(f_hi, f_front - 36.0))
+        cands = []
+        s_cur = s_lo
+        while s_cur <= s_hi + 1e-6:
+            f_cur = f_hi
+            while f_cur >= f_lo - 1e-6:
+                d_pref = (s_cur - s_pref) ** 2 + 1.5 * (f_cur - f_pref) ** 2
+                cands.append((d_pref, s_cur, f_cur))
+                f_cur -= 10.0
+            s_cur += 10.0
+        cands.sort(key=lambda t: t[0])
+
+        chosen = None
+        for enforce_h in (True, False):
+            for pad_m in (5.0, 2.5, 1.0):
+                for _, sc, fc in cands:
+                    if _box_overlaps(uid, sc, fc, hs_u, hf_u, pad_m):
+                        continue
+                    nx = zx + sc * cz + fc * sz
+                    nz = zz - sc * sz + fc * cz
+                    if is_blocked(nx, nz):
+                        continue
+                    if not _seg_clear(nx, nz):
+                        continue
+                    if enforce_h and float(height_at(nx, nz)) < h_ref - float(max_drop_m):
+                        continue
+                    chosen = (nx, nz, sc, fc)
+                    break
+                if chosen is not None:
+                    break
+            if chosen is not None:
+                break
+
+        if chosen is not None:
+            nx, nz, sc, fc = chosen
+            boxes_cur[uid] = (sc, fc, hs_u, hf_u)
+            overrides[uid] = (nx, nz)
+
+    return overrides

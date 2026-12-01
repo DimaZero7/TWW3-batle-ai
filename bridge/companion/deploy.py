@@ -892,30 +892,48 @@ class StrategistS3:
                 places = build_at(anc_x, anc_z, zb)
                 places, _ = clamp_into_zone(places)
         if nav_map is not None and nav_map.has_terrain:
-            # Clear local rocks/riverbanks inside own_zone with smallest rigid shift + per-unit nudge for ALL plans!
-            def _n_blk_p(pl):
-                return sum(1 for p in pl.values() if nav_map.is_blocked_pt(p[0], p[1], r_m=2.0, margin=8.0))
+            # Clear local rocks/riverbanks AND G2-behind-impassable-cliff splits inside own_zone for ALL plans!
+            g0_names = {u["n"] for u in front_melee} or {u["n"] for u in melee}
+            g2_names = {u["n"] for u in shooters}
 
-            if _n_blk_p(places) > 0:
+            def _is_blk_pt(px, pz):
+                return nav_map.is_blocked_pt(px, pz, r_m=2.0, margin=8.0)
+
+            def _seg_blk_pt(px, pz):
+                return nav_map.is_blocked_pt(px, pz, r_m=0.0, margin=4.0)
+
+            def _n_blk_p(pl):
+                return sum(1 for p in pl.values() if _is_blk_pt(p[0], p[1]))
+
+            def _split_low_p(pl):
+                g0_p = [(pl[nm][0], pl[nm][1]) for nm in g0_names if nm in pl]
+                g2_p = [(pl[nm][0], pl[nm][1]) for nm in g2_names if nm in pl]
+                return FM.g2_cliff_split_counts(g0_p, g2_p, own_zone, _seg_blk_pt, nav_map.height_at, max_drop_m=15.0)
+
+            cur_b = _n_blk_p(places)
+            cur_sp, cur_lw = _split_low_p(places)
+            if cur_b > 0 or cur_sp > 0 or cur_lw > 0:
                 best_p = places
-                best_cnt = _n_blk_p(places)
+                best_sc = (cur_b, cur_sp, cur_lw, 0.0)
                 df_cands = (0.0, -20.0, -40.0) if reverse_slope_back_m > 0.0 else (0.0, 20.0, 40.0, 60.0, -20.0, -40.0, -60.0)
                 shifts = sorted(
                     ((ds * ds + df * df, ds, df)
                      for df in df_cands
-                     for ds in (0.0, -20.0, 20.0, -40.0, 40.0, -60.0, 60.0, -80.0, 80.0, -100.0, 100.0, -120.0, 120.0)),
+                     for ds in (0.0, -20.0, 20.0, -40.0, 40.0, -60.0, 60.0, -80.0, 80.0, -100.0, 100.0, -120.0, 120.0, -150.0, 150.0)),
                     key=lambda t: t[0],
                 )
-                for _, ds, df in shifts:
+                for d2, ds, df in shifts:
                     cand_p, _ = clamp_into_zone(shift_in_zone(places, ds, df))
-                    cnt = _n_blk_p(cand_p)
-                    if cnt < best_cnt:
-                        best_cnt = cnt
+                    cnt_b = _n_blk_p(cand_p)
+                    cnt_sp, cnt_lw = _split_low_p(cand_p)
+                    sc = (cnt_b, cnt_sp, cnt_lw, float(d2))
+                    if sc < best_sc:
+                        best_sc = sc
                         best_p = cand_p
-                        if cnt == 0:
+                        if cnt_b == 0 and cnt_sp == 0 and cnt_lw == 0:
                             break
                 places = best_p
-                # Step 2: if 1-2 isolated units still touch a rock/tree inside own_zone (oblique or non-front),
+                # Step 2: if 1-2 isolated units still touch a rock/tree inside own_zone,
                 # nudge ONLY those units to the nearest passable point inside own_zone without breaking Row 1!
                 if _n_blk_p(places) > 0 and oblique_side in (-1, 1):
                     zrad = math.radians(zb)
@@ -953,6 +971,42 @@ class StrategistS3:
                                 break
                             if placed_ok:
                                 break
+                # Step 3: if any G2 shooter is STILL separated from G0 by an impassable cliff wall or >15m below G0,
+                # nudge ONLY those G2 shooters onto the clear side of the cliff (>= 18m behind G0, inside own_zone)!
+                rem_sp, rem_lw = _split_low_p(places)
+                if rem_sp > 0 or rem_lw > 0:
+                    places = dict(places)
+                    g0_pts = [(places[nm][0], places[nm][1]) for nm in g0_names if nm in places]
+                    g2_specs = []
+                    all_pts = {}
+                    # Compute actual per-unit depth via geometry.dims (matching sim) instead of hardcoded 6m!
+                    depth_by_name = {}
+                    try:
+                        st_d, _, _ = state_with(laid, places, self.P, self.device)
+                        sp_d = self.P.sim["formation"]["spacing_m"]
+                        _, dep_d = geometry.dims(st_d.u, sp_d)
+                        for idx_u, u_d in enumerate(laid["units"]):
+                            if idx_u < dep_d.shape[1]:
+                                depth_by_name[u_d["n"]] = float(dep_d[0, idx_u].item())
+                    except Exception:
+                        pass
+                    for nm, (px, pz, pb, pw) in places.items():
+                        db = math.radians(float(pb) - zb)
+                        d_est = depth_by_name.get(nm, 2.0 if nm.endswith("_lord") else 8.0)
+                        d_half = 0.5 * max(float(d_est), 1.5 if nm.endswith("_lord") else 4.0)
+                        hs_u = 0.5 * float(pw) * abs(math.cos(db)) + d_half * abs(math.sin(db))
+                        hf_u = 0.5 * float(pw) * abs(math.sin(db)) + d_half * abs(math.cos(db))
+                        all_pts[nm] = (float(px), float(pz), hs_u, hf_u)
+                        if nm in g2_names:
+                            g2_specs.append((nm, float(px), float(pz), hs_u, hf_u))
+                    ov = FM.repair_g2_cliff_split(
+                        g0_pts, g2_specs, all_pts, own_zone,
+                        _is_blk_pt, _seg_blk_pt, nav_map.height_at,
+                        edge_pad=edge_pad + 2.0, min_behind_m=18.0, max_drop_m=15.0,
+                    )
+                    for nm, (nx, nz) in ov.items():
+                        _, _, pb, pw = places[nm]
+                        places[nm] = (nx, nz, pb, pw)
         return places
 
     @torch.no_grad()

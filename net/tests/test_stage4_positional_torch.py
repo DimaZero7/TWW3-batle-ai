@@ -985,4 +985,284 @@ def test_pre_gpu_8_fixes_unit_verification():
         )
 
 
+def test_5_surgical_fixes_live_losses_and_o2(tmp_path):
+    """Proves all 5 surgical fixes eliminating the 0-3 live losses and O2 v2 KEEP collapse:
+      1. ASSAULT_FRONT (LM) emits verb='hold' when gap > 75m and transitions to verb='destroy' when gap <= 75m.
+      2. Infantry ATTACK leash cancels unengaged melee infantry chasing fast (>1.45x, >35m) or distant (>60m)
+         unengaged targets while leaving fast cavalry, ranged shooters, and engaged units untouched.
+      3. follow_ranged_on_lm preserves full G2 shooter spacing (>=24m lateral, >=22m depth — no clumping!)
+         AND avoids a -25m lowland pit.
+      4. gen_mountains_01 OBLIQUE_LEFT deploy places 0 shooters separated from G0 by an impassable cliff
+         (both sim _deploy_plan_units AND live bridge deploy.py with 0 errors).
+      5. O2 calibrated class weights (w_max <= 1.45) keep pred(KEEP) within [0.75, 1.20] of label(KEEP)
+         on a 70%-KEEP imbalanced batch + ROLL_UP_FLANK stratified selection + Cartesian (map, arch) coverage."""
+    from bridge.companion import deploy as DP
+    from net.common import branch_rollout as BR
+    from net.common import formation as FM
+    from net.operative import lines as LN
+    from net.operative import nav as NAV
+    from net.operative import o1_branch as O1B
+    from net.strategist import crest as CR
+    from net.strategist import s1_branch as S1B
+    from net.tactic import decide as DC
+    from net.tactic import pin as PN
+    from net.tactic import raw as TR
+    from net.unit import scripts as SC
+    from sim.params import load as load_params
+
+    P = load_params()
+    tac_p = _load_tac_player("cpu")
+
+    # --- 1. ASSAULT_FRONT (LM): verb='hold' when gap > 75m, verb='destroy' when gap <= 75m ---
+    st1, card1, maps1 = BR.build_showcase_batch(1, per_side=20, map_name="ksl_plains_01", P=P, device="cpu", attacker=1)
+    u1 = st1.u
+    own1 = (u1["side"][0] == 1) & (u1["men"][0] > 0)
+    en1 = (u1["side"][0] == 2) & (u1["men"][0] > 0)
+    # Place own line at x=-150, enemy at x=+150 (gap ~ 290m > 75m)
+    u1["x"][0, own1] = -150.0
+    u1["x"][0, en1] = 150.0
+    u1["vis"][0, en1] = True
+    ctrl1 = BR.StackController(st1, card1, P, tac_p, att=[1], map_names=maps1, visible=True)
+    raw1 = ctrl1.seer.raw(st1)
+    ctrl1.tick_tactic(st1, raw1)
+    f_far = ctrl1.level.facts(ctrl1.wrap, raw1, card1, 0, 0)
+    assert f_far is not None and f_far["gap"] > 75.0
+    ctrl1.level.apply(ctrl1.wrap, raw1, 0, "LM", f_far, ctrl1.units, 0)
+    assert float(ctrl1.tac.order[0, DC.VERBS.index("hold")].item()) == 1.0, "LM at gap > 75m must use verb='hold'!"
+    assert float(ctrl1.tac.order[0, DC.VERBS.index("destroy")].item()) == 0.0
+    # Sync while still far -> stays 'hold'
+    assert ctrl1.level.sync_lm_verb(ctrl1.wrap, raw1, card1, 0) is False
+    assert float(ctrl1.tac.order[0, DC.VERBS.index("hold")].item()) == 1.0
+    # Close gap to <= 75m (own at x=+95, enemy at x=+150 -> gap ~ 47m <= 75m) -> sync_lm_verb upgrades to 'destroy'!
+    u1["x"][0, own1] = 95.0
+    raw1_near = ctrl1.seer.raw(st1)
+    assert ctrl1.level.sync_lm_verb(ctrl1.wrap, raw1_near, card1, 0) is True
+    assert float(ctrl1.tac.order[0, DC.VERBS.index("destroy")].item()) == 1.0, "LM at gap <= 75m must switch to verb='destroy'!"
+    # Direct Level.apply at gap <= 75m also immediately sets 'destroy'
+    f_near = ctrl1.level.facts(ctrl1.wrap, raw1_near, card1, 0, 10)
+    assert f_near is not None and f_near["gap"] <= 75.0
+    ctrl1.level.apply(ctrl1.wrap, raw1_near, 0, "LM", f_near, ctrl1.units, 10)
+    assert float(ctrl1.tac.order[0, DC.VERBS.index("destroy")].item()) == 1.0
+
+    # --- 2. Infantry ATTACK leash in lower.Tacticians ---
+    st2, card2, maps2 = BR.build_showcase_batch(1, per_side=12, map_name="flat", P=P, device="cpu", attacker=1)
+    # Build synthetic pure-KEEP player so we observe lower._tick_player's leash hygiene cleanly
+    class _KeepPlayer:
+        def __call__(self, view):
+            return {
+                "skill": view.order["skill"].clone(),
+                "target": view.order["tgt"].clone(),
+                "side": view.order["side"].clone(),
+                **view.frames(),
+            }
+    ctrl2 = BR.StackController(st2, card2, P, _KeepPlayer(), att=[1], map_names=maps2, visible=True)
+    raw2 = ctrl2.seer.raw(st2)
+    ctrl2.tick_tactic(st2, raw2)
+    g0_slots = ctrl2.tac.mine[0].nonzero()[:, 0].tolist()
+    g2_slots = ctrl2.tac.mine[2].nonzero()[:, 0].tolist()
+    en_slots = ((st2.u["side"][0] == 2) & (st2.u["men"][0] > 0) & ~st2.u["lord"][0]).nonzero()[:, 0].tolist()
+    assert len(g0_slots) >= 3 and len(g2_slots) >= 1 and len(en_slots) >= 2
+    inf_fast_chase, inf_far_chase, inf_close_ok = g0_slots[0], g0_slots[1], g0_slots[2]
+    sh_unit = g2_slots[0]
+    e_wolf, e_inf = en_slots[0], en_slots[1]
+    # Configure positions & speeds cleanly in raw2:
+    # inf_fast_chase at (0,0) run=3.4 chasing e_wolf at (0,50) run=9.0 (>1.45*3.4=4.93, edge_d ~ 42m > 35m) -> CANCELLED!
+    # inf_far_chase  at (0,0) run=3.4 chasing e_inf  at (0,85) run=3.4 (edge_d ~ 77m > 60m) -> CANCELLED!
+    # inf_close_ok   at (0,45) run=3.4 chasing e_inf at (0,85) run=3.4 (edge_d ~ 32m <= 60m) -> KEPT!
+    # sh_unit (ranged) at (0,0) targeting e_inf at (0,85) -> NOT touched by infantry leash!
+    I_tr = TR.I
+    raw2_t = raw2.clone()
+    raw2_t[0, :, I_tr["m"]] = 0.0
+    raw2_t[0, :, I_tr["r"]] = 0.0
+    raw2_t[0, :, I_tr["vis"]] = 1.0
+    raw2_t[0, :, I_tr["front"]] = 20.0
+    raw2_t[0, :, I_tr["depth"]] = 8.0
+    raw2_t[0, :, I_tr["b"]] = 0.0
+    raw2_t[0, inf_fast_chase, I_tr["x"]] = 0.0; raw2_t[0, inf_fast_chase, I_tr["z"]] = 0.0; raw2_t[0, inf_fast_chase, I_tr["run"]] = 3.4
+    raw2_t[0, inf_far_chase, I_tr["x"]] = 0.0;  raw2_t[0, inf_far_chase, I_tr["z"]] = 0.0;  raw2_t[0, inf_far_chase, I_tr["run"]] = 3.4
+    raw2_t[0, inf_close_ok, I_tr["x"]] = 0.0;   raw2_t[0, inf_close_ok, I_tr["z"]] = 45.0; raw2_t[0, inf_close_ok, I_tr["run"]] = 3.4
+    raw2_t[0, e_wolf, I_tr["x"]] = 0.0;         raw2_t[0, e_wolf, I_tr["z"]] = 50.0;       raw2_t[0, e_wolf, I_tr["run"]] = 9.0
+    raw2_t[0, e_inf, I_tr["x"]] = 0.0;          raw2_t[0, e_inf, I_tr["z"]] = 85.0;        raw2_t[0, e_inf, I_tr["run"]] = 3.4
+    raw2_t[0, sh_unit, I_tr["x"]] = 0.0;        raw2_t[0, sh_unit, I_tr["z"]] = 0.0;       raw2_t[0, sh_unit, I_tr["range"]] = 160.0
+    ctrl2.tac.skill[0, inf_fast_chase] = SC.ATTACK; ctrl2.tac.tgt[0, inf_fast_chase] = e_wolf
+    ctrl2.tac.skill[0, inf_far_chase] = SC.ATTACK;  ctrl2.tac.tgt[0, inf_far_chase] = e_inf
+    ctrl2.tac.skill[0, inf_close_ok] = SC.ATTACK;   ctrl2.tac.tgt[0, inf_close_ok] = e_inf
+    ctrl2.tac.skill[2, sh_unit] = SC.ATTACK;        ctrl2.tac.tgt[2, sh_unit] = e_inf
+    ctrl2.tac.target[2, e_inf] = True
+    ctrl2.tac.tick(raw2_t, card2, P.map_half, now=5.0, rows=ctrl2.wrap._rows(0))
+    assert int(ctrl2.tac.tgt[0, inf_fast_chase].item()) == -1 and int(ctrl2.tac.skill[0, inf_fast_chase].item()) == SC.HOLD
+    assert int(ctrl2.tac.tgt[0, inf_far_chase].item()) == -1 and int(ctrl2.tac.skill[0, inf_far_chase].item()) == SC.HOLD
+    assert int(ctrl2.tac.tgt[0, inf_close_ok].item()) == e_inf and int(ctrl2.tac.skill[0, inf_close_ok].item()) == SC.ATTACK
+    leash_cnt_0 = float(ctrl2.tac.counts()["ended_leash"][0].item())
+    assert leash_cnt_0 >= 2.0
+    # Ranged shooter untouched by infantry leash (ended_leash count unchanged and target kept!)
+    ctrl2.tac.tick(raw2_t, card2, P.map_half, now=5.0, rows=ctrl2.wrap._rows(2))
+    assert int(ctrl2.tac.tgt[2, sh_unit].item()) == e_inf
+    assert float(ctrl2.tac.counts()["ended_leash"][0].item()) == leash_cnt_0
+    # Fast cavalry (run >= 6.5) chasing distant target >60m also untouched by infantry leash!
+    raw2_t[0, inf_far_chase, I_tr["run"]] = 8.0
+    ctrl2.tac.skill[0, inf_far_chase] = SC.ATTACK; ctrl2.tac.tgt[0, inf_far_chase] = e_inf
+    ctrl2.tac.tick(raw2_t, card2, P.map_half, now=10.0, rows=ctrl2.wrap._rows(0))
+    assert int(ctrl2.tac.tgt[0, inf_far_chase].item()) == e_inf
+    assert float(ctrl2.tac.counts()["ended_leash"][0].item()) == leash_cnt_0
+
+    # --- 3. follow_ranged_on_lm preserves G2 spacing (>=24m lateral, >=22m depth) AND avoids -25m pit ---
+    st3, card3, maps3 = BR.build_showcase_batch(1, per_side=20, map_name="flat", P=P, device="cpu", attacker=1)
+    u3 = st3.u
+    own3 = (u3["side"][0] == 1) & (u3["men"][0] > 0)
+    sh3 = own3 & (u3["range"][0] > 0)
+    mel3 = own3 & ~sh3 & ~u3["lord"][0]
+    en3 = (u3["side"][0] == 2) & (u3["men"][0] > 0)
+    mel3_sl = mel3.nonzero()[:, 0].tolist()
+    sh3_sl = sh3.nonzero()[:, 0].tolist()
+    en3_sl = en3.nonzero()[:, 0].tolist()
+    for k_i, si in enumerate(mel3_sl):
+        u3["x"][0, si] = 60.0; u3["z"][0, si] = (k_i - len(mel3_sl) / 2.0) * 18.0
+    for k_i, si in enumerate(sh3_sl):
+        u3["x"][0, si] = -120.0; u3["z"][0, si] = (k_i - len(sh3_sl) / 2.0) * 16.0
+    for k_i, si in enumerate(en3_sl):
+        u3["x"][0, si] = 175.0; u3["z"][0, si] = (k_i - len(en3_sl) / 2.0) * 14.0
+    u3["b"][0, own3] = 90.0
+    u3["vis"][0, en3] = True
+    ctrl3 = BR.StackController(st3, card3, P, tac_p, att=[1], map_names=maps3, visible=True)
+    raw3 = ctrl3.seer.raw(st3)
+    ctrl3.tick_tactic(st3, raw3)
+    # Deliberately collapse all G2 frames into a tiny 4m ball to prove follow_ranged_on_lm un-clumps them!
+    for k_i, si in enumerate(sh3_sl):
+        ctrl3.tac.fr["s"][2, si] = (k_i % 3 - 1) * 1.5
+        ctrl3.tac.fr["f"][2, si] = (k_i // 3 - 1) * 1.0
+    # Attach a synthetic NavMap with a -25m pit directly behind G0 (x in [-40..+50], z in [-60..+60])
+    # and high +10m ground on the rear ridge (x <= -55) and flanks (|z| >= 70)!
+    H3 = np.full((1025, 1025), 220.0, dtype=np.float32)
+    B3 = np.zeros((1025, 1025), dtype=np.uint8)
+    H3[452:573, 472:563] = 195.0  # -25m pit at x in [-40..+50], z in [-60..+60]
+    nav3 = NAV.NavMap(blocked=(B3, -512.0, -512.0, 1.0), heights=(H3, -512.0, -512.0, 1.0))
+    ctrl3.level.geo.nav = nav3
+    ctrl3.level.geo.blocked = (B3, -512.0, -512.0, 1.0)
+    moved_g2 = ctrl3.level.geo.follow_ranged_on_lm(ctrl3.wrap, raw3, card3, 0, ctrl3.units, own_rng=145.0, visible=True)
+    assert moved_g2 is True, "follow_ranged_on_lm must advance stranded G2 shooters!"
+    # Check spacing restored: >= 22m depth between front/back rows and >= 24m lateral within each row!
+    fs3 = [float(ctrl3.tac.fr["f"][2, si].item()) for si in sh3_sl]
+    ss3 = [float(ctrl3.tac.fr["s"][2, si].item()) for si in sh3_sl]
+    assert max(fs3) - min(fs3) >= 21.9, f"Expected >=22m 2-row depth separation, got {max(fs3) - min(fs3):.1f}m"
+    f_mid3 = 0.5 * (max(fs3) + min(fs3))
+    for row_s in (sorted(s for s, f in zip(ss3, fs3) if f >= f_mid3), sorted(s for s, f in zip(ss3, fs3) if f < f_mid3)):
+        for a_s, b_s in zip(row_s, row_s[1:]):
+            assert b_s - a_s >= 23.9, f"G2 row clumped ({b_s - a_s:.1f}m < 24m): {row_s}"
+    # Check G2 centroid avoided the -25m pit (h >= 210m, NOT 195m!)
+    g2_cx3 = float(ctrl3.tac.cx[2].item())
+    g2_cz3 = float(ctrl3.tac.cz[2].item())
+    assert nav3.height_at(g2_cx3, g2_cz3) >= 210.0, (
+        f"G2 marched into -25m pit: ({g2_cx3:.1f},{g2_cz3:.1f}) h={nav3.height_at(g2_cx3, g2_cz3):.1f}"
+    )
+
+    # --- 4. gen_mountains_01 OBLIQUE_LEFT: 0 shooters separated from G0 by impassable cliff (sim + live) ---
+    oz_m, _ = S1B.map_zones("gen_mountains_01")
+    G_m = CR.ground("gen_mountains_01")
+    fd_m = CR.find(G_m, oz_m, 10)
+    anc_m = S1B._plan_anchor_info(fd_m, G_m, oz_m)
+    doc_m = _make_map_doc("gen_mountains_01")
+    own_keys_m = [u["key"] for u in doc_m["units"] if u["side"] == 1]
+    pl_sim = S1B._deploy_plan_units(own_keys_m, P.units, oz_m, fd_m["centre"], "OBLIQUE_LEFT", anchor_info=anc_m, G=G_m)
+    is_r_m = lambda u: (not u["general"]) and float(((P.units.get(u["key"]) or {}).get("missile") or {}).get("range_m") or 0) > 0
+    g0_sim = [(u["x"], u["z"]) for u in pl_sim if not u["general"] and not is_r_m(u)]
+    g2_sim = [(u["x"], u["z"]) for u in pl_sim if is_r_m(u)]
+    sp_sim, lw_sim = FM.g2_cliff_split_counts(
+        g0_sim, g2_sim, oz_m,
+        lambda px, pz: int(CR._node(G_m, "blk", px, pz)) != 0,
+        lambda px, pz: float(CR.height(G_m, px, pz)),
+    )
+    assert sp_sim == 0 and lw_sim == 0, f"Sim gen_mountains_01 OBLIQUE_LEFT had split={sp_sim} low={lw_sim}!"
+    assert S1B._verify_final_layout(pl_sim, G_m, oz_m) is True
+
+    # Live bridge deploy.py parity on gen_mountains_01 OBLIQUE_LEFT
+    net_ob = S1B.StratBranchNet(in_dim=S1B.S1_FEAT_DIM, n_actions=S1B.N_ACTIONS).eval()
+    with torch.no_grad():
+        net_ob.head.weight.zero_()
+        net_ob.head.bias.zero_()
+        net_ob.head.bias[S1B.ACTIONS.index("OBLIQUE_LEFT")] = 10.0
+    ck_ob = tmp_path / "s2_oblique_gen_mtn.pt"
+    S1B.save_s1_branch(ck_ob, net_ob)
+    strat_ob = DP.make(str(ck_ob), task="hold", device="cpu")
+    _, rec_ob = strat_ob.decide(doc_m)
+    assert rec_ob["plan_name"] == "OBLIQUE_LEFT" and rec_ob["errors"] == 0, f"Live deploy errors: {rec_ob}"
+    nm_m = NAV.load_nav_map("gen_mountains_01")
+    esc_live = set(rec_ob.get("escort") or [])
+    g0_live = [
+        (rec_ob["places"][u["n"]][0], rec_ob["places"][u["n"]][1])
+        for u in doc_m["units"]
+        if u["side"] == 1 and not u["n"].endswith("_lord") and u["n"] not in esc_live
+        and float(((P.units.get(u["key"]) or {}).get("missile") or {}).get("range_m") or 0) <= 0
+    ]
+    g2_live = [
+        (rec_ob["places"][u["n"]][0], rec_ob["places"][u["n"]][1])
+        for u in doc_m["units"]
+        if u["side"] == 1 and not u["n"].endswith("_lord")
+        and float(((P.units.get(u["key"]) or {}).get("missile") or {}).get("range_m") or 0) > 0
+    ]
+    sp_live, _ = FM.g2_cliff_split_counts(
+        g0_live, g2_live, oz_m,
+        lambda px, pz: nm_m.is_blocked_pt(px, pz, r_m=0.0, margin=4.0),
+        nm_m.height_at,
+    )
+    assert sp_live == 0, f"Live gen_mountains_01 OBLIQUE_LEFT had {sp_live} shooters separated from G0 by cliff!"
+
+    # --- 5a. O2 calibrated class weights (w_max <= 1.45) prevent KEEP collapse on 70%-KEEP dataset ---
+    rng = np.random.default_rng(2026)
+    N_syn = 120
+    n_keep = 84  # 70% KEEP
+    X_syn = rng.normal(0.0, 0.4, size=(N_syn, O1B.O1_DIM)).astype(np.float32)
+    L_syn = np.ones((N_syn, O1B.N_MANEUVERS), dtype=bool)
+    Q_syn = np.full((N_syn, O1B.N_MANEUVERS), 0.03, dtype=np.float32)
+    # 70% KEEP with realistic soft-target noise (0.55 KEEP, 0.45 spread across active maneuvers)
+    for i in range(n_keep):
+        Q_syn[i] = 0.45 / (O1B.N_MANEUVERS - 1)
+        Q_syn[i, 0] = 0.55
+    # 30% rare active maneuvers: PRESS_BATTERY (5), RETIRE_REVERSE (6), ROLL_UP_FLANK (7), ADVANCE_MIDRANGE (2)
+    rare_classes = [2, 5, 6, 7]
+    for idx_r, i in enumerate(range(n_keep, N_syn)):
+        cls_i = rare_classes[idx_r % len(rare_classes)]
+        X_syn[i, cls_i] += 2.5
+        Q_syn[i] = 0.25 / (O1B.N_MANEUVERS - 1)
+        Q_syn[i, cls_i] = 0.75
+    net_o2, info_o2 = O1B.train_o1_from_dataset(X_syn, L_syn, Q_syn, epochs=120, device="cpu", seed=7)
+    assert not info_o2["aborted"]
+    assert info_o2["class_weights"]["KEEP"] == 1.0
+    assert max(info_o2["class_weights"].values()) <= 1.45 + 1e-6, f"Weight cap exceeded: {info_o2['class_weights']}"
+    pred_k = info_o2["pred_counts"]["KEEP"]
+    assert int(0.75 * n_keep) <= pred_k <= int(1.20 * n_keep), (
+        f"KEEP prediction collapsed/exploded: pred={pred_k} vs label={n_keep} (counts={info_o2['pred_counts']})"
+    )
+    for cname in ("ADVANCE_MIDRANGE", "PRESS_BATTERY", "RETIRE_REVERSE", "ROLL_UP_FLANK"):
+        assert info_o2["pred_counts"][cname] >= 3, f"Rare maneuver {cname} not learned: {info_o2['pred_counts']}"
+
+    # --- 5b. _select_stratified_items reserves ~25% early battery + ~18% post-contact ROLL_UP_FLANK states ---
+    snaps_mock = {
+        15: (None, [{"b": b, "facts": {"outranged": True, "has_battery": True, "had_contact": False}} for b in range(20)], []),
+        165: (None, [{"b": b, "facts": {"outranged": False, "has_battery": False, "had_contact": True, "t_since_contact": 35.0, "has_free_flanker": True}} for b in range(20)], []),
+        65: (None, [{"b": b, "facts": {"outranged": False, "has_battery": False, "had_contact": False}} for b in range(20)], []),
+    }
+    sel_mock = O1B._select_stratified_items(snaps_mock, target_n=40)
+    sel_all = [it for lst in sel_mock.values() for it in lst]
+    assert len(sel_all) == 40
+    n_bat_sel = sum(1 for it in sel_all if it["facts"].get("outranged") and it["facts"].get("has_battery"))
+    n_ru_sel = sum(1 for it in sel_all if O1B.legal_o1_maneuvers(it["facts"])[O1B.MANEUVERS.index("ROLL_UP_FLANK")])
+    assert n_bat_sel >= 10, f"Expected >=25% (10/40) early battery states, got {n_bat_sel}"
+    assert n_ru_sel >= 7, f"Expected >=18% (7/40) post-contact ROLL_UP_FLANK states, got {n_ru_sel}"
+
+    # --- 5c. s1_branch.py Cartesian (map, arch) coverage has ZERO missing pairs ---
+    disc_c = S1B.discover_captured_maps()
+    ex_maps_u = set(disc_c["exam"]) | {S1B.SG.name("held", k, "low") for k in range(8)}
+    ex_archs_u = {a["name"] for a in S1B.ARCHETYPES_HELD}
+    # Exam pool has 18 weighted map slots x 4 archs = 72 scenes per full cycle -> must cover 100% of unique pairs!
+    ex_scenes = S1B.generate_s1_scenes(72, split="exam", per_side=12, seed=12345)
+    got_pairs = {(s["map"], s["archetype"]) for s in ex_scenes}
+    want_pairs = {(m, a) for m in ex_maps_u for a in ex_archs_u}
+    assert want_pairs.issubset(got_pairs), f"Missing Cartesian (map, arch) pairs: {want_pairs - got_pairs}"
+    # Also verify exact 12x12 vs 20x20 pair parity with same seed
+    ex_scenes_20 = S1B.generate_s1_scenes(12, split="exam", per_side=20, seed=12345)
+    assert [(s["map"], s["archetype"]) for s in ex_scenes[:12]] == [(s["map"], s["archetype"]) for s in ex_scenes_20]
+
+
+
 

@@ -35,6 +35,7 @@ INPUT = ("att", "t", "own_n", "own_melee", "e_n", "gap", "e_right", "e_fwd", "u_
 MOTION = ("own_v_mean", "own_v_max", "e_close_mean", "e_close_max", "e_v_mean", "e_v_max", "comer")
 PLACE_M = 1024.0      # (operative.json place_m: positions / 1024 m)
 SPEED_MS = 3.0        # (speeds / 3 m/s: the infantry's run, sim/config/units.json speed.run)
+LM_DESTROY_GAP_M = 75.0   # LM (ASSAULT_FRONT) keeps cohesive verb='hold' while gap > 75m; switches to 'destroy' <= 75m
 
 
 def conf():
@@ -151,8 +152,10 @@ class Level:
             skill = SKILLS.index("hold")
         elif ptr == "LM":
             zone = f["lm"] if "lm" in f else g._line(side, fc, b, 0.0)
-            verb = DC.VERBS.index("destroy")
-            skill = SKILLS.index("attack")
+            gap_m = float(f.get("gap", float(fc.get("gap", 0.0))))
+            in_close = bool(f.get("melee", bool(fc.get("melee", False)))) or (gap_m <= LM_DESTROY_GAP_M)
+            verb = DC.VERBS.index("destroy") if in_close else DC.VERBS.index("hold")
+            skill = SKILLS.index("attack") if in_close else SKILLS.index("hold")
         elif ptr == "L0":
             zone, frames = g._stop(side, fc, b)
             verb = DC.VERBS.index("hold")
@@ -167,6 +170,54 @@ class Level:
         z_final = (float(side.tac.cx[r0].item()), float(side.tac.cz[r0].item()), float(side.tac.heading[r0].item()))
         self.order[b] = {"skill": int(skill), "ptr": ptr, "zone": z_final, "goal": gl, "born": float(sec)}
         self.moved[b] = True
+
+    def sync_lm_verb(self, side, raw, card, b, f=None):
+        """Upgrade active LM (ASSAULT_FRONT) G0 verb from 'hold' -> 'destroy' ONLY once front gap <= 75m
+        or melee contact has started (keeps advancing infantry wall & 18m corridors intact while gap > 75m!)."""
+        from net.tactic import decide as DC
+        o = self.order[b] if b < len(self.order) else None
+        if not isinstance(o, dict) or o.get("ptr") != "LM":
+            return False
+        tac = getattr(side, "tac", None)
+        if tac is None:
+            return False
+        r0 = b * tac.G
+        d_idx = DC.VERBS.index("destroy")
+        if float(tac.order[r0, d_idx].item()) > 0.5:
+            return False
+        if f is not None:
+            gap_m = float(f.get("gap", float("inf")))
+            melee = bool(f.get("melee", False))
+        else:
+            g = self.geo
+            old_e, old_rs = g.E[b], g.resel[b]
+            g.blocked = self.blocked[b]
+            g.nav = self.nav[b] if hasattr(self, "nav") else None
+            g.E[b], g.resel[b] = None, False
+            fc = g._facts(side, raw, card, b, visible=self.visible)
+            g.E[b], g.resel[b] = old_e, old_rs
+            if fc is None:
+                # Even when no regular non-lord enemies remain (e.g. only enemy lord standing),
+                # check if any standing G0 infantry is already in melee -> upgrade hold -> destroy!
+                S = raw[b]
+                I = TR.I
+                ok = (S[:, I["alive"]] > 0) & ~(S[:, I["r"]] > 0)
+                g0_in_melee = bool((tac.mine[r0] & ok & (S[:, I["m"]] > 0)).any().item())
+                if not g0_in_melee:
+                    return False
+                gap_m = 0.0
+                melee = True
+            else:
+                gap_m = float(fc["gap"])
+                melee = bool(fc["melee"])
+        if melee or gap_m <= LM_DESTROY_GAP_M:
+            tac.order[r0, :len(DC.VERBS)] = 0.0
+            tac.order[r0, d_idx] = 1.0
+            if getattr(side, "groups0", None) is not None:
+                side.groups0.verb[b, 0] = d_idx
+            o["skill"] = SKILLS.index("attack")
+            return True
+        return False
 
     def lord(self, side, raw, b, f):
         """The lord's order of this tick after the zone's first move, at most one a tick: ('move', x, z, heading) -

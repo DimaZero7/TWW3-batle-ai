@@ -296,6 +296,64 @@ class Tacticians:
             end = att & gone
             order["tgt"] = torch.where(end, torch.full_like(order["tgt"], -1), order["tgt"])
             self._count("ended_on_rout", idx, end)
+        inf_leash_ok = None
+        if bool(oc.get("attack_leash", True)):
+            att_l = on_my & (order["skill"] == 2) & (order["tgt"] >= 0)
+            leash_end = torch.zeros_like(att_l)
+            has_non_ranged = bool((on_my & ~self.ranged_row[idx][:, None]).any())
+            if has_non_ranged:
+                from sim import geometry as _geom
+                from net.tactic import side as _TS
+                me_l = S.gather(1, s0[..., None].expand(-1, -1, S.shape[-1]))
+                own_run = me_l[..., TR.I["run"]]
+                is_ranged_u = (me_l[..., TR.I["range"]] > 0) | self.ranged_row[idx][:, None]
+                is_fast_u = own_run >= 6.5
+                is_lord_u = (self.anchor[idx] >= 0)[:, None].expand_as(on_my)
+                if card is not None:
+                    c_r = card[self.bi[idx]]
+                    is_lord_u = is_lord_u | (c_r[..., _TS.LORD_CARD].gather(1, s0) > 0.5)
+                    is_fast_u = (
+                        is_fast_u
+                        | (c_r[..., 40].gather(1, s0) > 0.5)
+                        | (c_r[..., 41].gather(1, s0) > 0.5)
+                        | (c_r[..., 43].gather(1, s0) > 0.5)
+                    )
+                is_inf_u = ~is_fast_u & ~is_ranged_u & ~is_lord_u
+                me_free = ~(me_l[..., TR.I["m"]] > 0)
+                if bool((on_my & is_inf_u & me_free).any()):
+                    gap_mat = _geom.rect_gap(
+                        S[..., TR.I["x"]], S[..., TR.I["z"]], S[..., TR.I["b"]],
+                        S[..., TR.I["front"]], S[..., TR.I["depth"]],
+                    )
+                    if bool(att_l.any()):
+                        tc_l = order["tgt"].clamp(min=0)
+                        tg_l = S.gather(1, tc_l[..., None].expand(-1, -1, S.shape[-1]))
+                        tgt_run = tg_l[..., TR.I["run"]]
+                        tg_free = ~(tg_l[..., TR.I["m"]] > 0)
+                        edge_d = gap_mat[k, s0, tc_l]
+                        too_far = edge_d > 60.0
+                        too_fast = (tgt_run > 1.45 * own_run.clamp(min=0.1)) & (edge_d > 35.0)
+                        leash_end = att_l & is_inf_u & me_free & tg_free & (too_far | too_fast)
+                        if bool(leash_end.any()):
+                            order["skill"] = torch.where(leash_end, torch.zeros_like(order["skill"]), order["skill"])
+                            order["tgt"] = torch.where(leash_end, torch.full_like(order["tgt"], -1), order["tgt"])
+                    # Mask out unengaged fast/distant targets for unengaged melee infantry inside Walk.open(g)
+                    # so player/masks cannot ping-pong re-pick the exact same leashed target on the very same tick!
+                    rr_sl_l = rr["slot"].clamp(min=0)                                        # [r, K]
+                    tg_k_free = ~(S[..., TR.I["m"]].gather(1, rr_sl_l) > 0)                  # [r, K]
+                    tg_k_run = S[..., TR.I["run"]].gather(1, rr_sl_l)                        # [r, K]
+                    edge_d_gk = gap_mat[k[:, :, None], s0[:, :, None], rr_sl_l[:, None, :]]  # [r, Gm, K]
+                    too_far_gk = edge_d_gk > 60.0
+                    too_fast_gk = (tg_k_run[:, None, :] > 1.45 * own_run[:, :, None].clamp(min=0.1)) & (edge_d_gk > 35.0)
+                    inf_leash_ok = ~(
+                        on_my[:, :, None]
+                        & is_inf_u[:, :, None]
+                        & me_free[:, :, None]
+                        & tg_k_free[:, None, :]
+                        & (rr["slot"][:, None, :] >= 0)
+                        & (too_far_gk | too_fast_gk)
+                    )
+            self._count("ended_leash", idx, leash_end)
         if bool(oc.get("cap_all", True)):
             me = S.gather(1, s0[..., None].expand(-1, -1, S.shape[-1]))
             out_me = on_my & ((me[..., TR.I["r"]] > 0) | (me[..., TR.I["alive"]] <= 0)) & (order["skill"] == 2)
@@ -326,7 +384,8 @@ class Tacticians:
             ul_rgk = (ul_r[k[:, :, None], s0[:, :, None], rr_sl[:, None, :]]
                       & (rr["slot"][:, None, :] >= 0) & on_my[:, :, None])
         fx = OR.Facts(rr, ctx, order, bind=bind, lord_ok=lord_ok,
-                      ranged=ranged if has_ranged else None, unit_legal=ul_rgk)
+                      ranged=ranged if has_ranged else None, unit_legal=ul_rgk,
+                      inf_leash_ok=inf_leash_ok)
         # ticks in melee (self.mt): this tick counts; the rows read it as fx.mt [r, K]
         seen_m = torch.zeros((r, self.N + 1), dtype=torch.bool, device=self.dev)     # (column N: the empty rows)
         on_m = rr["mask"] & (rr["rows"][..., RW.RI["m"]] > 0.5)

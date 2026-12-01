@@ -1156,8 +1156,24 @@ def _deploy_plan_units(
         def _n_blk(pl):
             return sum(1 for u in pl if int(CR._node(G, "blk", u["x"], u["z"])) != 0)
 
+        def _is_ranged_d(u):
+            return (not u.get("general", False)) and (
+                float(((passports.get(u.get("key") or "") or {}).get("missile") or {}).get("range_m") or 0.0) > 0.0
+            )
+
+        def _seg_blk_g(px, pz):
+            return int(CR._node(G, "blk", px, pz)) != 0
+
+        def _h_at_g(px, pz):
+            return float(CR.height(G, px, pz))
+
+        def _split_low(pl):
+            g0_p = [(float(u["x"]), float(u["z"])) for u in pl if (not u.get("general", False)) and (not _is_ranged_d(u))]
+            g2_p = [(float(u["x"]), float(u["z"])) for u in pl if _is_ranged_d(u)]
+            return FM.g2_cliff_split_counts(g0_p, g2_p, own_zone, _seg_blk_g, _h_at_g, max_drop_m=15.0)
+
         if plan_name in ("CLOSE_TO_MIDRANGE", "ASSAULT"):
-            # Search lateral shifts along front edge for 0-blocked footprint + clearest forward corridor
+            # Search lateral shifts along front edge for 0-blocked footprint + 0 cliff-split + clearest forward corridor
             s_vals = [(float(u["x"]) - zx) * cz - (float(u["z"]) - zz) * sz for u in placed]
             hs_vals = [_unit_half_extents(u, zb)[0] for u in placed]
             s_lo_p = min(sv - hsv for sv, hsv in zip(s_vals, hs_vals))
@@ -1175,6 +1191,7 @@ def _deploy_plan_units(
                     cand = [dict(u, x=float(u["x"]) + dx_sh, z=float(u["z"]) + dz_sh) for u in placed]
                     cand, _ = _clamp_rigid(cand)
                     n_b = _n_blk(cand)
+                    n_sp, n_lw = _split_low(cand)
                     # Sample 5 forward rays x 6 steps (30..180m) ahead of formation center to score corridor passability
                     cx_c = sum(float(u["x"]) for u in cand) / max(len(cand), 1)
                     cz_c = sum(float(u["z"]) for u in cand) / max(len(cand), 1)
@@ -1185,15 +1202,17 @@ def _deploy_plan_units(
                             rz_s = cz_c - ray_s * sz + fwd_d * cz
                             if int(CR._node(G, "blk", rx_s, rz_s)) != 0:
                                 corr_blk += 1
-                    key = (n_b, corr_blk, abs(ds))
+                    key = (n_b, n_sp, n_lw, corr_blk, abs(ds))
                     if best_key is None or key < best_key:
                         best_key = key
                         best_pl = cand
                 placed = best_pl
 
-        if _n_blk(placed) > 0:
+        cur_blk = _n_blk(placed)
+        cur_sp, cur_lw = _split_low(placed)
+        if cur_blk > 0 or cur_sp > 0 or cur_lw > 0:
             best_pl = placed
-            best_cnt = _n_blk(placed)
+            best_score = (cur_blk, cur_sp, cur_lw, 0.0)
             df_cands = (0.0, -20.0, -40.0) if is_rev else (0.0, 20.0, 40.0, 60.0, -20.0, -40.0, -60.0)
             shifts = sorted(
                 ((ds * ds + df * df, ds, df)
@@ -1201,16 +1220,18 @@ def _deploy_plan_units(
                  for ds in (0.0, -20.0, 20.0, -40.0, 40.0, -60.0, 60.0, -80.0, 80.0, -100.0, 100.0, -120.0, 120.0, -150.0, 150.0)),
                 key=lambda t: t[0],
             )
-            for _, ds, df in shifts:
+            for d2, ds, df in shifts:
                 dx_sh = ds * cz + df * sz
                 dz_sh = -ds * sz + df * cz
                 cand = [dict(u, x=float(u["x"]) + dx_sh, z=float(u["z"]) + dz_sh) for u in placed]
                 cand, _ = _clamp_rigid(cand)
-                cnt = _n_blk(cand)
-                if cnt < best_cnt:
-                    best_cnt = cnt
+                cnt_b = _n_blk(cand)
+                cnt_sp, cnt_lw = _split_low(cand)
+                sc = (cnt_b, cnt_sp, cnt_lw, float(d2))
+                if sc < best_score:
+                    best_score = sc
                     best_pl = cand
-                    if cnt == 0:
+                    if cnt_b == 0 and cnt_sp == 0 and cnt_lw == 0:
                         break
             placed = best_pl
             # Step 2: if isolated units still touch a rock/cliff inside own_zone, nudge ONLY those units
@@ -1247,7 +1268,70 @@ def _deploy_plan_units(
                             break
                         if nudged:
                             break
+            # Step 3: if any G2 shooter is STILL separated from G0 by an impassable cliff wall or >15m below G0,
+            # nudge ONLY those G2 shooters onto the clear side of the cliff (>= 18m behind G0, inside own_zone)!
+            rem_sp, rem_lw = _split_low(placed)
+            if rem_sp > 0 or rem_lw > 0:
+                g0_pts = [(float(u["x"]), float(u["z"])) for u in placed if (not u.get("general", False)) and (not _is_ranged_d(u))]
+                g2_specs = [
+                    (idx_u, float(u["x"]), float(u["z"]), *_unit_half_extents(u, zb))
+                    for idx_u, u in enumerate(placed) if _is_ranged_d(u)
+                ]
+                all_pts = {
+                    idx_u: (float(u["x"]), float(u["z"]), *_unit_half_extents(u, zb))
+                    for idx_u, u in enumerate(placed)
+                }
+                ov = FM.repair_g2_cliff_split(
+                    g0_pts, g2_specs, all_pts, own_zone,
+                    _seg_blk_g, _seg_blk_g, _h_at_g,
+                    edge_pad=edge_pad_f, min_behind_m=18.0, max_drop_m=15.0,
+                )
+                for idx_u, (nx, nz) in ov.items():
+                    placed[idx_u]["x"] = nx
+                    placed[idx_u]["z"] = nz
     return placed
+
+
+def _cartesian_map_arch_pairs(
+    maps: Sequence[str],
+    archs: Sequence[Dict[str, Any]],
+    seed: int,
+) -> List[Tuple[str, Dict[str, Any]]]:
+    """Deterministically shuffled Latin-stratified Cartesian product of `(maps, archs)`:
+      - Eliminates `i % len(maps)` vs `i % len(archs)` diagonal aliasing when `gcd(M, A) > 1`!
+      - Interleaves captured and synthetic maps evenly so even small prefixes (e.g. n=12) contain both.
+      - Every consecutive block of `len(archs)` covers ALL archetypes once.
+      - One full cycle (`len(maps) * len(archs)`) covers 100% of `(map, arch)` combinations with ZERO missing pairs!"""
+    M = len(maps)
+    A = len(archs)
+    if M == 0 or A == 0:
+        return []
+    cap_m = [m for m in maps if not SG.is_synth(m)]
+    syn_m = [m for m in maps if SG.is_synth(m)]
+    # Evenly interleave captured and synthetic maps (Bresenham spacing)
+    m_ord: List[str] = []
+    if cap_m and syn_m:
+        ci = si = 0
+        nc, ns = len(cap_m), len(syn_m)
+        for step in range(nc + ns):
+            if ci < nc and (si >= ns or (ci / nc) <= (si / ns)):
+                m_ord.append(cap_m[ci])
+                ci += 1
+            else:
+                m_ord.append(syn_m[si])
+                si += 1
+    else:
+        m_ord = list(maps)
+
+    a_ord = list(archs)
+    random.Random(int(seed) + 991).shuffle(a_ord)
+    shifts = list(range(M))
+    random.Random(int(seed) + 997).shuffle(shifts)
+    pairs: List[Tuple[str, Dict[str, Any]]] = []
+    for sh in shifts:
+        for j in range(A):
+            pairs.append((m_ord[(j + sh) % M], a_ord[j]))
+    return pairs
 
 
 def generate_s1_scenes(
@@ -1258,8 +1342,9 @@ def generate_s1_scenes(
     seed: int = 20261130,
 ) -> List[Dict[str, Any]]:
     """Generate `n_scenes` disjoint S1 scenes for `split` ('train' or 'exam').
-    Uses independent per-scene seeds so 12x12 and 20x20 share identical maps, zones, enemy scripts,
-    and proportional archetypes regardless of `per_side`."""
+    Uses independent per-scene seeds and Latin-stratified Cartesian `(map, archetype)` pairing
+    so 12x12 and 20x20 share identical maps, zones, enemy scripts, and proportional archetypes
+    with zero diagonal aliasing."""
     P = load_params()
     archs = ARCHETYPES_TRAIN if split == "train" else ARCHETYPES_HELD
     held = split != "train"
@@ -1291,12 +1376,12 @@ def generate_s1_scenes(
     if synth_to_reg:
         SG.register(synth_to_reg)
 
+    pairs = _cartesian_map_arch_pairs(train_maps, archs, seed=int(seed))
     scenes: List[Dict[str, Any]] = []
     for i in range(int(n_scenes)):
         scene_seed = int(seed) + i * 10007
         srng = random.Random(scene_seed)
-        arch = archs[i % len(archs)]
-        mp = train_maps[i % len(train_maps)]
+        mp, arch = pairs[i % len(pairs)]
         own_k, en_k = build_roster_for_archetype(arch, per_side, srng, held=held, scene_seed=scene_seed)
         oz, ez = map_zones(mp, srng)
         G = SG.ground(mp)

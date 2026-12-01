@@ -264,6 +264,9 @@ class StackController:
         self._ticked_raw: Optional[torch.Tensor] = None
 
     def tick_tactic(self, st: S.State, raw: torch.Tensor) -> None:
+        if self.wrap.applied:
+            for b in range(self.level.B):
+                self.level.sync_lm_verb(self.wrap, raw, self.setup.card, b)
         self.wrap.tick(raw, self.setup.card, self.bounds, now=float(self.sec), sim=st)
         self.units.write(self.tac)
         if getattr(self.wrap, "escort_group", False) and getattr(self.wrap, "escort", None) is not None:
@@ -510,6 +513,10 @@ class BranchSnapshot:
         geo.flags = [copy.deepcopy(geo_s.flags[i]) for i in idx_list]
         geo._last_g2_follow_t = [
             geo_s._last_g2_follow_t[i] if i < len(getattr(geo_s, "_last_g2_follow_t", ())) else None
+            for i in idx_list
+        ]
+        geo._g2_start_h = [
+            geo_s._g2_start_h[i] if i < len(getattr(geo_s, "_g2_start_h", ())) else None
             for i in idx_list
         ]
         geo.notes = []
