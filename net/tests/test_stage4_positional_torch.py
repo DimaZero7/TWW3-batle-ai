@@ -2868,8 +2868,8 @@ def test_stage4_v3_anchor_and_plant_feet_fixes():
     main_en2 = [i for i in en2_sl if i not in fast_en2]
     assert main_en2 and len(sh2_sl) >= 3
 
-    # G0 at x=-40, G2 lagging 90m behind at x=-130 (so follow WOULD trigger if not guarded!),
-    # main non-fast enemies ALREADY in firing range at x=+10 (140m <= eff_rng+10 = 155m)!
+    # G0 at x=-40, G2 lagging 90m behind at x=-130 (lag_from_g0 = 86 <= 105m, so follow WOULD trigger if not guarded!),
+    # main non-fast enemies comfortably inside even 145m handgunner range at x=0 (130m <= min_sh_rng - 10m = 135m)!
     for k, i in enumerate(mel2_sl):
         u2["x"][0, i] = -40.0
         u2["z"][0, i] = (k - (len(mel2_sl) - 1) / 2.0) * 16.0
@@ -2877,7 +2877,7 @@ def test_stage4_v3_anchor_and_plant_feet_fixes():
         u2["x"][0, i] = -130.0
         u2["z"][0, i] = (k - (len(sh2_sl) - 1) / 2.0) * 14.0
     for k, i in enumerate(main_en2):
-        u2["x"][0, i] = 10.0
+        u2["x"][0, i] = 0.0
         u2["z"][0, i] = (k - (len(main_en2) - 1) / 2.0) * 12.0
     for k, i in enumerate(fast_en2):
         u2["x"][0, i] = 150.0
@@ -2891,33 +2891,206 @@ def test_stage4_v3_anchor_and_plant_feet_fixes():
     ctrl2.tick_tactic(st2, raw2)
     ctrl2.tac.cx[2], ctrl2.tac.cz[2], ctrl2.tac.heading[2] = -130.0, 0.0, 90.0
 
-    # 2a. >=3 shooters in range of main body (140m <= 155m), even with any_firing=False -> MUST return False (plant feet!)
+    # 2a. >=75% shooters in range of main body (130m <= min_sh_rng - 10m = 135m) & lag_from_g0 <= 105m -> MUST plant feet!
     moved_in_range = ctrl2.level.geo.follow_ranged_on_lm(
         ctrl2.wrap, raw2, card2, 0, ctrl2.units, own_rng=145.0, visible=True, sec=30.0,
     )
-    assert moved_in_range is False, "Fix 2: G2 MUST plant feet and shoot when >=3 shooters have main enemies <= eff_rng+10m!"
+    assert moved_in_range is False, "Fix 2: G2 MUST plant feet and shoot when >=75% shooters have main enemies <= min_sh_rng-10m!"
 
-    # 2b. any_firing=True with main enemy at 150m <= 155m (even if <3 shooters strictly in range) -> MUST return False!
-    raw2_fire = raw2.clone()
+    # 2b. Main enemy at 152m (160m bows in range & firing, 145m handgunners stranded out of range!) -> MUST advance!
+    raw2_bows_only = raw2.clone()
     for i in main_en2:
-        raw2_fire[0, i, TR.I["x"]] = 20.0  # 150m from G2 at -130 (<= 155m, > 145m for handgunners)
-    raw2_fire[0, sh2_sl[0], TR.I["fire"]] = 1.0
-    moved_firing = ctrl2.level.geo.follow_ranged_on_lm(
-        ctrl2.wrap, raw2_fire, card2, 0, ctrl2.units, own_rng=145.0, visible=True, sec=35.0,
+        raw2_bows_only[0, i, TR.I["x"]] = 22.0  # 152m from G2 at -130 (> 145m handgunners, <= 160m bows)
+    for i in sh2_sl:
+        if float(raw2_bows_only[0, i, TR.I["range"]].item()) >= 155.0:
+            raw2_bows_only[0, i, TR.I["fire"]] = 1.0
+    moved_bows_only = ctrl2.level.geo.follow_ranged_on_lm(
+        ctrl2.wrap, raw2_bows_only, card2, 0, ctrl2.units, own_rng=145.0, visible=True, sec=35.0,
     )
-    assert moved_firing is False, "Fix 2: G2 MUST plant feet when actively firing and main enemy <= eff_rng+10m!"
+    assert moved_bows_only is True, (
+        "Fix 2: G2 MUST advance when 145m handgunners are out of range at 152m even if 160m bows are firing!"
+    )
 
-    # 2c. Main enemies out of range (> eff_rng + 10m, e.g. at x=+80 -> 210m away) -> MUST return True and advance!
+    # 2c. Main enemies out of range (> 200m away) -> MUST return True and advance!
+    ctrl2.tac.cx[2], ctrl2.tac.cz[2], ctrl2.tac.heading[2] = -130.0, 0.0, 90.0
     raw2_far = raw2.clone()
     for i in main_en2:
         raw2_far[0, i, TR.I["x"]] = 80.0
     moved_far = ctrl2.level.geo.follow_ranged_on_lm(
-        ctrl2.wrap, raw2_far, card2, 0, ctrl2.units, own_rng=145.0, visible=True, sec=40.0,
+        ctrl2.wrap, raw2_far, card2, 0, ctrl2.units, own_rng=145.0, visible=True, sec=60.0,
     )
     assert moved_far is True, "Fix 2: G2 MUST advance behind live G0 when main enemies are > eff_rng+10m away!"
     assert float(ctrl2.tac.cx[2].item()) > -115.0, (
         f"Fix 2: Expected G2 to advance forward toward G0 (-40), got cx={float(ctrl2.tac.cx[2].item()):.1f}"
     )
+
+
+def test_stage4_v4_nowolfwd_handgunner_and_escort_breach_fixes():
+    """Regression tests for the 3 surgical Stage 4 v4 execution fixes:
+      1. Fix 1 (scripts.py):
+         - Foot shooter (run=3.1) with shooter_calm=True does NOT O.WITHDRAW from >=1.5x faster wolf (run=9.5),
+           and drops hold_wd if only a fast wolf is nearby (while legacy shooter_calm=False keeps bit-exact withdraw!).
+         - Foot shooter withdrawing from slow infantry (run=3.2) behind it NEVER withdraws forward along course!
+      2. Fix 2 (opside.py):
+         - follow_ranged_on_lm advances when 6x 160m bows are in range at 152m while 3x 145m handgunners are out of range,
+           plants feet when >=75% shooters are in range at <= 130m and lag_from_g0 <= 105m, and advances if lag_from_g0 > 105m!
+      3. Fix 3 (escort.py):
+         - Free G3 escort rushes to double-team a d_sh <= 35m shooter breach on opposite wing when own wing is clear
+           (even if already claimed by opposite escort and >=2 fast threats are within leash), while staying on own wing
+           when a fast threat threatens own wing within <= 90m!
+    """
+    from net.common import branch_rollout as BR
+    from net.tactic import escort as ESC
+    from net.tactic import raw as TR
+    from net.unit import scripts as SC
+    from net.unit import view as V
+    from sim import orders as O
+    from sim import params as PR
+
+    # --- Fix 1a: foot shooter (3.1 m/s) ignores 9.5 m/s wolf for WITHDRAW in shooter_calm=True (and drops hold_wd) ---
+    Iv = V.I
+    raw_u = torch.zeros((1, 2, len(V.RAW)))
+    # Slot 0: foot handgunner at (0, 0) facing +X (course=90 deg), run=3.1, range=145, ammo=1.0
+    raw_u[0, 0, Iv["side"]] = 1.0; raw_u[0, 0, Iv["alive"]] = 1.0
+    raw_u[0, 0, Iv["x"]] = 0.0; raw_u[0, 0, Iv["z"]] = 0.0; raw_u[0, 0, Iv["b"]] = 90.0
+    raw_u[0, 0, Iv["front"]] = 26.0; raw_u[0, 0, Iv["depth"]] = 6.0
+    raw_u[0, 0, Iv["range"]] = 145.0; raw_u[0, 0, Iv["ammo"]] = 1.0; raw_u[0, 0, Iv["run"]] = 3.1
+    # Slot 1: fast wolf BEHIND shooter at (-24, 0) charging +X at 9.5 m/s
+    raw_u[0, 1, Iv["side"]] = 2.0; raw_u[0, 1, Iv["alive"]] = 1.0; raw_u[0, 1, Iv["vis"]] = 1.0
+    raw_u[0, 1, Iv["x"]] = -24.0; raw_u[0, 1, Iv["z"]] = 0.0; raw_u[0, 1, Iv["b"]] = 90.0
+    raw_u[0, 1, Iv["vx"]] = 9.0; raw_u[0, 1, Iv["vz"]] = 0.0
+    raw_u[0, 1, Iv["front"]] = 16.0; raw_u[0, 1, Iv["depth"]] = 8.0; raw_u[0, 1, Iv["run"]] = 9.5
+
+    ar_u = {"x": torch.zeros((1, 2)), "z": torch.zeros((1, 2)), "b": torch.full((1, 2), 90.0),
+            "front": torch.full((1, 2), 48.0), "depth": torch.full((1, 2), 48.0)}
+    own_u = torch.tensor([[True, False]])
+    ord_att = {
+        "skill": torch.tensor([[SC.ATTACK, SC.HOLD]]),
+        "area": ar_u,
+        "target": torch.tensor([[1, -1]], dtype=torch.long),
+        "pace": torch.zeros((1, 2), dtype=torch.long),
+    }
+
+    o_calm = SC.Unit(shooter_calm=True).intend(raw_u, ord_att, own_u)
+    assert int(o_calm.kind[0, 0]) == O.ATTACK, (
+        f"Fix 1a failed: foot shooter (3.1 m/s) must stand and shoot 9.5 m/s wolf, got kind={int(o_calm.kind[0, 0])}"
+    )
+    # Also verify hold_wd drops when last order was WITHDRAW and only fast wolf is nearby
+    last_wd = O.hold(1, 2, "cpu")
+    last_wd.kind[0, 0] = O.WITHDRAW
+    last_wd.x[0, 0] = -45.0; last_wd.z[0, 0] = 0.0
+    o_calm_drop = SC.Unit(shooter_calm=True).intend(raw_u, dict(ord_att, last=last_wd), own_u)
+    assert int(o_calm_drop.kind[0, 0]) == O.ATTACK, (
+        f"Fix 1a failed: hold_wd must drop when only threat is uncatchably fast wolf, got kind={int(o_calm_drop.kind[0, 0])}"
+    )
+    # Legacy shooter_calm=False must preserve bit-exact WITHDRAW reflex
+    o_leg = SC.Unit(shooter_calm=False).intend(raw_u, ord_att, own_u)
+    assert int(o_leg.kind[0, 0]) == O.WITHDRAW, "Legacy shooter_calm=False must keep original WITHDRAW behavior!"
+
+    # --- Fix 1b: withdrawing from slow infantry behind shooter NEVER runs forward along course (+X) ---
+    raw_slow = raw_u.clone()
+    raw_slow[0, 1, Iv["run"]] = 3.2
+    raw_slow[0, 1, Iv["vx"]] = 3.0
+    raw_slow[0, 1, Iv["x"]] = -22.0
+    raw_slow[0, 1, Iv["z"]] = 6.0  # slightly off-axis behind shooter facing +X (course=90 deg)
+    o_slow_wd = SC.Unit(shooter_calm=True).intend(raw_slow, ord_att, own_u)
+    assert int(o_slow_wd.kind[0, 0]) == O.WITHDRAW, "Expected WITHDRAW from slow 3.2 m/s infantry within 38m"
+    assert float(o_slow_wd.x[0, 0]) < -5.0, (
+        f"Fix 1b failed: shooter withdrew FORWARD along +X (dst_x={float(o_slow_wd.x[0, 0]):.1f}) into enemy line!"
+    )
+
+    # --- Fix 2: follow_ranged_on_lm lag_from_g0 > 105m advances even when main body <= 130m ---
+    P = PR.load()
+    tac_p = _load_tac_player("cpu")
+    st2, card2, maps2 = BR.build_showcase_batch(1, per_side=20, map_name="ksl_plains_01", P=P, device="cpu", attacker=1)
+    u2 = st2.u
+    own2 = (u2["side"][0] == 1) & (u2["men"][0] > 0)
+    sh2 = own2 & (u2["range"][0] > 0)
+    mel2 = own2 & ~sh2 & ~u2["lord"][0]
+    en2 = (u2["side"][0] == 2) & (u2["men"][0] > 0) & ~u2["lord"][0]
+    mel2_sl = mel2.nonzero()[:, 0].tolist()
+    sh2_sl = sh2.nonzero()[:, 0].tolist()
+    en2_sl = en2.nonzero()[:, 0].tolist()
+    fast_en2 = [i for i in en2_sl if float(card2[0, i, 5].item()) >= 0.65 - 1e-4]
+    main_en2 = [i for i in en2_sl if i not in fast_en2]
+    # G0 pushed far ahead to x=-10 (inf_rear=-14), G2 at x=-130 -> lag_from_g0=116 > 105m, main enemies at x=0 (130m)!
+    for k, i in enumerate(mel2_sl):
+        u2["x"][0, i] = -10.0; u2["z"][0, i] = (k - (len(mel2_sl) - 1) / 2.0) * 16.0
+    for k, i in enumerate(sh2_sl):
+        u2["x"][0, i] = -130.0; u2["z"][0, i] = (k - (len(sh2_sl) - 1) / 2.0) * 14.0
+    for k, i in enumerate(main_en2):
+        u2["x"][0, i] = 0.0; u2["z"][0, i] = (k - (len(main_en2) - 1) / 2.0) * 12.0
+    for k, i in enumerate(fast_en2):
+        u2["x"][0, i] = 160.0; u2["z"][0, i] = 200.0 + k * 10.0
+    u2["b"][0, own2] = 90.0; u2["vis"][0, en2] = True
+    ctrl2 = BR.StackController(st2, card2, P, tac_p, att=[1], map_names=maps2, visible=True)
+    raw2 = ctrl2.seer.raw(st2)
+    ctrl2.tick_tactic(st2, raw2)
+    ctrl2.tac.cx[2], ctrl2.tac.cz[2], ctrl2.tac.heading[2] = -130.0, 0.0, 90.0
+    moved_lag = ctrl2.level.geo.follow_ranged_on_lm(
+        ctrl2.wrap, raw2, card2, 0, ctrl2.units, own_rng=145.0, visible=True, sec=30.0,
+    )
+    assert moved_lag is True, "Fix 2 failed: G2 lagging >105m behind G0 MUST follow even when main body is at 130m!"
+
+    # --- Fix 3: free G3 escort double-teams d_sh <= 35m breach when own wing is clear, stays when own wing busy ---
+    st3, card3, maps3 = BR.build_showcase_batch(1, per_side=20, map_name="brt_hills_01", P=P, device="cpu", attacker=1)
+    ctrl3 = BR.StackController(st3, card3, P, tac_p, att=[1], map_names=maps3, visible=True)
+    raw3 = ctrl3.seer.raw(st3)
+    ctrl3.tick_tactic(st3, raw3)
+    assert ctrl3.wrap.escort_group and ctrl3.tac.G >= 4
+    wings = ctrl3.wrap._escort_state[0]["wings"]
+    assert len(wings) == 2
+    left_e, right_e = wings[0], wings[1]
+    sh3_sl = ctrl3.tac.mine[2].nonzero()[:, 0].tolist()
+    en3_sl = ((st3.u["side"][0] == 2) & (st3.u["men"][0] > 0) & ~st3.u["lord"][0]).nonzero()[:, 0].tolist()
+    fast3 = [j for j in en3_sl if float(card3[0, j, ESC.FAST_CARD_COL].item()) >= 0.65 - 1e-4]
+    assert len(fast3) >= 2, f"Expected >=2 fast enemies in showcase army, got {fast3}"
+    w1, w2 = fast3[0], fast3[1]
+
+    # Put shooters centered at (0, 0) facing +X (heading=90 deg -> local +s is -Z right wing, -s is +Z left wing)
+    # Wait: check _world_to_local: s = (x-cx)*cos(h) - (z-cz)*sin(h); at h=90 deg, s = -(z-cz), f = (x-cx).
+    raw3_b = raw3.clone()
+    raw3_b[0, :, TR.I["m"]] = 0.0
+    raw3_b[0, :, TR.I["vis"]] = 1.0
+    for k, si in enumerate(sh3_sl):
+        raw3_b[0, si, TR.I["x"]] = 0.0
+        raw3_b[0, si, TR.I["z"]] = -40.0 + k * 10.0  # z in [-40..+40] -> s in [-40..+40]
+    # Place left_e at left corner (s=-65 -> z=+65), right_e at right corner (s=+65 -> z=-65)
+    raw3_b[0, left_e, TR.I["x"]] = 0.0; raw3_b[0, left_e, TR.I["z"]] = 65.0
+    raw3_b[0, right_e, TR.I["x"]] = 0.0; raw3_b[0, right_e, TR.I["z"]] = -65.0
+    # Push all non-test enemies far away
+    for j in en3_sl:
+        raw3_b[0, j, TR.I["x"]] = 300.0; raw3_b[0, j, TR.I["z"]] = 0.0
+    # Case 3a: w2 breaches right shooters (z=-40, d_sh=0m, s=+40), w1 is far on right flank at d_sh=110m (vis_fast_near=2, left wing clear!)
+    raw3_b[0, w2, TR.I["x"]] = 0.0; raw3_b[0, w2, TR.I["z"]] = -40.0
+    raw3_b[0, w1, TR.I["x"]] = 0.0; raw3_b[0, w1, TR.I["z"]] = -150.0  # d_sh=110m <= 140m leash, s=+150 (right wing)
+    ctrl3.tac.cx[2], ctrl3.tac.cz[2], ctrl3.tac.heading[2] = 0.0, 0.0, 90.0
+    ctrl3.tac.skill[3, :] = SC.HOLD
+    ctrl3.tac.tgt[3, :] = -1
+    ESC.tick_escort(ctrl3.wrap, raw3_b, card3, now=50.0)
+    assert int(ctrl3.tac.skill[3, left_e].item()) == SC.ATTACK and int(ctrl3.tac.tgt[3, left_e].item()) == w2, (
+        f"Fix 3a failed: idle left escort must double-team d_sh=0m breach w2={w2} when left wing is clear! "
+        f"got skill={int(ctrl3.tac.skill[3, left_e].item())} tgt={int(ctrl3.tac.tgt[3, left_e].item())}"
+    )
+    assert int(ctrl3.tac.skill[3, right_e].item()) == SC.ATTACK and int(ctrl3.tac.tgt[3, right_e].item()) == w2, (
+        f"Fix 3a failed: right escort must ALSO engage breach w2={w2}! "
+        f"got skill={int(ctrl3.tac.skill[3, right_e].item())} tgt={int(ctrl3.tac.tgt[3, right_e].item())}"
+    )
+
+    # Case 3b: now w1 threatens left wing at d_sh=60m (z=+100, s=-100 -> own_wing_busy=True for left_e!) ->
+    # left_e must guard left wing against w1 instead of crossing over to w2!
+    raw3_c = raw3_b.clone()
+    raw3_c[0, w1, TR.I["x"]] = 0.0; raw3_c[0, w1, TR.I["z"]] = 100.0  # d_sh=60m <= 90m on left wing!
+    ctrl3.tac.skill[3, :] = SC.HOLD
+    ctrl3.tac.tgt[3, :] = -1
+    ESC.tick_escort(ctrl3.wrap, raw3_c, card3, now=55.0)
+    assert int(ctrl3.tac.tgt[3, left_e].item()) == w1, (
+        f"Fix 3b failed: left escort must defend busy left wing against w1={w1}, got tgt={int(ctrl3.tac.tgt[3, left_e].item())}"
+    )
+    assert int(ctrl3.tac.tgt[3, right_e].item()) == w2, (
+        f"Fix 3b failed: right escort must defend right breach w2={w2}, got tgt={int(ctrl3.tac.tgt[3, right_e].item())}"
+    )
+
 
 
 

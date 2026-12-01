@@ -397,6 +397,16 @@ class Unit:
         #   and suppresses premature withdraw when safely screened behind standing friendly melee!
         if bool((own & is_rng & ammo_ok & ~f.melee).any()):
             foe_free = f.foe & ~f.melee[:, None, :]
+            too_fast = None
+            if self.shooter_calm:
+                # Foot shooters (run < 5.5 m/s) cannot outrun >=1.5x faster wolves/cavalry:
+                # standing ground and firing point-blank volleys beats turning their backs to get rear-charged!
+                own_run = _c(raw, "run")
+                tgt_run = own_run[:, None, :]
+                too_fast = (own_run[:, :, None] > 0.1) & (own_run[:, :, None] < 5.5) & (
+                    tgt_run >= 1.5 * own_run[:, :, None].clamp(min=0.1)
+                )
+                foe_free = foe_free & ~too_fast
             n_r = f.nearest(foe_free)
             can_wd = own & is_rng & ammo_ok & ~f.melee & (n_r >= 0) & (f.gap_to(n_r) > TOUCH_M)
             r_enter = 38.0
@@ -420,23 +430,39 @@ class Unit:
             was_wd = (last.kind == O.WITHDRAW) if last is not None else torch.zeros_like(own)
             stay_wd = can_wd & ~screened & was_wd & (gap_nr < r_exit)
             if self.shooter_calm and last is not None:
-                # Anti-flicker withdraw commitment: if shooter is mid-withdraw and ANY standing foe is still
+                # Anti-flicker withdraw commitment: if shooter is mid-withdraw and ANY standing slow foe is still
                 # <= 42m (even if briefly touching an ally `m=1`) and shooter hasn't reached last withdraw point,
                 # finish the withdraw smoothly instead of ping-ponging WITHDRAW <-> ATTACK every second!
-                n_any = f.nearest(f.foe)
+                n_any = f.nearest(f.foe & ~too_fast)
                 still_moving_wd = ((last.x - x) ** 2 + (last.z - z) ** 2) > (10.0 ** 2)
                 hold_wd = own & is_rng & ammo_ok & ~f.melee & was_wd & still_moving_wd & (n_any >= 0) & (f.gap_to(n_any) <= 42.0)
                 stay_wd = stay_wd | hold_wd
             threat = enter_wd | stay_wd
             if bool(threat.any()):
-                n_use = torch.where(n_r >= 0, n_r, f.nearest(f.foe))
+                foe_fb = (f.foe & ~too_fast) if self.shooter_calm else f.foe
+                n_use = torch.where(n_r >= 0, n_r, f.nearest(foe_fb))
                 nc = n_use.clamp(min=0)
                 wx, wz = x - x.gather(1, nc), z - z.gather(1, nc)
                 wn = torch.sqrt(wx * wx + wz * wz).clamp(min=1e-6)
+                if self.shooter_calm:
+                    # Never withdraw FORWARD toward the enemy line along course: flip/project backward along (-fc_x, -fc_z)!
+                    fc_x = torch.sin(course * V.DEG)
+                    fc_z = torch.cos(course * V.DEG)
+                    fwd_dot = wx * fc_x + wz * fc_z
+                    bad_fwd = fwd_dot > 0.25 * wn
+                    bx = wx - 2.0 * fwd_dot * fc_x
+                    bz = wz - 2.0 * fwd_dot * fc_z
+                    wx = torch.where(bad_fwd, bx, wx)
+                    wz = torch.where(bad_fwd, bz, wz)
+                    wn = torch.sqrt(wx * wx + wz * wz).clamp(min=1e-6)
                 dst_x, dst_z = x + wx / wn * wd_dist, z + wz / wn * wd_dist
                 wd_face = f.bearing(n_use)
                 if last is not None:
                     keep_pt = stay_wd & ((last.x - x) ** 2 + (last.z - z) ** 2 > reissue.MOVE_M ** 2)
+                    if self.shooter_calm:
+                        ldx, ldz = last.x - x, last.z - z
+                        ldn = torch.sqrt(ldx * ldx + ldz * ldz).clamp(min=1e-6)
+                        keep_pt = keep_pt & ((ldx * fc_x + ldz * fc_z) <= 0.25 * ldn)
                     dst_x = torch.where(keep_pt, last.x, dst_x)
                     dst_z = torch.where(keep_pt, last.z, dst_z)
                     wd_face = torch.where(keep_pt & (last.face >= 0), last.face, wd_face)

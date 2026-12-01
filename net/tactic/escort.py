@@ -558,12 +558,25 @@ def tick_escort(side, raw, card, now=0.0):
                             continue
                     elif not (d_sh <= INTERCEPT_SHOOTER_M or early_fast or (d_self <= INTERCEPT_SELF_M and prio <= 1)):
                         continue
-                    # 1 escort per threat: skip already-claimed target if another threat exists (or if threat > 60m)
-                    if j in claimed_targets and (len(vis_fast_near) >= 2 or d_sh > 60.0):
+                    # Free escort double-team on active shooter breach (<= 35m) when own wing is clear:
+                    own_wing_busy = any(
+                        k != j and d_sh_map[k] <= 90.0 and (sgn * s_en_map[k] >= -WING_SPLIT_M)
+                        for k in fast_en_set
+                    )
+                    breach_assist = (is_fast_j or is_mon_j) and (d_sh <= 35.0) and (not own_wing_busy)
+                    # 1 escort per threat: skip already-claimed target if another threat exists (or if threat > 60m),
+                    # UNLESS this threat is breaching right on top of shooters (<= 35m) and our own wing is clear!
+                    if (not breach_assist) and j in claimed_targets and (len(vis_fast_near) >= 2 or d_sh > 60.0):
                         continue
                     # Split-sector anti-exploit: do not cross to opposite wing when opposite escort is free & closer
-                    # UNLESS a fast threat penetrated within CENTER_EMERGENCY_M (75m) and isn't already claimed!
-                    if other_ok and (sgn * s_en_map[j] < -WING_SPLIT_M) and not (is_fast_j and d_sh <= CENTER_EMERGENCY_M and j not in claimed_targets):
+                    # UNLESS our own wing is clear AND either a fast threat penetrated within CENTER_EMERGENCY_M (75m)
+                    # (unclaimed) or a fast/monster threat is breaching right on top of shooters (<= 35m)!
+                    if (
+                        (not breach_assist)
+                        and other_ok
+                        and (sgn * s_en_map[j] < -WING_SPLIT_M)
+                        and not (is_fast_j and d_sh <= CENTER_EMERGENCY_M and j not in claimed_targets and not own_wing_busy)
+                    ):
                         d_other = math.hypot(float(x[j].item()) - ox, float(z[j].item()) - oz)
                         if d_other + 5.0 < d_self:
                             continue
