@@ -688,13 +688,16 @@ def legal_o1_maneuvers(
         crest_behind_close = (crest_fwd < -35.0) and (en_main_d < 180.0)
     hold_crest_ok = has_crest and (not melee) and (not had_c) and (not crest_behind_close)
     retire_ok = has_crest and (not melee) and (not had_c) and (not crest_behind_close)
+    front_gap = float(facts.get("front_gap", 999.0))
+    g0_stand_n = int(facts.get("g0_standing_n", 99))
+    line_intact_open = (front_gap >= 35.0) and (g0_stand_n >= 2)
     leg = [
         True,                                                 # 0: KEEP
         hold_crest_ok,                                        # 1: HOLD_CREST
-        has_rng and (not melee),                              # 2: ADVANCE_MIDRANGE
-        not melee,                                            # 3: ASSAULT_FRONT
-        near_150 and (not melee),                             # 4: STOP_BRACE
-        has_bat and (not melee),                              # 5: PRESS_BATTERY
+        has_rng and (not melee) and line_intact_open,         # 2: ADVANCE_MIDRANGE
+        (not melee) and line_intact_open,                     # 3: ASSAULT_FRONT
+        near_150 and (not melee) and line_intact_open,        # 4: STOP_BRACE
+        has_bat and (not melee) and line_intact_open,         # 5: PRESS_BATTERY
         retire_ok,                                            # 6: RETIRE_REVERSE
         had_c and has_flanker and (t_since_c >= 25.0 or en_rout),  # 7: ROLL_UP_FLANK (requires >=1 free flanker!)
     ]
@@ -838,6 +841,7 @@ def extract_o1_from_sim(
         r0_s = b * tac_s.G
         g0_ok_s = tac_s.mine[r0_s] & (u["men"][b] > 0) & (u["hp"][b] > 0) & ~u["gone"][b] & ~u["r"][b]
         facts["g0_melee"] = bool((g0_ok_s & u["m"][b]).any().item())
+        facts["g0_standing_n"] = int(g0_ok_s.sum().item())
     return feat, facts
 
 

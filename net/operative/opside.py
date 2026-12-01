@@ -874,7 +874,7 @@ class OpScript:
                 f_g0_zone_rear0 = g0_base_f0 - 4.0
             f_g0_live_rear0 = _live_g0_rear_f(S_b0, inf_live0, s0_g0, c0_g0)
             excess_proj0 = max(0.0, f_g0_zone_rear0 - f_g0_live_rear0) if f_g0_live_rear0 is not None else 0.0
-            if excess_proj0 > 0.0 and inf_live0:
+            if excess_proj0 > 0.0 and len(inf_live0) >= 2:
                 anc_x0 = float(S_b0[inf_live0, TR.I["x"]].float().mean().item())
                 anc_z0 = float(S_b0[inf_live0, TR.I["z"]].float().mean().item())
             else:
@@ -963,52 +963,54 @@ class OpScript:
                 # Strict post-shift G2-behind-G0 invariant in world coordinates onto G0's forward axis (s0_g, c0_g)
                 # (exact even when G0 heading zh0 and G2 heading new_h0_deg differ!):
                 # EVERY G2 shooter's front edge (+4m) must sit >= 18.0 m behind min(G0_zone_rear, G0_live_rear).
+                # Skip when < 2 standing G0 survivors remain so a single stray/rallied G0 unit can NEVER drag G2 off the map!
                 h0_g_rad = zh0 * TR.DEG
                 c0_g, s0_g = math.cos(h0_g_rad), math.sin(h0_g_rad)
                 g0_base_f = zx0 * s0_g + zz0 * c0_g
                 inf_live_sl = (tac.mine[r0] & ok_b).nonzero()[:, 0].tolist()
-                if inf_sl:
-                    g0_f_vals = [
-                        g0_base_f + (float(frames[ii][1]) if (frames and ii in frames) else float(tac.fr["f"][r0, ii].item()))
-                        for ii in inf_sl
-                    ]
-                    f_g0_zone_rear = min(g0_f_vals) - 4.0
-                else:
-                    f_g0_zone_rear = g0_base_f - 4.0
-                f_g0_live_rear = _live_g0_rear_f(S_b, inf_live_sl, s0_g, c0_g)
-                if allow_ranged_retire:
-                    f_g0_rear = min(f_g0_zone_rear, f_g0_live_rear) if f_g0_live_rear is not None else f_g0_zone_rear
-                else:
-                    f_g0_rear = f_g0_live_rear if f_g0_live_rear is not None else f_g0_zone_rear
-                g2_limit_center_f = f_g0_rear - 18.0 - 4.0
-                cur_sf = {i: r2_overrides.get(i, (s_map[i], f_map[i])) for i in sh_sl}
-                cur_s_m = {i: cur_sf[i][0] for i in sh_sl}
-                cur_f_m = {i: cur_sf[i][1] for i in sh_sl}
-                max_g2_world_f = max(
-                    (cx2 + ns * c1 + nf * s1) * s0_g + (cz2 - ns * s1 + nf * c1) * c0_g
-                    for ns, nf in cur_sf.values()
-                )
-                excess_f = max_g2_world_f - g2_limit_center_f
-                if excess_f > 0.0:
-                    cx2, cz2, pb_ov = self._safe_rigid_pull_back(
-                        cx2, cz2, new_h0_deg, excess_f, s0_g, c0_g,
-                        sh_sl, cur_s_m, cur_f_m, hz2=hz2, dz2=dz2, hw_map=hw_map, hd_map=hd_map,
-                    )
-                    if pb_ov:
-                        r2_overrides.update(pb_ov)
-                        cur_sf = {i: r2_overrides.get(i, (s_map[i], f_map[i])) for i in sh_sl}
-                    rem_excess = max(
+                if len(inf_live_sl) >= 2:
+                    if inf_sl:
+                        g0_f_vals = [
+                            g0_base_f + (float(frames[ii][1]) if (frames and ii in frames) else float(tac.fr["f"][r0, ii].item()))
+                            for ii in inf_sl
+                        ]
+                        f_g0_zone_rear = min(g0_f_vals) - 4.0
+                    else:
+                        f_g0_zone_rear = g0_base_f - 4.0
+                    f_g0_live_rear = _live_g0_rear_f(S_b, inf_live_sl, s0_g, c0_g)
+                    if allow_ranged_retire:
+                        f_g0_rear = min(f_g0_zone_rear, f_g0_live_rear) if f_g0_live_rear is not None else f_g0_zone_rear
+                    else:
+                        f_g0_rear = f_g0_live_rear if f_g0_live_rear is not None else f_g0_zone_rear
+                    g2_limit_center_f = f_g0_rear - 18.0 - 4.0
+                    cur_sf = {i: r2_overrides.get(i, (s_map[i], f_map[i])) for i in sh_sl}
+                    cur_s_m = {i: cur_sf[i][0] for i in sh_sl}
+                    cur_f_m = {i: cur_sf[i][1] for i in sh_sl}
+                    max_g2_world_f = max(
                         (cx2 + ns * c1 + nf * s1) * s0_g + (cz2 - ns * s1 + nf * c1) * c0_g
                         for ns, nf in cur_sf.values()
-                    ) - g2_limit_center_f
-                    if rem_excess > 0.0 and abs((new_h0_deg - zh0 + 180.0) % 360.0 - 180.0) <= 60.0:
-                        # Rigidly pull ALL shooters' local f back together only if passable & in-bounds
-                        cand_ov = {i: (ns, nf - rem_excess) for i, (ns, nf) in cur_sf.items()}
-                        if all(
-                            not self._pt_blocked_or_oob(cx2 + ns * c1 + nf * s1, cz2 - ns * s1 + nf * c1, margin=32.0)
-                            for ns, nf in cand_ov.values()
-                        ):
-                            r2_overrides.update(cand_ov)
+                    )
+                    excess_f = max_g2_world_f - g2_limit_center_f
+                    if excess_f > 0.0:
+                        cx2, cz2, pb_ov = self._safe_rigid_pull_back(
+                            cx2, cz2, new_h0_deg, excess_f, s0_g, c0_g,
+                            sh_sl, cur_s_m, cur_f_m, hz2=hz2, dz2=dz2, hw_map=hw_map, hd_map=hd_map,
+                        )
+                        if pb_ov:
+                            r2_overrides.update(pb_ov)
+                            cur_sf = {i: r2_overrides.get(i, (s_map[i], f_map[i])) for i in sh_sl}
+                        rem_excess = max(
+                            (cx2 + ns * c1 + nf * s1) * s0_g + (cz2 - ns * s1 + nf * c1) * c0_g
+                            for ns, nf in cur_sf.values()
+                        ) - g2_limit_center_f
+                        if rem_excess > 0.0 and abs((new_h0_deg - zh0 + 180.0) % 360.0 - 180.0) <= 60.0:
+                            # Rigidly pull ALL shooters' local f back together only if passable & in-bounds
+                            cand_ov = {i: (ns, nf - rem_excess) for i, (ns, nf) in cur_sf.items()}
+                            if all(
+                                not self._pt_blocked_or_oob(cx2 + ns * c1 + nf * s1, cz2 - ns * s1 + nf * c1, margin=32.0)
+                                for ns, nf in cand_ov.values()
+                            ):
+                                r2_overrides.update(cand_ov)
             # Group-level G2 stability deadband (evaluated on FINAL clamped cx2, cz2!): if G2 is already firing
             # cleanly, unthreatened, strictly behind G0, and final shift < 28m, keep G2 frozen so volleys finish!
             if self._g2_should_freeze(side, raw, b, cx2, cz2, zx0, zz0, new_h0_deg, allow_ranged_retire, frames=frames):
@@ -1057,43 +1059,44 @@ class OpScript:
             inf_live_chk = (tac.mine[r0] & ok_chk).nonzero()[:, 0].tolist()
             sh_chk = (tac.mine[r2] & ok_chk & tac.fr_on[r2]).nonzero()[:, 0].tolist()
             if sh_chk:
-                if inf_chk:
-                    f_g0_zone_rear_f = min(g0_cx_f * s_f + g0_cz_f * c_f + float(tac.fr["f"][r0, ii].item()) for ii in inf_chk) - 4.0
-                else:
-                    f_g0_zone_rear_f = g0_cx_f * s_f + g0_cz_f * c_f - 4.0
-                f_g0_live_rear_f = _live_g0_rear_f(S_chk, inf_live_chk, s_f, c_f)
-                if allow_ranged_retire:
-                    f_g0_rear_f = min(f_g0_zone_rear_f, f_g0_live_rear_f) if f_g0_live_rear_f is not None else f_g0_zone_rear_f
-                else:
-                    f_g0_rear_f = f_g0_live_rear_f if f_g0_live_rear_f is not None else f_g0_zone_rear_f
-                s_chk_m = {ii: float(tac.fr["s"][r2, ii].item()) for ii in sh_chk}
-                f_chk_m = {ii: float(tac.fr["f"][r2, ii].item()) for ii in sh_chk}
-                max_g2_wf = max(
-                    (g2_cx_f + s_chk_m[ii] * c2_f + f_chk_m[ii] * s2_f) * s_f
-                    + (g2_cz_f - s_chk_m[ii] * s2_f + f_chk_m[ii] * c2_f) * c_f
-                    for ii in sh_chk
-                )
-                limit_wf = f_g0_rear_f - 18.0 - 4.0
-                if max_g2_wf > limit_wf:
-                    # Shift G2 zone rigidly backwards with bounds + passability validation!
-                    pull_f = max_g2_wf - limit_wf
-                    tile_f = float(tcfg()["tile_m"])
-                    hz2_f = float(tac.cols[r2]) * tile_f / 2
-                    dz2_f = float(tac.rows[r2]) * tile_f / 2
-                    hw_chk = {ii: float(tac.fr["hw"][r2, ii].item()) for ii in sh_chk}
-                    hd_chk = {ii: float(tac.fr["hd"][r2, ii].item()) for ii in sh_chk}
-                    ncx2, ncz2, pb_ov = self._safe_rigid_pull_back(
-                        g2_cx_f, g2_cz_f, h2_deg_f, pull_f, s_f, c_f,
-                        sh_chk, s_chk_m, f_chk_m, hz2=hz2_f, dz2=dz2_f, hw_map=hw_chk, hd_map=hd_chk,
+                if len(inf_live_chk) >= 2:
+                    if inf_chk:
+                        f_g0_zone_rear_f = min(g0_cx_f * s_f + g0_cz_f * c_f + float(tac.fr["f"][r0, ii].item()) for ii in inf_chk) - 4.0
+                    else:
+                        f_g0_zone_rear_f = g0_cx_f * s_f + g0_cz_f * c_f - 4.0
+                    f_g0_live_rear_f = _live_g0_rear_f(S_chk, inf_live_chk, s_f, c_f)
+                    if allow_ranged_retire:
+                        f_g0_rear_f = min(f_g0_zone_rear_f, f_g0_live_rear_f) if f_g0_live_rear_f is not None else f_g0_zone_rear_f
+                    else:
+                        f_g0_rear_f = f_g0_live_rear_f if f_g0_live_rear_f is not None else f_g0_zone_rear_f
+                    s_chk_m = {ii: float(tac.fr["s"][r2, ii].item()) for ii in sh_chk}
+                    f_chk_m = {ii: float(tac.fr["f"][r2, ii].item()) for ii in sh_chk}
+                    max_g2_wf = max(
+                        (g2_cx_f + s_chk_m[ii] * c2_f + f_chk_m[ii] * s2_f) * s_f
+                        + (g2_cz_f - s_chk_m[ii] * s2_f + f_chk_m[ii] * c2_f) * c_f
+                        for ii in sh_chk
                     )
-                    tac.cx[r2] = ncx2
-                    tac.cz[r2] = ncz2
-                    side.groups0.cx[b, 2] = tac.cx[r2]
-                    side.groups0.cz[b, 2] = tac.cz[r2]
-                    for ii, (ns, nf) in pb_ov.items():
-                        tac.fr["s"][r2, ii] = ns
-                        tac.fr["f"][r2, ii] = nf
-                        tac.fr_on[r2, ii] = True
+                    limit_wf = f_g0_rear_f - 18.0 - 4.0
+                    if max_g2_wf > limit_wf:
+                        # Shift G2 zone rigidly backwards with bounds + passability validation!
+                        pull_f = max_g2_wf - limit_wf
+                        tile_f = float(tcfg()["tile_m"])
+                        hz2_f = float(tac.cols[r2]) * tile_f / 2
+                        dz2_f = float(tac.rows[r2]) * tile_f / 2
+                        hw_chk = {ii: float(tac.fr["hw"][r2, ii].item()) for ii in sh_chk}
+                        hd_chk = {ii: float(tac.fr["hd"][r2, ii].item()) for ii in sh_chk}
+                        ncx2, ncz2, pb_ov = self._safe_rigid_pull_back(
+                            g2_cx_f, g2_cz_f, h2_deg_f, pull_f, s_f, c_f,
+                            sh_chk, s_chk_m, f_chk_m, hz2=hz2_f, dz2=dz2_f, hw_map=hw_chk, hd_map=hd_chk,
+                        )
+                        tac.cx[r2] = ncx2
+                        tac.cz[r2] = ncz2
+                        side.groups0.cx[b, 2] = tac.cx[r2]
+                        side.groups0.cz[b, 2] = tac.cz[r2]
+                        for ii, (ns, nf) in pb_ov.items():
+                            tac.fr["s"][r2, ii] = ns
+                            tac.fr["f"][r2, ii] = nf
+                            tac.fr_on[r2, ii] = True
                 # Guarantee every final G2 world position lies strictly inside [-480, 480] / map bounds even on flat maps!
                 xb0_g2, xb1_g2, zb0_g2, zb1_g2 = self._bounds_xy(32.0)
                 g2_cx_cl = max(xb0_g2, min(xb1_g2, float(tac.cx[r2].item())))

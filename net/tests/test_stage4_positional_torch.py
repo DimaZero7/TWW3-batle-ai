@@ -3396,6 +3396,239 @@ def test_stage4_v6_escort_early_intercept_closing_fast_wolf():
     )
 
 
+def test_stage4_v7_shooter_no_withdraw_vs_faster_infantry():
+    """Stage 4 v7 Fix 1 (`net/unit/scripts.py`):
+      - `shooter_calm=True`: foot shooter (3.1 m/s) does NOT WITHDRAW from a 4.0 m/s faster enemy (1.29x >= 1.05x),
+        standing ground and pouring point-blank fire instead of turning its back!
+      - `shooter_calm=True`: still withdraws from a 2.8 m/s slower enemy (0.90x < 1.05x) that it CAN outrun.
+      - `shooter_calm=False`: legacy parity unchanged (still withdraws from 4.0 m/s enemy).
+    """
+    from net.unit import scripts as SC
+    from net.unit import view as V
+    from sim import orders as O
+
+    Iv = V.I
+    raw_u = torch.zeros((1, 2, len(V.RAW)))
+    # Slot 0: foot shooter (run=3.1 m/s) at (0, 0) facing +X (course=90 deg)
+    raw_u[0, 0, Iv["side"]] = 1.0; raw_u[0, 0, Iv["alive"]] = 1.0
+    raw_u[0, 0, Iv["x"]] = 0.0; raw_u[0, 0, Iv["z"]] = 0.0; raw_u[0, 0, Iv["b"]] = 90.0
+    raw_u[0, 0, Iv["front"]] = 26.0; raw_u[0, 0, Iv["depth"]] = 6.0
+    raw_u[0, 0, Iv["range"]] = 145.0; raw_u[0, 0, Iv["ammo"]] = 1.0; raw_u[0, 0, Iv["run"]] = 3.1
+    # Slot 1: enemy infantry closing at x=+28m (edge gap = 28 - 3 - 3 = 22m <= 38m)
+    raw_u[0, 1, Iv["side"]] = 2.0; raw_u[0, 1, Iv["alive"]] = 1.0; raw_u[0, 1, Iv["vis"]] = 1.0
+    raw_u[0, 1, Iv["x"]] = 28.0; raw_u[0, 1, Iv["z"]] = 0.0; raw_u[0, 1, Iv["b"]] = 270.0
+    raw_u[0, 1, Iv["front"]] = 26.0; raw_u[0, 1, Iv["depth"]] = 6.0
+
+    ar_u = {
+        "x": torch.zeros((1, 2)), "z": torch.zeros((1, 2)), "b": torch.full((1, 2), 90.0),
+        "front": torch.full((1, 2), 48.0), "depth": torch.full((1, 2), 48.0),
+    }
+    own_u = torch.tensor([[True, False]])
+    ord_att = {
+        "skill": torch.tensor([[SC.ATTACK, SC.HOLD]]),
+        "area": ar_u,
+        "target": torch.tensor([[1, -1]], dtype=torch.long),
+        "pace": torch.zeros((1, 2), dtype=torch.long),
+    }
+
+    # 1. Faster Skaven infantry (run=4.0 m/s = 1.29x own_run): calm=True MUST stand and shoot!
+    raw_fast_inf = raw_u.clone()
+    raw_fast_inf[0, 1, Iv["run"]] = 4.0
+    raw_fast_inf[0, 1, Iv["vx"]] = -3.8
+    o_calm_fast = SC.Unit(shooter_calm=True).intend(raw_fast_inf, ord_att, own_u)
+    assert int(o_calm_fast.kind[0, 0]) == O.ATTACK, (
+        f"Foot shooter (3.1 m/s) must NOT WITHDRAW from 4.0 m/s faster enemy in calm mode, got kind={int(o_calm_fast.kind[0, 0])}"
+    )
+
+    # 2. Legacy shooter_calm=False keeps bit-exact withdraw against 4.0 m/s enemy
+    o_leg_fast = SC.Unit(shooter_calm=False).intend(raw_fast_inf, ord_att, own_u)
+    assert int(o_leg_fast.kind[0, 0]) == O.WITHDRAW, (
+        f"Legacy shooter_calm=False must keep WITHDRAW against 4.0 m/s enemy, got kind={int(o_leg_fast.kind[0, 0])}"
+    )
+
+    # 3. Slower enemy infantry (run=2.8 m/s = 0.90x own_run): calm=True STILL withdraws!
+    raw_slow_inf = raw_u.clone()
+    raw_slow_inf[0, 1, Iv["run"]] = 2.8
+    raw_slow_inf[0, 1, Iv["vx"]] = -2.6
+    o_calm_slow = SC.Unit(shooter_calm=True).intend(raw_slow_inf, ord_att, own_u)
+    assert int(o_calm_slow.kind[0, 0]) == O.WITHDRAW, (
+        f"Foot shooter (3.1 m/s) must still WITHDRAW from slower 2.8 m/s enemy, got kind={int(o_calm_slow.kind[0, 0])}"
+    )
+
+
+def test_stage4_v7_direct_fire_over_allies_onto_large_monsters():
+    """Stage 4 v7 Fix 2 (`net/tactic/shootgrp.py`):
+      - `legal_ranged(..., cap_expendable=True)`: direct-fire Handgunner shoots cleanly OVER a standing friendly
+        infantryman onto a large/very_large monster (`Rat Ogre` / `Brood Horror`), while STILL blocking direct fire
+        through that ally onto a small enemy infantryman.
+      - `legal_ranged(..., cap_expendable=False)`: preserves bit-exact legacy LOS block on large monsters too.
+      - `apply_los_hysteresis(..., cap_expendable=True)` matches `legal_ranged` 1:1 (large target behind ally
+        is NOT treated as LOS-closed, so range hysteresis works cleanly).
+    """
+    from net.cards import passport as PP
+    from net.tactic import raw as TR
+    from net.tactic import shootgrp as SG
+    from net.unit import scripts as SC
+
+    ps = PP.load()
+    # Pick Brood Horror if in passports, else fallback to Rat Ogres (both are large/monster)
+    brood_key = "wh2_dlc16_skv_mon_brood_horror_0" if "wh2_dlc16_skv_mon_brood_horror_0" in ps else "wh2_main_skv_mon_rat_ogres"
+    slot_keys = [
+        "wh_main_emp_inf_handgunners",      # 0: direct-fire Handgunner at (0, 0)
+        "wh_main_emp_inf_halberdiers",      # 1: standing friendly infantry DIRECTLY in front at (50, 0)
+        brood_key,                          # 2: large/very_large monster directly behind ally at (100, 0)
+        "wh2_main_skv_mon_rat_ogres",       # 3: large monstrous_infantry directly behind ally at (105, 0)
+        "wh2_main_skv_inf_clanrats_1",      # 4: small enemy infantry directly behind ally at (95, 0)
+    ]
+    N = len(slot_keys)
+    card = torch.tensor([[PP.features(ps[k]) for k in slot_keys]], dtype=torch.float32)
+    raw = torch.zeros((1, N, len(TR.RAW)), dtype=torch.float32)
+    I = TR.I
+    for s_i in range(N):
+        raw[0, s_i, I["side"]] = 1.0 if s_i <= 1 else 2.0
+        raw[0, s_i, I["alive"]] = 1.0
+        raw[0, s_i, I["vis"]] = 1.0
+        raw[0, s_i, I["front"]] = 26.0
+        raw[0, s_i, I["depth"]] = 6.0
+        raw[0, s_i, I["b"]] = 90.0 if s_i <= 1 else 270.0
+    raw[0, 0, I["x"]] = 0.0;   raw[0, 0, I["z"]] = 0.0; raw[0, 0, I["range"]] = 145.0; raw[0, 0, I["ammo"]] = 20.0
+    raw[0, 1, I["x"]] = 50.0;  raw[0, 1, I["z"]] = 0.0  # directly blocks ray from (0,0) along +X
+    raw[0, 2, I["x"]] = 100.0; raw[0, 2, I["z"]] = 0.0
+    raw[0, 3, I["x"]] = 105.0; raw[0, 3, I["z"]] = 0.0
+    raw[0, 4, I["x"]] = 95.0;  raw[0, 4, I["z"]] = 0.0
+
+    shooters = torch.zeros((1, N), dtype=torch.bool); shooters[0, 0] = True
+    own_all = torch.zeros((1, N), dtype=torch.bool); own_all[0, 0:2] = True
+
+    # Confirm raw geometry actually flags line_closed_raw=True for all 3 enemies
+    closed = SG.line_closed_raw(raw, own_all)
+    assert bool(closed[0, 0, 2].item()) and bool(closed[0, 0, 3].item()) and bool(closed[0, 0, 4].item())
+
+    # 1. cap_expendable=True: Handgunner CAN shoot large monsters (2, 3) over ally, CANNOT shoot small clanrats (4)!
+    u_true, _ = SG.legal_ranged(raw, card, shooters, own_all, cap_expendable=True)
+    assert bool(u_true[0, 0, 2].item()) is True, "cap_expendable=True must allow direct-fire over ally onto Brood Horror/monster!"
+    assert bool(u_true[0, 0, 3].item()) is True, "cap_expendable=True must allow direct-fire over ally onto Rat Ogres!"
+    assert bool(u_true[0, 0, 4].item()) is False, "cap_expendable=True must STILL block direct-fire through ally onto small infantry!"
+
+    # 2. cap_expendable=False: bit-exact legacy parity blocks all 3 behind ally
+    u_false, _ = SG.legal_ranged(raw, card, shooters, own_all, cap_expendable=False)
+    assert bool(u_false[0, 0, 2].item()) is False, "Legacy cap_expendable=False must keep original LOS block on large target"
+    assert bool(u_false[0, 0, 3].item()) is False, "Legacy cap_expendable=False must keep original LOS block on large target"
+    assert bool(u_false[0, 0, 4].item()) is False
+
+    # 3. apply_los_hysteresis 1:1 parity: large target behind ally drifted to rng+5m (150m) stays legal without
+    #    starting a los_blk_state timer when cap_expendable=True (whereas cap_expendable=False marks it LOS-closed)!
+    class _DummyTac:
+        B = 1
+        G = 3
+        skill = torch.full((3, N), SC.HOLD, dtype=torch.long)
+        tgt = torch.full((3, N), -1, dtype=torch.long)
+
+    raw_far = raw.clone()
+    raw_far[0, 2, I["x"]] = 150.0  # rng (145) < 150 <= rng + 12
+    raw_far[0, 3, I["vis"]] = 0.0
+    raw_far[0, 4, I["vis"]] = 0.0
+    tac_d = _DummyTac()
+    tac_d.skill[2, 0] = SC.ATTACK; tac_d.tgt[2, 0] = 2
+
+    u_far_t, _ = SG.legal_ranged(raw_far, card, shooters, own_all, cap_expendable=True)
+    assert bool(u_far_t[0, 0, 2].item()) is False  # beyond 145m base range
+    blk_t = {}
+    u_hyst_t = SG.apply_los_hysteresis(u_far_t, raw_far, card, tac_d, shooters, own_all, now=10.0, los_blk_state=blk_t, cap_expendable=True)
+    assert bool(u_hyst_t[0, 0, 2].item()) is True, "cap_expendable=True range hysteresis must keep large target behind ally legal"
+    assert (0, 0) not in blk_t, "Large target behind ally must NOT be treated as LOS-closed in cap_expendable=True!"
+
+    u_far_f, _ = SG.legal_ranged(raw_far, card, shooters, own_all, cap_expendable=False)
+    blk_f = {}
+    SG.apply_los_hysteresis(u_far_f, raw_far, card, tac_d, shooters, own_all, now=10.0, los_blk_state=blk_f, cap_expendable=False)
+    assert (0, 0) in blk_f, "Legacy cap_expendable=False must still treat large target behind ally as LOS-closed"
+
+
+def test_stage4_v7_o1_endgame_zone_lock_and_single_g0_no_g2_pullback():
+    """Stage 4 v7 Fix 3 (`o1_branch.py`, `opside.py`):
+      - `legal_o1_maneuvers` masks actions 2 (ADVANCE_MIDRANGE), 3 (ASSAULT_FRONT), 4 (STOP_BRACE),
+        and 5 (PRESS_BATTERY) when `front_gap < 35.0` OR `g0_standing_n < 2`, while keeping
+        0 (KEEP) and 7 (ROLL_UP_FLANK) legal.
+      - `extract_o1_from_sim` populates `facts["g0_standing_n"]` accurately.
+      - `opside._apply` skips the post-shift `excess_f` pull-back on G2 when `< 2` standing G0 survivors remain,
+        so a single stray/rallied G0 survivor far behind G2 can NEVER teleport G2 off the map.
+    """
+    from net.common import branch_rollout as BR
+    from net.operative import o1_branch as O1B
+    from sim import params as PR
+
+    base_facts = {
+        "g0_melee": False,
+        "melee": False,
+        "has_crest": False,
+        "has_battery": True,
+        "own_ranged_n": 6,
+        "enemy_near_150": True,
+        "had_contact": True,
+        "t_since_contact": 40.0,
+        "enemy_routed_any": True,
+        "has_free_flanker": True,
+        "front_gap": 100.0,
+        "g0_standing_n": 6,
+    }
+    # Open intact line -> actions 0, 2, 3, 4, 5, 7 all legal
+    leg_open = O1B.legal_o1_maneuvers(base_facts)
+    for a in (0, 2, 3, 4, 5, 7):
+        assert leg_open[a] is True, f"Expected action {a} legal on intact open line, got {leg_open}"
+
+    # Collapsed front_gap < 35.0 (e.g. -87.7m melee tangle) -> 2,3,4,5 masked; 0 and 7 remain legal!
+    leg_gap = O1B.legal_o1_maneuvers({**base_facts, "front_gap": -87.7})
+    for a in (2, 3, 4, 5):
+        assert leg_gap[a] is False, f"Action {a} MUST be masked when front_gap=-87.7 < 35.0, got {leg_gap}"
+    assert leg_gap[0] is True and leg_gap[7] is True
+
+    # Only 1 G0 survivor (g0_standing_n=1 < 2) -> 2,3,4,5 masked; 0 and 7 remain legal!
+    leg_one = O1B.legal_o1_maneuvers({**base_facts, "g0_standing_n": 1})
+    for a in (2, 3, 4, 5):
+        assert leg_one[a] is False, f"Action {a} MUST be masked when g0_standing_n=1 < 2, got {leg_one}"
+    assert leg_one[0] is True and leg_one[7] is True
+
+    # Sim integration: extract_o1_from_sim sets g0_standing_n AND opside._apply skips excess_f pullback when len(inf_live_sl) < 2
+    P = PR.load()
+    tac_p = _load_tac_player("cpu")
+    st, card, maps = BR.build_showcase_batch(1, per_side=20, map_name="brt_hills_01", P=P, device="cpu", attacker=1)
+    ctrl = BR.StackController(st, card, P, tac_p, att=[1], map_names=maps, visible=True)
+    raw0 = ctrl.seer.raw(st)
+    ctrl.tick_tactic(st, raw0)
+
+    g0_sl = ctrl.tac.mine[0].nonzero()[:, 0].tolist()
+    g2_sl = ctrl.tac.mine[2].nonzero()[:, 0].tolist()
+    assert len(g0_sl) >= 2 and len(g2_sl) >= 2
+
+    # Kill all G0 except 1 stray survivor placed 300m behind G2
+    for idx in g0_sl[1:]:
+        st.u["men"][0, idx] = 0.0
+        st.u["hp"][0, idx] = 0.0
+    stray = g0_sl[0]
+    st.u["x"][0, stray] = -320.0
+    st.u["z"][0, stray] = 0.0
+    st.u["m"][0, :] = False
+    for idx in g2_sl:
+        st.u["x"][0, idx] = 0.0
+        st.u["z"][0, idx] = 0.0
+    ctrl.tac.cx[2] = 0.0
+    ctrl.tac.cz[2] = 0.0
+
+    _, facts_sim = O1B.extract_o1_from_sim(st, ctrl, 0)
+    assert facts_sim["g0_standing_n"] == 1, f"Expected g0_standing_n=1, got {facts_sim.get('g0_standing_n')}"
+
+    raw1 = ctrl.seer.raw(st)
+    ctrl.level.geo.nav = None
+    ctrl.level.geo.blocked = None
+    # Invoke _apply with G0 zone near (40, 0, h=90): single stray G0 at x=-320 must NOT drag G2 back to -340!
+    ctrl.level.geo._apply(ctrl.wrap, raw1, 0, (40.0, 0.0, 90.0), ctrl.units, frames=None, verb=0, allow_ranged_retire=False)
+    g2_x_after = float(ctrl.tac.cx[2].item())
+    assert g2_x_after > -120.0, (
+        f"Single stray G0 survivor at x=-320 dragged G2 off the map to x={g2_x_after:.1f}! Expected excess_f pull-back skipped."
+    )
+
+
+
 
 
 

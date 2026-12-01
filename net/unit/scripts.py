@@ -399,12 +399,12 @@ class Unit:
             foe_free = f.foe & ~f.melee[:, None, :]
             too_fast = None
             if self.shooter_calm:
-                # Foot shooters (run < 5.5 m/s) cannot outrun >=1.5x faster wolves/cavalry:
+                # Foot shooters (run < 5.5 m/s) cannot outrun >=1.05x faster pursuers (infantry, wolves, cavalry):
                 # standing ground and firing point-blank volleys beats turning their backs to get rear-charged!
                 own_run = _c(raw, "run")
                 tgt_run = own_run[:, None, :]
                 too_fast = (own_run[:, :, None] > 0.1) & (own_run[:, :, None] < 5.5) & (
-                    tgt_run >= 1.5 * own_run[:, :, None].clamp(min=0.1)
+                    tgt_run >= 1.05 * own_run[:, :, None].clamp(min=0.1)
                 )
                 foe_free = foe_free & ~too_fast
             n_r = f.nearest(foe_free)

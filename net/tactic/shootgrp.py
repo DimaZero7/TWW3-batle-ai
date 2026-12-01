@@ -315,12 +315,18 @@ def legal_ranged(raw, card, shooters, own_all, cap_expendable=False):
     dist = torch.sqrt((x[:, :, None] - x[:, None, :]) ** 2 + (z[:, :, None] - z[:, None, :]) ** 2)
     direct = is_direct_fire(card)                                        # [B, i]
     closed = line_closed_raw(raw, own_all)                               # [B, i, j]
+    if cap_expendable:
+        # WH3 physics: direct-fire gunners shoot cleanly OVER friendly human infantry onto large/very_large monsters.
+        large_tgt = is_large_unit(card)                                  # [B, j]
+        eff_closed = closed & ~large_tgt[:, None, :]
+    else:
+        eff_closed = closed
     sh_ok = shooters & stand & ~melee & ammo_ok & (rng > 0)              # [B, i]
     ok = (
         sh_ok[:, :, None]
         & foe[:, None, :]
         & (dist <= rng[:, :, None])
-        & (~direct[:, :, None] | ~closed)
+        & (~direct[:, :, None] | ~eff_closed)
     )
     _, unsafe = blast_unsafe_targets(raw, card, sh_ok, own_all)
     ok = ok & ~unsafe
@@ -448,12 +454,15 @@ def apply_los_hysteresis(
     _, unsafe = blast_unsafe_targets(raw, card, shooters, own_all)
     closed = line_closed_raw(raw, own_all)
     if cap_expendable:
+        large_tgt = is_large_unit(card)
+        eff_closed = closed & ~large_tgt[:, None, :]
         is_exp = card[..., EXPENDABLE_COL] > 0.5
         is_hp = high_priority_threats(card) & ~is_exp
         small_lord = is_small_lord(card)
         shld = card[..., SHIELD_COL] > 0.05
         melee_ff = direct_melee_ff_enemies(raw, card, own_all) if bool((shooters & direct).any()) else None
     else:
+        eff_closed = closed
         is_exp = is_hp = small_lord = shld = melee_ff = None
 
     out = unit_legal
@@ -512,7 +521,7 @@ def apply_los_hysteresis(
                 d_it = math.hypot(float(x[b, t_cur].item()) - float(x[b, i].item()),
                                   float(z[b, t_cur].item()) - float(z[b, i].item()))
                 rng_i = float(rng[b, i].item())
-                is_closed = bool(direct[b, i].item()) and bool(closed[b, i, t_cur].item())
+                is_closed = bool(direct[b, i].item()) and bool(eff_closed[b, i, t_cur].item())
                 if (not is_closed) and (rng_i < d_it <= rng_i + CALM_RANGE_HYST_M):
                     los_blk_state.pop(key, None)
                     if not cloned:
