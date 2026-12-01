@@ -150,7 +150,7 @@ sequenceDiagram
 
 | Приказ | Вызовы движка |
 |---|---|
-| `hold` | `halt()`, `fire_at_will(true)`; без `mode chain` стрелку затем цель выбирает мост ([стрелки](#стрелки)) |
+| `hold` | `halt()`, `fire_at_will(true)` (с флагом `stop_fire`: `stop_firing()` — `halt()` + `fire_at_will(false)`, имеет приоритет над `face`/`width`); без `mode chain` стрелку затем цель выбирает мост ([стрелки](#стрелки)) |
 | `move` | `fire_at_will(true)`, `goto_location(точка, бег)` |
 | `withdraw` | `fire_at_will(true)`, `goto_location(точка, true)` — бегом из боя |
 | `attack` | стрелок с боезапасом: `attack_ranged(uc, враг, бег, true)` — `melee(false)`, `fire_at_will(true)`, `attack_unit(враг, true, бег)`; остальные, включая стрелка с боезапасом 0: `attack_melee` — `melee(true)`, `attack_unit(враг, false, бег)` — бегом или шагом, как в приказе; действующая атака переключается при исчерпании боезапаса |

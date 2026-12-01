@@ -207,6 +207,12 @@ def test_hold_face_no_spin_guard():
         local c5 = tick(5, "unit own_gsword_1 hold face 180.00 width 40.0")
         assert(#c5 == 1 and c5[1].op == 'move_formation' and math.abs(c5[1].width - 40.0) < 0.01,
             "Case 5 expected move_formation for width change, got " .. (#c5 > 0 and c5[1].op or "none"))
+
+        -- 5. R4: hold with face/width AND stop_fire=1 must call stop_firing BEFORE formation()
+        ustate.bearing, ustate.moving = 90.0, false
+        local c6 = tick(6, "unit own_gsword_1 hold face 180.00 width 40.0 stop_fire 1")
+        assert(#c6 == 1 and c6[1].op == 'stop_firing',
+            "Case 6 expected stop_firing before formation, got " .. (#c6 > 0 and c6[1].op or "none"))
         return true
     end
     """

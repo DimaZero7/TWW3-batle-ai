@@ -745,8 +745,6 @@ def find_s03_checkpoint(explicit_path: str = "") -> Optional[Path]:
     cands.extend([
         Path("weights/strategist/s0_3/final.pt"),
         Path("weights/strategist/s0_3_v2/final.pt"),
-        Path(r"C:\Users\dima\Desktop\Файлы\Программы\TWW3-batle-ai\weights\strategist\s0_3\final.pt"),
-        Path(r"C:\Users\dima\Desktop\Файлы\Программы\TWW3-batle-ai\weights\strategist\s0_3_v2\final.pt"),
     ])
     for p in cands:
         if p.is_file():

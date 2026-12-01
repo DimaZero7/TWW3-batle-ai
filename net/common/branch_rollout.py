@@ -236,6 +236,13 @@ class StackController:
         )
         self.tac = self.wrap.tac
         self.hide = hide
+        self._blast_shooters = None
+        self._blast_seer = None
+        if rg and ranged is not None and bool(ranged.any()):
+            br = SG.blast_allies_radius(card)
+            if bool((ranged & (br > 0.0)).any()):
+                self._blast_shooters = ranged
+                self._blast_seer = TR.Seer(P)
 
         self.units = LW.Units(
             self.setup,
@@ -284,31 +291,38 @@ class StackController:
         o = self.units.orders(st, j, self.lands, lambda _s: O.hold(st.B, st.N, st.device))
         # Hidden lord: hold until moved_t, then execute lord_new orders on step j==0
         if not bool(self.moved_t.any()):
-            return O.merge(o, O.hold(st.B, st.N, st.device), self.hide)
-        hide_m = self.hide & self.moved_t[:, None]
-        o = O.merge(o, O.hold(st.B, st.N, st.device), self.hide & ~self.moved_t[:, None])
-        o.kind = torch.where(hide_m, torch.full_like(o.kind, O.KEEP), o.kind)
-        if j == 0 and any(p is not None for p in self.lord_new):
-            m = torch.zeros_like(self.hide)
-            hold = torch.zeros_like(self.hide)
-            x, z, f = o.x.clone(), o.z.clone(), o.face.clone()
-            for b, q in enumerate(self.lord_new):
-                if q is None:
-                    continue
-                m[b] = self.hide[b]
-                self.lord_new[b] = None
-                if q[0] == "hold":
-                    hold[b] = self.hide[b]
-                    continue
-                p = q[1:]
-                x[b] = torch.where(self.hide[b], torch.full_like(x[b], p[0]), x[b])
-                z[b] = torch.where(self.hide[b], torch.full_like(z[b], p[1]), z[b])
-                f[b] = torch.where(self.hide[b], torch.full_like(f[b], p[2]), f[b])
-            o.kind = torch.where(m & ~hold, torch.full_like(o.kind, O.MOVE),
-                                 torch.where(m & hold, torch.full_like(o.kind, O.HOLD), o.kind))
-            o.target = torch.where(m, torch.full_like(o.target, -1), o.target)
-            o.run = torch.where(m, torch.ones_like(o.run), o.run)
-            o.x, o.z, o.face = x, z, f
+            o = O.merge(o, O.hold(st.B, st.N, st.device), self.hide)
+        else:
+            hide_m = self.hide & self.moved_t[:, None]
+            o = O.merge(o, O.hold(st.B, st.N, st.device), self.hide & ~self.moved_t[:, None])
+            o.kind = torch.where(hide_m, torch.full_like(o.kind, O.KEEP), o.kind)
+            if j == 0 and any(p is not None for p in self.lord_new):
+                m = torch.zeros_like(self.hide)
+                hold = torch.zeros_like(self.hide)
+                x, z, f = o.x.clone(), o.z.clone(), o.face.clone()
+                for b, q in enumerate(self.lord_new):
+                    if q is None:
+                        continue
+                    m[b] = self.hide[b]
+                    self.lord_new[b] = None
+                    if q[0] == "hold":
+                        hold[b] = self.hide[b]
+                        continue
+                    p = q[1:]
+                    x[b] = torch.where(self.hide[b], torch.full_like(x[b], p[0]), x[b])
+                    z[b] = torch.where(self.hide[b], torch.full_like(z[b], p[1]), z[b])
+                    f[b] = torch.where(self.hide[b], torch.full_like(f[b], p[2]), f[b])
+                o.kind = torch.where(m & ~hold, torch.full_like(o.kind, O.MOVE),
+                                     torch.where(m & hold, torch.full_like(o.kind, O.HOLD), o.kind))
+                o.target = torch.where(m, torch.full_like(o.target, -1), o.target)
+                o.run = torch.where(m, torch.ones_like(o.run), o.run)
+                o.x, o.z, o.face = x, z, f
+        if getattr(self, "_blast_shooters", None) is not None:
+            raw = self._blast_seer.raw(st)
+            own_all = self.wrap.mine | self._blast_shooters | self.hide
+            if getattr(self.wrap, "escort", None) is not None:
+                own_all = own_all | self.wrap.escort
+            o = SG.apply_blast_stop(o, raw, self.setup.card, self._blast_shooters, own_all, tac=self.tac)
         return o
 
     def end_second(self) -> None:
@@ -446,6 +460,15 @@ class BranchSnapshot:
         dst.wrap = w
         dst.tac = t
         dst.hide = src.hide[idx].clone()
+        src_bs = getattr(src, "_blast_shooters", None)
+        if src_bs is not None:
+            dst._blast_shooters = src_bs[idx].clone()
+            dst._blast_seer = TR.Seer(src.P)
+            bs_prev = getattr(getattr(src, "_blast_seer", None), "prev", None)
+            dst._blast_seer.prev = None if bs_prev is None else bs_prev[idx].clone()
+        else:
+            dst._blast_shooters = None
+            dst._blast_seer = None
 
         # --- LW.Units ---
         u_src = src.units

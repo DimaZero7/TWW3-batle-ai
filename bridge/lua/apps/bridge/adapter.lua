@@ -265,6 +265,10 @@ function M.start(opts)
         if order.kind ~= 'attack' then duty[it.name] = nil end
         guard[it.name] = nil
         stall[it.name] = nil
+        if order.kind == 'hold' and order.stop_fire then
+            orders.stop_firing(uc)
+            return 'given'
+        end
         -- Guard against 180-deg backward spin on HOLD(face=...) without width:
         -- calling move_formation(u:position(), face) on a moving unit (which already stepped past u:position())
         -- spins it 180 deg backwards to walk back 3m; calling it when already facing within +-25 deg is churn.
@@ -292,11 +296,7 @@ function M.start(opts)
             if order.kind == 'hold' and not handle.chain then guard[it.name] = {} end
             return 'given'
         end
-        local deferred = defer_hold_face and {kind = 'hold', run = false, stop_fire = order.stop_fire} or nil
-        if order.kind == 'hold' and order.stop_fire then
-            orders.stop_firing(uc)
-            return 'given', deferred
-        end
+        local deferred = defer_hold_face and {kind = 'hold', run = false} or nil
         if order.kind == 'hold' and handle.chain then
             -- Under the chain a hold is the simulator's: stand and fire at will, no target of the bridge's (08.11:
             -- the bridge's pick of the nearest - a fast, side-stepping unit - walked and turned the held jezzails 35 s
