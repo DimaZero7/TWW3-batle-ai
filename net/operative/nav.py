@@ -239,11 +239,12 @@ class NavMap:
         r_m: float = 6.0,
         margin: float = SAFE_EDGE_MARGIN_M,
         max_df: float = 20.0,
+        ds_grid: Optional[Sequence[float]] = None,
     ) -> Tuple[float, float, bool]:
         """If `(x, z)` sits in a deep lowland pit relative to `start_h` (`h < start_h - 12m`, NEVER `map_mean`!),
-        search lateral/ridge offsets `+-40..120m` (and `ds=0` rear ridge offsets `df <= max_df`) and pick the
-        highest ground whose full formation footprint (passed `(s_off, f_off)` or default 5-point lateral span `+-60m`)
-        is passable."""
+        search lateral/ridge offsets `ds_grid` (default `+-40..120m`) and `ds=0` rear ridge offsets `df <= max_df`,
+        picking the highest ground whose full formation footprint (passed `(s_off, f_off)` or default 5-point
+        lateral span `+-60m`) is passable."""
         cx, cz = self.clamp_xy(x, z, margin=margin)
         if self._h_arr is None or start_h is None:
             return cx, cz, False
@@ -258,9 +259,14 @@ class NavMap:
         df_cands = [df for df in (-60.0, -40.0, -20.0, 0.0, 20.0) if df <= float(max_df) + 1e-6]
         if not df_cands:
             df_cands = [float(max_df)]
+        ds_cands = (
+            tuple(float(v) for v in ds_grid)
+            if ds_grid is not None
+            else (-120.0, -90.0, -60.0, -40.0, 0.0, 40.0, 60.0, 90.0, 120.0)
+        )
         best_xy = (cx, cz)
         best_score = h_cur
-        for ds in (-120.0, -90.0, -60.0, -40.0, 0.0, 40.0, 60.0, 90.0, 120.0):
+        for ds in ds_cands:
             for df in df_cands:
                 if ds == 0.0 and df == 0.0:
                     continue

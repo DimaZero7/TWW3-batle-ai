@@ -1432,9 +1432,9 @@ def step_o1_ranged_follow(
                         ux, uz = math.sin(h0), math.cos(h0)
                 along = x * ux + z * uz
                 g0_rear = float(torch.quantile(along[inf_ok], 0.25).item()) - 4.0
-                g2_front = float(along[sh_ok].max().item()) + 4.0
+                g2_front = float(torch.quantile(along[sh_ok], 0.75).item()) + 4.0
                 g2_med = float(along[sh_ok].median().item())
-                if (g0_rear - g2_front) > 65.0 or (g0_rear - g2_med) > 70.0:
+                if (g0_rear - g2_front) > 55.0 or (g0_rear - g2_med) > 60.0:
                     should_follow = True
     if not should_follow:
         return False

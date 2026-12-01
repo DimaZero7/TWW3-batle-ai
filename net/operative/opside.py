@@ -1174,19 +1174,25 @@ class OpScript:
         min_en_sh = float(dist_se.min().item())
         if min_en_sh <= 45.0:
             return False
-        # Do not march shooters forward while a fast enemy (speed >= 6.5) is threatening within 120 m!
+        # Do not march shooters forward while a fast enemy (speed >= 6.5) is threatening within 85 m!
         if card is not None:
             fast_en = en_ok & (card[b, :, 5] >= 0.65 - 1e-4)
             if bool(fast_en.any()):
                 d_fast = torch.sqrt((x[sh_ok][:, None] - x[fast_en][None, :]) ** 2 + (z[sh_ok][:, None] - z[fast_en][None, :]) ** 2)
-                if float(d_fast.min().item()) <= 120.0:
+                if float(d_fast.min().item()) <= 85.0:
                     return False
         sh_rng_t = S[sh_ok, I["range"]].float()
         any_in_range = bool((dist_se <= sh_rng_t[:, None]).any().item())
         any_firing = bool((sh_ok & (S[:, I["fire"]] > 0)).any().item())
 
         inf_cx, inf_cz = float(x[inf_ok].mean()), float(z[inf_ok].mean())
-        en_cx, en_cz = float(x[en_ok].mean()), float(z[en_ok].mean())
+        # Compute enemy direction from main non-fast enemies so flanking wolves/brood cannot rotate (ux, uz) sideways!
+        if card is not None:
+            en_nonfast = en_ok & (card[b, :, 5] < 0.65 - 1e-4)
+            en_dir_mask = en_nonfast if bool(en_nonfast.any()) else en_ok
+        else:
+            en_dir_mask = en_ok
+        en_cx, en_cz = float(x[en_dir_mask].mean()), float(z[en_dir_mask].mean())
         dx, dz = en_cx - inf_cx, en_cz - inf_cz
         dist_ie = math.hypot(dx, dz)
         if dist_ie < 1e-3:
@@ -1194,10 +1200,21 @@ class OpScript:
         ux, uz = dx / dist_ie, dz / dist_ie
         h_deg = math.degrees(math.atan2(ux, uz)) % 360.0
 
-        along = (x - inf_cx) * ux + (z - inf_cz) * uz
-        lat = (x - inf_cx) * uz - (z - inf_cz) * ux
+        # When G2 trails >55m behind G0 along a vector aligned with G0->en_main, project follow progress along
+        # the G2->G0 axis (ax_x, ax_z) while keeping h_deg facing en_main, so diagonal shifts never fake wing projection!
+        sh_cx, sh_cz = float(x[sh_ok].mean()), float(z[sh_ok].mean())
+        d_ig = math.hypot(inf_cx - sh_cx, inf_cz - sh_cz)
+        ax_x, ax_z = ux, uz
+        if d_ig > 55.0:
+            g2g0_ux = (inf_cx - sh_cx) / d_ig
+            g2g0_uz = (inf_cz - sh_cz) / d_ig
+            if g2g0_ux * ux + g2g0_uz * uz > 0.25:
+                ax_x, ax_z = g2g0_ux, g2g0_uz
+
+        along = (x - inf_cx) * ax_x + (z - inf_cz) * ax_z
+        lat = (x - inf_cx) * ax_z - (z - inf_cz) * ax_x
         fr, dp, bb = S[:, I["front"]].float(), S[:, I["depth"]].float(), S[:, I["b"]].float()
-        ext = extent(fr, dp, bb, ux, uz)
+        ext = extent(fr, dp, bb, ax_x, ax_z)
         # Exclude wide-flanking fast wolves (lat outside G0 corridor) from 1D en_front projection so a flanker
         # 200m sideways cannot clamp en_front behind G0 and strand all 9 shooters! (2D checks above still guard G2.)
         g0_lat_lim = max(float(lat[inf_ok].abs().max().item()) + 55.0, 140.0)
@@ -1212,15 +1229,15 @@ class OpScript:
         if min_en_sh > 90.0:
             en_front = max(en_front, inf_rear + 10.0)
         inf_fr_sl = (inf_ok & tac.fr_on[r0]).nonzero()[:, 0].tolist()
-        sh_front_cur = float(along[sh_ok].max())
+        sh_front_cur = float(torch.quantile(along[sh_ok], 0.75).item())
         sh_med_cur = float(along[sh_ok].median().item())
 
         eff_rng = float(own_rng) if own_rng > 0.0 else float(sh_rng_t.min().item() or 145.0)
         comfort_m = min(0.80 * eff_rng, 115.0)
         lag_from_g0 = inf_rear - sh_med_cur
         front_lag = inf_rear - sh_front_cur
-        # Lagging > 70m behind live G0 rear: use responsive 15s cooldown (still 30s when within <= 70m and firing!)
-        lagging_gt_70 = (front_lag > 70.0) or (lag_from_g0 > 70.0)
+        # Lagging > 60m behind live G0 rear: use responsive 15s cooldown (still 30s when within <= 60m and firing!)
+        lagging_gt_70 = (front_lag > 60.0) or (lag_from_g0 > 60.0)
         if sec is not None and (any_in_range or any_firing):
             while len(self._last_g2_follow_t) <= b:
                 self._last_g2_follow_t.append(None)
@@ -1229,8 +1246,8 @@ class OpScript:
             if last_ft is not None and (float(sec) - float(last_ft)) < cd_s:
                 return False
 
-        # Trigger follow if G2 lags > 70m (median) or > 65m (front) behind live G0 rear, OR median shooters out of range!
-        lagging_behind_g0 = lagging_gt_70 or (front_lag > 65.0)
+        # Trigger follow if G2 lags > 60m (median) or > 55m (front) behind live G0 rear, OR median shooters out of range!
+        lagging_behind_g0 = lagging_gt_70 or (front_lag > 55.0)
         out_of_comfort = (en_front - sh_med_cur) > comfort_m
         if any_firing and not lagging_behind_g0:
             return False
@@ -1271,21 +1288,22 @@ class OpScript:
         s2_cur, f2_cur = tac.fr["s"][r2][sh_ok], tac.fr["f"][r2][sh_ok]
         cur_fx = cur_cx2 + s2_cur * cc2 + f2_cur * cs2
         cur_fz = cur_cz2 - s2_cur * cs2 + f2_cur * cc2
-        cur_frame_front = float(((cur_fx - inf_cx) * ux + (cur_fz - inf_cz) * uz).max().item())
+        cur_f_along = (cur_fx - inf_cx) * ax_x + (cur_fz - inf_cz) * ax_z
+        cur_frame_front = float(torch.quantile(cur_f_along, 0.75).item())
         df_frame = target_front - cur_frame_front
         if df_frame < 12.0 and not (sp_changed and df_frame >= -2.0):
             return False
         df_sh = target_front - sh_front_cur
-        if df_sh < 12.0 and not (sp_changed and df_sh >= -2.0) and lag_from_g0 <= 70.0:
+        if df_sh < 12.0 and not (sp_changed and df_sh >= -2.0) and lag_from_g0 <= 60.0:
             return False
 
         # Place Group 2's frames centroid aligned behind G0's actual lateral center (inf_cx, inf_cz)
         cen_along = target_front - sh_front_off
         h_rad = h_deg * TR.DEG
         c_h, s_h = math.cos(h_rad), math.sin(h_rad)
-        fx_new, fz_new = inf_cx + cen_along * ux, inf_cz + cen_along * uz
+        fx_new, fz_new = inf_cx + cen_along * ax_x, inf_cz + cen_along * ax_z
 
-        # Pit avoidance on G2: NEVER march shooters down into a -20..-25m river/valley pit!
+        # Pit avoidance on G2: stay laterally aligned behind G0 (+-30m max) and never exile G2 +-120m off-flank!
         if self.nav is not None and self.nav.has_terrain:
             while len(self._g2_start_h) <= b:
                 self._g2_start_h.append(None)
@@ -1301,6 +1319,7 @@ class OpScript:
                 fx_new, fz_new, h_deg,
                 start_h=start_h, s_off=fp_s, f_off=fp_f,
                 r_m=float(self.c["blocked_r_m"]), max_df=0.0,
+                ds_grid=(-30.0, 0.0, 30.0),
             )
 
         cx2 = fx_new - (ms2 * c_h + mf2 * s_h)
@@ -1356,14 +1375,14 @@ class OpScript:
             c2_now, s2_now = math.cos(h2_rad_now), math.sin(h2_rad_now)
             s_now_m = {ii: float(tac.fr["s"][r2, ii].item()) for ii in sh_sl}
             f_now_m = {ii: float(tac.fr["f"][r2, ii].item()) for ii in sh_sl}
-            g0_rear_world_f = (inf_cx * ux + inf_cz * uz) + inf_rear
+            g0_rear_world_f = (inf_cx * ax_x + inf_cz * ax_z) + inf_rear
             max_g2_u = max(
-                (g2_cx_now + s_now_m[ii] * c2_now + f_now_m[ii] * s2_now) * ux
-                + (g2_cz_now - s_now_m[ii] * s2_now + f_now_m[ii] * c2_now) * uz
+                (g2_cx_now + s_now_m[ii] * c2_now + f_now_m[ii] * s2_now) * ax_x
+                + (g2_cz_now - s_now_m[ii] * s2_now + f_now_m[ii] * c2_now) * ax_z
                 for ii in sh_sl
             )
             pull_f = max_g2_u - (g0_rear_world_f - 18.0 - 4.0)
-            s_pull, c_pull = ux, uz
+            s_pull, c_pull = ax_x, ax_z
             # Also check projection onto G0's own heading forward axis when G0 and G2 headings differ
             if inf_fr_sl:
                 h0_lm = float(tac.heading[r0].item()) * TR.DEG

@@ -2437,6 +2437,150 @@ def test_stage4_spin_cliff_leash_pit_fixes():
     )
 
 
+def test_stage4_g2_follow_axis_and_pit_lat_fixes():
+    """Regression tests for Fix 1 & Fix 2 in follow_ranged_on_lm + avoid_pit_xy:
+      - Fix 1 (brt_hills_01 diagonal-axis freeze): wide 180m G2 line 140m behind G0 with flanking fast enemies
+        pulling enemy centroid sideways AND diagonal main-enemy shift -> follow_ranged_on_lm MUST return True
+        and advance G2 forward behind G0! Also verifies 85m fast-enemy freeze radius (100m allowed, 80m frozen).
+      - Fix 2 (ksl_plains_01 avoid_pit_xy lateral exile): follow_ranged_on_lm on ksl_plains_01 keeps G2 laterally
+        aligned behind G0 (|lat_diff| <= 45m), NEVER exiled +-120..172m sideways!
+    """
+    from net.common import branch_rollout as BR
+    from net.operative import nav as NAV
+    from net.tactic import raw as TR
+    from sim import params as PR
+
+    P = PR.load()
+    tac_p = _load_tac_player("cpu")
+
+    # --- Fix 1: wide 180m G2 line 142m behind G0 + flanking wolves/brood pulling enemy centroid sideways ---
+    st1, card1, maps1 = BR.build_showcase_batch(1, per_side=20, map_name="brt_hills_01", P=P, device="cpu", attacker=1)
+    u1 = st1.u
+    own1 = (u1["side"][0] == 1) & (u1["men"][0] > 0)
+    sh1 = own1 & (u1["range"][0] > 0)
+    mel1 = own1 & ~sh1 & ~u1["lord"][0]
+    en1 = (u1["side"][0] == 2) & (u1["men"][0] > 0) & ~u1["lord"][0]
+    mel1_sl = mel1.nonzero()[:, 0].tolist()
+    sh1_sl = sh1.nonzero()[:, 0].tolist()
+    en1_sl = en1.nonzero()[:, 0].tolist()
+
+    # Replicate brt_hills_01 20261201-202949 geometry:
+    # G0 marched to x=-40, z=0; G2 wide 180m line frozen at x=-182, z in [-90..+90];
+    # Main enemies shifted diagonally east-north (x=+120, z=+110), plus flanking fast wolves at (-72, +256)!
+    for k, i in enumerate(mel1_sl):
+        u1["x"][0, i] = -40.0
+        u1["z"][0, i] = (k - (len(mel1_sl) - 1) / 2.0) * 18.0
+    for k, i in enumerate(sh1_sl):
+        u1["x"][0, i] = -182.0
+        u1["z"][0, i] = -90.0 + k * (180.0 / max(len(sh1_sl) - 1, 1))
+    fast_en_sl = [i for i in en1_sl if float(card1[0, i, 5].item()) >= 0.65 - 1e-4]
+    main_en_sl = [i for i in en1_sl if i not in fast_en_sl]
+    assert fast_en_sl and main_en_sl
+    for k, i in enumerate(main_en_sl):
+        u1["x"][0, i] = 120.0
+        u1["z"][0, i] = 90.0 + (k - len(main_en_sl) / 2.0) * 14.0
+    for k, i in enumerate(fast_en_sl):
+        u1["x"][0, i] = -72.0
+        u1["z"][0, i] = 256.0 + k * 10.0
+    u1["b"][0, own1] = 90.0
+    u1["vis"][0, en1] = True
+
+    ctrl1 = BR.StackController(st1, card1, P, tac_p, att=[1], map_names=maps1, visible=True)
+    raw1 = ctrl1.seer.raw(st1)
+    ctrl1.tick_tactic(st1, raw1)
+    # Place G2 assigned frames matching the wide 180m frozen line at x=-182 (heading=90 -> s along -z)
+    ctrl1.tac.cx[2] = -182.0
+    ctrl1.tac.cz[2] = 0.0
+    ctrl1.tac.heading[2] = 90.0
+    for k, i in enumerate(sh1_sl):
+        ctrl1.tac.fr["s"][2, i] = 90.0 - k * (180.0 / max(len(sh1_sl) - 1, 1))
+        ctrl1.tac.fr["f"][2, i] = 12.0 if k % 2 == 0 else -12.0
+        ctrl1.tac.fr_on[2, i] = True
+
+    # 1a. Fast enemy at 80m <= 85m MUST still freeze G2 follow!
+    raw1_near = raw1.clone()
+    raw1_near[0, fast_en_sl[0], TR.I["x"]] = -182.0
+    raw1_near[0, fast_en_sl[0], TR.I["z"]] = 170.0  # 80m from outer shooter at (-182, +90)
+    assert ctrl1.level.geo.follow_ranged_on_lm(
+        ctrl1.wrap, raw1_near, card1, 0, ctrl1.units, own_rng=145.0, visible=True, sec=35.0,
+    ) is False, "Fast enemy within 85m must still freeze G2 follow!"
+
+    # 1b. Fast enemy at 100m (>85m, previously frozen by 120m!) AND wide flanking wolves/diagonal enemy -> MUST advance!
+    raw1_100 = raw1.clone()
+    raw1_100[0, fast_en_sl[0], TR.I["x"]] = -182.0
+    raw1_100[0, fast_en_sl[0], TR.I["z"]] = 190.0  # 100m from outer shooter at (-182, +90)
+    moved1 = ctrl1.level.geo.follow_ranged_on_lm(
+        ctrl1.wrap, raw1_100, card1, 0, ctrl1.units, own_rng=145.0, visible=True, sec=40.0,
+    )
+    assert moved1 is True, "follow_ranged_on_lm MUST advance wide G2 line behind G0 despite diagonal enemy & 100m flankers!"
+    g2_cx1 = float(ctrl1.tac.cx[2].item())
+    assert g2_cx1 > -130.0, f"Expected G2 to advance substantially from x=-182 toward G0 (-40), got cx={g2_cx1:.1f}"
+    assert g2_cx1 < -55.0, f"Expected G2 to stay strictly behind G0 (x=-40), got cx={g2_cx1:.1f}"
+
+    # --- Fix 2: ksl_plains_01 follow_ranged_on_lm keeps G2 laterally aligned behind G0 (|lat_diff| <= 45m) ---
+    nav_ksl = NAV.load_nav_map("ksl_plains_01")
+    assert nav_ksl is not None and nav_ksl.has_terrain
+    # First check NavMap.avoid_pit_xy ds_grid cap directly on a synthetic wide pit where +-120m has high ground
+    H_p = np.full((1025, 1025), 220.0, dtype=np.float32)
+    B_p = np.zeros((1025, 1025), dtype=np.uint8)
+    H_p[430:595, 420:620] = 195.0  # -25m pit across z in [-82..+82], x in [-92..+108]
+    nav_p = NAV.NavMap(blocked=(B_p, -512.0, -512.0, 1.0), heights=(H_p, -512.0, -512.0, 1.0))
+    nx_def, nz_def, mv_def = nav_p.avoid_pit_xy(10.0, 0.0, 90.0, start_h=225.0, max_df=0.0)
+    assert mv_def and abs(nz_def) >= 85.0, f"Default ds_grid should still find +-90..120m high bank, got ({nx_def:.1f},{nz_def:.1f})"
+    nx_cap, nz_cap, _ = nav_p.avoid_pit_xy(10.0, 0.0, 90.0, start_h=225.0, max_df=0.0, ds_grid=(-30.0, 0.0, 30.0))
+    assert abs(nz_cap) <= 30.5, f"Custom ds_grid=(-30,0,30) exceeded 30m lateral shift: z={nz_cap:.1f}"
+
+    # End-to-end follow_ranged_on_lm on real ksl_plains_01 along the open central river lane (z=-40, no cliff):
+    # before Fix 2, avoid_pit_xy threw G2 +-120m off G0's flank; with ds_grid=(-30,0,30), |lat_diff| stays <= 45m!
+    st2, card2, maps2 = BR.build_showcase_batch(1, per_side=20, map_name="ksl_plains_01", P=P, device="cpu", attacker=1)
+    u2 = st2.u
+    own2 = (u2["side"][0] == 1) & (u2["men"][0] > 0)
+    sh2 = own2 & (u2["range"][0] > 0)
+    mel2 = own2 & ~sh2 & ~u2["lord"][0]
+    en2 = (u2["side"][0] == 2) & (u2["men"][0] > 0) & ~u2["lord"][0]
+    mel2_sl = mel2.nonzero()[:, 0].tolist()
+    sh2_sl = sh2.nonzero()[:, 0].tolist()
+    en2_sl = en2.nonzero()[:, 0].tolist()
+    for k, i in enumerate(mel2_sl):
+        u2["x"][0, i] = 30.0
+        u2["z"][0, i] = -40.0 + (k - (len(mel2_sl) - 1) / 2.0) * 16.0
+    for k, i in enumerate(sh2_sl):
+        u2["x"][0, i] = -140.0
+        u2["z"][0, i] = -40.0 + (k - (len(sh2_sl) - 1) / 2.0) * 18.0
+    for k, i in enumerate(en2_sl):
+        u2["x"][0, i] = 160.0
+        u2["z"][0, i] = -40.0 + (k - (len(en2_sl) - 1) / 2.0) * 14.0
+    u2["b"][0, own2] = 90.0
+    u2["vis"][0, en2] = True
+    ctrl2 = BR.StackController(st2, card2, P, tac_p, att=[1], map_names=maps2, visible=True)
+    raw2 = ctrl2.seer.raw(st2)
+    ctrl2.tick_tactic(st2, raw2)
+    ctrl2.level.geo.nav = nav_ksl
+    ctrl2.tac.cx[2] = -140.0
+    ctrl2.tac.cz[2] = -40.0
+    ctrl2.tac.heading[2] = 90.0
+    # Force high starting elevation so avoid_pit_xy actively triggers over ksl_plains_01 lowland!
+    ctrl2.level.geo._g2_start_h = [nav_ksl.height_at(-140.0, -40.0) + 30.0]
+    moved2 = ctrl2.level.geo.follow_ranged_on_lm(
+        ctrl2.wrap, raw2, card2, 0, ctrl2.units, own_rng=145.0, visible=True, sec=40.0,
+    )
+    assert moved2 is True, "follow_ranged_on_lm must advance G2 behind G0 on ksl_plains_01!"
+    g0_z2 = float(u2["z"][0, ctrl2.tac.mine[0] & own2].mean().item())
+    h2_rad2 = float(ctrl2.tac.heading[2].item()) * TR.DEG
+    c2_2, s2_2 = math.cos(h2_rad2), math.sin(h2_rad2)
+    g2_wz2 = sum(
+        float(ctrl2.tac.cz[2].item())
+        - float(ctrl2.tac.fr["s"][2, si].item()) * s2_2
+        + float(ctrl2.tac.fr["f"][2, si].item()) * c2_2
+        for si in sh2_sl
+    ) / len(sh2_sl)
+    lat_diff = abs(g2_wz2 - g0_z2)
+    assert lat_diff <= 45.0, (
+        f"ksl_plains_01 follow_ranged_on_lm exiled G2 sideways off G0! g2_wz={g2_wz2:.1f}, g0_z={g0_z2:.1f}, |lat_diff|={lat_diff:.1f}m > 45m"
+    )
+
+
+
 
 
 
