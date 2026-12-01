@@ -86,12 +86,16 @@ def extent(front, depth, b, ux, uz):
     return front / 2 * right + depth / 2 * fwd
 
 
-def _preserve_g2_spacing(s_map, f_map, sh_slots, min_lat=24.0, min_row_depth=22.0):
+def _preserve_g2_spacing(s_map, f_map, sh_slots, min_lat=26.0, min_row_depth=22.0,
+                         hz2=None, dz2=None, hw_map=None, hd_map=None):
     """Preserve full G2 lateral spread & 2-row staggered spacing when shifting/advancing G2 shooters:
-      - Never squeezes wider existing spacing; expands collapsed slots to >= min_lat (24m) within each row.
+      - Never squeezes wider existing spacing; expands collapsed slots to >= min_lat (26m, ~140-160m for 9 shooters)
+        within each row.
       - Keeps/restores 2 rows (>= 6 shooters or existing depth span >= 10m) with >= min_row_depth (22m)
         between front and back rows (pulling back row rearward so front row never encroaches on G0).
       - Centers overall lateral mean near 0.0 so G2 stays aligned directly behind G0's lateral center.
+      - When hz2/dz2 are provided, keeps frames cleanly inside the zone box so subsequent frame_walk ticks
+        cannot reset or clump shooters!
     Returns (new_s_map, new_f_map, changed)."""
     if len(sh_slots) <= 1:
         return dict(s_map), dict(f_map), False
@@ -163,6 +167,28 @@ def _preserve_g2_spacing(s_map, f_map, sh_slots, min_lat=24.0, min_row_depth=22.
     if abs(mid_f) > 8.0:
         for i in sh_slots:
             new_f[i] -= mid_f
+
+    # 4. If zone half-extents (hz2, dz2) are given, keep every slot strictly inside [-hz2+hw, hz2-hw] x [-dz2+hd, dz2-hd]
+    #    while preserving row ordering & spacing so subsequent frame_walk ticks never reset G2 into a tight ball!
+    if hz2 is not None:
+        for r_ord in row_ords:
+            if not r_ord:
+                continue
+            lim_s = min(max(0.0, float(hz2) - (float(hw_map[i]) if hw_map is not None else 24.0)) for i in r_ord)
+            if lim_s > 1.0 and any(abs(new_s[i]) > lim_s for i in r_ord):
+                xs = [max(-lim_s, min(lim_s, new_s[i])) for i in r_ord]
+                if len(xs) >= 2:
+                    step_s = min(min_lat, (2.0 * lim_s) / max(len(xs) - 1, 1))
+                    if any(xs[k] - xs[k - 1] < step_s - 1e-3 for k in range(1, len(xs))):
+                        span_s = step_s * (len(xs) - 1)
+                        xs = [-0.5 * span_s + k * step_s for k in range(len(xs))]
+                for i, v in zip(r_ord, xs):
+                    new_s[i] = v
+    if dz2 is not None:
+        for i in sh_slots:
+            lim_f = max(0.0, float(dz2) - (float(hd_map[i]) if hd_map is not None else 24.0))
+            if lim_f > 1.0:
+                new_f[i] = max(-lim_f, min(lim_f, new_f[i]))
 
     changed = any(
         abs(new_s[i] - orig_s[i]) > 1e-3 or abs(new_f[i] - orig_f[i]) > 1e-3
@@ -752,7 +778,11 @@ class OpScript:
             sh_any0 = (tac.mine[r2] & ok_b0).nonzero()[:, 0].tolist()
             if sh_any0:
                 own_sd0 = int(round(float(S_b0[sh_any0[0], TR.I["side"]].item())))
-                new_h0_deg = self._enemy_heading_deg(raw, b, zx0, zz0, new_h0_deg, own_sd0, visible=True)
+                # Measure enemy direction from our ACTUAL standing shooters' centroid (NEVER from forward target zx0, zz0,
+                # which on PRESS_BATTERY can already lie past the enemy melee centroid and falsely swing G2 90-120 deg sideways!)
+                ref_x0 = float(S_b0[sh_any0, TR.I["x"]].float().mean().item())
+                ref_z0 = float(S_b0[sh_any0, TR.I["z"]].float().mean().item())
+                new_h0_deg = self._enemy_heading_deg(raw, b, ref_x0, ref_z0, new_h0_deg, own_sd0, visible=True)
             new_h0 = new_h0_deg * TR.DEG
             c1, s1 = math.cos(new_h0), math.sin(new_h0)
             cx2 = zx0 + s_rel * c1 + f_rel * s1
@@ -787,8 +817,10 @@ class OpScript:
                 f_map = {i: float(tac.fr["f"][r2, i].item()) for i in sh_sl}
                 hw_map = {i: float(tac.fr["hw"][r2, i].item()) for i in sh_sl}
                 hd_map = {i: float(tac.fr["hd"][r2, i].item()) for i in sh_sl}
-                # Preserve full G2 lateral spread (>= 24m) & 2-row depth separation (>= 22m)
-                s_map, f_map, sp_changed = _preserve_g2_spacing(s_map, f_map, sh_sl)
+                # Preserve full G2 lateral spread (>= 26m) & 2-row depth separation (>= 22m) inside r2 tile box
+                s_map, f_map, sp_changed = _preserve_g2_spacing(
+                    s_map, f_map, sh_sl, hz2=hz2, dz2=dz2, hw_map=hw_map, hd_map=hd_map,
+                )
                 if sp_changed:
                     for i in sh_sl:
                         r2_overrides[i] = (s_map[i], f_map[i])
@@ -1060,12 +1092,19 @@ class OpScript:
         if (not lagging_behind_g0) and (not out_of_comfort):
             return False
 
-        # Preserve full G2 lateral spread (>= 24m) & 2-row staggered depth (>= 22m) BEFORE computing zone target!
+        # Preserve full G2 lateral spread (>= 26m) & 2-row staggered depth (>= 22m) BEFORE computing zone target!
         from net.tactic import cfg as tcfg
         sh_sl = (sh_ok & tac.fr_on[r2]).nonzero()[:, 0].tolist()
+        tile_g2 = float(tcfg()["tile_m"])
+        hz2_g2 = float(tac.cols[r2]) * tile_g2 / 2
+        dz2_g2 = float(tac.rows[r2]) * tile_g2 / 2
         s_map = {i: float(tac.fr["s"][r2, i].item()) for i in sh_sl}
         f_map = {i: float(tac.fr["f"][r2, i].item()) for i in sh_sl}
-        s_map, f_map, sp_changed = _preserve_g2_spacing(s_map, f_map, sh_sl)
+        hw_g2 = {i: float(tac.fr["hw"][r2, i].item()) for i in sh_sl}
+        hd_g2 = {i: float(tac.fr["hd"][r2, i].item()) for i in sh_sl}
+        s_map, f_map, sp_changed = _preserve_g2_spacing(
+            s_map, f_map, sh_sl, hz2=hz2_g2, dz2=dz2_g2, hw_map=hw_g2, hd_map=hd_g2,
+        )
 
         # Target front shooter row: ~45m behind G0's rear edge (clamped strictly >= 18m behind G0 rear
         # so front_edge = target_front + 4m <= inf_rear - 18m, and >= 55m from enemy front!)

@@ -141,11 +141,12 @@ def compute_mask(
 
     for c in range(D):
         is_bin = c in bin_set
-        is_exempt = small_live_set and (c in exempt_set)
+        is_exempt_col = c in exempt_set
         name = col_names[c] if (col_names is not None and c < len(col_names)) else f"c{c}"
         s_sim = float(std_sim[c])
         s_live = float(std_live[c])
         ks_val = ks_2sample(sim[:, c], live_all[:, c])
+        live_battle_std = float(np.std([float(a[:, c].mean()) for _, a in battles])) if len(battles) > 1 else 0.0
 
         if is_bin:
             sim_rate = float(sim[:, c].mean())
@@ -176,10 +177,20 @@ def compute_mask(
             else:
                 persistent = (med_metric > oor_thresh) or (frac_over >= eff_persist_frac)
 
-        # For small single-matchup live sets, check whether live column is roster-constant across all battles
-        live_const_roster = is_exempt and (
-            s_live < std_eps or all(float(a[:, c].std()) < std_eps for _, a in battles)
-            or (is_bin and (float(live_all[:, c].mean()) >= 0.90 or float(live_all[:, c].mean()) <= 0.10))
+        # Keep matchup-exempt columns alive against dead_live/binary_drift whenever ALL live battles share
+        # near-zero cross-battle variance (live_battle_std < 0.05, e.g. single-matchup showcase sets with 3 or 5+
+        # battles where outranged=1.0, has_battery=1.0 across all runs!). Still muted if dead_sim!
+        live_const_roster = is_exempt_col and (
+            (live_battle_std < 0.05 and (
+                s_live < std_eps
+                or all(float(a[:, c].std()) < std_eps for _, a in battles)
+                or (is_bin and (float(live_all[:, c].mean()) >= 0.90 or float(live_all[:, c].mean()) <= 0.10))
+            ))
+            or (small_live_set and (
+                s_live < std_eps
+                or all(float(a[:, c].std()) < std_eps for _, a in battles)
+                or (is_bin and (float(live_all[:, c].mean()) >= 0.90 or float(live_all[:, c].mean()) <= 0.10))
+            ))
         )
 
         reason = "alive"

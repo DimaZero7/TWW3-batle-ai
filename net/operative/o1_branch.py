@@ -84,6 +84,8 @@ O1_BINARY_COLS = (1, 2, 3, 4, 6, 45, 46, 47, 48, 49)
 O1_DECISION_COLS = (23, 27, 28, 46, 48, 49)
 # Matchup/composition/scenario indicators constant across a single-matchup live set (still muted if dead_sim!)
 O1_MATCHUP_EXEMPT_COLS = (1, 2, 3, 4, 9, 10, 46, 47, 48, 52, 53, 60, 61)
+PILOT_THR_MIN = 0.015
+PILOT_THR_MAX = 0.028
 O1_COL_NAMES = (
     # Progress (7): 0..6
     "sec", "doc_hold_crest", "doc_reverse_slope", "doc_close_midrange", "doc_assault",
@@ -1239,6 +1241,7 @@ def apply_o1_maneuver(
         return False
 
     ctrl.moved_t[b] = True
+    ctrl.level.sync_lm_verb(ctrl.wrap, raw, ctrl.setup.card, b, f=f4)
     return True
 
 
@@ -1505,7 +1508,7 @@ def run_horizon_pilot(
         for h_s in (60, 120, 180):
             ds = diffs_by_h[h_s]
             sd = float(np.std(ds, ddof=1)) if len(ds) > 1 else 0.02
-            thr_by_H[h_s] = max(1.5 * sd, 0.015)
+            thr_by_H[h_s] = min(max(1.5 * sd, PILOT_THR_MIN), PILOT_THR_MAX)
     else:
         t_val = float(noise_thr)
         thr_by_H = {60: t_val, 120: t_val, 180: t_val}
@@ -1699,7 +1702,7 @@ def run_horizon_pilot_batched(
     for h_s in (60, 120, 180):
         ds = diffs_by_h[h_s]
         sd = float(np.std(ds, ddof=1)) if len(ds) > 1 else 0.02
-        thr_by_H[h_s] = max(1.5 * sd, 0.015)
+        thr_by_H[h_s] = min(max(1.5 * sd, PILOT_THR_MIN), PILOT_THR_MAX)
     thr_180 = float(thr_by_H[180])
 
     # 2. Batched pilot arms per snapshot timestamp (only 1-2 GPU waves total!)
@@ -2860,7 +2863,7 @@ def main(argv: Optional[Sequence[str]] = None) -> None:
         print(f"[O1] Stage 2/7: batched horizon pilot ({2 * pp} states to 180s)", flush=True)
         pilot_rep = run_horizon_pilot_batched(snaps_1, n_march=pp, n_contact=pp, batch_size=128, compile=False)
         H_use = int(pilot_rep["recommended_H"])
-        thr_use = float(pilot_rep["thr"])
+        thr_use = min(max(float(pilot_rep["thr"]), PILOT_THR_MIN), PILOT_THR_MAX)
         # Re-scale branch/DAgger counts for actual chosen H_use so H=120 stays strictly within max_minutes!
         bud = compute_o1_budget(args.r20, H=H_use, max_minutes=args.max_minutes)
         if args.n_branch <= 0:

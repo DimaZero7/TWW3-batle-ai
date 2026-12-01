@@ -172,11 +172,12 @@ class Level:
         self.moved[b] = True
 
     def sync_lm_verb(self, side, raw, card, b, f=None):
-        """Upgrade active LM (ASSAULT_FRONT) G0 verb from 'hold' -> 'destroy' ONLY once front gap <= 75m
-        or melee contact has started (keeps advancing infantry wall & 18m corridors intact while gap > 75m!)."""
+        """Upgrade G0 verb from 'hold' -> 'destroy' whenever G0 is NOT actively retreating (ptr != 'LS')
+        AND (front gap <= 75m OR any standing G0 unit is already in melee).
+        Keeps advancing infantry wall & 18m corridors intact in 'hold' while gap > 75m and not in melee!"""
         from net.tactic import decide as DC
         o = self.order[b] if b < len(self.order) else None
-        if not isinstance(o, dict) or o.get("ptr") != "LM":
+        if isinstance(o, dict) and o.get("ptr") == "LS":
             return False
         tac = getattr(side, "tac", None)
         if tac is None:
@@ -185,7 +186,14 @@ class Level:
         d_idx = DC.VERBS.index("destroy")
         if float(tac.order[r0, d_idx].item()) > 0.5:
             return False
-        if f is not None:
+        S = raw[b]
+        I = TR.I
+        ok = (S[:, I["alive"]] > 0) & ~(S[:, I["r"]] > 0)
+        g0_in_melee = bool((tac.mine[r0] & ok & (S[:, I["m"]] > 0)).any().item())
+        if g0_in_melee:
+            gap_m = 0.0
+            melee = True
+        elif f is not None:
             gap_m = float(f.get("gap", float("inf")))
             melee = bool(f.get("melee", False))
         else:
@@ -197,25 +205,16 @@ class Level:
             fc = g._facts(side, raw, card, b, visible=self.visible)
             g.E[b], g.resel[b] = old_e, old_rs
             if fc is None:
-                # Even when no regular non-lord enemies remain (e.g. only enemy lord standing),
-                # check if any standing G0 infantry is already in melee -> upgrade hold -> destroy!
-                S = raw[b]
-                I = TR.I
-                ok = (S[:, I["alive"]] > 0) & ~(S[:, I["r"]] > 0)
-                g0_in_melee = bool((tac.mine[r0] & ok & (S[:, I["m"]] > 0)).any().item())
-                if not g0_in_melee:
-                    return False
-                gap_m = 0.0
-                melee = True
-            else:
-                gap_m = float(fc["gap"])
-                melee = bool(fc["melee"])
+                return False
+            gap_m = float(fc["gap"])
+            melee = bool(fc["melee"])
         if melee or gap_m <= LM_DESTROY_GAP_M:
             tac.order[r0, :len(DC.VERBS)] = 0.0
             tac.order[r0, d_idx] = 1.0
             if getattr(side, "groups0", None) is not None:
                 side.groups0.verb[b, 0] = d_idx
-            o["skill"] = SKILLS.index("attack")
+            if isinstance(o, dict):
+                o["skill"] = SKILLS.index("attack")
             return True
         return False
 

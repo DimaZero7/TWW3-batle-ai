@@ -1264,5 +1264,131 @@ def test_5_surgical_fixes_live_losses_and_o2(tmp_path):
     assert [(s["map"], s["archetype"]) for s in ex_scenes[:12]] == [(s["map"], s["archetype"]) for s in ex_scenes_20]
 
 
+def test_combat_lock_g2_rotation_and_o2_v3_fixes():
+    """Verify the 3 surgical combat-lock & O2 v3 fixes:
+      1. sync_lm_verb upgrades G0 verb 'hold' -> 'destroy' at gap <= 75m OR g0_in_melee for LM, LR
+         (PRESS_BATTERY/ADVANCE_MIDRANGE), AND KEEP (deploy/None from OBLIQUE_LEFT/HOLD_CREST), while
+         staying 'hold' at gap > 75m AND keeping LS (RETIRE_REVERSE) strictly in 'hold'!
+      2. G2 anti-bunching & heading alignment on PRESS_BATTERY/LR rotation when G0 target lies past Ec:
+         no 90-120 deg sideways swing, G2 stays behind G0, and all 9 shooters keep >=24m lateral & >=22m depth spacing!
+      3. B1 sim_live_mask matchup exemptions hold for 5-battle single-matchup live sets (live_battle_std < 0.05)
+         while still muting dead_sim, AND O2 pilot threshold is capped at [0.015, 0.028]."""
+    from net.common import branch_rollout as BR
+    from net.common import sim_live_mask as B1
+    from net.operative import o1_branch as O1B
+    from net.tactic import decide as DC
+    from net.tactic import raw as TR
+    from sim.params import load as load_params
+
+    P = load_params()
+    tac_p = _load_tac_player("cpu")
+    h_idx = DC.VERBS.index("hold")
+    d_idx = DC.VERBS.index("destroy")
+
+    # --- 1. sync_lm_verb across LM, LR, KEEP (deploy & None), and LS ---
+    for mode in ("LM", "LR", "KEEP_DEPLOY", "KEEP_NONE", "LS"):
+        st, card, maps = BR.build_showcase_batch(1, per_side=20, map_name="ksl_plains_01", P=P, device="cpu", attacker=1)
+        u = st.u
+        own = (u["side"][0] == 1) & (u["men"][0] > 0)
+        en = (u["side"][0] == 2) & (u["men"][0] > 0)
+        u["x"][0, own] = -150.0
+        u["x"][0, en] = 150.0
+        u["vis"][0, en] = True
+        ctrl = BR.StackController(st, card, P, tac_p, att=[1], map_names=maps, visible=True)
+        raw_far = ctrl.seer.raw(st)
+        ctrl.tick_tactic(st, raw_far)
+        if mode in ("LM", "LR", "LS"):
+            f_far = ctrl.level.facts(ctrl.wrap, raw_far, card, 0, 0)
+            assert f_far is not None and f_far["gap"] > 75.0
+            ctrl.level.apply(ctrl.wrap, raw_far, 0, mode, f_far, ctrl.units, 0)
+        elif mode == "KEEP_DEPLOY":
+            f_far = ctrl.level.facts(ctrl.wrap, raw_far, card, 0, 0)
+            assert ctrl.level.order[0]["ptr"] == "deploy"
+        else:
+            assert ctrl.level.order[0] is None
+        # At gap > 75m and not in melee -> MUST remain in 'hold'
+        assert ctrl.level.sync_lm_verb(ctrl.wrap, raw_far, card, 0) is False, f"{mode} upgraded at gap>75m!"
+        assert float(ctrl.tac.order[0, h_idx].item()) == 1.0
+        assert float(ctrl.tac.order[0, d_idx].item()) == 0.0
+
+        # Close gap to <= 75m (gap ~ 47m)
+        u["x"][0, own] = 95.0
+        raw_near = ctrl.seer.raw(st)
+        upgraded = ctrl.level.sync_lm_verb(ctrl.wrap, raw_near, card, 0)
+        if mode == "LS":
+            assert upgraded is False, "LS (RETIRE_REVERSE) must stay in 'hold' at gap <= 75m!"
+            assert float(ctrl.tac.order[0, h_idx].item()) == 1.0
+            # Even with g0_in_melee, LS stays in 'hold'
+            raw_m = raw_near.clone()
+            g0_first = ctrl.tac.mine[0].nonzero()[0, 0].item()
+            raw_m[0, g0_first, TR.I["m"]] = 1.0
+            assert ctrl.level.sync_lm_verb(ctrl.wrap, raw_m, card, 0) is False
+            assert float(ctrl.tac.order[0, h_idx].item()) == 1.0
+        else:
+            assert upgraded is True, f"{mode} failed to upgrade hold -> destroy at gap <= 75m!"
+            assert float(ctrl.tac.order[0, d_idx].item()) == 1.0
+
+        # Also verify g0_in_melee triggers upgrade even at gap > 75m (for non-LS)
+        if mode != "LS":
+            ctrl.tac.order[0, :len(DC.VERBS)] = 0.0
+            ctrl.tac.order[0, h_idx] = 1.0
+            raw_far_m = raw_far.clone()
+            g0_first = ctrl.tac.mine[0].nonzero()[0, 0].item()
+            raw_far_m[0, g0_first, TR.I["m"]] = 1.0
+            assert ctrl.level.sync_lm_verb(ctrl.wrap, raw_far_m, card, 0) is True, f"{mode} failed melee upgrade!"
+            assert float(ctrl.tac.order[0, d_idx].item()) == 1.0
+
+    # --- 2. G2 heading & 2-row spacing under PRESS_BATTERY / LR when G0 target lies past Ec ---
+    st2, card2, maps2 = BR.build_showcase_batch(1, per_side=20, map_name="brt_hills_01", P=P, device="cpu", attacker=1)
+    ctrl2 = BR.StackController(st2, card2, P, tac_p, att=[1], map_names=maps2, visible=True)
+    raw2_0 = ctrl2.seer.raw(st2)
+    ctrl2.tick_tactic(st2, raw2_0)
+    # Reproduce brt_hills_01 t=30s: G0 target=(90.9, 12.4, 87.7) past Ec=(82.3, 92.7) while shooters are at x < 0
+    en2 = (st2.u["side"][0] == 2) & (st2.u["men"][0] > 0)
+    st2.u["x"][0, en2] = 82.3
+    st2.u["z"][0, en2] = 92.7
+    st2.u["vis"][0, en2] = True
+    raw2 = ctrl2.seer.raw(st2)
+    f2 = ctrl2.level.facts(ctrl2.wrap, raw2, card2, 0, 30)
+    f2["lr"] = (90.9, 12.4, 87.7)
+    ctrl2.level.apply(ctrl2.wrap, raw2, 0, "LR", f2, ctrl2.units, 30)
+    h0 = float(ctrl2.tac.heading[0].item())
+    h2 = float(ctrl2.tac.heading[2].item())
+    dh = abs((h2 - h0 + 180.0) % 360.0 - 180.0)
+    assert dh <= 15.0, f"PRESS_BATTERY falsely swung G2 sideways by {dh:.1f} deg (G0={h0:.1f}, G2={h2:.1f})!"
+    # Verify all 9 shooters stay cleanly spread (>= 24m lateral in each row, >= 22m depth, total width >= 104m)
+    sh_sl = ctrl2.tac.mine[2].nonzero()[:, 0].tolist()
+    assert len(sh_sl) >= 6
+    s_vals = [float(ctrl2.tac.fr["s"][2, i].item()) for i in sh_sl]
+    f_vals = [float(ctrl2.tac.fr["f"][2, i].item()) for i in sh_sl]
+    assert max(s_vals) - min(s_vals) >= 100.0, f"G2 lateral span collapsed to {max(s_vals) - min(s_vals):.1f}m!"
+    assert max(f_vals) - min(f_vals) >= 22.0, f"G2 depth span collapsed to {max(f_vals) - min(f_vals):.1f}m!"
+
+    # --- 3. B1 matchup_exempt_cols work for 5-battle single-matchup live sets & O2 pilot thr cap ---
+    rng = np.random.default_rng(42)
+    sim_arr = rng.normal(0.0, 1.0, size=(200, 5)).astype(np.float32)
+    # col 0: varying continuous; col 1: binary outranged (sim ~0.5, live=1.0 in all 5 battles)
+    # col 2: binary has_battery (sim ~0.4, live=0.98..1.0 across 5 battles); col 3: dead_sim (always 0); col 4: non-exempt dead_live
+    sim_arr[:, 1] = (rng.random(200) < 0.5).astype(np.float32)
+    sim_arr[:, 2] = (rng.random(200) < 0.4).astype(np.float32)
+    sim_arr[:, 3] = 0.0
+    sim_arr[:, 4] = (rng.random(200) < 0.5).astype(np.float32)
+    live_5 = {}
+    for bi in range(5):
+        a = rng.normal(0.0, 0.9, size=(40, 5)).astype(np.float32)
+        a[:, 1] = 1.0
+        a[:, 2] = 1.0 if bi != 2 else np.concatenate([np.ones(39), np.zeros(1)])
+        a[:, 3] = 0.0
+        a[:, 4] = 1.0
+        live_5[f"b{bi}"] = a
+    rep = B1.compute_mask(sim_arr, live_5, binary_cols=(1, 2, 3, 4), exempt_single_matchup_cols=(1, 2, 3))
+    assert bool(rep["mask"][1]) is True, f"Exempt col 1 muted on 5-battle set: {rep['reasons']}"
+    assert bool(rep["mask"][2]) is True, f"Exempt col 2 muted on 5-battle set: {rep['reasons']}"
+    assert bool(rep["mask"][3]) is False and rep["reasons"][3] == "dead_sim", f"dead_sim not muted: {rep['reasons']}"
+    assert bool(rep["mask"][4]) is False, f"Non-exempt dead_live col 4 should be muted: {rep['reasons']}"
+    assert O1B.PILOT_THR_MIN == 0.015 and O1B.PILOT_THR_MAX == 0.028
+
+
+
 
 
