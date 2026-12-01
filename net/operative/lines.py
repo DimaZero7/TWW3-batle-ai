@@ -35,7 +35,8 @@ INPUT = ("att", "t", "own_n", "own_melee", "e_n", "gap", "e_right", "e_fwd", "u_
 MOTION = ("own_v_mean", "own_v_max", "e_close_mean", "e_close_max", "e_v_mean", "e_v_max", "comer")
 PLACE_M = 1024.0      # (operative.json place_m: positions / 1024 m)
 SPEED_MS = 3.0        # (speeds / 3 m/s: the infantry's run, sim/config/units.json speed.run)
-LM_DESTROY_GAP_M = 60.0   # LM/sync_lm_verb keeps cohesive verb='hold' while real_gap > 60m; switches to 'destroy' <= 60m
+LM_DESTROY_GAP_M = 75.0   # LM/sync_lm_verb keeps cohesive verb='hold' while real_gap > 75m; switches to 'destroy' <= 75m
+LS_CLOSE_DESTROY_GAP_M = 55.0  # Even under LS, never lock G0 in passive 'hold' once enemy closes <= 55m or in melee
 FAST_ENEMY_RUN_MS = 6.5   # Ignore isolated fast wolf-rats / light cav (run >= 6.5 m/s) unless no slow enemies remain
 
 
@@ -219,14 +220,14 @@ class Level:
         self.moved[b] = True
 
     def sync_lm_verb(self, side, raw, card, b, f=None):
-        """Upgrade G0 verb from 'hold' -> 'destroy' whenever G0 is NOT actively retreating (ptr != 'LS')
-        AND (real_gap <= 60m OR any standing G0 unit is already in melee), where real_gap is the true 2D
+        """Upgrade G0 verb from 'hold' -> 'destroy' whenever G0 is in melee (`g0_in_melee`) OR within close contact
+        (`real_gap <= 55m` even under `ptr == 'LS'`, or `real_gap <= 75m` for non-LS), where `real_gap` is the true 2D
         physical distance from live standing G0 infantry to the nearest standing non-fast enemy main-body unit!
-        Keeps advancing infantry wall & 18m corridors intact in 'hold' all the way to 60m charge distance."""
+        Keeps advancing infantry wall & 18m corridors intact in 'hold' all the way to 75m charge distance, and never
+        locks G0 in passive 'hold' once enemies close to <= 55m or enter melee."""
         from net.tactic import decide as DC
         o = self.order[b] if b < len(self.order) else None
-        if isinstance(o, dict) and o.get("ptr") == "LS":
-            return False
+        is_ls = isinstance(o, dict) and o.get("ptr") == "LS"
         tac = getattr(side, "tac", None)
         if tac is None:
             return False
@@ -240,7 +241,10 @@ class Level:
         g0_in_melee = bool((tac.mine[r0] & ok & (S[:, I["m"]] > 0)).any().item())
         if not g0_in_melee:
             real_gap = real_g0_enemy_gap(side, raw, card, b, visible=self.visible)
-            if real_gap > LM_DESTROY_GAP_M:
+            if is_ls:
+                if real_gap > LS_CLOSE_DESTROY_GAP_M:
+                    return False
+            elif real_gap > LM_DESTROY_GAP_M:
                 return False
         tac.order[r0, :len(DC.VERBS)] = 0.0
         tac.order[r0, d_idx] = 1.0

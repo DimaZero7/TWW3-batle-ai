@@ -511,6 +511,8 @@ class TacticChain:
             if ok_ru:
                 self.o1_last_m = O1B.MANEUVERS.index("ROLL_UP_FLANK")
                 self.o1_last_m_t = float(sec)
+                if self.o1_tracker is not None:
+                    self.o1_tracker.note_maneuver(7, float(sec))
             else:
                 ptr = None
                 exec_man = "KEEP"
@@ -552,7 +554,8 @@ class TacticChain:
                     exec_man = "KEEP"
                     op_reason = "no_crest"
                 else:
-                    f4["ls"] = O1B._safe_ls_zone(crest_xy, facts, back_m=BP.REVERSE_SLOPE_BACK_M, nav_map=nav_map)
+                    z_target = O1B._safe_ls_zone(crest_xy, facts, back_m=BP.REVERSE_SLOPE_BACK_M, nav_map=nav_map)
+                    f4["ls"] = z_target
 
             # Physical safety: shared sim+live no-backwards-drag on forward maneuvers
             if ptr is not None and O1B.should_cancel_backwards(exec_man, z_target, fc, facts):

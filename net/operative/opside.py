@@ -1222,9 +1222,11 @@ class OpScript:
         cur_fx = cur_cx2 + s2_cur * cc2 + f2_cur * cs2
         cur_fz = cur_cz2 - s2_cur * cs2 + f2_cur * cc2
         cur_frame_front = float(((cur_fx - inf_cx) * ux + (cur_fz - inf_cz) * uz).max().item())
-        if (target_front - cur_frame_front) < 15.0 and not sp_changed and not lagging_gt_70:
+        df_frame = target_front - cur_frame_front
+        if df_frame < 12.0 and not (sp_changed and df_frame >= -2.0):
             return False
-        if (target_front - sh_front_cur) < 15.0 and lag_from_g0 <= 70.0:
+        df_sh = target_front - sh_front_cur
+        if df_sh < 12.0 and not (sp_changed and df_sh >= -2.0) and lag_from_g0 <= 70.0:
             return False
 
         # Place Group 2's frames centroid aligned behind G0's actual lateral center (inf_cx, inf_cz)

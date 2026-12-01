@@ -1311,21 +1311,28 @@ def test_combat_lock_g2_rotation_and_o2_v3_fixes():
         assert float(ctrl.tac.order[0, h_idx].item()) == 1.0
         assert float(ctrl.tac.order[0, d_idx].item()) == 0.0
 
-        # Close gap to <= 75m (gap ~ 47m)
-        u["x"][0, own] = 95.0
-        raw_near = ctrl.seer.raw(st)
-        upgraded = ctrl.level.sync_lm_verb(ctrl.wrap, raw_near, card, 0)
+        # Close gap to <= 75m (gap ~ 55m..70m first, then <= 55m)
+        u["x"][0, own] = 85.0
+        raw_65 = ctrl.seer.raw(st)
+        upgraded_65 = ctrl.level.sync_lm_verb(ctrl.wrap, raw_65, card, 0)
         if mode == "LS":
-            assert upgraded is False, "LS (RETIRE_REVERSE) must stay in 'hold' at gap <= 75m!"
+            assert upgraded_65 is False, "LS must stay in 'hold' when real_gap > 55m and not in melee!"
             assert float(ctrl.tac.order[0, h_idx].item()) == 1.0
-            # Even with g0_in_melee, LS stays in 'hold'
-            raw_m = raw_near.clone()
+            # Close gap to <= 55m (gap ~ 50m) -> LS unlocks to 'destroy' (never stays passive in close contact!)
+            u["x"][0, own] = 100.0
+            raw_near = ctrl.seer.raw(st)
+            assert ctrl.level.sync_lm_verb(ctrl.wrap, raw_near, card, 0) is True, "LS must upgrade to 'destroy' at real_gap <= 55m!"
+            assert float(ctrl.tac.order[0, d_idx].item()) == 1.0
+            # Also g0_in_melee unlocks LS even at gap > 55m!
+            ctrl.tac.order[0, :len(DC.VERBS)] = 0.0
+            ctrl.tac.order[0, h_idx] = 1.0
+            raw_m = raw_far.clone()
             g0_first = ctrl.tac.mine[0].nonzero()[0, 0].item()
             raw_m[0, g0_first, TR.I["m"]] = 1.0
-            assert ctrl.level.sync_lm_verb(ctrl.wrap, raw_m, card, 0) is False
-            assert float(ctrl.tac.order[0, h_idx].item()) == 1.0
+            assert ctrl.level.sync_lm_verb(ctrl.wrap, raw_m, card, 0) is True, "LS must upgrade to 'destroy' when g0_in_melee!"
+            assert float(ctrl.tac.order[0, d_idx].item()) == 1.0
         else:
-            assert upgraded is True, f"{mode} failed to upgrade hold -> destroy at gap <= 75m!"
+            assert upgraded_65 is True, f"{mode} failed to upgrade hold -> destroy at gap <= 75m!"
             assert float(ctrl.tac.order[0, d_idx].item()) == 1.0
 
         # Also verify g0_in_melee triggers upgrade even at gap > 75m (for non-LS)
@@ -1500,15 +1507,15 @@ def test_3_live_vision_bug_fixes_g2_g3_real_gap_cooldown():
     assert ctrl2.level.sync_lm_verb(ctrl2.wrap, raw2, card2, 0, f=fake_f) is False
     assert float(ctrl2.tac.order[0, h_idx].item()) == 1.0
     assert float(ctrl2.tac.order[0, d_idx].item()) == 0.0
-    # At 65m from slow main body (> 60m) -> STILL HOLD!
-    u2["x"][0, en2_slow] = 65.0
-    raw2_65 = ctrl2.seer.raw(st2)
-    assert ctrl2.level.sync_lm_verb(ctrl2.wrap, raw2_65, card2, 0, f=fake_f) is False
+    # At 80m from slow main body (> 75m) -> STILL HOLD!
+    u2["x"][0, en2_slow] = 80.0
+    raw2_80 = ctrl2.seer.raw(st2)
+    assert ctrl2.level.sync_lm_verb(ctrl2.wrap, raw2_80, card2, 0, f=fake_f) is False
     assert float(ctrl2.tac.order[0, h_idx].item()) == 1.0
-    # At 58m from slow main body (<= 60m) -> upgrades cleanly to DESTROY!
-    u2["x"][0, en2_slow] = 58.0
-    raw2_58 = ctrl2.seer.raw(st2)
-    assert ctrl2.level.sync_lm_verb(ctrl2.wrap, raw2_58, card2, 0) is True
+    # At 72m from slow main body (<= 75m) -> upgrades cleanly to DESTROY!
+    u2["x"][0, en2_slow] = 72.0
+    raw2_72 = ctrl2.seer.raw(st2)
+    assert ctrl2.level.sync_lm_verb(ctrl2.wrap, raw2_72, card2, 0) is True
     assert float(ctrl2.tac.order[0, d_idx].item()) == 1.0
     # And g0_in_melee triggers DESTROY even at > 60m (when ptr != 'LS')
     ctrl2.tac.order[0, :len(DC.VERBS)] = 0.0
@@ -1541,7 +1548,7 @@ def test_3_live_vision_bug_fixes_g2_g3_real_gap_cooldown():
         assert leg_c[af_idx] is False, f"Normal positional ASSAULT_FRONT must be masked at t={t_chk}s (<30s cooldown)!"
         assert leg_c[0] is True, "KEEP must remain legal!"
         assert leg_c[sb_idx] is True, "STOP_BRACE must remain legal!"
-        assert leg_c[rr_idx] is True, "RETIRE_REVERSE must remain legal!"
+        assert leg_c[rr_idx] is False, "RETIRE_REVERSE must be blocked during 30s positional cooldown!"
     # At t=40.0s (dt == 30.0s) -> PRESS_BATTERY is legal again!
     leg_40 = O1B.mask_o1_actions(base_facts, tracker=tr, sec=40.0)
     assert leg_40[pb_idx] is True, "PRESS_BATTERY must become legal again at dt >= 30.0s!"
@@ -1831,7 +1838,7 @@ def test_seeded_deploy_frames_no_402m_explosion_and_no_pingpong():
         assert leg[pb_idx] is False, f"PRESS_BATTERY must be blocked at t={t_s}s after t=0 ASSAULT_FRONT"
         assert leg[0] is True, "KEEP must stay legal"
         assert leg[sb_idx] is True, "Emergency STOP_BRACE must stay legal"
-        assert leg[rr_idx] is True, "Emergency RETIRE_REVERSE must stay legal after ASSAULT_FRONT"
+        assert leg[rr_idx] is False, "RETIRE_REVERSE must be blocked during 30s positional cooldown"
         leg_p = O1B.legal_o1_maneuvers(f_post, tracker=tr, sec=t_s)
         assert leg_p[ru_idx] is True, "Emergency ROLL_UP_FLANK must stay legal post-contact"
     # At t=30.0s all positional maneuvers unlock cleanly (HOLD_CREST legal pre-contact, masked post-contact!)
@@ -2025,18 +2032,237 @@ def test_cohesive_g2_keep_follow_lr_escorts_and_no_backward_hold_crest(tmp_path)
     }
     leg_suic = O1B.legal_o1_maneuvers(f_suicide)
     assert leg_suic[hc_i] is False, "HOLD_CREST must be masked out when crest is >35m behind live G0 & enemy <180m!"
-    assert leg_suic[rr_i] is True, "RETIRE_REVERSE must remain legal as the dedicated deliberate retreat maneuver!"
+    assert leg_suic[rr_i] is False, "RETIRE_REVERSE must ALSO be masked out when crest is >35m behind live G0 & enemy <180m!"
     assert O1B.should_cancel_backwards("HOLD_CREST", (-176.0, -72.0, 90.0), {"C": (50.0, -72.0), "u": (1.0, 0.0), "Ec": (150.0, -72.0)}, f_suicide) is True
+    assert O1B.should_cancel_backwards("RETIRE_REVERSE", (-176.0, -72.0, 90.0), {"C": (50.0, -72.0), "u": (1.0, 0.0), "Ec": (150.0, -72.0)}, f_suicide) is True
 
-    # Post-contact HOLD_CREST must ALWAYS be masked out even if crest is forward!
+    # Post-contact HOLD_CREST & RETIRE_REVERSE must ALWAYS be masked out even if crest is forward!
     f_post_hc = dict(f_suicide, had_contact=True, crest_fwd_from_g0=10.0, en_main_front_dist=250.0)
     assert O1B.legal_o1_maneuvers(f_post_hc)[hc_i] is False
+    assert O1B.legal_o1_maneuvers(f_post_hc)[rr_i] is False
     assert O1B.should_cancel_backwards("HOLD_CREST", (60.0, -72.0, 90.0), {"C": (50.0, -72.0), "u": (1.0, 0.0), "Ec": (300.0, -72.0)}, f_post_hc) is True
+    assert O1B.should_cancel_backwards("RETIRE_REVERSE", (60.0, -72.0, 90.0), {"C": (50.0, -72.0), "u": (1.0, 0.0), "Ec": (300.0, -72.0)}, f_post_hc) is True
 
-    # Pre-contact with crest forward (or enemy far >= 180m): HOLD_CREST stays legal!
+    # Pre-contact with crest forward (or enemy far >= 180m): HOLD_CREST & RETIRE_REVERSE stay legal!
     f_safe_hc = dict(f_suicide, had_contact=False, crest_fwd_from_g0=-40.0, en_main_front_dist=220.0)
     assert O1B.legal_o1_maneuvers(f_safe_hc)[hc_i] is True
+    assert O1B.legal_o1_maneuvers(f_safe_hc)[rr_i] is True
     assert O1B.should_cancel_backwards("HOLD_CREST", (10.0, -72.0, 90.0), {"C": (50.0, -72.0), "u": (1.0, 0.0), "Ec": (270.0, -72.0)}, f_safe_hc) is False
+    assert O1B.should_cancel_backwards("RETIRE_REVERSE", (10.0, -72.0, 90.0), {"C": (50.0, -72.0), "u": (1.0, 0.0), "Ec": (270.0, -72.0)}, f_safe_hc) is False
+
+
+def test_5_combat_fixes_taken_ls_g2_g3_retire_rollup():
+    """Unit regression test covering all 5 execution fixes (sim + bridge parity):
+      1. Unit.taken does NOT freeze advancing Stage 4 infantry 120m from their frame while preserving legacy parity;
+         stops normally at dist <= 55m or enemy gap <= 65m; sync_lm_verb upgrades at <= 75m (non-LS) and <= 55m or melee (LS).
+      2. follow_ranged_on_lm is strictly non-backward (even when lagging_gt_70=True); Unit(shooter_calm=True) runs
+         ranged units at dist > 15m (e.g. 20m) while legacy Unit() walks at 20m.
+      3. G3 escort commits direct SC.ATTACK at <= 75m from shooters OR <= 65m from escort; applies 16m hysteresis and
+         lf_i >= min(sh_f) - 12m clamp when bracing; sets PACE_FAST when frame > 15m away; engages melee monsters <= 80m of shooters.
+      4. RETIRE_REVERSE is in POSITIONAL_ZONE_MANEUVERS, masked & backwards-cancelled on contact/crest_behind_close.
+      5. ROLL_UP_FLANK has a 30s cooldown in O1Tracker (preserved across clone/BranchSnapshot) and legal_o1_maneuvers."""
+    from net.common import branch_rollout as BR
+    from net.operative import lines as LN
+    from net.operative import o1_branch as O1B
+    from net.tactic import decide as DC
+    from net.tactic import escort as ESC
+    from net.tactic import raw as TR
+    from net.unit import net as Nt
+    from net.unit import scripts as SC
+    from net.unit import view as V
+    from sim import orders as O
+    from sim.params import load as load_params
+
+    P = load_params()
+    tac_p = _load_tac_player("cpu")
+
+    # --- Fix 1a: taken at 120m vs 40m (Stage 4 vs legacy parity) ---
+    raw = torch.zeros((1, 2, len(V.RAW)), dtype=torch.float32)
+    raw[0, 0, V.I["alive"]] = 1.0
+    raw[0, 0, V.I["side"]] = 1.0
+    raw[0, 0, V.I["x"]] = 0.0
+    raw[0, 0, V.I["z"]] = 0.0
+    raw[0, 0, V.I["b"]] = 90.0
+    raw[0, 0, V.I["front"]] = 20.0
+    raw[0, 0, V.I["depth"]] = 8.0
+    raw[0, 0, V.I["vis"]] = 1.0
+    raw[0, 1, V.I["alive"]] = 1.0
+    raw[0, 1, V.I["side"]] = 2.0
+    raw[0, 1, V.I["x"]] = 120.0
+    raw[0, 1, V.I["z"]] = 0.0
+    raw[0, 1, V.I["b"]] = 270.0
+    raw[0, 1, V.I["front"]] = 20.0
+    raw[0, 1, V.I["depth"]] = 8.0
+    raw[0, 1, V.I["vis"]] = 1.0
+    own = torch.tensor([[True, False]])
+    ord_120 = {
+        "skill": torch.tensor([[SC.HOLD, SC.HOLD]]),
+        "area": {
+            "x": torch.tensor([[120.0, 120.0]]),
+            "z": torch.tensor([[0.0, 0.0]]),
+            "b": torch.tensor([[90.0, 270.0]]),
+            "front": torch.tensor([[24.0, 24.0]]),
+            "depth": torch.tensor([[12.0, 12.0]]),
+        },
+        "target": torch.tensor([[-1, -1]]),
+        "pace": torch.tensor([[Nt.PACE_ANY, Nt.PACE_ANY]]),
+    }
+    # Legacy Unit(): stops even at 120m (100% legacy parity!)
+    o_leg_120 = SC.Unit().intend(raw, ord_120, own)
+    assert int(o_leg_120.kind[0, 0].item()) == O.HOLD
+    # Stage 4 Unit(shooter_calm=True): keeps marching at 120m!
+    o_s4_120 = SC.Unit(idle_face_infantry=True, no_shooter_stack=True, shooter_calm=True).intend(raw, ord_120, own)
+    assert int(o_s4_120.kind[0, 0].item()) == O.MOVE and bool(o_s4_120.run[0, 0].item()) is True
+    # At dist = 40m (<= 55m): Stage 4 DOES stop on taken!
+    raw_40 = raw.clone()
+    raw_40[0, 0, V.I["x"]] = 80.0
+    o_s4_40 = SC.Unit(idle_face_infantry=True, no_shooter_stack=True, shooter_calm=True).intend(raw_40, ord_120, own)
+    assert int(o_s4_40.kind[0, 0].item()) == O.HOLD
+
+    # --- Fix 2a: shooter run=True at 20m in calm mode vs run=False in legacy ---
+    raw_sh = raw.clone()
+    raw_sh[0, 0, V.I["range"]] = 160.0
+    raw_sh[0, 0, V.I["ammo"]] = 20.0
+    raw_sh[0, 1, V.I["x"]] = 300.0
+    ord_20 = {
+        "skill": torch.tensor([[SC.HOLD, SC.HOLD]]),
+        "area": {
+            "x": torch.tensor([[20.0, 300.0]]),
+            "z": torch.tensor([[0.0, 0.0]]),
+            "b": torch.tensor([[90.0, 270.0]]),
+            "front": torch.tensor([[24.0, 24.0]]),
+            "depth": torch.tensor([[12.0, 12.0]]),
+        },
+        "target": torch.tensor([[-1, -1]]),
+        "pace": torch.tensor([[Nt.PACE_ANY, Nt.PACE_ANY]]),
+    }
+    o_sh_leg = SC.Unit().intend(raw_sh, ord_20, own)
+    o_sh_calm = SC.Unit(shooter_calm=True).intend(raw_sh, ord_20, own)
+    assert int(o_sh_leg.kind[0, 0].item()) == O.MOVE and bool(o_sh_leg.run[0, 0].item()) is False
+    assert int(o_sh_calm.kind[0, 0].item()) == O.MOVE and bool(o_sh_calm.run[0, 0].item()) is True
+
+    # --- Fix 2b: follow_ranged_on_lm is strictly non-backward even when lagging_gt_70=True ---
+    st2, card2, maps2 = BR.build_showcase_batch(1, per_side=20, map_name="brt_hills_01", P=P, device="cpu", attacker=1)
+    u2 = st2.u
+    own2 = (u2["side"][0] == 1) & (u2["men"][0] > 0)
+    sh2 = own2 & (u2["range"][0] > 0)
+    mel2 = own2 & ~sh2 & ~u2["lord"][0]
+    en2 = (u2["side"][0] == 2) & (u2["men"][0] > 0)
+    for k, i in enumerate(mel2.nonzero()[:, 0].tolist()):
+        u2["x"][0, i] = 0.0
+        u2["z"][0, i] = (k - 5.0) * 16.0
+    for k, i in enumerate(sh2.nonzero()[:, 0].tolist()):
+        u2["x"][0, i] = -120.0  # lagging > 70m behind G0!
+        u2["z"][0, i] = (k - 4.0) * 26.0
+    for k, i in enumerate(en2.nonzero()[:, 0].tolist()):
+        u2["x"][0, i] = 80.0
+        u2["z"][0, i] = (k - 9.0) * 14.0
+    u2["b"][0, own2] = 90.0
+    u2["vis"][0, en2] = True
+    ctrl2 = BR.StackController(st2, card2, P, tac_p, att=[1], map_names=maps2, visible=True)
+    raw2 = ctrl2.seer.raw(st2)
+    ctrl2.tick_tactic(st2, raw2)
+    # Place G2 assigned frames already ahead at x=-20 while target_front = min(-50, 80-55=+25) = -50 -> NEGATIVE shift (-30m)!
+    ctrl2.tac.cx[2] = -20.0
+    ctrl2.tac.cz[2] = 0.0
+    ctrl2.tac.heading[2] = 90.0
+    g2_sl = ctrl2.tac.mine[2].nonzero()[:, 0].tolist()
+    for k, si in enumerate(g2_sl):
+        ctrl2.tac.fr["s"][2, si] = (k % 5 - 2) * 28.0
+        ctrl2.tac.fr["f"][2, si] = 13.0 if k < 5 else -13.0
+        ctrl2.tac.fr_on[2, si] = True
+    # Must NOT pull G2 frames backwards even though live shooters lag > 70m behind G0!
+    assert ctrl2.level.geo.follow_ranged_on_lm(ctrl2.wrap, raw2, card2, 0, ctrl2.units, own_rng=145.0, visible=True, sec=60.0) is False
+    assert float(ctrl2.tac.cx[2].item()) == -20.0
+
+    # --- Fix 3: G3 escort 75m/65m attack, 16m intercept hysteresis + lf clamp, PACE_FAST > 15m, engaged monster <= 80m ---
+    st3, card3, maps3 = BR.build_showcase_batch(1, per_side=20, map_name="brt_hills_01", P=P, device="cpu", attacker=1)
+    u3 = st3.u
+    own3 = (u3["side"][0] == 1) & (u3["men"][0] > 0)
+    sh3 = own3 & (u3["range"][0] > 0)
+    mel3 = own3 & ~sh3 & ~u3["lord"][0]
+    en3 = (u3["side"][0] == 2) & (u3["men"][0] > 0)
+    mel3_sl = mel3.nonzero()[:, 0].tolist()
+    sh3_sl = sh3.nonzero()[:, 0].tolist()
+    for k, i in enumerate(mel3_sl):
+        u3["x"][0, i] = 0.0
+        u3["z"][0, i] = (k - 5.0) * 16.0
+    for k, i in enumerate(sh3_sl):
+        u3["x"][0, i] = -60.0
+        u3["z"][0, i] = (k - 4.0) * 20.0
+    u3["x"][0, en3] = 250.0
+    u3["z"][0, en3] = 0.0
+    u3["b"][0, own3] = 90.0
+    u3["vis"][0, en3] = True
+    ctrl3 = BR.StackController(st3, card3, P, tac_p, att=[1], map_names=maps3, visible=True)
+    raw3 = ctrl3.seer.raw(st3)
+    ctrl3.tick_tactic(st3, raw3)
+    assert ctrl3.wrap.escort_group and ctrl3.tac.G >= 4
+    wings = ctrl3.wrap._escort_state[0]["wings"]
+    e0, e1 = wings[0], wings[1]
+    # Place escorts at corner posts near shooters
+    u3["x"][0, e0], u3["z"][0, e0] = -60.0, 95.0
+    u3["x"][0, e1], u3["z"][0, e1] = -60.0, -95.0
+    fast_en = [j for j in en3.nonzero()[:, 0].tolist() if float(u3["run"][0, j].item()) >= 6.5]
+    mon_en = [j for j in en3.nonzero()[:, 0].tolist() if j not in fast_en and ESC._is_large_melee_card(card3[0], j)]
+    assert fast_en and mon_en
+    fj = fast_en[0]
+    # 3a: Fast enemy 95m from shooters & 90m from escort -> path-intercept bracing with 16m hysteresis & lf >= sh_f_min - 12m!
+    u3["x"][0, fj], u3["z"][0, fj] = -150.0, 125.0  # behind shooters -> tests lf clamp!
+    raw3_a = ctrl3.seer.raw(st3)
+    ESC.tick_escort(ctrl3.wrap, raw3_a, card3, now=10.0)
+    assert int(ctrl3.tac.skill[3, e0].item()) == SC.HOLD
+    # Must NOT wander behind min(sh_f) - 12m (world x >= -60 - 12 = -72m since heading=90 -> +f = +x!)
+    f_br = float(ctrl3.tac.fr["f"][3, e0].item())
+    cx3 = float(ctrl3.tac.cx[3].item())
+    assert cx3 + f_br >= -72.5, f"Escort intercept retreated behind shooters! x={cx3 + f_br:.1f}"
+    ix0 = ctrl3.wrap._escort_state[0]["intercept_xy"][e0]
+    # Small 5m shift of fast enemy (< 16m hysteresis) must NOT move the cached intercept point!
+    u3["z"][0, fj] = 130.0
+    ESC.tick_escort(ctrl3.wrap, ctrl3.seer.raw(st3), card3, now=11.0)
+    assert ctrl3.wrap._escort_state[0]["intercept_xy"][e0] == ix0
+    # When escort is > 15m from its frame -> PACE_FAST!
+    u3["x"][0, e0], u3["z"][0, e0] = -60.0, 145.0
+    ESC.tick_escort(ctrl3.wrap, ctrl3.seer.raw(st3), card3, now=12.0)
+    assert int(ctrl3.tac.pace[3, e0].item()) == Nt.PACE_FAST
+    ctrl3.units.write(ctrl3.tac)
+    assert int(ctrl3.units.pace[0, e0].item()) == Nt.PACE_FAST
+    # 3b: Fast enemy closes to 60m from escort (<= 65m) -> direct SC.ATTACK!
+    u3["x"][0, e0], u3["z"][0, e0] = -60.0, 95.0
+    u3["x"][0, fj], u3["z"][0, fj] = -60.0, 155.0
+    ESC.tick_escort(ctrl3.wrap, ctrl3.seer.raw(st3), card3, now=15.0)
+    assert int(ctrl3.tac.skill[3, e0].item()) == SC.ATTACK and int(ctrl3.tac.tgt[3, e0].item()) == fj
+    # 3c: Move fast enemy far away (>140m), put engaged monster 70m from shooters (<=80m) -> escort attacks monster!
+    u3["x"][0, fj], u3["z"][0, fj] = 300.0, 300.0
+    mj = mon_en[0]
+    u3["x"][0, mj], u3["z"][0, mj] = 5.0, 0.0
+    u3["m"][0, mj] = True
+    raw3_m = ctrl3.seer.raw(st3)
+    ESC.tick_escort(ctrl3.wrap, raw3_m, card3, now=20.0)
+    assert (
+        (int(ctrl3.tac.skill[3, e0].item()) == SC.ATTACK and int(ctrl3.tac.tgt[3, e0].item()) == mj)
+        or (int(ctrl3.tac.skill[3, e1].item()) == SC.ATTACK and int(ctrl3.tac.tgt[3, e1].item()) == mj)
+    ), "Escort must engage melee monster <= 80m of standing shooters!"
+
+    # --- Fix 5: ROLL_UP_FLANK 30s cooldown in O1Tracker + legal_o1_maneuvers + clone/BranchSnapshot ---
+    ru_idx = O1B.MANEUVERS.index("ROLL_UP_FLANK")
+    f_ru = {
+        "melee": False, "has_crest": True, "has_battery": False,
+        "enemy_near_150": True, "own_ranged_n": 4,
+        "had_contact": True, "t_since_contact": 35.0, "enemy_routed_any": True, "has_free_flanker": True,
+    }
+    tr5 = O1B.O1Tracker()
+    assert O1B.legal_o1_maneuvers(f_ru, tracker=tr5, sec=100.0)[ru_idx] is True
+    tr5.note_maneuver(ru_idx, 100.0)
+    for t_chk in (100.0, 110.0, 120.0, 129.5):
+        assert O1B.legal_o1_maneuvers(f_ru, tracker=tr5, sec=t_chk)[ru_idx] is False
+    assert O1B.legal_o1_maneuvers(f_ru, tracker=tr5, sec=130.0)[ru_idx] is True
+    tr5_cl = tr5.clone()
+    assert tr5_cl.last_rollup_t == 100.0
+    tr5_cl.note_maneuver(ru_idx, 140.0)
+    assert tr5.last_rollup_t == 100.0 and tr5_cl.last_rollup_t == 140.0
+    assert 6 in O1B.POSITIONAL_ZONE_MANEUVERS
+    assert LN.LM_DESTROY_GAP_M == 75.0
 
 
 

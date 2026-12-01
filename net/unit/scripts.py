@@ -241,8 +241,13 @@ class Unit:
         x, z = _c(raw, "x"), _c(raw, "z")
         o = _keep(raw)
         dist = torch.sqrt((ar["x"] - x) ** 2 + (ar["z"] - z) ** 2)
+        if self.shooter_calm:
+            run_thr = torch.where(_c(raw, "range") > 0, torch.full_like(dist, 15.0), torch.full_like(dist, RUN_M))
+            any_run = dist > run_thr
+        else:
+            any_run = dist > RUN_M
         run_to = torch.where(pace == Nt.PACE_FAST, torch.ones_like(own),
-                             torch.where(pace == Nt.PACE_SLOW, torch.zeros_like(own), dist > RUN_M))
+                             torch.where(pace == Nt.PACE_SLOW, torch.zeros_like(own), any_run))
         course = torch.remainder(ar["b"], 360.0)
         sdf = Dc.signed_dist(x, z, ar)
         in_frame = sdf >= 0
@@ -288,6 +293,10 @@ class Unit:
             held = f.foe & (sd >= -TAKEN_M)
             k = f.nearest(held)
             stop = base & ~in_frame & ~f.melee & (k >= 0)
+            if self.shooter_calm or self.idle_face_infantry:
+                # Stage 4 cohesive march: only stop when close to own frame (<=55m) or occupying enemy (<=65m),
+                # never freezing advancing infantry 120m away during an ASSAULT_FRONT march!
+                stop = stop & ((dist <= 55.0) | (f.gap_to(k) <= 65.0))
             o = _set(o, stop, O.HOLD, x=x, z=z, run=False, face=f.bearing(k))
         # counter (module doc): out of melee - the attack in force kept on its target while that one stands, is seen and
         # is within KEEP_M; else the main target within its reach, else the nearest enemy coming at the unit within its

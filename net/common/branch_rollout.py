@@ -434,7 +434,7 @@ class BranchSnapshot:
         t.bi = torch.arange(B_dst, device=dev).repeat_interleave(G)
         t.gi = torch.arange(G, device=dev).repeat(B_dst)
         for name in (
-            "skill", "tgt", "side", "approach", "born", "mt", "active", "mine", "target",
+            "skill", "tgt", "side", "approach", "born", "pace", "mt", "active", "mine", "target",
             "seed", "cx", "cz", "heading", "line", "rows", "cols", "tmask", "order",
             "fr_on", "out", "last", "tile", "anchor", "lord_ok", "ranged_row",
         ):

@@ -66,6 +66,7 @@ class Tacticians:
         self.side = torch.full((R, N), -1, dtype=torch.long, device=device)       # (orders.SIDES; -1 none)
         self.approach = torch.zeros((R, N), dtype=torch.long, device=device)      # (orders.APPROACHES; 0 front)
         self.born = torch.zeros((R, N), device=device)
+        self.pace = torch.full((R, N), Nt.PACE_ANY, dtype=torch.long, device=device)
         # mt: ticks in melee of every unit (by the battle's slot) as this row's level saw it - consecutive ticks up to this
         # one with a row and its m on (no row or m off: 0); 0 before the first tick, reset by a fresh parcel
         self.mt = torch.zeros((R, N), dtype=torch.long, device=device)
@@ -154,6 +155,7 @@ class Tacticians:
         self.side = torch.where(fresh[:, None], torch.full_like(self.side, -1), self.side)
         self.approach = torch.where(fresh[:, None], torch.zeros_like(self.approach), self.approach)
         self.born = torch.where(fresh[:, None], torch.zeros_like(self.born), self.born)
+        self.pace = torch.where(fresh[:, None], torch.full_like(self.pace, Nt.PACE_ANY), self.pace)
         self.mt = torch.where(fresh[:, None], torch.zeros_like(self.mt), self.mt)
         idx = t.nonzero()[:, 0]
         return self.parcel(idx), idx
@@ -480,7 +482,7 @@ class Tacticians:
         any_m = mem.any(1)
         g = mem.float().argmax(1)[:, None]
         out = {}
-        for name, none in (("skill", 0), ("tgt", -1), ("born", 0.0), ("approach", 0)):
+        for name, none in (("skill", 0), ("tgt", -1), ("born", 0.0), ("approach", 0), ("pace", Nt.PACE_ANY)):
             v = getattr(self, name).view(self.B, self.G, self.N).gather(1, g)[:, 0]
             out[name] = torch.where(any_m, v, torch.full_like(v, none))
         out["on"] = any_m
@@ -580,6 +582,8 @@ class Units:
             self.fresh = self.fresh | (o["on"] & ((o["born"] != self.born) | (o["approach"] != self.approach)))
             self.approach = torch.where(o["on"], o["approach"], self.approach)
             self.born = torch.where(o["on"], o["born"], self.born)
+            if "pace" in o:
+                self.pace = torch.where(o["on"], o["pace"], self.pace)
         elif self.targets:
             self.prio = self.prio_of(tac)
 

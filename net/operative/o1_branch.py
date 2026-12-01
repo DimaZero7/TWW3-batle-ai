@@ -73,7 +73,7 @@ MANEUVERS = (
 )
 N_MANEUVERS = len(MANEUVERS)  # 8 (O2 positional operative: +ROLL_UP_FLANK)
 ZONE_MOVING_MANEUVERS = (1, 2, 3, 5, 6)  # HOLD_CREST, ADVANCE_MIDRANGE, ASSAULT_FRONT, PRESS_BATTERY, RETIRE_REVERSE
-POSITIONAL_ZONE_MANEUVERS = (1, 2, 3, 5)  # Normal positional maneuvers blocked during 30s cooldown (emergency 4, 6, 7 stay reactive)
+POSITIONAL_ZONE_MANEUVERS = (1, 2, 3, 5, 6)  # Positional maneuvers blocked during 30s cooldown (emergency 4, 7 stay reactive)
 SAME_MANEUVER_COOLDOWN_S = 30.0
 MACRO_DIM = 50
 UNIT_COLS = 8
@@ -186,6 +186,7 @@ class O1Tracker:
         self.contact_start_sec: Optional[float] = None
         self.last_zone_maneuver: int = 0
         self.last_zone_maneuver_t: float = -1e9
+        self.last_rollup_t: float = -1e9
 
     def clone(self) -> "O1Tracker":
         t = O1Tracker()
@@ -196,14 +197,18 @@ class O1Tracker:
         t.contact_start_sec = self.contact_start_sec
         t.last_zone_maneuver = int(self.last_zone_maneuver)
         t.last_zone_maneuver_t = float(self.last_zone_maneuver_t)
+        t.last_rollup_t = float(self.last_rollup_t)
         return t
 
     def note_maneuver(self, maneuver_idx: int, sec: float) -> None:
-        """Record an executed maneuver; zone-moving maneuvers (1, 2, 3, 5, 6) start a 30s same-maneuver cooldown."""
+        """Record an executed maneuver; zone-moving maneuvers (1, 2, 3, 5, 6) start a 30s positional cooldown,
+        and ROLL_UP_FLANK (7) starts a 30s roll-up cooldown."""
         m = int(maneuver_idx)
         if m in ZONE_MOVING_MANEUVERS:
             self.last_zone_maneuver = m
             self.last_zone_maneuver_t = float(sec)
+        elif m == 7:
+            self.last_rollup_t = float(sec)
 
     def note_contact(self, sec: float, any_melee: bool) -> float:
         """Record first melee contact second and return `t_since_contact` (0.0 before first contact)."""
@@ -680,6 +685,7 @@ def legal_o1_maneuvers(
         en_main_d = float(facts.get("en_main_front_dist", facts.get("front_gap", 999.0)))
         crest_behind_close = (crest_fwd < -35.0) and (en_main_d < 180.0)
     hold_crest_ok = has_crest and (not melee) and (not had_c) and (not crest_behind_close)
+    retire_ok = has_crest and (not melee) and (not had_c) and (not crest_behind_close)
     leg = [
         True,                                                 # 0: KEEP
         hold_crest_ok,                                        # 1: HOLD_CREST
@@ -687,11 +693,12 @@ def legal_o1_maneuvers(
         not melee,                                            # 3: ASSAULT_FRONT
         near_150 and (not melee),                             # 4: STOP_BRACE
         has_bat and (not melee),                              # 5: PRESS_BATTERY
-        has_crest and (not melee),                            # 6: RETIRE_REVERSE
+        retire_ok,                                            # 6: RETIRE_REVERSE
         had_c and has_flanker and (t_since_c >= 25.0 or en_rout),  # 7: ROLL_UP_FLANK (requires >=1 free flanker!)
     ]
     last_zm = int(tracker.last_zone_maneuver) if tracker is not None else int(facts.get("last_zone_maneuver", 0))
     last_zm_t = float(tracker.last_zone_maneuver_t) if tracker is not None else float(facts.get("last_zone_maneuver_t", -1e9))
+    last_ru_t = float(tracker.last_rollup_t) if tracker is not None else float(facts.get("last_rollup_t", -1e9))
     cur_sec = float(sec) if sec is not None else facts.get("sec", None)
     if (
         cur_sec is not None
@@ -703,6 +710,8 @@ def legal_o1_maneuvers(
                 leg[pm] = False
         if last_zm == 6 and 6 < len(leg):
             leg[6] = False
+    if cur_sec is not None and 0.0 <= (float(cur_sec) - last_ru_t) < SAME_MANEUVER_COOLDOWN_S and 7 < len(leg):
+        leg[7] = False
     return leg
 
 
@@ -819,6 +828,7 @@ def extract_o1_from_sim(
     facts["sec"] = float(ctrl.sec)
     facts["last_zone_maneuver"] = int(tracker.last_zone_maneuver) if tracker is not None else 0
     facts["last_zone_maneuver_t"] = float(tracker.last_zone_maneuver_t) if tracker is not None else -1e9
+    facts["last_rollup_t"] = float(tracker.last_rollup_t) if tracker is not None else -1e9
     # Sync exact ROLL_UP_FLANK free-flanker availability with side.tac (side-effect-free, never touches seer!)
     if getattr(ctrl, "wrap", None) is not None and getattr(ctrl.wrap, "tac", None) is not None:
         facts["has_free_flanker"] = bool(facts["has_free_flanker"]) and has_free_flankers_on_state(ctrl.wrap, st, b)
@@ -919,6 +929,7 @@ def extract_o1_from_live_doc(
     facts["sec"] = float(t_s)
     facts["last_zone_maneuver"] = int(tracker.last_zone_maneuver) if tracker is not None else 0
     facts["last_zone_maneuver_t"] = float(tracker.last_zone_maneuver_t) if tracker is not None else -1e9
+    facts["last_rollup_t"] = float(tracker.last_rollup_t) if tracker is not None else -1e9
     return feat, facts
 
 
@@ -1241,9 +1252,9 @@ def should_cancel_backwards(
     """Shared sim + live physical safety check:
     - Cancel a forward maneuver (ADVANCE_MIDRANGE / ASSAULT_FRONT / PRESS_BATTERY) if its target zone would drag
       our army >10 m backwards away from its target centroid.
-    - Cancel HOLD_CREST whenever had_contact is True OR target crest lies >35 m behind live G0 with enemy main
-      front within <180 m (matching legal_o1_maneuvers 1:1 so HOLD_CREST NEVER turns the army 180 deg backwards!)."""
-    if maneuver_name == "HOLD_CREST":
+    - Cancel HOLD_CREST and RETIRE_REVERSE whenever had_contact is True OR target crest/zone lies >35 m behind live G0
+      with enemy main front within <180 m (matching legal_o1_maneuvers 1:1 so neither EVER turns the army 180 deg backwards!)."""
+    if maneuver_name in ("HOLD_CREST", "RETIRE_REVERSE"):
         if bool(facts.get("had_contact", False)):
             return True
         if z_target is not None:
@@ -1297,6 +1308,9 @@ def apply_o1_maneuver(
         ok_ru = apply_roll_up_flank(ctrl.wrap, raw, ctrl.setup.card, b, facts, ctrl.units, sec, nav_map=nav_b)
         if ok_ru:
             ctrl.moved_t[b] = True
+            trks_c = getattr(ctrl, "o1_trackers", None)
+            if trks_c is not None and b < len(trks_c) and trks_c[b] is not None:
+                trks_c[b].note_maneuver(7, float(sec))
         return ok_ru
 
     if f["melee"]:
@@ -1348,7 +1362,10 @@ def apply_o1_maneuver(
         cxy = facts.get("crest_xy")
         if cxy is None:
             return False
-        f4["ls"] = _safe_ls_zone(cxy, facts, back_m=BP.REVERSE_SLOPE_BACK_M, nav_map=nav_b)
+        z_target = _safe_ls_zone(cxy, facts, back_m=BP.REVERSE_SLOPE_BACK_M, nav_map=nav_b)
+        if should_cancel_backwards(name, z_target, fc, facts):
+            return False
+        f4["ls"] = z_target
         ctrl.level.apply(ctrl.wrap, raw, b, "LS", f4, ctrl.units, sec, card=ctrl.setup.card)
     else:
         return False
