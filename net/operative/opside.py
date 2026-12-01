@@ -539,12 +539,18 @@ class OpScript:
 
         init_bad = _blocked_slots(cx2, cz2)
         init_bisect = _cliff_ahead_bisect(cx2, cz2)
-        if not init_bad and init_bisect <= 0.15:
+        if not init_bad and init_bisect < 0.45:
             return cx2, cz2, {}
 
         # Step 2: score small rigid formation shifts (clear blocked ground AND avoid tucking behind a cliff!)
+        # When orig_bad == 0 (100% passable) and orig_bisect >= 0.45 (real cliff wall directly ahead),
+        # limit lateral search to |ds| <= 48m so G2 steps off cliff shadow without +91m flank exile;
+        # when orig_bad > 0 (units literally on blocked cliff/OOB), keep full +-96m passability search.
         df_cands = [df for df in (0.0, -12.0, -24.0, -36.0, -48.0, 12.0, 20.0) if df <= max_fwd_off]
-        ds_cands = (0.0, -16.0, 16.0, -32.0, 32.0, -48.0, 48.0, -64.0, 64.0, -80.0, 80.0, -96.0, 96.0)
+        if not init_bad:
+            ds_cands = (0.0, -16.0, 16.0, -32.0, 32.0, -48.0, 48.0)
+        else:
+            ds_cands = (0.0, -16.0, 16.0, -32.0, 32.0, -48.0, 48.0, -64.0, 64.0, -80.0, 80.0, -96.0, 96.0)
         best_cx, best_cz, best_bad = cx2, cz2, init_bad
         best_score = -500.0 * len(init_bad) - 150.0 * init_bisect
         for ds in ds_cands:
@@ -1198,7 +1204,21 @@ class OpScript:
         if dist_ie < 1e-3:
             return False
         ux, uz = dx / dist_ie, dz / dist_ie
-        h_deg = math.degrees(math.atan2(ux, uz)) % 360.0
+        h_raw = math.degrees(math.atan2(ux, uz)) % 360.0
+        cur_h2_deg = float(tac.heading[r2].item()) % 360.0
+        h0_deg = float(tac.heading[r0].item()) % 360.0
+
+        def _ang_diff(a, b_):
+            return (float(a) - float(b_) + 180.0) % 360.0 - 180.0
+
+        # Clamp G2 heading rotation so G2 advances smoothly behind G0 facing forward without 55 deg mid-combat wheeling:
+        # at most +-18 deg from current G2 heading (unless G2 was facing >90 deg backwards from G0) AND +-22 deg from G0.
+        h_deg = h_raw
+        if abs(_ang_diff(cur_h2_deg, h0_deg)) <= 90.0:
+            d2 = max(-18.0, min(18.0, _ang_diff(h_deg, cur_h2_deg)))
+            h_deg = (cur_h2_deg + d2) % 360.0
+        d0 = max(-22.0, min(22.0, _ang_diff(h_deg, h0_deg)))
+        h_deg = (h0_deg + d0) % 360.0
 
         # When G2 trails >55m behind G0 along a vector aligned with G0->en_main, project follow progress along
         # the G2->G0 axis (ax_x, ax_z) while keeping h_deg facing en_main, so diagonal shifts never fake wing projection!

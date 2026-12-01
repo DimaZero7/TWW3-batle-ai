@@ -452,6 +452,7 @@ class TacticChain:
                 tracker=self.o1_tracker,
             )
 
+        facts["g0_melee"] = bool(f["melee"])
         facts["has_free_flanker"] = bool(facts.get("has_free_flanker", True)) and O1B.has_free_flankers_on_side(self.side, r, 0)
         n_act = int(getattr(self.op_net, "n_actions", O1B.N_MANEUVERS))
         leg = O1B.mask_o1_actions(facts, tracker=self.o1_tracker, sec=float(sec))[:n_act]

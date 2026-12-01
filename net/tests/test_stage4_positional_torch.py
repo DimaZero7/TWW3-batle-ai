@@ -2580,6 +2580,195 @@ def test_stage4_g2_follow_axis_and_pit_lat_fixes():
     )
 
 
+def test_stage4_v3_4_surgical_fixes():
+    """Unit regression tests for all 4 surgical fixes:
+      1. Fix 1: `follow_ranged_on_lm` clamps G2 heading wheel <= +-18 deg from cur_h2 and <= +-22 deg from h0.
+      2. Fix 2: `_clear_ranged_zone` returns zero shift when orig_bad==0 & orig_bisect < 0.45, caps |ds| <= 48m
+         when orig_bad==0 & orig_bisect >= 0.45, and keeps full +-96m search when orig_bad > 0.
+      3. Fix 3: `legal_o1_maneuvers` / `extract_o1_from_sim` keeps forward maneuvers legal when only rear G2/G3
+         is in melee (`g0_melee=False`, while keeping `macro[45]==1.0` for O2 feature parity), and locks on G0 melee.
+      4. Fix 4: `apply_roll_up_flank` assigns 2nd free flanker (`sel_units[1]`) to nearest unengaged enemy battery
+         (`range >= 200m`, `m == 0`) while `sel_units[0]` rolls up the engaged flank enemy.
+    """
+    from net.common import branch_rollout as BR
+    from net.operative import nav as NAV
+    from net.operative import o1_branch as O1B
+    from net.tactic import raw as TR
+    from net.unit import scripts as SC
+    from sim import params as PR
+
+    P = PR.load()
+    tac_p = _load_tac_player("cpu")
+
+    def _ang_diff(a: float, b_: float) -> float:
+        return (a - b_ + 180.0) % 360.0 - 180.0
+
+    # --- Fix 1: follow_ranged_on_lm heading wheel clamped <= +-18 deg from cur_h2 AND <= +-22 deg from h0 ---
+    st1, card1, maps1 = BR.build_showcase_batch(1, per_side=20, map_name="brt_hills_01", P=P, device="cpu", attacker=1)
+    u1 = st1.u
+    own1 = (u1["side"][0] == 1) & (u1["men"][0] > 0)
+    sh1 = own1 & (u1["range"][0] > 0)
+    mel1 = own1 & ~sh1 & ~u1["lord"][0]
+    en1 = (u1["side"][0] == 2) & (u1["men"][0] > 0) & ~u1["lord"][0]
+    mel1_sl = mel1.nonzero()[:, 0].tolist()
+    sh1_sl = sh1.nonzero()[:, 0].tolist()
+    en1_sl = en1.nonzero()[:, 0].tolist()
+
+    # G0 at (0, 0) facing 90 deg; G2 lagging 130m behind at (-130, 0) facing 90 deg;
+    # Main enemies shifted strongly north-east (+55 deg off axis -> h_raw ~ 35 deg!)
+    for k, i in enumerate(mel1_sl):
+        u1["x"][0, i] = 0.0
+        u1["z"][0, i] = (k - (len(mel1_sl) - 1) / 2.0) * 16.0
+    for k, i in enumerate(sh1_sl):
+        u1["x"][0, i] = -130.0
+        u1["z"][0, i] = (k - (len(sh1_sl) - 1) / 2.0) * 18.0
+    for k, i in enumerate(en1_sl):
+        u1["x"][0, i] = 100.0
+        u1["z"][0, i] = 145.0 + (k - len(en1_sl) / 2.0) * 8.0
+    u1["b"][0, own1] = 90.0
+    u1["vis"][0, en1] = True
+
+    ctrl1 = BR.StackController(st1, card1, P, tac_p, att=[1], map_names=maps1, visible=True)
+    raw1 = ctrl1.seer.raw(st1)
+    ctrl1.tick_tactic(st1, raw1)
+    ctrl1.tac.heading[0] = 90.0
+    ctrl1.tac.heading[2] = 90.0
+    ctrl1.tac.cx[2] = -130.0
+    ctrl1.tac.cz[2] = 0.0
+    # Step 1: from h2=90, h0=90 toward h_raw~35 (-55 deg) -> must clamp to 90 - 18 = 72 deg!
+    moved_a = ctrl1.level.geo.follow_ranged_on_lm(
+        ctrl1.wrap, raw1, card1, 0, ctrl1.units, own_rng=145.0, visible=True, sec=20.0,
+    )
+    assert moved_a is True
+    h2_step1 = float(ctrl1.tac.heading[2].item())
+    assert abs(_ang_diff(h2_step1, 90.0)) <= 18.05, f"Fix 1 failed +-18 deg step clamp: 90 -> {h2_step1:.1f}"
+    # Step 2: advance G0 further so G2 follows again -> must STILL stay within +-22 deg of h0=90 (not wheel 36-55 deg!)
+    raw1_b = raw1.clone()
+    for i in mel1_sl:
+        raw1_b[0, i, TR.I["x"]] = 90.0
+    for i in en1_sl:
+        raw1_b[0, i, TR.I["x"]] = 190.0
+        raw1_b[0, i, TR.I["z"]] = 195.0
+    moved_b = ctrl1.level.geo.follow_ranged_on_lm(
+        ctrl1.wrap, raw1_b, card1, 0, ctrl1.units, own_rng=145.0, visible=True, sec=60.0,
+    )
+    assert moved_b is True
+    h2_step2 = float(ctrl1.tac.heading[2].item())
+    assert abs(_ang_diff(h2_step2, h2_step1)) <= 18.05, f"Fix 1 step2 exceeded +-18 deg: {h2_step1:.1f} -> {h2_step2:.1f}"
+    assert abs(_ang_diff(h2_step2, 90.0)) <= 22.05, f"Fix 1 exceeded +-22 deg from h0=90: h2={h2_step2:.1f}"
+
+    # --- Fix 2: _clear_ranged_zone zero shift when orig_bad==0 & orig_bisect < 0.45; |ds|<=48m when >=0.45 ---
+    H_f2 = np.full((1025, 1025), 200.0, dtype=np.float32)
+    B_edge = np.zeros((1025, 1025), dtype=np.uint8)
+    # Distant ravine edge clipping only 2/7 rays (bisect ~ 0.286 < 0.45): z in [+35..+70], x in [40..85]
+    # At heading=90, G2 at (0, 0) has 100% passable ground (orig_bad == 0) and rays at s in [-60..+60] -> z in [-60..+60]
+    B_edge[547:583, 552:598] = 1
+    nav_edge = NAV.NavMap(blocked=(B_edge, -512.0, -512.0, 1.0), heights=(H_f2, -512.0, -512.0, 1.0))
+    ctrl1.level.geo.nav = nav_edge
+    ctrl1.level.geo.blocked = (B_edge, -512.0, -512.0, 1.0)
+    sh_s = [0, 1, 2]
+    s_m = {0: -20.0, 1: 0.0, 2: 20.0}
+    f_m = {0: 0.0, 1: 0.0, 2: 0.0}
+    st_edge = nav_edge.corridor_stats((0.0, 0.0), (90.0, 0.0), 90.0, half_w=60.0, n_rays=7, step_m=10.0, r_m=4.0, margin=16.0)
+    assert 0.15 < st_edge["bisect_frac"] < 0.45, f"Test setup expected 0.15 < bisect < 0.45, got {st_edge['bisect_frac']}"
+    cx_e, cz_e, ov_e = ctrl1.level.geo._clear_ranged_zone(0.0, 0.0, 90.0, sh_s, s_m, f_m, max_fwd_off=15.0)
+    assert cx_e == 0.0 and cz_e == 0.0 and ov_e == {}, (
+        f"Fix 2: 100% passable G2 with bisect={st_edge['bisect_frac']:.2f} < 0.45 must NOT shift! got ({cx_e},{cz_e})"
+    )
+
+    # Real cliff wall directly ahead (bisect >= 0.45) with orig_bad == 0: lateral shift capped |ds| <= 48m!
+    B_wall = np.zeros((1025, 1025), dtype=np.uint8)
+    B_wall[442:583, 542:588] = 1  # wide wall z in [-70..+70], x in [30..75] (bisect == 1.0)
+    nav_wall = NAV.NavMap(blocked=(B_wall, -512.0, -512.0, 1.0), heights=(H_f2, -512.0, -512.0, 1.0))
+    ctrl1.level.geo.nav = nav_wall
+    ctrl1.level.geo.blocked = (B_wall, -512.0, -512.0, 1.0)
+    cx_w, cz_w, _ = ctrl1.level.geo._clear_ranged_zone(0.0, 0.0, 90.0, sh_s, s_m, f_m, max_fwd_off=15.0)
+    assert abs(cz_w) <= 48.1, f"Fix 2: orig_bad==0 cliff shift must cap |ds|<=48m, got cz={cz_w:.1f}"
+
+    # orig_bad > 0 (shooter standing directly on blocked patch extending +-60m laterally): keeps full +-96m search!
+    B_on = np.zeros((1025, 1025), dtype=np.uint8)
+    B_on[452:573, 492:533] = 1  # blocked patch covering z in [-60..+60], x in [-20..+20]
+    nav_on = NAV.NavMap(blocked=(B_on, -512.0, -512.0, 1.0), heights=(H_f2, -512.0, -512.0, 1.0))
+    ctrl1.level.geo.nav = nav_on
+    ctrl1.level.geo.blocked = (B_on, -512.0, -512.0, 1.0)
+    cx_on, cz_on, _ = ctrl1.level.geo._clear_ranged_zone(0.0, 0.0, 90.0, sh_s, s_m, f_m, max_fwd_off=0.0)
+    assert abs(cz_on) >= 60.0 or cx_on <= -24.0, f"Fix 2: orig_bad>0 must still escape wide blocked patch, got ({cx_on},{cz_on})"
+
+    # --- Fix 3: rear shooter / escort melee does NOT lock G0 forward maneuvers (`g0_melee=False`) ---
+    st3, card3, maps3 = BR.build_showcase_batch(1, per_side=20, map_name="gen_mountains_01", P=P, device="cpu", attacker=1)
+    ctrl3 = BR.StackController(st3, card3, P, tac_p, att=[1], map_names=maps3, visible=True)
+    raw3 = ctrl3.seer.raw(st3)
+    ctrl3.tick_tactic(st3, raw3)
+    st3.u["m"][0, :] = False
+    st3.u["vis"][0, st3.u["side"][0] == 2] = True
+    # Put 1 rear G2 shooter AND 1 G3 escort in melee while ALL G0 infantry remain unengaged!
+    g2_sl3 = ctrl3.tac.mine[2].nonzero()[:, 0].tolist()
+    g3_sl3 = ctrl3.tac.mine[3].nonzero()[:, 0].tolist() if ctrl3.tac.G >= 4 else []
+    assert g2_sl3, "Expected G2 shooters"
+    st3.u["m"][0, g2_sl3[0]] = True
+    if g3_sl3:
+        st3.u["m"][0, g3_sl3[0]] = True
+    vec3, facts3 = O1B.extract_o1_from_sim(st3, ctrl3, 0)
+    assert float(vec3[45]) == 1.0, "Fix 3 must preserve macro[45] (any_melee) == 1.0 for O2 v3 feature parity!"
+    assert facts3["melee"] is True
+    assert facts3["g0_melee"] is False, "Fix 3: rear G2/G3 melee must NOT set g0_melee=True!"
+    leg3 = O1B.legal_o1_maneuvers(facts3)
+    assert leg3[O1B.MANEUVERS.index("ADVANCE_MIDRANGE")] is True
+    assert leg3[O1B.MANEUVERS.index("ASSAULT_FRONT")] is True
+    assert leg3[O1B.MANEUVERS.index("PRESS_BATTERY")] is True
+    # Legacy fallback without g0_melee key must still lock on facts["melee"]=True
+    leg_legacy = O1B.legal_o1_maneuvers({"melee": True, "own_ranged_n": 5, "has_battery": True})
+    assert leg_legacy[O1B.MANEUVERS.index("ASSAULT_FRONT")] is False
+    # Actual G0 melee MUST lock forward maneuvers
+    g0_sl3 = ctrl3.tac.mine[0].nonzero()[:, 0].tolist()
+    st3.u["m"][0, g0_sl3[0]] = True
+    _, facts3_g0 = O1B.extract_o1_from_sim(st3, ctrl3, 0)
+    assert facts3_g0["g0_melee"] is True
+    assert O1B.legal_o1_maneuvers(facts3_g0)[O1B.MANEUVERS.index("ASSAULT_FRONT")] is False
+
+    # --- Fix 4: apply_roll_up_flank sends 2nd free flanker to nearest unengaged enemy battery/sniper ---
+    st4, card4, maps4 = BR.build_showcase_batch(1, per_side=20, map_name="ksl_plains_01", P=P, device="cpu", attacker=1)
+    ctrl4 = BR.StackController(st4, card4, P, tac_p, att=[1], map_names=maps4, visible=True)
+    raw4 = ctrl4.seer.raw(st4)
+    ctrl4.tick_tactic(st4, raw4)
+    g0_sl4 = ctrl4.tac.mine[0].nonzero()[:, 0].tolist()
+    en_all4 = ((st4.u["side"][0] == 2) & (st4.u["men"][0] > 0) & ~st4.u["lord"][0]).nonzero()[:, 0].tolist()
+    en_bat4 = [j for j in en_all4 if float(raw4[0, j, TR.I["range"]].item()) >= 200.0]
+    en_mel4 = [j for j in en_all4 if float(raw4[0, j, TR.I["range"]].item()) < 200.0]
+    assert en_bat4 and en_mel4 and len(g0_sl4) >= 4
+    # Engage all G0 except 2 outer free flankers; engage en_mel4[0] in melee while leaving en_bat4 unengaged!
+    raw4_t = raw4.clone()
+    raw4_t[0, :, TR.I["m"]] = 0.0
+    raw4_t[0, :, TR.I["vis"]] = 1.0
+    for si in g0_sl4[:-2]:
+        raw4_t[0, si, TR.I["m"]] = 1.0
+    free_two = g0_sl4[-2:]
+    # Put both free flankers on the right (+s) flank so _pick_on_side selects both in order
+    for idx_f, si in enumerate(free_two):
+        raw4_t[0, si, TR.I["x"]] = 0.0
+        raw4_t[0, si, TR.I["z"]] = -80.0 - 20.0 * idx_f
+    raw4_t[0, en_mel4[0], TR.I["m"]] = 1.0
+    raw4_t[0, en_mel4[0], TR.I["x"]] = 40.0
+    raw4_t[0, en_mel4[0], TR.I["z"]] = -40.0
+    # Place unengaged battery near the outer flanker
+    near_bat = en_bat4[0]
+    raw4_t[0, near_bat, TR.I["x"]] = 85.0
+    raw4_t[0, near_bat, TR.I["z"]] = -90.0
+    for other_b in en_bat4[1:]:
+        raw4_t[0, other_b, TR.I["x"]] = 260.0
+        raw4_t[0, other_b, TR.I["z"]] = 220.0
+    facts4 = {"cx": 0.0, "cz": 0.0, "ux": 1.0, "uz": 0.0}
+    ok4 = O1B.apply_roll_up_flank(ctrl4.wrap, raw4_t, card4, 0, facts4, ctrl4.units, sec=40.0)
+    assert ok4 is True
+    assigned_tgts = {int(ctrl4.tac.tgt[0, si].item()) for si in free_two}
+    assert en_mel4[0] in assigned_tgts, f"Fix 4: expected sel_units[0] on engaged flank enemy {en_mel4[0]}, got {assigned_tgts}"
+    assert near_bat in assigned_tgts, f"Fix 4: expected sel_units[1] on nearest unengaged battery {near_bat}, got {assigned_tgts}"
+    for si in free_two:
+        assert int(ctrl4.tac.skill[0, si].item()) == SC.ATTACK
+        assert int(ctrl4.tac.approach[0, si].item()) > 0
+
+
+
 
 
 

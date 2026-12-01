@@ -523,6 +523,7 @@ def _build_o1_vector(
         if (not bool(u["melee"])) and (not bool(u.get("is_lord", False))) and (float(u["rng"]) <= 0.0)
     )
     g0_st = [u for u in o_st if (not bool(u.get("is_lord", False))) and (float(u["rng"]) <= 0.0)] or o_st
+    g0_melee = any(bool(u["melee"]) for u in g0_st)
     if g0_st:
         g0_cx = float(np.mean([u["x"] for u in g0_st]))
         g0_cz = float(np.mean([u["z"] for u in g0_st]))
@@ -539,6 +540,7 @@ def _build_o1_vector(
     ) if crest_xy is not None else 0.0
     facts = {
         "melee": any_melee,
+        "g0_melee": bool(g0_melee),
         "had_contact": bool(had_contact or any_melee),
         "t_since_contact": float(t_since_contact),
         "enemy_routed_any": bool(enemy_routed_any),
@@ -660,7 +662,7 @@ def legal_o1_maneuvers(
     maneuver for 30s without 10s alternating ping-pong (ASSAULT_FRONT <-> ADVANCE_MIDRANGE <-> HOLD_CREST),
     while keeping KEEP (0) and emergency maneuvers STOP_BRACE (4), RETIRE_REVERSE (6, if last != 6), and
     ROLL_UP_FLANK (7) ALWAYS legal."""
-    melee = bool(facts.get("melee", False))
+    melee = bool(facts.get("g0_melee", facts.get("melee", False)))
     has_crest = bool(facts.get("has_crest", False))
     has_bat = bool(facts.get("has_battery", False))
     near_150 = bool(facts.get("enemy_near_150", False))
@@ -829,9 +831,13 @@ def extract_o1_from_sim(
     facts["last_zone_maneuver"] = int(tracker.last_zone_maneuver) if tracker is not None else 0
     facts["last_zone_maneuver_t"] = float(tracker.last_zone_maneuver_t) if tracker is not None else -1e9
     facts["last_rollup_t"] = float(tracker.last_rollup_t) if tracker is not None else -1e9
-    # Sync exact ROLL_UP_FLANK free-flanker availability with side.tac (side-effect-free, never touches seer!)
+    # Sync exact ROLL_UP_FLANK free-flanker availability & G0-only melee lock with side.tac (side-effect-free!)
     if getattr(ctrl, "wrap", None) is not None and getattr(ctrl.wrap, "tac", None) is not None:
         facts["has_free_flanker"] = bool(facts["has_free_flanker"]) and has_free_flankers_on_state(ctrl.wrap, st, b)
+        tac_s = ctrl.wrap.tac
+        r0_s = b * tac_s.G
+        g0_ok_s = tac_s.mine[r0_s] & (u["men"][b] > 0) & (u["hp"][b] > 0) & ~u["gone"][b] & ~u["r"][b]
+        facts["g0_melee"] = bool((g0_ok_s & u["m"][b]).any().item())
     return feat, facts
 
 
@@ -1206,16 +1212,25 @@ def apply_roll_up_flank(
     non_lord_en = [j for j in en_slots if float(card[b, j, 36].item()) < 0.5] or en_slots
     engaged_en = [j for j in non_lord_en if bool(melee[j].item())]
     bat_en = [j for j in non_lord_en if float(S_b[j, I["range"]].item()) >= 200.0]
-    pool_t = engaged_en or bat_en or non_lord_en
+    free_bat_en = [j for j in bat_en if not bool(melee[j].item())]
+    pool_t = engaged_en or free_bat_en or bat_en or non_lord_en
 
     # Pick flank target furthest toward winning flank (`win_sgn * s`), preferring engaged enemies & batteries
     best_tgt = max(pool_t, key=lambda j: win_sgn * _s_of(j))
     approach_code = 1 if win_sgn < 0.0 else 2  # walk around target's exposed flank
 
-    # Update frames (+45m forward & +25m inward around winning flank) and assign flank ATTACK ONLY to unengaged units
+    # Update frames (+45m forward & +25m inward around winning flank) and assign flank ATTACK ONLY to unengaged units.
+    # When unengaged enemy artillery/snipers (`free_bat_en`) exist and >=2 free flankers are selected,
+    # send sel_units[0] to roll up `best_tgt` and send sel_units[1] onto the nearest unengaged battery/sniper!
     changed_slots = []
-    for r_grp, ui in sel_units:
+    for k_idx, (r_grp, ui) in enumerate(sel_units):
         ux_i, uz_i = float(x[ui].item()), float(z[ui].item())
+        tgt_i = best_tgt
+        if k_idx == 1 and free_bat_en:
+            tgt_i = min(
+                free_bat_en,
+                key=lambda j: math.hypot(float(x[j].item()) - ux_i, float(z[j].item()) - uz_i),
+            )
         wx = ux_i + 45.0 * ux - win_sgn * 25.0 * rx_v
         wz = uz_i + 45.0 * uz - win_sgn * 25.0 * rz_v
         if nav_map is not None:
@@ -1229,7 +1244,7 @@ def apply_roll_up_flank(
         tac.fr["f"][r_grp, ui] = lf
         tac.fr_on[r_grp, ui] = True
         tac.skill[r_grp, ui] = SC.ATTACK
-        tac.tgt[r_grp, ui] = int(best_tgt)
+        tac.tgt[r_grp, ui] = int(tgt_i)
         tac.side[r_grp, ui] = OR.AXIS
         tac.approach[r_grp, ui] = int(approach_code)
         tac.born[r_grp, ui] = float(sec)
