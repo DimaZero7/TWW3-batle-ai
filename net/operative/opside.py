@@ -520,22 +520,47 @@ class OpScript:
                     bad.append(i)
             return bad
 
-        if not _blocked_slots(cx2, cz2):
+        g2_ms_c = sum(s_map[i] for i in sh_slots) / len(sh_slots)
+        g2_mf_c = sum(f_map[i] for i in sh_slots) / len(sh_slots)
+        has_terr = self.nav is not None and self.nav.has_terrain
+
+        def _cliff_ahead_bisect(cx_t, cz_t):
+            if not has_terr:
+                return 0.0
+            mx = cx_t + g2_ms_c * c + g2_mf_c * sn
+            mz = cz_t - g2_ms_c * sn + g2_mf_c * c
+            tx_a, tz_a = self.nav.clamp_xy(mx + 90.0 * sn, mz + 90.0 * c, margin=16.0)
+            if math.hypot(tx_a - mx, tz_a - mz) < 12.0:
+                return 0.0
+            st = self.nav.corridor_stats(
+                (mx, mz), (tx_a, tz_a), h2_deg, half_w=60.0, n_rays=7, step_m=10.0, r_m=4.0, margin=16.0
+            )
+            return float(st["bisect_frac"])
+
+        init_bad = _blocked_slots(cx2, cz2)
+        init_bisect = _cliff_ahead_bisect(cx2, cz2)
+        if not init_bad and init_bisect <= 0.15:
             return cx2, cz2, {}
 
-        # Step 2: try small rigid formation shifts (prefer smallest shift, never pushing past max_fwd_off)
+        # Step 2: score small rigid formation shifts (clear blocked ground AND avoid tucking behind a cliff!)
         df_cands = [df for df in (0.0, -12.0, -24.0, -36.0, -48.0, 12.0, 20.0) if df <= max_fwd_off]
-        ds_cands = (0.0, -16.0, 16.0, -32.0, 32.0, -48.0, 48.0)
-        shifts = sorted(((ds * ds + df * df, ds, df) for ds in ds_cands for df in df_cands), key=lambda t: t[0])
-        best_cx, best_cz, best_bad = cx2, cz2, _blocked_slots(cx2, cz2)
-        for _, ds, df in shifts:
-            tx = cx2 + ds * c + df * sn
-            tz = cz2 - ds * sn + df * c
-            bad = _blocked_slots(tx, tz)
-            if len(bad) < len(best_bad):
-                best_cx, best_cz, best_bad = tx, tz, bad
-                if not bad:
-                    return best_cx, best_cz, {}
+        ds_cands = (0.0, -16.0, 16.0, -32.0, 32.0, -48.0, 48.0, -64.0, 64.0, -80.0, 80.0, -96.0, 96.0)
+        best_cx, best_cz, best_bad = cx2, cz2, init_bad
+        best_score = -500.0 * len(init_bad) - 150.0 * init_bisect
+        for ds in ds_cands:
+            for df in df_cands:
+                if ds == 0.0 and df == 0.0:
+                    continue
+                tx = cx2 + ds * c + df * sn
+                tz = cz2 - ds * sn + df * c
+                bad = _blocked_slots(tx, tz)
+                bisect = _cliff_ahead_bisect(tx, tz)
+                score = -500.0 * len(bad) - 150.0 * bisect - 0.5 * math.hypot(ds, df)
+                if score > best_score + 1e-6:
+                    best_score = score
+                    best_cx, best_cz, best_bad = tx, tz, bad
+        if not best_bad:
+            return best_cx, best_cz, {}
 
         # Step 3: per-slot passable nudge for any remaining blocked slot, keeping >= 38 m min separation
         # Respect max_fwd_off strictly so Step 3 can NEVER push a shooter forward ahead of G0!
@@ -884,7 +909,8 @@ class OpScript:
                 if sp_changed:
                     for i in sh_sl:
                         r2_overrides[i] = (s_map[i], f_map[i])
-                # Align G2 laterally behind G0's actual frame center (never drifting onto an unguarded flank!)
+                # Align G2 laterally behind G0's actual frame center (never drifting onto an unguarded flank!),
+                # UNLESS aligning pulls G2 behind an impassable cliff ridge blocking its firing lane!
                 inf_sl = (tac.mine[r0] & ok_b & tac.fr_on[r0]).nonzero()[:, 0].tolist()
                 if inf_sl and not allow_ranged_retire:
                     g0_ms = sum(
@@ -892,9 +918,33 @@ class OpScript:
                         for ii in inf_sl
                     ) / len(inf_sl)
                     g2_ms = sum(s_map[i] for i in sh_sl) / len(sh_sl)
+                    g2_mf = sum(f_map[i] for i in sh_sl) / len(sh_sl)
                     ds_align = g0_ms - g2_ms
                     if abs(ds_align) > 4.0:
-                        cx2, cz2 = self._clamp_pt(cx2 + ds_align * c1, cz2 - ds_align * s1, margin=45.0)
+                        cand_cx2, cand_cz2 = self._clamp_pt(cx2 + ds_align * c1, cz2 - ds_align * s1, margin=45.0)
+                        skip_align = False
+                        if self.nav is not None and self.nav.has_terrain:
+                            ox_g2 = cx2 + g2_ms * c1 + g2_mf * s1
+                            oz_g2 = cz2 - g2_ms * s1 + g2_mf * c1
+                            ax_g2 = cand_cx2 + g2_ms * c1 + g2_mf * s1
+                            az_g2 = cand_cz2 - g2_ms * s1 + g2_mf * c1
+                            o_tx, o_tz = self.nav.clamp_xy(ox_g2 + 90.0 * s1, oz_g2 + 90.0 * c1, margin=16.0)
+                            a_tx, a_tz = self.nav.clamp_xy(ax_g2 + 90.0 * s1, az_g2 + 90.0 * c1, margin=16.0)
+                            orig_st = self.nav.corridor_stats(
+                                (ox_g2, oz_g2), (o_tx, o_tz), new_h0_deg,
+                                half_w=60.0, n_rays=7, step_m=10.0, r_m=4.0, margin=16.0,
+                            )
+                            cand_st = self.nav.corridor_stats(
+                                (ax_g2, az_g2), (a_tx, a_tz), new_h0_deg,
+                                half_w=60.0, n_rays=7, step_m=10.0, r_m=4.0, margin=16.0,
+                            )
+                            if (
+                                cand_st["bisect_frac"] > orig_st["bisect_frac"] + 0.15
+                                or cand_st["blocked_frac"] > orig_st["blocked_frac"] + 0.15
+                            ):
+                                skip_align = True
+                        if not skip_align:
+                            cx2, cz2 = cand_cx2, cand_cz2
                 cx2, cz2, clr_overrides = self._clear_ranged_zone(
                     cx2, cz2, new_h0_deg, sh_sl, s_map, f_map,
                     hz2=hz2, dz2=dz2, hw_map=hw_map, hd_map=hd_map,

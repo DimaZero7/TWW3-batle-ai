@@ -115,3 +115,107 @@ def test_the_chain_answers_a_recorded_state(tmp_path):
     assert int(got.count) == len(parsed["orders"])
     for name, o in parsed["orders"].items():
         assert got.orders[name].kind == o["kind"], name
+
+
+def test_hold_face_no_spin_guard():
+    """Fix A: HOLD(face=...) without width must NOT call move_formation on a moving unit or within +-25 deg,
+    must defer >25 deg turns until stationary on the next tick, and must keep order.width untouched."""
+    lua = lua_runtime()
+    script = r"""
+    function()
+        local calls = {}
+        local fake_orders_text = nil
+        package.loaded['apps.orders.adapter'] = {
+            take_control = function(_, u) return {u = u} end,
+            set_fire_at_will = function() end,
+            set_guard = function() end,
+            halt = function(uc) calls[#calls + 1] = {op = 'halt', u = uc.u.name} end,
+            move_formation = function(uc, pos, face, width, run)
+                calls[#calls + 1] = {op = 'move_formation', u = uc.u.name, face = face, width = width}
+            end,
+            move = function(uc) calls[#calls + 1] = {op = 'move', u = uc.u.name} end,
+            attack_melee = function(uc) calls[#calls + 1] = {op = 'attack_melee', u = uc.u.name} end,
+            attack_ranged = function(uc) calls[#calls + 1] = {op = 'attack_ranged', u = uc.u.name} end,
+            stop_firing = function(uc) calls[#calls + 1] = {op = 'stop_firing', u = uc.u.name} end,
+            skirmish_active = function() return nil end,
+            set_skirmish = function() end,
+        }
+        package.loaded['apps.bridge.exchange_adapter'] = {
+            remove = function() end,
+            write = function() return 'ok' end,
+            read = function() return fake_orders_text end,
+        }
+        package.loaded['apps.battle.winds'] = { read = function() return nil end }
+
+        local adapter = require('apps.bridge.adapter')
+        local ustate = {bearing = 93.0, moving = true}
+        local fake_u = {
+            name = 'own_gsword_1',
+            number_of_men_alive = function() return 100 end,
+            is_routing = function() return false end,
+            is_shattered = function() return false end,
+            ammo_left = function() return 0 end,
+            missile_range = function() return 0 end,
+            is_in_melee = function() return false end,
+            bearing = function() return ustate.bearing end,
+            is_moving = function() return ustate.moving end,
+            position = function() return {get_x = function() return 0 end, get_z = function() return 0 end} end,
+            ordered_width = function() return 24 end,
+            owned_non_passive_special_abilities = function() return {} end,
+        }
+        local h = adapter.start({
+            army = {},
+            own = {{name = 'own_gsword_1', unit = fake_u}},
+            enemies = {},
+            vector = function(x, z) return {x = x, z = z} end,
+            rows = function() return {{n = 'own_gsword_1', mv = ustate.moving, b = ustate.bearing}} end,
+            meta = {batch = 'b1'},
+            emit = function() end,
+            now_ms = function() return 1000 end,
+            model_ms = function() return 1000 end,
+        })
+        local function tick(move_n, line)
+            calls = {}
+            h.decide()
+            fake_orders_text = "tww3_bai_nn_orders 1\nmove " .. move_n .. "\nbatch b1\nmode chain\n" .. line .. "\nend\n"
+            h.poll()
+            return calls
+        end
+
+        -- 1. Moving unit b=93 receiving hold face 93.93 -> halt ONLY (NO move_formation spin!)
+        ustate.bearing, ustate.moving = 93.0, true
+        local c1 = tick(1, "unit own_gsword_1 hold face 93.93")
+        assert(#c1 == 1 and c1[1].op == 'halt', "Case 1 expected halt, got " .. (#c1 > 0 and c1[1].op or "none"))
+
+        -- 2. Stationary unit b=93 receiving hold face 110 (diff=17 <= 25) -> halt ONLY (NO move_formation!)
+        ustate.bearing, ustate.moving = 93.0, false
+        local c2 = tick(2, "unit own_gsword_1 hold face 110.00")
+        assert(#c2 == 1 and c2[1].op == 'halt', "Case 2 expected halt, got " .. (#c2 > 0 and c2[1].op or "none"))
+
+        -- 3. Moving unit b=93 receiving hold face 180 (diff=87 > 25) -> tick 3 halts cleanly,
+        --    then tick 4 once stationary turns smoothly in place via move_formation!
+        ustate.bearing, ustate.moving = 93.0, true
+        local c3 = tick(3, "unit own_gsword_1 hold face 180.00")
+        assert(#c3 == 1 and c3[1].op == 'halt', "Case 3 expected halt while moving, got " .. (#c3 > 0 and c3[1].op or "none"))
+        ustate.bearing, ustate.moving = 93.0, false
+        local c4 = tick(4, "unit own_gsword_1 hold face 180.00")
+        assert(#c4 == 1 and c4[1].op == 'move_formation' and math.abs(c4[1].face - 180.0) < 0.01,
+            "Case 4 expected move_formation once stationary, got " .. (#c4 > 0 and c4[1].op or "none"))
+
+        -- 4. Explicit order.width on hold stays untouched (calls move_formation)
+        ustate.bearing, ustate.moving = 180.0, false
+        local c5 = tick(5, "unit own_gsword_1 hold face 180.00 width 40.0")
+        assert(#c5 == 1 and c5[1].op == 'move_formation' and math.abs(c5[1].width - 40.0) < 0.01,
+            "Case 5 expected move_formation for width change, got " .. (#c5 > 0 and c5[1].op or "none"))
+        return true
+    end
+    """
+    # Preload real bridge modules so adapter can require services/json/value
+    load = lua.eval("function(src, name) return assert(loadstring(src, '@' .. name)) end")
+    preload = lua.globals().package.preload
+    for mod, src in bundle.collect(config.LUA, "apps.bridge.adapter"):
+        if mod not in ("apps.orders.adapter", "apps.bridge.exchange_adapter", "apps.battle.winds"):
+            preload[mod] = load(src, mod)
+    fn = lua.eval(script)
+    assert fn() is True
+

@@ -328,15 +328,20 @@ class NavMap:
         )
         nom_in_pit = (self._h_arr is not None) and (h_nom < h_start - PIT_DROP_THRESH_M)
 
-        # Quick nominal check: expand lateral search to +-120m when nominal target sits in a deep pit or cliff!
+        d_nom_ec = math.hypot(ex - zx0, ez - zz0)
+        # Quick nominal check: LM assaults across valleys (never expands to +-120m pit avoidance);
+        # LR caps pit lateral search to +-90m and rejects candidates >35m further from enemy than nominal!
         nom_st = self.corridor_stats((sx, sz), (zx0, zz0), h0_deg, half_w=half_w, n_rays=7, step_m=10.0, r_m=4.0, margin=20.0)
         nom_blk = self.frames_blocked(zx0, zz0, h0_deg, s_off, f_off, r_m=r_m, margin=margin)
-        if nom_in_pit:
-            df_grid = (-60.0, -40.0, -20.0, 0.0, 20.0, 40.0)
-            ds_grid = (-120.0, -90.0, -60.0, -40.0, 0.0, 40.0, 60.0, 90.0, 120.0)
-        elif mode == "LM":
+        if mode == "LM":
             df_grid = (0.0, -20.0, -40.0)
             ds_grid = (0.0, -30.0, 30.0, -60.0, 60.0) if (nom_st["cliff_bisects"] or nom_blk) else (0.0, -30.0, 30.0)
+        elif nom_in_pit:
+            df_grid = (-60.0, -40.0, -20.0, 0.0, 20.0, 40.0)
+            if mode == "LR":
+                ds_grid = (-90.0, -60.0, -40.0, 0.0, 40.0, 60.0, 90.0)
+            else:
+                ds_grid = (-120.0, -90.0, -60.0, -40.0, 0.0, 40.0, 60.0, 90.0, 120.0)
         else:
             df_grid = (-40.0, -20.0, 0.0, 20.0, 40.0)
             ds_grid = (
@@ -348,7 +353,7 @@ class NavMap:
         best_score = -1e18
         best_res = None
         min_fwd_allowed = -8.0 if d_nom_fwd <= 12.0 else max(0.0, min(12.0, d_nom_fwd * 0.25))
-        max_ec_slack = 30.0 if nom_in_pit else 10.0
+        max_ec_slack = 30.0 if (nom_in_pit and mode != "LM") else 10.0
 
         for df in df_grid:
             for ds in ds_grid:
@@ -363,6 +368,8 @@ class NavMap:
                     continue
                 d_cand_ec = math.hypot(ex - cx_c, ez - cz_c)
                 if d_cand_ec > d_start_ec + max_ec_slack:
+                    continue
+                if mode == "LR" and nom_in_pit and d_cand_ec > d_nom_ec + 35.0:
                     continue
                 # Face Ec from candidate if shifted laterally > 25m
                 if abs(ds) >= 25.0 and d_cand_ec > 25.0:
@@ -382,14 +389,18 @@ class NavMap:
                 cst = self.corridor_stats((sx, sz), (cx_c, cz_c), h_c, half_w=half_w, n_rays=7, step_m=10.0, r_m=4.0, margin=20.0)
                 corridor_pen = -260.0 * cst["bisect_frac"] - 180.0 * cst["blocked_frac"]
 
-                # Elevation scoring: reward ridge/high ground, strongly penalize valley traps & deep pits
-                elev_score = 1.8 * (h_cand - h_start)
-                if h_cand < h_ref - VALLEY_DROP_THRESH_M:
-                    elev_score -= 4.5 * ((h_ref - VALLEY_DROP_THRESH_M) - h_cand)
-                if self._h_arr is not None:
-                    pit_drop = max(0.0, (h_start - PIT_DROP_THRESH_M) - h_cand)
-                    if pit_drop > 0.0:
-                        elev_score -= 10.0 * pit_drop
+                if mode == "LM":
+                    # Assaulting across a valley to kill the enemy: mild elevation tie-break only (no pit/valley avoidance)
+                    elev_score = 0.4 * (h_cand - h_start)
+                else:
+                    # Elevation scoring: reward ridge/high ground, strongly penalize valley traps & deep pits
+                    elev_score = 1.8 * (h_cand - h_start)
+                    if h_cand < h_ref - VALLEY_DROP_THRESH_M:
+                        elev_score -= 4.5 * ((h_ref - VALLEY_DROP_THRESH_M) - h_cand)
+                    if self._h_arr is not None:
+                        pit_drop = max(0.0, (h_start - PIT_DROP_THRESH_M) - h_cand)
+                        if pit_drop > 0.0:
+                            elev_score -= 10.0 * pit_drop
 
                 # Range reach preference for LR: mildly prefer keeping shooters in range of target
                 rng_pen = 0.0

@@ -265,14 +265,37 @@ function M.start(opts)
         if order.kind ~= 'attack' then duty[it.name] = nil end
         guard[it.name] = nil
         stall[it.name] = nil
-        if (order.face or order.width) and order.kind ~= 'attack' and formation(it, order) then
+        -- Guard against 180-deg backward spin on HOLD(face=...) without width:
+        -- calling move_formation(u:position(), face) on a moving unit (which already stepped past u:position())
+        -- spins it 180 deg backwards to walk back 3m; calling it when already facing within +-25 deg is churn.
+        -- Halt cleanly instead; if moving and a real turn (>25 deg) is needed, defer face so the next tick
+        -- turns smoothly in place once stationary.
+        local skip_hold_form = false
+        local defer_hold_face = false
+        if order.kind == 'hold' and order.face and not order.width then
+            local cur_b = read(function() return it.unit:bearing() end)
+            local row = seen[it.name]
+            local moving = (row and row.mv == true) or (read(function() return it.unit:is_moving() end) == true)
+            local diff = nil
+            if value.finite(order.face) and value.finite(cur_b) then
+                diff = math.abs((order.face - cur_b + 180) % 360 - 180)
+            end
+            if (diff and diff <= 25) or moving then
+                skip_hold_form = true
+                if moving and (not diff or diff > 25) then
+                    defer_hold_face = true
+                end
+            end
+        end
+        if not skip_hold_form and (order.face or order.width) and order.kind ~= 'attack' and formation(it, order) then
             -- a held shooter is aimed as under any hold (not under the chain: the companion aims it)
             if order.kind == 'hold' and not handle.chain then guard[it.name] = {} end
             return 'given'
         end
+        local deferred = defer_hold_face and {kind = 'hold', run = false, stop_fire = order.stop_fire} or nil
         if order.kind == 'hold' and order.stop_fire then
             orders.stop_firing(uc)
-            return 'given'
+            return 'given', deferred
         end
         if order.kind == 'hold' and handle.chain then
             -- Under the chain a hold is the simulator's: stand and fire at will, no target of the bridge's (08.11:
@@ -280,7 +303,7 @@ function M.start(opts)
             -- of 40 without a shot). A shooter shooting standing is not halted (a halt restarts its aim).
             if shooter(it.unit) and services.firing(seen[it.name], recent(it.name)) then
                 orders.set_fire_at_will(uc, true)
-                return 'kept'
+                return 'kept', deferred
             end
             orders.halt(uc)
             orders.set_fire_at_will(uc, true)
@@ -294,7 +317,7 @@ function M.start(opts)
                 duty[it.name] = {engine = tg}
                 handle.aims_kept = handle.aims_kept + 1
                 opts.emit('nn_hold', {t = opts.now_ms(), u = it.name, action = 'keep', tg = tg})
-                return 'kept'
+                return 'kept', deferred
             end
             orders.halt(uc)
             orders.set_fire_at_will(uc, true)
@@ -323,7 +346,7 @@ function M.start(opts)
                 end
             end
         end
-        return 'given'
+        return 'given', deferred
     end
 
     local function effects(rows)
@@ -525,8 +548,8 @@ function M.start(opts)
                 order = {kind = 'hold', run = false}
             end
         end
-        local status = give(it, order)
-        if status ~= 'unknown_target' then current[it.name] = order end
+        local status, stored = give(it, order)
+        if status ~= 'unknown_target' then current[it.name] = stored or order end
         handle.regiven = handle.regiven + 1
         opts.emit('nn_rally', {t = opts.now_ms(), u = it.name, k = order.kind, x = order.x, z = order.z,
             tg = order.target, run = order.run, status = status})
@@ -607,8 +630,8 @@ function M.start(opts)
             elseif order and not up then
                 row.skipped = row.skipped + 1
             elseif order and services.changed(current[it.name], order, shooter(it.unit)) then
-                local status = give(it, order)
-                if status ~= 'unknown_target' then current[it.name], lost[it.name] = order, nil end
+                local status, stored = give(it, order)
+                if status ~= 'unknown_target' then current[it.name], lost[it.name] = stored or order, nil end
                 if status ~= 'kept' then handle.given = handle.given + 1 end
                 row.orders[#row.orders + 1] = {u = it.name, k = order.kind, x = order.x, z = order.z,
                     tg = order.target, run = order.run, status = status}

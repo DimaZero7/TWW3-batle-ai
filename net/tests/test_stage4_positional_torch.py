@@ -709,7 +709,8 @@ def test_9_battle_polish_and_positional_fixes(tmp_path, monkeypatch):
         ]
         assert len(angled_live) >= 2, f"Expected 18m corridors on {pname} in live deploy.py, got {angled_live}"
 
-    # 5. Pit avoidance steers away from a -25m lowland pit onto higher flank ground (both LR and LM!)
+    # 5. Pit avoidance: LR steers away from -25m lowland pit onto higher flank (capped <=90m & d_cand_ec <= d_nom_ec+35m),
+    # while LM assaults straight across the valley without sideways pit-drift (Fix C)!
     H_pit = np.full((1025, 1025), 220.0, dtype=np.float64)
     B_pit = np.zeros((1025, 1025), dtype=np.uint8)
     # Create a -25m deep river pit across center z in [-65..+65] (iz=447..577), x in [-60..+120] (ix=452..632),
@@ -718,15 +719,20 @@ def test_9_battle_polish_and_positional_fixes(tmp_path, monkeypatch):
     H_pit[340:440, 452:633] = 230.0
     H_pit[585:685, 452:633] = 230.0
     nav_pit = NAV.NavMap(blocked=(B_pit, -512.0, -512.0, 1.0), heights=(H_pit, -512.0, -512.0, 1.0))
-    for mode in ("LR", "LM"):
-        rx, rz, _, info_pit = nav_pit.refine_zone(
-            (-180.0, 0.0), (20.0, 0.0, 90.0), (200.0, 0.0),
-            [-40.0, 0.0, 40.0], [0.0, 0.0, 0.0], mode=mode,
-        )
-        assert nav_pit.height_at(rx, rz) >= 215.0, (
-            f"Pit avoidance ({mode}) failed to escape -25m pit (h={nav_pit.height_at(rx, rz):.1f} at ({rx:.1f},{rz:.1f}), info={info_pit})"
-        )
-        assert abs(rz) >= 60.0, f"Expected lateral flank shift around pit ({mode}), got z={rz:.1f}"
+    rx_lr, rz_lr, _, info_lr = nav_pit.refine_zone(
+        (-180.0, 0.0), (20.0, 0.0, 90.0), (200.0, 0.0),
+        [-40.0, 0.0, 40.0], [0.0, 0.0, 0.0], mode="LR",
+    )
+    assert nav_pit.height_at(rx_lr, rz_lr) >= 215.0, (
+        f"Pit avoidance (LR) failed to escape -25m pit (h={nav_pit.height_at(rx_lr, rz_lr):.1f} at ({rx_lr:.1f},{rz_lr:.1f}), info={info_lr})"
+    )
+    assert 60.0 <= abs(rz_lr) <= 90.5, f"Expected LR lateral flank shift in [60,90]m around pit, got z={rz_lr:.1f}"
+    assert math.hypot(200.0 - rx_lr, 0.0 - rz_lr) <= math.hypot(200.0 - 20.0, 0.0) + 35.1
+    rx_lm, rz_lm, _, info_lm = nav_pit.refine_zone(
+        (-180.0, 0.0), (20.0, 0.0, 90.0), (200.0, 0.0),
+        [-40.0, 0.0, 40.0], [0.0, 0.0, 0.0], mode="LM",
+    )
+    assert abs(rz_lm) <= 30.5, f"LM assault must NOT drift sideways out of lane for pit avoidance, got z={rz_lm:.1f} ({info_lm})"
 
     # 6. ROLL_UP_FLANK is masked out when NO free G0 flankers exist while enemy fast units keep G3 on guard!
     st6, card6, maps6 = BR.build_showcase_batch(1, per_side=20, map_name="ksl_plains_01", P=P, device="cpu", attacker=1)
@@ -2263,6 +2269,173 @@ def test_5_combat_fixes_taken_ls_g2_g3_retire_rollup():
     assert tr5.last_rollup_t == 100.0 and tr5_cl.last_rollup_t == 140.0
     assert 6 in O1B.POSITIONAL_ZONE_MANEUVERS
     assert LN.LM_DESTROY_GAP_M == 75.0
+
+
+def test_stage4_spin_cliff_leash_pit_fixes():
+    """Regression suite for Fixes B, C, D:
+      - Fix B: Row-2 infantry leash uses 110m on verb='destroy' vs 60m on verb='hold', keeping too_fast unchanged.
+      - Fix C: ksl_plains_01 LM never drifts sideways for pits; LR caps pit drift to <=90m and <=d_nom_ec+35m.
+      - Fix D: gen_mountains_01 G2 cliff-LOS preservation (ds_align skipped if cliff ahead + _clear_ranged_zone avoids cliff shadow).
+    """
+    from net.common import branch_rollout as BR
+    from net.operative import nav as NAV, opside as OS
+    from net.tactic import decide as DC, raw as TR
+    from net.unit import scripts as SC
+    from sim import params as PR
+
+    P = PR.load()
+
+    # --- Fix B: infantry leash 60m (hold) vs 110m (destroy), too_fast unchanged ---
+    st_b, card_b, maps_b = BR.build_showcase_batch(1, per_side=12, map_name="flat", P=P, device="cpu", attacker=1)
+
+    class _KeepPlayerB:
+        def __call__(self, view):
+            return {
+                "skill": view.order["skill"].clone(),
+                "target": view.order["tgt"].clone(),
+                "side": view.order["side"].clone(),
+                **view.frames(),
+            }
+
+    ctrl_b = BR.StackController(st_b, card_b, P, _KeepPlayerB(), att=[1], map_names=maps_b, visible=True)
+    raw_b = ctrl_b.seer.raw(st_b)
+    ctrl_b.tick_tactic(st_b, raw_b)
+    g0_sl = ctrl_b.tac.mine[0].nonzero()[:, 0].tolist()
+    en_sl = ((st_b.u["side"][0] == 2) & (st_b.u["men"][0] > 0) & ~st_b.u["lord"][0]).nonzero()[:, 0].tolist()
+    u_r2, u_vfar, u_fast_ch = g0_sl[0], g0_sl[1], g0_sl[2]
+    e_inf, e_wolf = en_sl[0], en_sl[1]
+    I = TR.I
+    rb = raw_b.clone()
+    rb[0, :, I["m"]] = 0.0
+    rb[0, :, I["r"]] = 0.0
+    rb[0, :, I["vis"]] = 1.0
+    rb[0, :, I["front"]] = 20.0
+    rb[0, :, I["depth"]] = 8.0
+    rb[0, :, I["b"]] = 0.0
+    # u_r2 at z=0 -> e_inf at z=95 -> edge_d ~ 87m (>60m hold, <=110m destroy!)
+    # u_vfar at z=-35 -> e_inf at z=95 -> edge_d ~ 122m (>110m even on destroy!)
+    # u_fast_ch at z=0 -> e_wolf at z=50 (run=9.0 > 1.45*3.4, edge_d ~ 42m > 35m -> cancelled on BOTH!)
+    rb[0, u_r2, I["x"]] = 0.0;      rb[0, u_r2, I["z"]] = 0.0;    rb[0, u_r2, I["run"]] = 3.4
+    rb[0, u_vfar, I["x"]] = 0.0;    rb[0, u_vfar, I["z"]] = -35.0; rb[0, u_vfar, I["run"]] = 3.4
+    rb[0, u_fast_ch, I["x"]] = 0.0; rb[0, u_fast_ch, I["z"]] = 0.0; rb[0, u_fast_ch, I["run"]] = 3.4
+    rb[0, e_inf, I["x"]] = 0.0;     rb[0, e_inf, I["z"]] = 95.0;  rb[0, e_inf, I["run"]] = 3.4
+    rb[0, e_wolf, I["x"]] = 0.0;    rb[0, e_wolf, I["z"]] = 50.0; rb[0, e_wolf, I["run"]] = 9.0
+
+    # Under verb='hold': u_r2 (87m > 60m) is leashed!
+    ctrl_b.tac.order[0].zero_()
+    ctrl_b.tac.order[0, DC.VERBS.index("hold")] = 1.0
+    ctrl_b.tac.skill[0, u_r2] = SC.ATTACK; ctrl_b.tac.tgt[0, u_r2] = e_inf
+    ctrl_b.tac.tick(rb, card_b, P.map_half, now=5.0, rows=ctrl_b.wrap._rows(0))
+    assert int(ctrl_b.tac.tgt[0, u_r2].item()) == -1 and int(ctrl_b.tac.skill[0, u_r2].item()) == SC.HOLD
+
+    # Under verb='destroy': u_r2 (87m <= 110m) is KEPT, u_vfar (122m > 110m) & u_fast_ch (fast wolf) are CANCELLED!
+    ctrl_b.tac.order[0].zero_()
+    ctrl_b.tac.order[0, DC.VERBS.index("destroy")] = 1.0
+    ctrl_b.tac.skill[0, u_r2] = SC.ATTACK;      ctrl_b.tac.tgt[0, u_r2] = e_inf
+    ctrl_b.tac.skill[0, u_vfar] = SC.ATTACK;    ctrl_b.tac.tgt[0, u_vfar] = e_inf
+    ctrl_b.tac.skill[0, u_fast_ch] = SC.ATTACK; ctrl_b.tac.tgt[0, u_fast_ch] = e_wolf
+    ctrl_b.tac.tick(rb, card_b, P.map_half, now=10.0, rows=ctrl_b.wrap._rows(0))
+    assert int(ctrl_b.tac.tgt[0, u_r2].item()) == e_inf and int(ctrl_b.tac.skill[0, u_r2].item()) == SC.ATTACK
+    assert int(ctrl_b.tac.tgt[0, u_vfar].item()) == -1 and int(ctrl_b.tac.skill[0, u_vfar].item()) == SC.HOLD
+    assert int(ctrl_b.tac.tgt[0, u_fast_ch].item()) == -1 and int(ctrl_b.tac.skill[0, u_fast_ch].item()) == SC.HOLD
+
+    # --- Fix C: ksl_plains_01 LM never drifts sideways for river pit; LR caps distance inflation <= 35m ---
+    nav_ksl = NAV.load_nav_map("ksl_plains_01")
+    assert nav_ksl is not None and nav_ksl.has_terrain
+    s_k = [-60.0, -30.0, 0.0, 30.0, 60.0]
+    f_k = [0.0, 0.0, 0.0, 0.0, 0.0]
+    # Assault across ksl_plains_01 lowland river/valley toward east enemy cluster (heading=90)
+    rx_k, rz_k, _, info_k = nav_ksl.refine_zone(
+        (-160.0, 0.0), (0.0, 0.0, 90.0), (160.0, 0.0), s_k, f_k, mode="LM",
+    )
+    assert abs(rz_k) <= 60.5, f"ksl_plains_01 LM drifted sideways ({rz_k:.1f}m): {info_k}"
+    # Synthetic deep pit where nominal LR is only 60m from enemy -> +-90m sideways would inflate dist by +48m (>35m) -> rejected!
+    H_c = np.full((1025, 1025), 220.0, dtype=np.float32)
+    B_c = np.zeros((1025, 1025), dtype=np.uint8)
+    H_c[420:605, 450:620] = 190.0  # -30m pit covering z in [-92..+92]
+    nav_c = NAV.NavMap(blocked=(B_c, -512.0, -512.0, 1.0), heights=(H_c, -512.0, -512.0, 1.0))
+    rx_c, rz_c, _, _ = nav_c.refine_zone(
+        (-120.0, 0.0), (40.0, 0.0, 90.0), (100.0, 0.0), [-30.0, 0.0, 30.0], [0.0, 0.0, 0.0], mode="LR",
+    )
+    d_nom_c = math.hypot(100.0 - 40.0, 0.0)
+    d_res_c = math.hypot(100.0 - rx_c, 0.0 - rz_c)
+    assert d_res_c <= d_nom_c + 35.1, f"LR pit shift inflated enemy distance by {d_res_c - d_nom_c:.1f}m > 35m!"
+
+    # --- Fix D: G2 cliff-LOS preservation in _clear_ranged_zone & ds_align ---
+    # Synthetic mountain ridge directly ahead of (x=0, z=0) along heading=90 (+x): cliff at x in [30..75], z in [-40..+40]
+    # while open firing lane exists at z >= +70 (s <= -70 at heading=90 -> x=cx+f, z=cz-s).
+    H_d = np.full((1025, 1025), 200.0, dtype=np.float32)
+    B_d = np.zeros((1025, 1025), dtype=np.uint8)
+    # In NavMap: ix = x - (-512), iz = z - (-512). Put cliff at x in [30..75] (ix=542..587), z in [-40..+40] (iz=472..552).
+    B_d[472:553, 542:588] = 1
+    H_d[472:553, 542:588] = 270.0
+    nav_d = NAV.NavMap(blocked=(B_d, -512.0, -512.0, 1.0), heights=(H_d, -512.0, -512.0, 1.0))
+    st_d, card_d, maps_d = BR.build_showcase_batch(1, per_side=12, map_name="flat", P=P, device="cpu", attacker=1)
+    ctrl_d = BR.StackController(st_d, card_d, P, _KeepPlayerB(), att=[1], map_names=maps_d, visible=True)
+    raw_d = ctrl_d.seer.raw(st_d)
+    ctrl_d.tick_tactic(st_d, raw_d)
+    ctrl_d.level.geo.nav = nav_d
+    ctrl_d.level.geo.blocked = (B_d, -512.0, -512.0, 1.0)
+    sh_slots = [0, 1, 2]
+    s_map = {0: -20.0, 1: 0.0, 2: 20.0}
+    f_map = {0: 0.0, 1: 0.0, 2: 0.0}
+    # G2 placed at (x=-5, z=0) facing east (h=90): ground at x=-5 is passable, BUT cliff sits directly ahead at x=30..75!
+    cx_clr, cz_clr, _ = ctrl_d.level.geo._clear_ranged_zone(-5.0, 0.0, 90.0, sh_slots, s_map, f_map, max_fwd_off=15.0)
+    st_before = nav_d.corridor_stats((-5.0, 0.0), (85.0, 0.0), 90.0, half_w=60.0)
+    st_after = nav_d.corridor_stats((cx_clr, cz_clr), (cx_clr + 90.0, cz_clr), 90.0, half_w=60.0)
+    assert st_after["bisect_frac"] < st_before["bisect_frac"], (
+        f"_clear_ranged_zone failed to shift G2 off cliff shadow: before={st_before['bisect_frac']:.2f}, after={st_after['bisect_frac']:.2f}"
+    )
+
+    # Also verify ds_align skip inside _apply:
+    # Put G0 frames at s=+95 (z=-95 at h=90, behind a cliff placed at z in [-140..-60]),
+    # while G2 sits on the open center-left lane (z=+110, clear of cliff) -> _apply must NOT pull G2 behind the cliff!
+    B_d2 = np.zeros((1025, 1025), dtype=np.uint8)
+    H_d2 = np.full((1025, 1025), 200.0, dtype=np.float32)
+    # Cliff at x in [30..75] (ix=542..587), z in [-135..-55] (iz=377..457)
+    B_d2[377:458, 542:588] = 1
+    H_d2[377:458, 542:588] = 270.0
+    nav_d2 = NAV.NavMap(blocked=(B_d2, -512.0, -512.0, 1.0), heights=(H_d2, -512.0, -512.0, 1.0))
+    ctrl_d.level.geo.nav = nav_d2
+    ctrl_d.level.geo.blocked = (B_d2, -512.0, -512.0, 1.0)
+    r0_sl = ctrl_d.tac.mine[0].nonzero()[:, 0].tolist()
+    r2_sl = ctrl_d.tac.mine[2].nonzero()[:, 0].tolist()
+    for si in r0_sl:
+        ctrl_d.tac.fr["s"][0, si] = 95.0
+        ctrl_d.tac.fr["f"][0, si] = 0.0
+        ctrl_d.tac.fr_on[0, si] = True
+    for k_i, si in enumerate(r2_sl):
+        ctrl_d.tac.fr["s"][2, si] = (k_i - len(r2_sl) / 2.0) * 26.0
+        ctrl_d.tac.fr["f"][2, si] = 0.0
+        ctrl_d.tac.fr_on[2, si] = True
+    ctrl_d.tac.cx[0], ctrl_d.tac.cz[0], ctrl_d.tac.heading[0] = 40.0, 0.0, 90.0
+    ctrl_d.tac.cx[2], ctrl_d.tac.cz[2], ctrl_d.tac.heading[2] = -10.0, 0.0, 90.0
+    # Put live G0 around x=40, z=0 and enemies far east at x=220, z=0
+    rd = raw_d.clone()
+    for si in r0_sl:
+        rd[0, si, I["x"]] = 40.0; rd[0, si, I["z"]] = 0.0
+    for si in r2_sl:
+        rd[0, si, I["x"]] = -10.0; rd[0, si, I["z"]] = 0.0
+    en_d = ((st_d.u["side"][0] == 2) & (st_d.u["men"][0] > 0)).nonzero()[:, 0].tolist()
+    for ei in en_d:
+        rd[0, ei, I["x"]] = 220.0; rd[0, ei, I["z"]] = 0.0; rd[0, ei, I["vis"]] = 1.0
+    ctrl_d.level.geo._apply(ctrl_d.wrap, rd, 0, (40.0, 0.0, 90.0), ctrl_d.units, allow_ranged_retire=False)
+    # Compute final G2 world centroid: must remain clear of cliff shadow (NOT dragged onto z=-95 behind cliff!)
+    h2_f = float(ctrl_d.tac.heading[2].item()) * TR.DEG
+    c2_f, s2_f = math.cos(h2_f), math.sin(h2_f)
+    g2_wx = sum(
+        float(ctrl_d.tac.cx[2].item()) + float(ctrl_d.tac.fr["s"][2, si].item()) * c2_f + float(ctrl_d.tac.fr["f"][2, si].item()) * s2_f
+        for si in r2_sl
+    ) / len(r2_sl)
+    g2_wz = sum(
+        float(ctrl_d.tac.cz[2].item()) - float(ctrl_d.tac.fr["s"][2, si].item()) * s2_f + float(ctrl_d.tac.fr["f"][2, si].item()) * c2_f
+        for si in r2_sl
+    ) / len(r2_sl)
+    st_final = nav_d2.corridor_stats((g2_wx, g2_wz), (g2_wx + 90.0, g2_wz), 90.0, half_w=60.0)
+    assert st_final["bisect_frac"] <= 0.15, (
+        f"ds_align pulled G2 behind cliff! final=({g2_wx:.1f},{g2_wz:.1f}) bisect={st_final['bisect_frac']:.2f}"
+    )
+
 
 
 

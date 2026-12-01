@@ -327,13 +327,19 @@ class Tacticians:
                         S[..., TR.I["x"]], S[..., TR.I["z"]], S[..., TR.I["b"]],
                         S[..., TR.I["front"]], S[..., TR.I["depth"]],
                     )
+                    is_destroy_row = self.order[idx, DC.VERBS.index("destroy")] > 0.5  # [r]
+                    max_leash_d = torch.where(
+                        is_destroy_row,
+                        torch.full_like(is_destroy_row, 110.0, dtype=gap_mat.dtype),
+                        torch.full_like(is_destroy_row, 60.0, dtype=gap_mat.dtype),
+                    )                                                                  # [r]
                     if bool(att_l.any()):
                         tc_l = order["tgt"].clamp(min=0)
                         tg_l = S.gather(1, tc_l[..., None].expand(-1, -1, S.shape[-1]))
                         tgt_run = tg_l[..., TR.I["run"]]
                         tg_free = ~(tg_l[..., TR.I["m"]] > 0)
                         edge_d = gap_mat[k, s0, tc_l]
-                        too_far = edge_d > 60.0
+                        too_far = edge_d > max_leash_d[:, None]
                         too_fast = (tgt_run > 1.45 * own_run.clamp(min=0.1)) & (edge_d > 35.0)
                         leash_end = att_l & is_inf_u & me_free & tg_free & (too_far | too_fast)
                         if bool(leash_end.any()):
@@ -345,7 +351,7 @@ class Tacticians:
                     tg_k_free = ~(S[..., TR.I["m"]].gather(1, rr_sl_l) > 0)                  # [r, K]
                     tg_k_run = S[..., TR.I["run"]].gather(1, rr_sl_l)                        # [r, K]
                     edge_d_gk = gap_mat[k[:, :, None], s0[:, :, None], rr_sl_l[:, None, :]]  # [r, Gm, K]
-                    too_far_gk = edge_d_gk > 60.0
+                    too_far_gk = edge_d_gk > max_leash_d[:, None, None]
                     too_fast_gk = (tg_k_run[:, None, :] > 1.45 * own_run[:, :, None].clamp(min=0.1)) & (edge_d_gk > 35.0)
                     inf_leash_ok = ~(
                         on_my[:, :, None]
