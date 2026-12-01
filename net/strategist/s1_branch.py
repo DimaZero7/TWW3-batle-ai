@@ -77,7 +77,7 @@ ARCHETYPES_TRAIN: List[Dict[str, Any]] = [
     {"name": "tr_outranged_vs_art",   "own": "emp", "en": "skv", "own_rng": 0.37, "own_art": 0, "own_fast": 2, "en_rng": 0.35, "en_art": 3, "en_fast": 1, "task": "hold"},
     {"name": "tr_midrange_vs_skv",    "own": "emp", "en": "skv", "own_rng": 0.42, "own_art": 0, "own_fast": 2, "en_rng": 0.35, "en_art": 0, "en_fast": 2, "task": "hold", "rng_mode": "arch"},
     {"name": "tr_art_duel",           "own": "emp", "en": "skv", "own_rng": 0.37, "own_art": 3, "own_fast": 2, "en_rng": 0.30, "en_art": 2, "en_fast": 2, "task": "hold", "rng_mode": "arch"},
-    {"name": "tr_heavy_inf_attack",   "own": "emp", "en": "skv", "own_rng": 0.00, "own_art": 0, "own_fast": 3, "en_rng": 0.30, "en_art": 0, "en_fast": 1, "task": "destroy"},
+    {"name": "tr_heavy_inf_attack",   "own": "emp", "en": "skv", "own_rng": 0.32, "own_art": 0, "own_fast": 3, "en_rng": 0.30, "en_art": 0, "en_fast": 1, "task": "destroy"},
     {"name": "tr_cav_wing_hold",      "own": "emp", "en": "skv", "own_rng": 0.37, "own_art": 1, "own_fast": 4, "en_rng": 0.25, "en_art": 0, "en_fast": 3, "task": "hold"},
     {"name": "tr_def_vs_horde",       "own": "emp", "en": "skv", "own_rng": 0.37, "own_art": 0, "own_fast": 3, "en_rng": 0.10, "en_art": 0, "en_fast": 3, "task": "hold", "rng_mode": "arch"},
     {"name": "tr_xbow_hill_def",      "own": "emp", "en": "emp", "own_rng": 0.47, "own_art": 1, "own_fast": 1, "en_rng": 0.30, "en_art": 0, "en_fast": 2, "task": "hold", "rng_mode": "arch"},
