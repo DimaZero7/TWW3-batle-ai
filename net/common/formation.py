@@ -380,14 +380,26 @@ def _resolve_overlaps_local(
 ) -> None:
     """Fast pairwise local (s, f) overlap guard ensuring ZERO unit box overlaps (DP.errors == 0)
     and pairwise center separation >= `min_center_dist_m` (10 m)."""
+    def _pair_depth_clear(a: Mapping[str, Any], b: Mapping[str, Any]) -> float:
+        dba = abs(float(a.get("db", 0.0)))
+        dbb = abs(float(b.get("db", 0.0)))
+        extra = 0.0
+        if dba > 1e-3:
+            extra += 0.5 * float(a["w"]) * math.sin(math.radians(dba))
+        if dbb > 1e-3:
+            extra += 0.5 * float(b["w"]) * math.sin(math.radians(dbb))
+        return depth_clear_m + extra
+
     def _collides_other(idx_t: int, s_c: float, f_c: float, w_t: float) -> bool:
+        t_it = items[idx_t]
         for k, c in enumerate(items):
             if k == idx_t:
                 continue
             df_c = abs(f_c - c["f"])
             ds_c = abs(s_c - c["s"])
             need_c = max(0.5 * (w_t + c["w"]) + lat_gap_m, min_center_dist_m)
-            if (df_c < depth_clear_m and ds_c < need_c) or (math.hypot(ds_c, df_c) < min_center_dist_m):
+            d_clr = _pair_depth_clear(t_it, c)
+            if (df_c < d_clr and ds_c < need_c) or (math.hypot(ds_c, df_c) < min_center_dist_m):
                 return True
         return False
 
@@ -399,7 +411,8 @@ def _resolve_overlaps_local(
                 df = abs(a["f"] - b["f"])
                 ds = abs(a["s"] - b["s"])
                 need_s = max(0.5 * (a["w"] + b["w"]) + lat_gap_m, min_center_dist_m)
-                too_close = (df < depth_clear_m and ds < need_s) or (math.hypot(ds, df) < min_center_dist_m)
+                d_clr = _pair_depth_clear(a, b)
+                too_close = (df < d_clr and ds < need_s) or (math.hypot(ds, df) < min_center_dist_m)
                 if too_close:
                     pa, pb = a.get("prio", 2), b.get("prio", 2)
                     t_idx = j if pb >= pa else i
@@ -413,7 +426,7 @@ def _resolve_overlaps_local(
                     elif abs(c2) + 0.5 * target["w"] <= max_half_s and not _collides_other(t_idx, c2, target["f"], target["w"]):
                         target["s"] = c2
                     else:
-                        target["f"] = min(a["f"], b["f"]) - max(depth_clear_m, min_center_dist_m)
+                        target["f"] = min(a["f"], b["f"]) - max(d_clr, min_center_dist_m)
                     moved = True
         if not moved:
             break
@@ -643,45 +656,91 @@ def build_oblique_local(
     m_s_hi -= m_mid
     W_melee = max(m_s_hi - m_s_lo, 40.0)
 
-    # --- 3. Lord behind the hinge ---
+    # Clamp outer hammer before placing shooters so local cover uses final melee lateral positions
+    for it in items:
+        if it["role"] == "hammer":
+            lim_h = max(0.0, float(max_half_s) - 0.5 * it["w"] - 2.0)
+            it["s"] = max(-lim_h, min(lim_h, it["s"]))
+    m_s_lo = min(it["s"] - 0.5 * it["w"] for it in items)
+    m_s_hi = max(it["s"] + 0.5 * it["w"] for it in items)
+
+    all_melee_items = [
+        it for it in items
+        if it["role"] in ("refused", "hinge", "strike_r1", "strike_r2", "hammer")
+    ]
+
+    def _local_cover_f(sq: float) -> float:
+        """Rear-most local covering melee coordinate across ALL 5 oblique melee roles."""
+        if not all_melee_items:
+            return 0.0
+        cover = [
+            it["f"] for it in all_melee_items
+            if abs(it["s"] - sq) <= 0.5 * it["w"] + 12.0
+        ]
+        if cover:
+            return float(min(cover))
+        nearest = min(all_melee_items, key=lambda it: abs(it["s"] - sq))
+        return float(nearest["f"])
+
+    def _local_front_v4_f(sq: float) -> float:
+        """Forward-most local melee coordinate within +-18m+half_w (v4 depth reference)."""
+        if not all_melee_items:
+            return 0.0
+        near = [
+            it["f"] for it in all_melee_items
+            if abs(it["s"] - sq) <= 0.5 * it["w"] + 18.0
+        ]
+        if near:
+            return float(max(near))
+        nearest = min(all_melee_items, key=lambda it: abs(it["s"] - sq))
+        return float(nearest["f"])
+
+    def _collides_placed(sc: float, fc: float, wc: float, db_c: float = 0.0) -> bool:
+        extra_c = 0.5 * wc * math.sin(math.radians(abs(db_c))) if abs(db_c) > 1e-3 else 0.0
+        for it in items:
+            df_c = abs(fc - it["f"])
+            ds_c = abs(sc - it["s"])
+            need_c = max(0.5 * (wc + it["w"]) + 4.5, 10.0)
+            db_i = abs(float(it.get("db", 0.0)))
+            extra_i = 0.5 * float(it["w"]) * math.sin(math.radians(db_i)) if db_i > 1e-3 else 0.0
+            d_clr = 15.0 + extra_c + extra_i
+            if (df_c < d_clr and ds_c < need_c) or (math.hypot(ds_c, df_c) < 10.0):
+                return True
+        return False
+
+    # --- 3. Lord behind the hinge (resolved against melee before placing shooters) ---
     for i, u in enumerate(lord_units):
         items.append({
             "id": u["id"], "s": s_hinge + (i - (len(lord_units) - 1) / 2.0) * 10.0,
             "f": -25.0, "db": 0.0, "w": float(u["w"]), "role": "lord", "prio": 2,
         })
+    if lord_units:
+        _resolve_overlaps_local(items, max_half_s=max_half_s)
 
-    # --- 4. Direct-fire shooters pinned to open 18 m strike corridors at f = -24 m ---
+    # --- 4. Direct-fire shooters pinned to open 18 m strike corridors at >= 36 m behind local cover ---
+    # Keep 18m corridor lateral center s = cs and >= 37.4m behind local cover (buffer for +-2.8 deg WH3 bearing).
+    oblique_min_standoff_m = 37.4
+    oblique_target_standoff_m = 40.0
+    oblique_v4_depth_bound_m = 52.4
     rem_direct = list(direct_sh)
     for cs in corridor_s_list:
         if not rem_direct:
             break
         u_c = rem_direct.pop(0)
         w_c = min(float(u_c["w"]), 32.0)
+        f_cov_c = _local_cover_f(cs)
+        f_c = min(f_cov_c - oblique_min_standoff_m, -oblique_min_standoff_m)
         items.append({
-            "id": u_c["id"], "s": cs, "f": -CORRIDOR_SHOOTER_BACK_M,
+            "id": u_c["id"], "s": cs, "f": f_c,
             "db": 0.0, "w": w_c, "role": "direct_corridor", "prio": 2,
         })
 
-    # --- 5. All remaining shooters (rem_direct + arching) spread WIDELY from left wing to right wing of G0 ---
-    # Primary echelon: -30..-32 m behind LOCAL G0 front (-26 m behind refused wing);
-    # secondary shallow echelon (-44..-50 m from local front) ONLY where reserve/lord/corridor/width require it
-    # (NEVER -78..-108 m!).
+    # --- 5. All remaining shooters (rem_direct + arching) spread WIDELY behind local melee cover ---
+    # Target f_cover - 40m (hard minimum <= f_cover - 36m across ALL 5 melee roles: refused/hinge/strike_r1/
+    # strike_r2/hammer). When a nominal slot overlaps e.g. both strike_r1 (f=0) and hammer/strike_r2 (f=-26/-32),
+    # shift laterally to the nearest covered slot where BOTH f <= f_cover - 36m AND f >= max_near - 54m hold!
     rem_sh = rem_direct + arch_sh
     if rem_sh:
-        front_melee_items = [it for it in items if it["role"] in ("refused", "hinge", "strike_r1")]
-
-        def _local_front_f(sq: float) -> float:
-            if not front_melee_items:
-                return 0.0
-            cover = [
-                it["f"] for it in front_melee_items
-                if abs(it["s"] - sq) <= 0.5 * it["w"] + 12.0
-            ]
-            if cover:
-                return float(max(cover))
-            nearest = min(front_melee_items, key=lambda it: abs(it["s"] - sq))
-            return float(nearest["f"])
-
         sh_lo = max(-float(max_half_s) + 16.0, m_s_lo + 14.0)
         sh_hi = min(float(max_half_s) - 16.0, m_s_hi - 14.0)
         if sh_hi < sh_lo:
@@ -711,26 +770,84 @@ def build_oblique_local(
                 row_ss = [lo_r + idx_s * step_r for idx_s in range(k_r)]
             for u, sq in zip(row_u, row_ss):
                 wu = min(float(u["w"]), 30.0)
-                f_loc = _local_front_f(sq)
-                if ri == 0:
-                    back0 = 26.0 if f_loc <= -20.0 else 32.0
-                    f_cand = f_loc - back0
-                else:
-                    f_cand = f_loc - 48.0
-                # Check clearance against already-placed melee/lord/corridor/echelon-1 items laterally overlapping sq
-                for _ in range(3):
-                    blockers = [
-                        it["f"] for it in items
-                        if abs(it["s"] - sq) < 0.5 * (it["w"] + wu) + 5.0
-                        and abs(it["f"] - f_cand) < 16.0
-                    ]
-                    if not blockers:
-                        break
-                    f_cand = min(f_cand, min(blockers) - 18.0)
+                s_min_u = max(-float(max_half_s) + 0.5 * wu + 2.0, m_s_lo + 2.0)
+                s_max_u = min(float(max_half_s) - 0.5 * wu - 2.0, m_s_hi - 2.0)
+                if s_max_u < s_min_u:
+                    s_min_u, s_max_u = sh_lo, sh_hi
+
+                # Tier 1: search nearest covered lateral slot satisfying BOTH standoff (<= f_cover - 37.4m)
+                # AND v4 local-front depth (>= max_near - 52.4m) with zero collisions.
+                # For 2-echelon narrow mountain passes, bound lateral search to +-42m so shooters stay evenly spread!
+                best_t1: Optional[Tuple[float, float, float]] = None
+                sq_clamped = max(s_min_u, min(s_max_u, sq))
+                t1_rad = (s_max_u - s_min_u) if len(sh_echelons) == 1 else 42.0
+                t1_lo = max(s_min_u, sq_clamped - t1_rad)
+                t1_hi = min(s_max_u, sq_clamped + t1_rad)
+                n_steps = max(1, int(round((t1_hi - t1_lo) / 2.0)))
+                cand_ss = [t1_lo + (t1_hi - t1_lo) * (k / float(n_steps)) for k in range(n_steps + 1)]
+                cand_ss.append(sq_clamped)
                 is_dir = bool(u["direct"])
-                db_u = (-OBLIQUE_POCKET_ANGLE_DEG) if (is_dir and sq <= s_hinge + 30.0) else 0.0
+                for sc in cand_ss:
+                    f_cov = _local_cover_f(sc)
+                    f_v4 = _local_front_v4_f(sc)
+                    f_hi_ok = f_cov - oblique_min_standoff_m
+                    f_lo_ok = f_v4 - oblique_v4_depth_bound_m
+                    if f_hi_ok < f_lo_ok - 1e-6:
+                        continue
+                    db_cand = (-OBLIQUE_POCKET_ANGLE_DEG) if (is_dir and sc <= s_hinge + 30.0) else 0.0
+                    f_pref = f_cov - (oblique_target_standoff_m if ri == 0 else 56.0)
+                    f_try_list = [
+                        max(f_lo_ok, min(f_hi_ok, f_pref)),
+                        f_hi_ok,
+                        max(f_lo_ok, min(f_hi_ok, f_cov - 44.0)),
+                        max(f_lo_ok, min(f_hi_ok, f_cov - 48.0)),
+                        f_lo_ok,
+                    ]
+                    for fc in f_try_list:
+                        if fc > f_hi_ok + 1e-6 or fc < f_lo_ok - 1e-6:
+                            continue
+                        if _collides_placed(sc, fc, wu, db_cand):
+                            continue
+                        cost = (sc - sq_clamped) ** 2 + 2.0 * (fc - f_pref) ** 2
+                        if best_t1 is None or cost < best_t1[0]:
+                            best_t1 = (cost, sc, fc)
+                            break
+
+                if best_t1 is not None:
+                    _, sq_use, f_cand = best_t1
+                else:
+                    # Tier 2 (narrow/2-row mountain pass fallback): preserve nominal spread & hard >= 37.4m standoff
+                    sq_use = sq_clamped
+                    f_cov = _local_cover_f(sq_use)
+                    f_cand = f_cov - (oblique_target_standoff_m if ri == 0 else 56.0)
+                    f_cand = min(f_cand, f_cov - oblique_min_standoff_m)
+                    db_cand = (-OBLIQUE_POCKET_ANGLE_DEG) if (is_dir and sq_use <= s_hinge + 30.0) else 0.0
+                    extra_u = 0.5 * wu * math.sin(math.radians(abs(db_cand))) if abs(db_cand) > 1e-3 else 0.0
+                    for _ in range(5):
+                        blockers = [
+                            it["f"] - (
+                                15.5 + extra_u + (
+                                    0.5 * float(it["w"]) * math.sin(math.radians(abs(float(it.get("db", 0.0)))))
+                                    if abs(float(it.get("db", 0.0))) > 1e-3 else 0.0
+                                )
+                            )
+                            for it in items
+                            if abs(it["s"] - sq_use) < 0.5 * (it["w"] + wu) + 5.0
+                            and abs(it["f"] - f_cand) < (
+                                15.5 + extra_u + (
+                                    0.5 * float(it["w"]) * math.sin(math.radians(abs(float(it.get("db", 0.0)))))
+                                    if abs(float(it.get("db", 0.0))) > 1e-3 else 0.0
+                                )
+                            )
+                        ]
+                        if not blockers:
+                            break
+                        f_cand = min(f_cand, min(blockers))
+                    f_cand = min(f_cand, f_cov - oblique_min_standoff_m)
+
+                db_u = (-OBLIQUE_POCKET_ANGLE_DEG) if (is_dir and sq_use <= s_hinge + 30.0) else 0.0
                 items.append({
-                    "id": u["id"], "s": sq, "f": f_cand,
+                    "id": u["id"], "s": sq_use, "f": f_cand,
                     "db": db_u, "w": wu,
                     "role": "hinge_pocket" if is_dir else "arching",
                     "prio": 2,
@@ -1113,6 +1230,17 @@ def repair_g2_cliff_split(
     half_d = float(own_zone["depth"]) / 2.0 - float(edge_pad)
 
     (g0_fx, g0_fz), (g0_ax, g0_az), f_front, f_all, s_front, h_ref = _g0_centers_and_ref(g0_pts, own_zone, height_at)
+    g0_sf_loc: List[Tuple[float, float]] = [
+        ((float(gx) - zx) * cz - (float(gz) - zz) * sz, (float(gx) - zx) * sz + (float(gz) - zz) * cz)
+        for gx, gz in g0_pts
+    ]
+
+    def _local_cover_f_g0(sc: float) -> float:
+        cov = [gf for gs, gf in g0_sf_loc if abs(gs - sc) <= 28.0]
+        if cov:
+            return float(min(cov))
+        return float(min(g0_sf_loc, key=lambda t: abs(t[0] - sc))[1])
+
     # Track every unit's (s_loc, f_loc, hs, hf) in own_zone axes for exact non-overlap checking
     boxes_cur: Dict[Any, Tuple[float, float, float, float]] = {}
     for oid, tup in all_pts.items():
@@ -1157,9 +1285,9 @@ def repair_g2_cliff_split(
         if f_hi < f_lo or s_hi < s_lo:
             continue
 
-        # Build clean 10m candidate grid inside own_zone strictly behind G0
+        # Build clean 6m x 4m candidate grid inside own_zone strictly behind G0
         s_pref = 0.65 * s_front + 0.35 * s0
-        f_pref = max(f_lo, min(f_hi, f_front - 36.0))
+        f_pref = max(f_lo, min(f_hi, f_front - 40.0))
         cands = []
         s_cur = s_lo
         while s_cur <= s_hi + 1e-6:
@@ -1167,26 +1295,31 @@ def repair_g2_cliff_split(
             while f_cur >= f_lo - 1e-6:
                 d_pref = (s_cur - s_pref) ** 2 + 1.5 * (f_cur - f_pref) ** 2
                 cands.append((d_pref, s_cur, f_cur))
-                f_cur -= 10.0
-            s_cur += 10.0
+                f_cur -= 4.0
+            s_cur += 6.0
         cands.sort(key=lambda t: t[0])
 
         chosen = None
-        for enforce_h in (True, False):
-            for pad_m in (5.0, 2.5, 1.0):
-                for _, sc, fc in cands:
-                    if _box_overlaps(uid, sc, fc, hs_u, hf_u, pad_m):
-                        continue
-                    nx = zx + sc * cz + fc * sz
-                    nz = zz - sc * sz + fc * cz
-                    if is_blocked(nx, nz):
-                        continue
-                    if not _seg_clear(nx, nz):
-                        continue
-                    if enforce_h and float(height_at(nx, nz)) < h_ref - float(max_drop_m):
-                        continue
-                    chosen = (nx, nz, sc, fc)
-                    break
+        for enforce_standoff in (True, False):
+            for enforce_h in (True, False):
+                for pad_m in (5.0, 2.5, 1.0, 0.25):
+                    for _, sc, fc in cands:
+                        if enforce_standoff and (_local_cover_f_g0(sc) - fc) < 36.5:
+                            continue
+                        if _box_overlaps(uid, sc, fc, hs_u, hf_u, pad_m):
+                            continue
+                        nx = zx + sc * cz + fc * sz
+                        nz = zz - sc * sz + fc * cz
+                        if is_blocked(nx, nz):
+                            continue
+                        if not _seg_clear(nx, nz):
+                            continue
+                        if enforce_h and float(height_at(nx, nz)) < h_ref - float(max_drop_m):
+                            continue
+                        chosen = (nx, nz, sc, fc)
+                        break
+                    if chosen is not None:
+                        break
                 if chosen is not None:
                     break
             if chosen is not None:
@@ -1316,20 +1449,32 @@ def nudge_displaced_shooter(
         return None
     cands.sort(key=lambda t: t[0])
 
+    def _local_cover_f_nudge(sc: float) -> float:
+        cov = [gf for gs, gf, g_hs, _ in g0_sf if abs(gs - sc) <= g_hs + 12.0]
+        if cov:
+            return float(min(cov))
+        return float(min(g0_sf, key=lambda t: abs(t[0] - sc))[1])
+
+    cands_safe = [c for c in cands if (_local_cover_f_nudge(c[1]) - c[2]) >= 36.5]
+    cands_rest = [c for c in cands if (_local_cover_f_nudge(c[1]) - c[2]) < 36.5]
+
     hs_f, hf_f = float(hs_u), float(hf_u)
-    for min_d in min_clearances:
-        min_d2 = float(min_d) * float(min_d)
-        for _, sc, fc, nx, nz in cands:
-            ok = True
-            for os_l, of_l, o_hs, o_hf in oth_sf:
-                ds_o = sc - os_l
-                df_o = fc - of_l
-                if (ds_o * ds_o + df_o * df_o) < min_d2:
-                    ok = False
-                    break
-                if abs(ds_o) < (hs_f + o_hs + 2.0) and abs(df_o) < (hf_f + o_hf + 2.0):
-                    ok = False
-                    break
-            if ok:
-                return (float(nx), float(nz))
+    for pool in (cands_safe, cands_rest):
+        if not pool:
+            continue
+        for min_d in min_clearances:
+            min_d2 = float(min_d) * float(min_d)
+            for _, sc, fc, nx, nz in pool:
+                ok = True
+                for os_l, of_l, o_hs, o_hf in oth_sf:
+                    ds_o = sc - os_l
+                    df_o = fc - of_l
+                    if (ds_o * ds_o + df_o * df_o) < min_d2:
+                        ok = False
+                        break
+                    if abs(ds_o) < (hs_f + o_hs + 2.0) and abs(df_o) < (hf_f + o_hf + 2.0):
+                        ok = False
+                        break
+                if ok:
+                    return (float(nx), float(nz))
     return None

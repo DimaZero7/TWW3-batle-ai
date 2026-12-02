@@ -76,6 +76,9 @@ N_MANEUVERS = len(MANEUVERS)  # 8 (O2 positional operative: +ROLL_UP_FLANK)
 ZONE_MOVING_MANEUVERS = (1, 2, 3, 5, 6)  # HOLD_CREST, ADVANCE_MIDRANGE, ASSAULT_FRONT, PRESS_BATTERY, RETIRE_REVERSE
 POSITIONAL_ZONE_MANEUVERS = (1, 2, 3, 5, 6)  # Positional maneuvers blocked during 30s cooldown (emergency 4, 7 stay reactive)
 SAME_MANEUVER_COOLDOWN_S = 30.0
+LR_STALL_TIMEOUT_S = 45.0
+LR_STALL_PROGRESS_M = 12.0
+LR_STALL_AMMO_EPS = 1e-3
 MACRO_DIM = 50
 UNIT_COLS = 8
 DEEPSETS_DIM = 4 * UNIT_COLS  # 32 (own mean+max + enemy mean+max)
@@ -188,6 +191,10 @@ class O1Tracker:
         self.last_zone_maneuver: int = 0
         self.last_zone_maneuver_t: float = -1e9
         self.last_rollup_t: float = -1e9
+        self.lr_stall_since: Optional[float] = None
+        self.lr_stall_anchor_pos: Optional[Tuple[float, float]] = None
+        self.lr_stall_anchor_ammo: Optional[float] = None
+        self.lr_stall_anchor_n: int = 0
 
     def clone(self) -> "O1Tracker":
         t = O1Tracker()
@@ -199,7 +206,28 @@ class O1Tracker:
         t.last_zone_maneuver = int(self.last_zone_maneuver)
         t.last_zone_maneuver_t = float(self.last_zone_maneuver_t)
         t.last_rollup_t = float(self.last_rollup_t)
+        t.lr_stall_since = self.lr_stall_since
+        t.lr_stall_anchor_pos = tuple(self.lr_stall_anchor_pos) if self.lr_stall_anchor_pos is not None else None
+        t.lr_stall_anchor_ammo = self.lr_stall_anchor_ammo
+        t.lr_stall_anchor_n = int(self.lr_stall_anchor_n)
         return t
+
+    def reset_lr_stall(self) -> None:
+        self.lr_stall_since = None
+        self.lr_stall_anchor_pos = None
+        self.lr_stall_anchor_ammo = None
+        self.lr_stall_anchor_n = 0
+
+    def seed_lr_stall(self, sec: float, facts: Dict[str, Any]) -> None:
+        """Start attacker LR stall anchor ONLY if not already tracking (preserves start time across LR reissues!)."""
+        if self.lr_stall_since is None:
+            self.lr_stall_since = float(sec)
+            self.lr_stall_anchor_pos = (
+                float(facts.get("g0_cx", facts.get("cx", 0.0))),
+                float(facts.get("g0_cz", facts.get("cz", 0.0))),
+            )
+            self.lr_stall_anchor_ammo = float(facts.get("own_ranged_ammo_sum", 0.0))
+            self.lr_stall_anchor_n = int(facts.get("own_ranged_standing_n", facts.get("own_ranged_n", 0)))
 
     def note_maneuver(self, maneuver_idx: int, sec: float) -> None:
         """Record an executed maneuver; zone-moving maneuvers (1, 2, 3, 5, 6) start a 30s positional cooldown,
@@ -208,6 +236,10 @@ class O1Tracker:
         if m in ZONE_MOVING_MANEUVERS:
             self.last_zone_maneuver = m
             self.last_zone_maneuver_t = float(sec)
+            if m != 2:  # Leaving ADVANCE_MIDRANGE resets attacker LR stall timer; repeating LR (2) preserves it!
+                self.reset_lr_stall()
+        elif m == 4:  # STOP_BRACE replaces active order with L0
+            self.reset_lr_stall()
         elif m == 7:
             self.last_rollup_t = float(sec)
 
@@ -534,8 +566,12 @@ def _build_o1_vector(
     en_main = [u for u in e_st if float(u["run"]) < 6.5 - 1e-4] or e_st
     if en_main:
         en_main_front_dist = min((u["x"] - g0_cx) * ux + (u["z"] - g0_cz) * uz for u in en_main) - g0_al_max
+        en_main_close = float(np.mean([-(u["vx"] * ux + u["vz"] * uz) for u in en_main]))
     else:
         en_main_front_dist = float(front_gap)
+        en_main_close = 0.0
+    own_ranged_ammo_sum = float(sum(float(u["ammo_frac"]) for u in o_st if float(u["rng"]) > 0.0))
+    own_ranged_firing = bool(o_fire_sh > 0.0)
     crest_fwd_from_g0 = (
         (float(crest_xy[0]) - g0_cx) * ux + (float(crest_xy[1]) - g0_cz) * uz
     ) if crest_xy is not None else 0.0
@@ -551,11 +587,15 @@ def _build_o1_vector(
         "has_battery": has_battery,
         "enemy_near_150": enemy_near_150,
         "own_ranged_n": o_sh_n,
+        "own_ranged_standing_n": o_sh_n,
+        "own_ranged_ammo_sum": own_ranged_ammo_sum,
+        "own_ranged_firing": own_ranged_firing,
         "own_eff_rng": o_erng,
         "enemy_max_rng": e_mrng,
         "outranged": outranged,
         "front_gap": front_gap,
         "e_close": float(e_close * 5.0),
+        "en_main_close": float(en_main_close),
         "en_main_front_dist": float(en_main_front_dist),
         "crest_fwd_from_g0": float(crest_fwd_from_g0),
         "g0_cx": g0_cx, "g0_cz": g0_cz,
@@ -725,6 +765,92 @@ def legal_o1_maneuvers(
 
 
 mask_o1_actions = legal_o1_maneuvers
+
+
+def should_break_attacker_lr_stall(
+    tracker: Optional[O1Tracker],
+    facts: Dict[str, Any],
+    *,
+    att: int,
+    active_ptr: Optional[str],
+    chosen_act: int,
+    leg: Sequence[bool],
+    sec: float,
+    opening_pending: bool = False,
+) -> bool:
+    """Shared sim+bridge anti-stall upgrade for an attacker (`att == 1`) stuck in `ADVANCE_MIDRANGE` (`LR`):
+    tracks stagnation across `KEEP` AND repeated `ADVANCE_MIDRANGE` reissues (never `PRESS_BATTERY` `5`),
+    and upgrades to `ASSAULT_FRONT` (`3` -> `LM`) once stalled `>= 45s` with `ASSAULT_FRONT` legal.
+
+    Resets immediately when `att != 1`, active maneuver is not `ADVANCE_MIDRANGE`, `had_contact` is True,
+    enemy visible main line is closing (`en_main_close > comes_ms`), `G0` made `>= 12m` forward progress,
+    or standing `G2` fired / spent ammo since anchor."""
+    if tracker is None:
+        return False
+    if int(att) != 1:
+        tracker.reset_lr_stall()
+        return False
+    if active_ptr != "LR" or int(tracker.last_zone_maneuver) != 2:
+        tracker.reset_lr_stall()
+        return False
+
+    had_c = bool(facts.get("had_contact", False)) or bool(facts.get("melee", False)) or bool(facts.get("g0_melee", False))
+    comes_ms = float(OL.geo_conf()["comes_ms"])
+    en_close = float(facts.get("en_main_close", facts.get("e_close", 0.0)))
+    any_firing = bool(facts.get("own_ranged_firing", False))
+    if had_c or (en_close > comes_ms) or any_firing:
+        tracker.reset_lr_stall()
+        return False
+
+    gx = float(facts.get("g0_cx", facts.get("cx", 0.0)))
+    gz = float(facts.get("g0_cz", facts.get("cz", 0.0)))
+    ux = float(facts.get("ux", 1.0))
+    uz = float(facts.get("uz", 0.0))
+    ammo_sum = float(facts.get("own_ranged_ammo_sum", 0.0))
+    ranged_n = int(facts.get("own_ranged_standing_n", facts.get("own_ranged_n", 0)))
+
+    if tracker.lr_stall_since is None or tracker.lr_stall_anchor_pos is None:
+        tracker.lr_stall_since = float(sec)
+        tracker.lr_stall_anchor_pos = (gx, gz)
+        tracker.lr_stall_anchor_ammo = ammo_sum
+        tracker.lr_stall_anchor_n = ranged_n
+        return False
+
+    ax, az = tracker.lr_stall_anchor_pos
+    fwd_m = (gx - ax) * ux + (gz - az) * uz
+    if fwd_m >= LR_STALL_PROGRESS_M:
+        tracker.lr_stall_since = float(sec)
+        tracker.lr_stall_anchor_pos = (gx, gz)
+        tracker.lr_stall_anchor_ammo = ammo_sum
+        tracker.lr_stall_anchor_n = ranged_n
+        return False
+
+    ammo_spent = False
+    if tracker.lr_stall_anchor_ammo is not None and ranged_n > 0:
+        if ranged_n == tracker.lr_stall_anchor_n:
+            ammo_spent = ammo_sum < float(tracker.lr_stall_anchor_ammo) - LR_STALL_AMMO_EPS
+        elif tracker.lr_stall_anchor_n > 0:
+            prev_mean = float(tracker.lr_stall_anchor_ammo) / float(tracker.lr_stall_anchor_n)
+            cur_mean = ammo_sum / float(ranged_n)
+            ammo_spent = cur_mean < prev_mean - LR_STALL_AMMO_EPS
+    if ammo_spent:
+        tracker.lr_stall_since = float(sec)
+        tracker.lr_stall_anchor_pos = (gx, gz)
+        tracker.lr_stall_anchor_ammo = ammo_sum
+        tracker.lr_stall_anchor_n = ranged_n
+        return False
+    if ranged_n != tracker.lr_stall_anchor_n:
+        tracker.lr_stall_anchor_ammo = ammo_sum
+        tracker.lr_stall_anchor_n = ranged_n
+
+    stalled_s = float(sec) - float(tracker.lr_stall_since)
+    return (
+        (not opening_pending)
+        and (stalled_s >= LR_STALL_TIMEOUT_S - 1e-6)
+        and (int(chosen_act) in (0, 2))
+        and (len(leg) > 3)
+        and bool(leg[3])
+    )
 
 
 def reflect_o1_features(x: np.ndarray) -> np.ndarray:
@@ -1397,6 +1523,8 @@ def apply_o1_maneuver(
     trks_c = getattr(ctrl, "o1_trackers", None)
     if trks_c is not None and b < len(trks_c) and trks_c[b] is not None:
         trks_c[b].note_maneuver(int(maneuver_idx), float(sec))
+        if int(maneuver_idx) == 2 and b < len(ctrl.level.att) and int(ctrl.level.att[b]) == 1:
+            trks_c[b].seed_lr_stall(float(sec), facts)
     ctrl.level.sync_lm_verb(ctrl.wrap, raw, ctrl.setup.card, b, f=f4, sec=float(sec))
     return True
 
@@ -2523,6 +2651,17 @@ def run_wagging_wolf_exam(
             xt = torch.tensor(vec[None], dtype=torch.float32, device=device)
             lt = torch.tensor([leg], dtype=torch.bool, device=device)
             act = int(net(xt, lt)[0].argmax().item())
+            cur_ord_b = c_cur.level.order[b] if b < len(c_cur.level.order) else None
+            active_ptr_b = cur_ord_b.get("ptr") if isinstance(cur_ord_b, dict) else None
+            if should_break_attacker_lr_stall(
+                trackers[b], facts,
+                att=int(c_cur.level.att[b]) if b < len(c_cur.level.att) else 0,
+                active_ptr=active_ptr_b,
+                chosen_act=act,
+                leg=leg,
+                sec=float(sec_cur),
+            ):
+                act = 3
             executed = False
             if act != 0:
                 executed = apply_o1_maneuver(c_cur, st_cur, raw_cur, b, act, facts, sec_cur)
@@ -2703,6 +2842,17 @@ def run_o1_exam(
             leg = legal_o1_maneuvers(facts)[:int(net.n_actions)]
             act = int(net(torch.tensor(vec[None], dtype=torch.float32, device=device),
                           torch.tensor([leg], dtype=torch.bool, device=device))[0].argmax().item())
+            cur_ord_b = c_cur.level.order[b] if b < len(c_cur.level.order) else None
+            active_ptr_b = cur_ord_b.get("ptr") if isinstance(cur_ord_b, dict) else None
+            if should_break_attacker_lr_stall(
+                trackers[b], facts,
+                att=int(c_cur.level.att[b]) if b < len(c_cur.level.att) else 0,
+                active_ptr=active_ptr_b,
+                chosen_act=act,
+                leg=leg,
+                sec=float(sec_cur),
+            ):
+                act = 3
             o1_act_counts[MANEUVERS[act]] += 1
             exec_man = "KEEP"
             if act != 0:
@@ -2864,6 +3014,17 @@ def _collect_o1_trajectories_and_snapshots(
                         torch.tensor(vec[None], dtype=torch.float32, device=device),
                         torch.tensor([leg], dtype=torch.bool, device=device),
                     )[0].argmax().item())
+                    cur_ord_b = c_cur.level.order[b] if b < len(c_cur.level.order) else None
+                    active_ptr_b = cur_ord_b.get("ptr") if isinstance(cur_ord_b, dict) else None
+                    if should_break_attacker_lr_stall(
+                        trackers[b], facts,
+                        att=int(c_cur.level.att[b]) if b < len(c_cur.level.att) else 0,
+                        active_ptr=active_ptr_b,
+                        chosen_act=act,
+                        leg=leg,
+                        sec=float(sec_cur),
+                    ):
+                        act = 3
                     exec_man = "KEEP"
                     if act != 0 and apply_o1_maneuver(c_cur, st_cur, raw_cur, b, act, facts, sec_cur):
                         last_m_t[b] = sec_cur

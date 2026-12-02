@@ -484,6 +484,21 @@ class TacticChain:
         g.nav = nav_map
         fc = f4["fc"]
 
+        cur_ord_o1 = self.op_level.order[0] if self.op_level.order else None
+        active_ptr_o1 = cur_ord_o1.get("ptr") if isinstance(cur_ord_o1, dict) else None
+        if O1B.should_break_attacker_lr_stall(
+            self.o1_tracker,
+            facts,
+            att=int(self.op_level.att[0]),
+            active_ptr=active_ptr_o1,
+            chosen_act=act,
+            leg=leg,
+            sec=float(sec),
+            opening_pending=opening_pending,
+        ):
+            exec_man = "ASSAULT_FRONT"
+            op_reason = "lr_stall_lm"
+
         ptr = None if exec_man == "KEEP" else _man_to_ptr[exec_man]
         if opening_pending:
             init_ptr = self._plan_opening_ptr
@@ -572,6 +587,8 @@ class TacticChain:
                 self.o1_last_m_t = float(sec)
                 if self.o1_tracker is not None:
                     self.o1_tracker.note_maneuver(self.o1_last_m, float(sec))
+                    if self.o1_last_m == 2 and int(self.op_level.att[0]) == 1:
+                        self.o1_tracker.seed_lr_stall(float(sec), facts)
         self.op_level.sync_lm_verb(self.side, r, self.card, 0, f=f4, sec=float(sec))
 
         ranged_followed = O1B.step_o1_ranged_follow(

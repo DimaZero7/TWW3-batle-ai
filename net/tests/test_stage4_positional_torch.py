@@ -4829,3 +4829,299 @@ def test_v6_follow_ranged_rejects_any_backward_slot():
         fz_j = float(ctrl.units.area["z"][0, j].item())
         fwd_j = (fx_j - live_xy[j][0]) * ax_x + (fz_j - live_xy[j][1]) * ax_z
         assert fwd_j >= -1e-3, f"Alive shooter {j} moved backward by {fwd_j:.2f}m on accepted follow!"
+
+
+def test_v7_oblique_shooter_standoff_both_orientations(tmp_path):
+    """Astra v7 Fix A regression:
+      1. Module constants OBLIQUE_REFUSED_BACK_M == 32.0 and CORRIDOR_SHOOTER_BACK_M == 24.0 preserved.
+      2. BOTH OBLIQUE_LEFT & OBLIQUE_RIGHT on BOTH brt_hills_01 AND gen_mountains_01 (Empire 10+9+lord)
+         in BOTH sim (s1_branch._deploy_plan_units) AND bridge (bridge/companion/deploy.py):
+           - blocked == 0 (and bridge errors == 0)
+           - EVERY SINGLE ONE of the 9 shooters sits >= 36.0m behind its local covering melee unit
+             (min(cover) across all 5 melee roles: refused/hinge/strike_r1/strike_r2/hammer)
+           - G2 width >= 220m AND v4 local-front depth >= -54.0m on brt_hills_01 (both orientations!)."""
+    from bridge.companion import deploy as DP
+    from net.common import formation as FM
+    from net.strategist import crest as CR
+    from net.strategist import s1_branch as S1B
+    from sim import params as PR
+
+    assert FM.OBLIQUE_REFUSED_BACK_M == 32.0
+    assert FM.CORRIDOR_SHOOTER_BACK_M == 24.0
+
+    P = PR.load()
+    emp_keys = (
+        ["wh_main_emp_cha_general_0"]
+        + ["wh_main_emp_inf_halberdiers"] * 2
+        + ["wh_main_emp_inf_spearmen_1"] * 2
+        + ["wh_main_emp_inf_swordsmen"] * 3
+        + ["wh_main_emp_inf_greatswords"] * 3
+        + ["wh_main_emp_inf_handgunners"] * 3
+        + ["wh_main_emp_inf_crossbowmen"] * 4
+        + ["wh2_dlc13_emp_inf_huntsmen_0"] * 2
+    )
+
+    def _is_ranged(k: str) -> bool:
+        return float(((P.units.get(k) or {}).get("missile") or {}).get("range_m") or 0.0) > 0.0
+
+    def _verify_oblique(label: str, placed, oz, G, *, check_wide_v4: bool):
+        zx, zz, zb = float(oz["x"]), float(oz["z"]), float(oz["b"])
+        rad = math.radians(zb)
+        cz, sz = math.cos(rad), math.sin(rad)
+        g0, g2 = [], []
+        n_blk = 0
+        for u in placed:
+            ux, uz = float(u["x"]), float(u["z"])
+            if int(CR._node(G, "blk", ux, uz)) != 0:
+                n_blk += 1
+            if u.get("general"):
+                continue
+            s = (ux - zx) * cz - (uz - zz) * sz
+            f = (ux - zx) * sz + (uz - zz) * cz
+            w = float(u["width"])
+            if _is_ranged(u["key"]):
+                g2.append((u.get("name", u["key"]), s, f, w))
+            else:
+                g0.append((s, f, w))
+
+        assert n_blk == 0, f"{label}: expected blocked == 0, got {n_blk}"
+        assert len(g0) == 10 and len(g2) == 9, f"{label}: expected 10 G0 & 9 G2, got {len(g0)} & {len(g2)}"
+
+        def _f_cov_min(sq: float) -> float:
+            cov = [gf for gs, gf, gw in g0 if abs(gs - sq) <= 0.5 * gw + 12.0]
+            if cov:
+                return min(cov)
+            return min(g0, key=lambda t: abs(t[0] - sq))[1]
+
+        def _f_front_v4(sq: float) -> float:
+            near = [gf for gs, gf, gw in g0 if abs(gs - sq) <= 0.5 * gw + 18.0]
+            if near:
+                return max(near)
+            return min(g0, key=lambda t: abs(t[0] - sq))[1]
+
+        for nm, sh_s, sh_f, _ in g2:
+            dx = _f_cov_min(sh_s) - sh_f
+            assert dx >= 36.0 - 1e-6, f"{label}: shooter {nm} standoff {dx:.2f}m < 36.0m (s={sh_s:.1f}, f={sh_f:.1f})"
+            if check_wide_v4:
+                v4_rel = sh_f - _f_front_v4(sh_s)
+                assert v4_rel >= -54.0 - 1e-6, (
+                    f"{label}: shooter {nm} violates v4 depth bound ({v4_rel:.2f}m < -54.0m)"
+                )
+        if check_wide_v4:
+            g2_w = max(s + 0.5 * w for _, s, _, w in g2) - min(s - 0.5 * w for _, s, _, w in g2)
+            assert g2_w >= 220.0, f"{label}: expected G2 width >= 220m, got {g2_w:.1f}m"
+
+    for map_name in ("brt_hills_01", "gen_mountains_01"):
+        oz, _ = S1B.map_zones(map_name)
+        G = CR.ground(map_name)
+        fd = CR.find(G, oz, 10)
+        anc = S1B._plan_anchor_info(fd, G, oz)
+        is_open = map_name == "brt_hills_01"
+        for pname in ("OBLIQUE_RIGHT", "OBLIQUE_LEFT"):
+            pl_sim = S1B._deploy_plan_units(emp_keys, P.units, oz, fd["centre"], pname, anchor_info=anc, G=G)
+            _verify_oblique(f"sim {map_name} {pname}", pl_sim, oz, G, check_wide_v4=is_open)
+
+            net = S1B.StratBranchNet(in_dim=S1B.S1_FEAT_DIM, n_actions=S1B.N_ACTIONS).eval()
+            with torch.no_grad():
+                net.head.weight.zero_()
+                net.head.bias.zero_()
+                net.head.bias[S1B.ACTIONS.index(pname)] = 10.0
+            ck = tmp_path / f"v7_{map_name}_{pname}.pt"
+            S1B.save_s1_branch(ck, net)
+            strat = DP.make(str(ck), task="hold", device="cpu")
+            doc = _make_map_doc(map_name)
+            for u in doc["units"]:
+                if u["side"] == 2 and not u["n"].endswith("_lord"):
+                    u["key"] = "wh2_main_skv_inf_clanrats_1"
+                    u["ow"] = 32.0
+            _, rec = strat.decide(doc)
+            assert rec["plan_name"] == pname and rec["errors"] == 0, f"Bridge deploy failed: {rec}"
+            br_pl = [
+                {
+                    "name": u["n"],
+                    "key": u["key"],
+                    "x": rec["places"][u["n"]][0],
+                    "z": rec["places"][u["n"]][1],
+                    "width": rec["places"][u["n"]][3],
+                    "general": u["n"].endswith("_lord"),
+                }
+                for u in doc["units"] if u["side"] == 1
+            ]
+            _verify_oblique(f"bridge {map_name} {pname}", br_pl, doc["zones"]["own"], G, check_wide_v4=is_open)
+
+
+def test_v7_attacker_lr_stall_upgrades_to_lm_sim_and_bridge(monkeypatch):
+    """Astra v7 Fix B regression:
+      1. O1Tracker.clone() copies lr_stall_* fields; repeating ADVANCE_MIDRANGE (2) preserves lr_stall_since,
+         while switching away resets it.
+      2. Shared helper should_break_attacker_lr_stall upgrades stagnant attacker (att=1) ADVANCE_MIDRANGE (LR)
+         to ASSAULT_FRONT (LM) at >= 45s across KEEP and repeated LR reissues when leg[3] is True,
+         while NEVER triggering for att=0 (hold), active G0 march (>= 12m), active G2 fire / ammo spend,
+         enemy closing, post-contact, or PRESS_BATTERY (5).
+      3. End-to-end sim (StackController) AND bridge (TacticChain) parity on stalled ksl_plains_01:
+         destroy (att=1) upgrades LR -> KEEP -> LR -> LM at t=60s (reason='lr_stall_lm');
+         hold (att=0) stays on LR/KEEP with zero premature LM."""
+    from bridge.companion.tactic_chain import TacticChain
+    from net.common import branch_rollout as BR
+    from net.operative import o1_branch as O1B
+    from net.tactic import ckpt as TC
+    from sim import params as PR
+
+    # --- 1. Direct unit checks on O1Tracker & shared should_break_attacker_lr_stall ---
+    leg_open = [True] * O1B.N_MANEUVERS
+    leg_cd = [True, False, False, False, True, False, False, False]
+
+    def _base_facts(**kw):
+        f = {
+            "had_contact": False, "melee": False, "g0_melee": False,
+            "en_main_close": 0.0, "e_close": 0.0,
+            "own_ranged_firing": False, "own_ranged_ammo_sum": 9.0, "own_ranged_standing_n": 9,
+            "g0_cx": -80.0, "g0_cz": 0.0, "ux": 1.0, "uz": 0.0,
+        }
+        f.update(kw)
+        return f
+
+    tr = O1B.O1Tracker()
+    tr.note_maneuver(2, 0.0)
+    tr.seed_lr_stall(0.0, _base_facts())
+    assert tr.lr_stall_since == 0.0
+    # clone() preserves stall tracking fields
+    tr_cl = tr.clone()
+    assert tr_cl.lr_stall_since == 0.0 and tr_cl.lr_stall_anchor_pos == (-80.0, 0.0) and tr_cl.lr_stall_anchor_ammo == 9.0
+    # Repeating LR at t=30s preserves lr_stall_since == 0.0!
+    assert not O1B.should_break_attacker_lr_stall(tr, _base_facts(), att=1, active_ptr="LR", chosen_act=2, leg=leg_open, sec=30.0)
+    tr.note_maneuver(2, 30.0)
+    tr.seed_lr_stall(30.0, _base_facts())
+    assert tr.lr_stall_since == 0.0
+    # During cooldown (leg[3]=False) at t=50s -> still False, preserves lr_stall_since
+    assert not O1B.should_break_attacker_lr_stall(tr, _base_facts(), att=1, active_ptr="LR", chosen_act=0, leg=leg_cd, sec=50.0)
+    assert tr.lr_stall_since == 0.0
+    # At t=60s with leg[3]=True -> upgrades BOTH KEEP (0) and repeated LR (2)!
+    assert O1B.should_break_attacker_lr_stall(tr, _base_facts(), att=1, active_ptr="LR", chosen_act=0, leg=leg_open, sec=60.0)
+    assert O1B.should_break_attacker_lr_stall(tr, _base_facts(), att=1, active_ptr="LR", chosen_act=2, leg=leg_open, sec=60.0)
+
+    # Negative guards: att=0 (hold), active march, active fire, ammo drop, enemy closing, PRESS_BATTERY (5)
+    for label, setup_fn in (
+        ("att_hold", lambda t: O1B.should_break_attacker_lr_stall(t, _base_facts(), att=0, active_ptr="LR", chosen_act=0, leg=leg_open, sec=60.0)),
+        ("g0_march", lambda t: O1B.should_break_attacker_lr_stall(t, _base_facts(g0_cx=-60.0), att=1, active_ptr="LR", chosen_act=0, leg=leg_open, sec=60.0)),
+        ("g2_firing", lambda t: O1B.should_break_attacker_lr_stall(t, _base_facts(own_ranged_firing=True), att=1, active_ptr="LR", chosen_act=0, leg=leg_open, sec=60.0)),
+        ("g2_ammo_drop", lambda t: O1B.should_break_attacker_lr_stall(t, _base_facts(own_ranged_ammo_sum=8.8), att=1, active_ptr="LR", chosen_act=0, leg=leg_open, sec=60.0)),
+        ("enemy_closing", lambda t: O1B.should_break_attacker_lr_stall(t, _base_facts(en_main_close=2.5), att=1, active_ptr="LR", chosen_act=0, leg=leg_open, sec=60.0)),
+        ("had_contact", lambda t: O1B.should_break_attacker_lr_stall(t, _base_facts(had_contact=True), att=1, active_ptr="LR", chosen_act=0, leg=leg_open, sec=60.0)),
+    ):
+        t_neg = tr.clone()
+        assert setup_fn(t_neg) is False, f"Anti-stall must NOT trigger for {label}!"
+
+    t_pb = O1B.O1Tracker()
+    t_pb.note_maneuver(5, 0.0)  # PRESS_BATTERY executes as ptr='LR', must NEVER trigger LR anti-stall!
+    t_pb.lr_stall_since = 0.0
+    t_pb.lr_stall_anchor_pos = (-80.0, 0.0)
+    assert O1B.should_break_attacker_lr_stall(t_pb, _base_facts(), att=1, active_ptr="LR", chosen_act=0, leg=leg_open, sec=60.0) is False
+
+    # --- 2. End-to-end BRIDGE (TacticChain) parity: destroy upgrades at t=60s, hold does NOT ---
+    tac_ckpt = Path("weights/tactic/s4_c1_v2/final.pt")
+    if not tac_ckpt.is_file():
+        tac_ckpt = Path("weights/tactic/t0_2/final.pt")
+    assert tac_ckpt.is_file(), f"Missing tactic checkpoint: {tac_ckpt}"
+    monkeypatch.setenv("BAI_RANGED_GROUP", "1")
+    tac_net, _, _ = TC.restore(str(tac_ckpt), "cpu")
+
+    def _make_lr_bias_net():
+        net = O1B.OpBranchNet(n_actions=O1B.N_MANEUVERS).eval()
+        with torch.no_grad():
+            for p in net.parameters():
+                p.zero_()
+            net.head.bias[O1B.MANEUVERS.index("ADVANCE_MIDRANGE")] = 10.0
+            net.head.bias[O1B.MANEUVERS.index("KEEP")] = 1.0
+        return net
+
+    doc0 = _make_map_doc("ksl_plains_01")
+    # Place own stationary at x=-180 and enemy stationary at x=+160 (out of range -> 0 fire, 0 progress, 0 closing)
+    for u in doc0["units"]:
+        u["mv"] = False
+        u["m"] = False
+        u["fire"] = False
+        u["vx"] = 0.0
+        u["vz"] = 0.0
+        if u["side"] == 1:
+            u["x"] = -180.0 if ("hand" not in u["n"] and "xbow" not in u["n"] and "hunts" not in u["n"]) else -230.0
+        else:
+            u["x"] = 160.0
+            u["v"] = True
+            u["key"] = "wh2_main_skv_inf_clanrats_1"
+    plans_lr = {doc0["batch"]: {
+        "doctrine": "CLOSE_TO_MIDRANGE",
+        "initial_op_ptr": "LR",
+        "crest_xy": None,
+        "escort": [],
+    }}
+
+    for task_name, expect_lm in (("destroy", True), ("hold", False)):
+        ch = TacticChain(
+            tac_net.eval(), greedy=True, device="cpu",
+            op_net=_make_lr_bias_net(), op_kind=O1B.KIND_O1_BRANCH, op_task=task_name, plans=plans_lr,
+        )
+        notes = []
+        for sec_t in (0, 10, 20, 30, 40, 50, 60):
+            d_t = dict(doc0, t=sec_t * 1000, units=[dict(u) for u in doc0["units"]])
+            ch.decide(d_t)
+            notes.extend(ch.log_extra().get("op") or [])
+        by_s = {int(round(n["sec"])): n for n in notes}
+        assert by_s[0]["exec_ptr"] == "LR", f"{task_name} t=0 opening LR failed: {by_s[0]}"
+        assert by_s[30]["exec_ptr"] == "LR", f"{task_name} t=30 repeat LR failed: {by_s[30]}"
+        if expect_lm:
+            assert by_s[60]["exec_ptr"] == "LM" and by_s[60]["o1_maneuver"] == "ASSAULT_FRONT", (
+                f"destroy must upgrade stalled LR to LM at t=60s, got {by_s[60]}"
+            )
+            assert by_s[60]["reason"] == "lr_stall_lm", by_s[60]
+            assert ch.o1_tracker.lr_stall_since is None
+        else:
+            assert by_s[60]["exec_ptr"] != "LM", f"hold must NOT upgrade LR to LM, got {by_s[60]}"
+
+    # --- 3. End-to-end SIM (StackController) parity: att=1 upgrades at t=60s, att=0 stays LR ---
+    P = PR.load()
+    tac_p = _load_tac_player("cpu")
+    st, card, maps = BR.build_showcase_batch(2, per_side=20, map_name="ksl_plains_01", P=P, device="cpu", attacker=1)
+    u = st.u
+    for b in range(2):
+        own = (u["side"][b] == 1) & (u["men"][b] > 0)
+        en = (u["side"][b] == 2) & (u["men"][b] > 0)
+        ranged = own & (u["range"][b] > 0)
+        melee = own & ~(u["range"][b] > 0)
+        u["x"][b, melee] = -180.0
+        u["x"][b, ranged] = -230.0
+        u["x"][b, en] = 160.0
+        u["vx"][b, :] = 0.0
+        u["vz"][b, :] = 0.0
+        u["mv"][b, :] = False
+        u["m"][b, :] = False
+        u["fire"][b, :] = False
+        u["vis"][b, en] = True
+    ctrl = BR.StackController(st, card, P, tac_p, att=[1, 0], map_names=maps, visible=True)
+    raw = ctrl.seer.raw(st)
+    ctrl.tick_tactic(st, raw)
+    trks = O1B.ensure_o1_trackers(ctrl)
+    o1_net = _make_lr_bias_net()
+
+    sim_exec = {0: {}, 1: {}}
+    for sec_t in (0, 10, 20, 30, 40, 50, 60):
+        ctrl.sec = float(sec_t)
+        for b in (0, 1):
+            vec, facts = O1B.extract_o1_from_sim(
+                st, ctrl, b, doctrine="CLOSE_TO_MIDRANGE", maneuver_age=0.0, had_contact=False, tracker=trks[b],
+            )
+            leg = O1B.legal_o1_maneuvers(facts, tracker=trks[b], sec=float(sec_t))[:O1B.N_MANEUVERS]
+            act = int(o1_net(torch.tensor(vec[None], dtype=torch.float32), torch.tensor([leg], dtype=torch.bool))[0].argmax().item())
+            cur_ord_b = ctrl.level.order[b]
+            active_ptr_b = cur_ord_b.get("ptr") if isinstance(cur_ord_b, dict) else None
+            if O1B.should_break_attacker_lr_stall(
+                trks[b], facts, att=int(ctrl.level.att[b]), active_ptr=active_ptr_b, chosen_act=act, leg=leg, sec=float(sec_t),
+            ):
+                act = 3
+            if act != 0:
+                O1B.apply_o1_maneuver(ctrl, st, raw, b, act, facts, float(sec_t))
+            sim_exec[b][sec_t] = (O1B.MANEUVERS[act], ctrl.level.order[b]["ptr"])
+    assert sim_exec[0][0] == ("ADVANCE_MIDRANGE", "LR") and sim_exec[0][30] == ("ADVANCE_MIDRANGE", "LR")
+    assert sim_exec[0][60] == ("ASSAULT_FRONT", "LM"), f"Sim att=1 failed to upgrade stalled LR to LM: {sim_exec[0]}"
+    assert trks[0].lr_stall_since is None
+    assert sim_exec[1][60][1] == "LR", f"Sim att=0 (hold) must NOT upgrade LR to LM: {sim_exec[1]}"
