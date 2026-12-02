@@ -671,7 +671,7 @@ class TacticChain:
                 self.o1_last_m_t = float(sec)
                 if self.o1_tracker is not None:
                     self.o1_tracker.note_maneuver(self.o1_last_m, float(sec))
-                    if self.o1_last_m == 2 and int(self.op_level.att[0]) == 1:
+                    if self.o1_last_m in O1B.STALL_HOLD_MANEUVERS and int(self.op_level.att[0]) == 1:
                         self.o1_tracker.seed_lr_stall(float(sec), facts)
         self.op_level.sync_lm_verb(self.side, r, self.card, 0, f=f4, sec=float(sec))
 

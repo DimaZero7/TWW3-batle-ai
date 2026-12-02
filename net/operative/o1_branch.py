@@ -79,6 +79,7 @@ SAME_MANEUVER_COOLDOWN_S = 30.0
 LR_STALL_TIMEOUT_S = 45.0
 LR_STALL_PROGRESS_M = 12.0
 LR_STALL_AMMO_EPS = 1e-3
+STALL_HOLD_MANEUVERS = (1, 2, 6)  # HOLD_CREST (LS), ADVANCE_MIDRANGE (LR), RETIRE_REVERSE (LS)
 MACRO_DIM = 50
 UNIT_COLS = 8
 DEEPSETS_DIM = 4 * UNIT_COLS  # 32 (own mean+max + enemy mean+max)
@@ -245,7 +246,7 @@ class O1Tracker:
         if m in ZONE_MOVING_MANEUVERS:
             self.last_zone_maneuver = m
             self.last_zone_maneuver_t = float(sec)
-            if m != 2:  # Leaving ADVANCE_MIDRANGE resets attacker LR stall timer; repeating LR (2) preserves it!
+            if m not in STALL_HOLD_MANEUVERS:  # Leaving non-assault holding maneuvers resets stall timer; ping-pong among (1,2,6) preserves it!
                 self.reset_lr_stall()
         elif m == 4:  # STOP_BRACE replaces active order with L0
             self.reset_lr_stall()
@@ -789,19 +790,22 @@ def should_break_attacker_lr_stall(
     sec: float,
     opening_pending: bool = False,
 ) -> bool:
-    """Shared sim+bridge anti-stall upgrade for an attacker (`att == 1`) stuck in `ADVANCE_MIDRANGE` (`LR`):
-    tracks stagnation across `KEEP` AND repeated `ADVANCE_MIDRANGE` reissues (never `PRESS_BATTERY` `5`),
+    """Shared sim+bridge anti-stall upgrade for an attacker (`att == 1`) stuck in a non-assault holding maneuver:
+    `ADVANCE_MIDRANGE` (`2` -> `LR`), `HOLD_CREST` (`1` -> `LS`), or `RETIRE_REVERSE` (`6` -> `LS`).
+    Tracks stagnation across `KEEP` AND repeated/ping-ponged holding reissues (never `PRESS_BATTERY` `5`),
     and upgrades to `ASSAULT_FRONT` (`3` -> `LM`) once stalled `>= 45s` with `ASSAULT_FRONT` legal.
 
-    Resets immediately when `att != 1`, active maneuver is not `ADVANCE_MIDRANGE`, `had_contact` is True,
+    Resets immediately when `att != 1`, active maneuver is not a holding maneuver, `had_contact` is True,
     enemy visible main line is closing (`en_main_close > comes_ms`), `G0` made `>= 12m` forward progress,
-    or standing `G2` fired / spent ammo since anchor."""
+    or standing `G2` fired / spent ammo since anchor (so active sniper/artillery baiting is 100% preserved)."""
     if tracker is None:
         return False
     if int(att) != 1:
         tracker.reset_lr_stall()
         return False
-    if active_ptr != "LR" or int(tracker.last_zone_maneuver) != 2:
+    last_m = int(tracker.last_zone_maneuver)
+    is_stalled_hold = (active_ptr == "LR" and last_m == 2) or (active_ptr == "LS" and last_m in (1, 6))
+    if not is_stalled_hold:
         tracker.reset_lr_stall()
         return False
 
@@ -858,7 +862,7 @@ def should_break_attacker_lr_stall(
     return (
         (not opening_pending)
         and (stalled_s >= LR_STALL_TIMEOUT_S - 1e-6)
-        and (int(chosen_act) in (0, 2))
+        and (int(chosen_act) in (0, 1, 2, 6))
         and (len(leg) > 3)
         and bool(leg[3])
     )
@@ -1542,7 +1546,7 @@ def apply_o1_maneuver(
     trks_c = getattr(ctrl, "o1_trackers", None)
     if trks_c is not None and b < len(trks_c) and trks_c[b] is not None:
         trks_c[b].note_maneuver(int(maneuver_idx), float(sec))
-        if int(maneuver_idx) == 2 and b < len(ctrl.level.att) and int(ctrl.level.att[b]) == 1:
+        if int(maneuver_idx) in STALL_HOLD_MANEUVERS and b < len(ctrl.level.att) and int(ctrl.level.att[b]) == 1:
             trks_c[b].seed_lr_stall(float(sec), facts)
     ctrl.level.sync_lm_verb(ctrl.wrap, raw, ctrl.setup.card, b, f=f4, sec=float(sec))
     return True

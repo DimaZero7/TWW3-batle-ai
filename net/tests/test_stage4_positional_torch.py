@@ -5125,3 +5125,25 @@ def test_v7_attacker_lr_stall_upgrades_to_lm_sim_and_bridge(monkeypatch):
     assert sim_exec[0][60] == ("ASSAULT_FRONT", "LM"), f"Sim att=1 failed to upgrade stalled LR to LM: {sim_exec[0]}"
     assert trks[0].lr_stall_since is None
     assert sim_exec[1][60][1] == "LR", f"Sim att=0 (hold) must NOT upgrade LR to LM: {sim_exec[1]}"
+
+    # --- 4. v10 extension: attacker HOLD_CREST (1) / RETIRE_REVERSE (6) on LS & ping-pong with LR ---
+    for m_hold in (1, 6):
+        t_ls = O1B.O1Tracker()
+        t_ls.note_maneuver(m_hold, 0.0)
+        t_ls.seed_lr_stall(0.0, _base_facts())
+        assert t_ls.lr_stall_since == 0.0
+        # Ping-pong HOLD_CREST <-> LR preserves stall start time
+        t_ls.note_maneuver(2, 20.0)
+        assert t_ls.lr_stall_since == 0.0
+        t_ls.note_maneuver(m_hold, 30.0)
+        assert t_ls.lr_stall_since == 0.0
+        # At t=50s with 0 fire & 0 movement -> upgrades KEEP / HOLD_CREST / RETIRE_REVERSE to ASSAULT_FRONT
+        assert O1B.should_break_attacker_lr_stall(t_ls, _base_facts(), att=1, active_ptr="LS", chosen_act=m_hold, leg=leg_open, sec=50.0)
+        assert O1B.should_break_attacker_lr_stall(t_ls, _base_facts(), att=1, active_ptr="LS", chosen_act=0, leg=leg_open, sec=50.0)
+        # Active sniper/artillery firing resets timer (baiting strategy preserved!)
+        t_fire = t_ls.clone()
+        assert not O1B.should_break_attacker_lr_stall(t_fire, _base_facts(own_ranged_firing=True), att=1, active_ptr="LS", chosen_act=0, leg=leg_open, sec=50.0)
+        assert t_fire.lr_stall_since is None
+        # Defender (att=0) never triggers on LS
+        t_def = t_ls.clone()
+        assert not O1B.should_break_attacker_lr_stall(t_def, _base_facts(), att=0, active_ptr="LS", chosen_act=0, leg=leg_open, sec=50.0)
