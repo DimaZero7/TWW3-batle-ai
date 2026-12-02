@@ -36,7 +36,7 @@ param(
     [int]$TimeoutModelSeconds = 600,
     [ValidateSet('', 'game', 'off')][string]$Skirmish = '',
     [int]$LingerSeconds = 30,
-    [ValidateSet('', 'ultra', 'ultrafull', 'low')][string]$Graphics = '',
+    [ValidateSet('', 'ultra', 'ultrafull', 'low', 'lowfull')][string]$Graphics = '',
     [string]$Strategist = '',
     [ValidateSet('hold', 'destroy')][string]$StrategistTask = 'hold',
     [switch]$Chain,
