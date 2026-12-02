@@ -118,11 +118,13 @@ class Facts:
         side, alive = _c(raw, "side"), _c(raw, "alive") > 0
         self.alive = alive
         self.standing = alive & (_c(raw, "r") <= 0)
+        self.routing = alive & (_c(raw, "r") > 0) & (_c(raw, "s") <= 0)
         self.melee = _c(raw, "m") > 0
         self.enemy = (side[:, :, None] != side[:, None, :]) & (side[:, None, :] > 0)          # [B, i, j]
         self.seen = (_c(raw, "vis") > 0)[:, None, :] | ~self.enemy
         self.gap = geometry.rect_gap(_c(raw, "x"), _c(raw, "z"), _c(raw, "b"), _c(raw, "front"), _c(raw, "depth"))
         self.foe = self.enemy & self.standing[:, None, :] & self.seen                         # standing, seen enemies
+        self.foe_chase = self.enemy & self.routing[:, None, :] & self.seen                    # routing, non-shattered, seen enemies
 
     def nearest(self, ok):
         """[B, N] the nearest j (by the edge gap) where ok [B, i, j], -1 none."""
@@ -151,6 +153,12 @@ class Facts:
         """[B, N] the slot t stands and is seen (an enemy)."""
         tc = t.clamp(min=0)
         ok = self.foe.gather(2, tc[:, :, None])[:, :, 0]
+        return (t >= 0) & ok
+
+    def valid_chase(self, t):
+        """[B, N] the slot t is a routing, non-shattered, alive, seen enemy (TP-1 chase-off)."""
+        tc = t.clamp(min=0)
+        ok = self.foe_chase.gather(2, tc[:, :, None])[:, :, 0]
         return (t >= 0) & ok
 
     def gap_to(self, t):
@@ -304,10 +312,14 @@ class Unit:
         rng_val = _c(raw, "range")
         is_rng = rng_val > 0
         ammo_ok = _c(raw, "ammo") > 0
-        main_ok = f.valid(tgt)
+        chase_raw = order.get("chase")
+        chase_ord = torch.zeros_like(own) if chase_raw is None else chase_raw.bool()
+        main_ok_stand = f.valid(tgt)
+        main_ok_chase = chase_ord & ~is_rng & f.valid_chase(tgt)
+        main_ok = main_ok_stand | main_ok_chase
         cnt = own & (skill == COUNTER) & ~f.melee & ~is_rng
         pool = f.foe & f.comes() & (f.gap <= CHARGE_M + _c(raw, "run")[:, None, :] * LEAD_S)
-        c_t = torch.where(main_ok & (f.gap_to(tgt) <= f.reach(tgt)), tgt, f.nearest(pool))
+        c_t = torch.where(main_ok_stand & (f.gap_to(tgt) <= f.reach(tgt)), tgt, f.nearest(pool))
         if last is not None:
             lt = torch.where(last.kind == O.ATTACK, last.target, torch.full_like(last.target, -1))
             c_t = torch.where(f.valid(lt) & (f.gap_to(lt) <= KEEP_M), lt, c_t)
@@ -315,11 +327,12 @@ class Unit:
             o = _set(o, after, O.HOLD, x=x, z=z, run=False, face=-1.0)
         charge = cnt & (c_t >= 0)
         o = _set(o, charge, O.ATTACK, target=c_t, run=True, face=-1.0)
-        # attack: the main target while it stands and is seen; else stand where it is
+        # attack: the main target while it stands and is seen (or routing & not shattered under chase_ord for melee);
+        # else stand where it is. Shooters NEVER read main_ok_chase (v6 routing-fire fix untouched!).
         # ranged units: empty ammo out of melee -> HOLD (never charge into melee); beyond range -> stay in frame
         att = own & (skill == ATTACK)
         att_go = att & main_ok & (~is_rng | ammo_ok | f.melee)
-        att_run = (pace != Nt.PACE_SLOW) & (~is_rng | f.melee)
+        att_run = ((pace != Nt.PACE_SLOW) | main_ok_chase) & (~is_rng | f.melee)
         o = _set(o, att_go, O.ATTACK, target=tgt, run=att_run, face=-1.0)
         if self.shooter_calm and last is not None:
             # Calm shooter: while tactician still holds a target (tgt >= 0) that just died/routed/occluded
@@ -376,6 +389,8 @@ class Unit:
         ap = order.get("approach")
         self.trace = None
         self.comer = None
+        if ap is not None:
+            ap = torch.where(chase_ord, torch.zeros_like(ap), ap)
         if ap is not None and bool((att & (ap > 0)).any()):
             walk, code, px, pz, pb, hold = self.flank(f, raw, att & (ap > 0), tgt, ap, order.get("age"), last, main_ok,
                                                       order.get("walk_s"), order.get("face0"), order.get("move_s"))
@@ -523,7 +538,8 @@ class Unit:
                     o = _set(o, ff_turn, O.HOLD, x=x, z=z, run=False, face=torch.remainder(ff, 360.0))
                 vis_turn = can_turn & ~ff_turn & (n_s >= 0) & (f.off_front(n_s) >= FRONT_DEG)
                 o = _set(o, vis_turn, O.HOLD, x=x, z=z, run=False, face=f.bearing(n_s))
-        busy = (att & main_ok & ~is_rng) | wd
+        # Exclude chase_ord from busy so an intercepted chaser IMMEDIATELY fights back via strike (Astra Blocker #4)!
+        busy = (att & main_ok & ~is_rng & ~chase_ord) | wd
         hit = own & (j >= 0) & ~busy & (~is_rng | f.melee)
         o = _set(o, hit, O.ATTACK, target=j, run=True, face=-1.0)
         if self.shooter_calm and bool((own & is_rng & f.melee & ~wd).any()):

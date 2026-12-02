@@ -67,6 +67,7 @@ def tick_record(tac):
     attacks, the input rows and their mask; drill T0-2's own() of 19, the S2 row columns, the side head's columns
     (heads.side_feats) and the approach after the masks. The simulator's side and the companion read it alike (the
     contract case)."""
+    from net.tactic import chase as CH
     from net.tactic import cols as CL
     from net.tactic import heads as HD
     from net.tactic import orders as OR
@@ -78,9 +79,15 @@ def tick_record(tac):
     given = torch.where(v["new_attack"], fx.row_of_slot(v["tgt"]), torch.full_like(v["tgt"], -1))
     x = HD.net_inputs(view)
     wi = HD.walk_inputs(fx, given)
+    w0 = OR.Walk(fx)
     rec = {"own": OR.own(view.order, view.ctx.prev, fx, view.now), "mt": fx.mt, "cols": x["cols"],
-           "pair": wi["pair"], "slot": fx.slot, "head": HD.head_free(fx), "open": wi["open"], "skill": v["skill"],
-           "tgt": v["tgt"], "side": v["side"], "my": v["my"], "new": v["new_attack"],
+           "pair": wi["pair"], "slot": fx.slot, "head": HD.head_free(fx),
+           "head_legacy": HD.head_free_legacy(fx), "head_chase": HD.head_free_chase(fx),
+           "open": wi["open"], "open_chase": torch.stack([w0.open_chase(g) for g in range(fx.G)], 1),
+           "skill": v["skill"], "tgt": v["tgt"], "side": v["side"], "my": v["my"], "new": v["new_attack"],
+           "chase": v.get("chase", torch.zeros_like(v["skill"], dtype=torch.bool)),
+           "edge_k": CH.edge_distance_of_view(view),
+           "sv": CH.strategic_value_from_rows(view.rr["rows"], mask=fx.mask),
            "own3": OR.own(view.order, view.ctx.prev, fx, view.now, approach=True), "s2": CL.side_rows(fx),
            "sx": HD.side_feats(fx), "approach": v.get("approach", torch.zeros_like(v["skill"]))}
     inp = getattr(view, "inp", None)

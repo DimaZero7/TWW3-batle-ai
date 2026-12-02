@@ -493,7 +493,7 @@ class TacticSide(UnitSide):
 
     def __init__(self, player, hygiene=True, unit_level=None, zones=None, seed=None, worn=None, fearless=None,
                  lord_script=None, lord_buttons=None, group_player=None, waver=None, steady_boost=None,
-                 ranged_group=None, empty_ammo=None, lord_hp=None):
+                 ranged_group=None, empty_ammo=None, lord_hp=None, rout=None, shatter=None):
         from net.unit import scripts as SC
         super().__init__(SC.Unit() if unit_level is None else unit_level, gate=True, unit_greedy=False,
                          lord_script=lord_script, lord_buttons=lord_buttons)
@@ -505,6 +505,8 @@ class TacticSide(UnitSide):
         self.waver, self.steady_boost = waver, steady_boost
         self.empty_ammo = empty_ammo
         self.lord_hp = lord_hp
+        self.rout = rout
+        self.shatter = shatter
         self.ranged_group = bool(cfg().get("ranged_group", False)) if ranged_group is None else bool(ranged_group)
 
     def start(self, st, P, device, card, unit_net):
@@ -570,6 +572,76 @@ class TacticSide(UnitSide):
                         li = int(lm.float().argmax().item())
                         u["hp"][b, li] = float(val)
                         u["hp_abs"][b, li] = u["hp0"][b, li] * float(val)
+        if self.rout is not None:
+            for b, rt in enumerate(self.rout):
+                if not rt:
+                    continue
+                for side_k, base in (("mine", 1), ("theirs", PER_SIDE + 1)):
+                    for j, val in enumerate(rt.get(side_k) or []):
+                        if val:
+                            i = base + j
+                            ld = u["leadership"][b, i].clamp(min=1.0)
+                            u["r"][b, i] = True
+                            u["s"][b, i] = False
+                            u["w"][b, i] = False
+                            u["morale"][b, i] = -8.0
+                            u["mp"][b, i] = -8.0 / ld
+                            u["ms"][b, i] = 6.0
+                            if "rout_s" in u:
+                                u["rout_s"][b, i] = float(val) if not isinstance(val, bool) else 4.0
+                            if "rout_count" in u:
+                                u["rout_count"][b, i] = 1
+                if rt.get("lord_theirs"):
+                    lm = u["lord"][b] & (u["side"][b] == 2) & (u["men"][b] > 0)
+                    if bool(lm.any()):
+                        li = int(lm.float().argmax().item())
+                        ld = u["leadership"][b, li].clamp(min=1.0)
+                        u["r"][b, li] = True
+                        u["s"][b, li] = False
+                        u["w"][b, li] = False
+                        u["morale"][b, li] = -8.0
+                        u["mp"][b, li] = -8.0 / ld
+                        u["ms"][b, li] = 6.0
+                        if "rout_s" in u:
+                            val = rt["lord_theirs"]
+                            u["rout_s"][b, li] = float(val) if not isinstance(val, bool) else 4.0
+                        if "rout_count" in u:
+                            u["rout_count"][b, li] = 1
+        if self.shatter is not None:
+            for b, sh in enumerate(self.shatter):
+                if not sh:
+                    continue
+                for side_k, base in (("mine", 1), ("theirs", PER_SIDE + 1)):
+                    for j, val in enumerate(sh.get(side_k) or []):
+                        if val:
+                            i = base + j
+                            ld = u["leadership"][b, i].clamp(min=1.0)
+                            u["r"][b, i] = True
+                            u["s"][b, i] = True
+                            u["w"][b, i] = False
+                            u["morale"][b, i] = -50.0
+                            u["mp"][b, i] = -50.0 / ld
+                            u["ms"][b, i] = 7.0
+                            if "rout_s" in u:
+                                u["rout_s"][b, i] = float(val) if not isinstance(val, bool) else 4.0
+                            if "rout_count" in u:
+                                u["rout_count"][b, i] = 3
+                if sh.get("lord_theirs"):
+                    lm = u["lord"][b] & (u["side"][b] == 2) & (u["men"][b] > 0)
+                    if bool(lm.any()):
+                        li = int(lm.float().argmax().item())
+                        ld = u["leadership"][b, li].clamp(min=1.0)
+                        u["r"][b, li] = True
+                        u["s"][b, li] = True
+                        u["w"][b, li] = False
+                        u["morale"][b, li] = -50.0
+                        u["mp"][b, li] = -50.0 / ld
+                        u["ms"][b, li] = 7.0
+                        if "rout_s" in u:
+                            val = sh["lord_theirs"]
+                            u["rout_s"][b, li] = float(val) if not isinstance(val, bool) else 4.0
+                        if "rout_count" in u:
+                            u["rout_count"][b, li] = 3
         self.mine = (u["side"] == 1) & ~u["lord"] & (u["men"] > 0)
         ranged = None
         if self.ranged_group:
@@ -727,6 +799,8 @@ def play_tactic(specs, player, P, device, hygiene=True, chunk=512, compile=None,
         steady = [s.get("steady_boost") for s in batch]
         empty_ammo = [s.get("empty_ammo") for s in batch]
         lord_hp = [s.get("lord_hp") for s in batch]
+        rout = [s.get("rout") for s in batch]
+        shatter = [s.get("shatter") for s in batch]
         mine = TacticSide(player(ii) if chunk_args else player(), hygiene=hygiene,
                           zones=zones if any(z is not None for z in zones) else None, seed=seed,
                           worn=worn if any(w is not None for w in worn) else None,
@@ -735,6 +809,8 @@ def play_tactic(specs, player, P, device, hygiene=True, chunk=512, compile=None,
                           steady_boost=steady if any(x is not None for x in steady) else None,
                           empty_ammo=empty_ammo if any(x is not None for x in empty_ammo) else None,
                           lord_hp=lord_hp if any(x is not None for x in lord_hp) else None,
+                          rout=rout if any(x is not None for x in rout) else None,
+                          shatter=shatter if any(x is not None for x in shatter) else None,
                           group_player=None if group_player is None else
                           (group_player(ii) if chunk_args else group_player()))
         foe = Scripts([s["enemy"] for s in batch], device) if enemy is None else enemy(batch, device)

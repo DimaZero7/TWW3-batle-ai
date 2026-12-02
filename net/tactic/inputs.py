@@ -38,5 +38,15 @@ def build(raw, card, parcel, tiles, areas=None, bounds=None, rows=None, reach_s=
     size (State.bounds; None: no edge). Returns the dict of the module doc (+ h0, J, cell)."""
     r = RW.build(raw, card, parcel, tiles, rows, reach_s)
     ground = {k: v[parcel.bi] for k, v in TR.ground_of(raw).items()}
-    w = W.build(r, parcel, tiles, ground, areas, field_of(raw, parcel), bounds)
-    return {**r, **w}
+    field = field_of(raw, parcel)
+    w = W.build(r, parcel, tiles, ground, areas, field, bounds)
+    out = {**r, **w}
+    from net.tactic import chase as CH
+    S = raw[parcel.bi]
+    s0 = r["slot"].clamp(min=0)
+    out["edge_k"] = CH.edge_distance_xy(
+        S[..., TR.I["x"]].gather(1, s0),
+        S[..., TR.I["z"]].gather(1, s0),
+        mask=r["mask"], field=field, bounds=bounds, bi=parcel.bi,
+    )
+    return out

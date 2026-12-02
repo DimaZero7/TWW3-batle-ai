@@ -67,6 +67,8 @@ class Tacticians:
         self.approach = torch.zeros((R, N), dtype=torch.long, device=device)      # (orders.APPROACHES; 0 front)
         self.born = torch.zeros((R, N), device=device)
         self.pace = torch.full((R, N), Nt.PACE_ANY, dtype=torch.long, device=device)
+        self.chase = torch.zeros((R, N), dtype=torch.bool, device=device)         # (TP-1 chase-off flag [B*G, N])
+        self.chase_cd_until = torch.full((R, N), -1e9, device=device)             # (TP-1 per-target-slot cooldown)
         # mt: ticks in melee of every unit (by the battle's slot) as this row's level saw it - consecutive ticks up to this
         # one with a row and its m on (no row or m off: 0); 0 before the first tick, reset by a fresh parcel
         self.mt = torch.zeros((R, N), dtype=torch.long, device=device)
@@ -158,6 +160,8 @@ class Tacticians:
         self.approach = torch.where(fresh[:, None], torch.zeros_like(self.approach), self.approach)
         self.born = torch.where(fresh[:, None], torch.zeros_like(self.born), self.born)
         self.pace = torch.where(fresh[:, None], torch.full_like(self.pace, Nt.PACE_ANY), self.pace)
+        self.chase = self.chase & ~fresh[:, None]
+        self.chase_cd_until = torch.where(fresh[:, None], torch.full_like(self.chase_cd_until, -1e9), self.chase_cd_until)
         self.mt = torch.where(fresh[:, None], torch.zeros_like(self.mt), self.mt)
         idx = t.nonzero()[:, 0]
         return self.parcel(idx), idx
@@ -287,19 +291,50 @@ class Tacticians:
         ctx = DC.ctx_of(rr, p, tiles, prev if has_prev else None)
         order = {"skill": self.skill[idx][k, s0], "tgt": torch.where(on_my, self.tgt[idx][k, s0], -1),
                  "side": torch.where(on_my, self.side[idx][k, s0], -1), "born": self.born[idx][k, s0],
-                 "approach": torch.where(on_my, self.approach[idx][k, s0], 0)}
+                 "approach": torch.where(on_my, self.approach[idx][k, s0], 0),
+                 "chase": torch.where(on_my, self.chase[idx][k, s0], torch.zeros_like(on_my))}
         # the orders that end by themselves (taking an order away is no new order: before the masks, in melee too):
         # the target routs or dies -> no target (an attack without one stands where it is: unit/scripts.py);
         # my striker routs or dies -> its order goes (config tactic.json orders.end_on_rout, cap_all)
         oc = tcfg()["orders"]
+        from net.tactic import chase as _CH
+        chase_enabled = _CH.chase_on()
         S = raw[self.bi[idx]]                                                  # [r, N, RAW]
         att = on_my & (order["skill"] == 2) & (order["tgt"] >= 0)
         if bool(oc.get("end_on_rout", True)):
             tc = order["tgt"].clamp(min=0)
-            gone = (S[..., TR.I["r"]].gather(1, tc) > 0) | (S[..., TR.I["alive"]].gather(1, tc) <= 0)
-            end = att & gone
-            order["tgt"] = torch.where(end, torch.full_like(order["tgt"], -1), order["tgt"])
-            self._count("ended_on_rout", idx, end)
+            r_t = S[..., TR.I["r"]].gather(1, tc) > 0
+            alive_t = S[..., TR.I["alive"]].gather(1, tc) > 0
+            if chase_enabled:
+                s_t = S[..., TR.I["s"]].gather(1, tc) > 0
+                vis_t = S[..., TR.I["vis"]].gather(1, tc) > 0
+                is_ch = order["chase"]
+                gone = (r_t & ~is_ch) | s_t | ~alive_t | (is_ch & ~vis_t)
+                end = att & gone
+                order["tgt"] = torch.where(end, torch.full_like(order["tgt"], -1), order["tgt"])
+                order["chase"] = order["chase"] & ~end
+                # Target rallied while being chased: clear chase flag & re-check normal standing legality!
+                rallied = att & ~end & is_ch & ~r_t
+                if bool(rallied.any()):
+                    order["chase"] = order["chase"] & ~rallied
+                    if card is not None:
+                        from net.tactic import side as _TS_RL
+                        c_rl = card[self.bi[idx]]
+                        tgt_is_lord = c_rl[..., _TS_RL.LORD_CARD].gather(1, tc) > 0.5
+                        lord_illegal = (
+                            rallied & tgt_is_lord
+                            & ~self.ranged_row[idx][:, None]
+                            & ~((self.anchor[idx] >= 0) & self.lord_ok[idx])[:, None]
+                        )
+                        if bool(lord_illegal.any()):
+                            order["skill"] = torch.where(lord_illegal, torch.zeros_like(order["skill"]), order["skill"])
+                            order["tgt"] = torch.where(lord_illegal, torch.full_like(order["tgt"], -1), order["tgt"])
+                self._count("ended_on_rout", idx, end)
+            else:
+                gone = r_t | ~alive_t
+                end = att & gone
+                order["tgt"] = torch.where(end, torch.full_like(order["tgt"], -1), order["tgt"])
+                self._count("ended_on_rout", idx, end)
         inf_leash_ok = None
         if bool(oc.get("attack_leash", True)):
             att_l = on_my & (order["skill"] == 2) & (order["tgt"] >= 0)
@@ -411,7 +446,8 @@ class Tacticians:
                     inf_leash_ok_n = ~leashed_gn                                             # [r, Gm, N]
                     if bool(att_l.any()):
                         tc_l = order["tgt"].clamp(min=0)
-                        leash_end = att_l & ~inf_leash_ok_n.gather(2, tc_l[..., None])[..., 0]
+                        # Active TP-1 chase orders are exempt from normal 60m/1.45x attack_leash (they use chase leash below!)
+                        leash_end = att_l & ~order["chase"] & ~inf_leash_ok_n.gather(2, tc_l[..., None])[..., 0]
                         if bool(leash_end.any()):
                             order["skill"] = torch.where(leash_end, torch.zeros_like(order["skill"]), order["skill"])
                             order["tgt"] = torch.where(leash_end, torch.full_like(order["tgt"], -1), order["tgt"])
@@ -423,11 +459,49 @@ class Tacticians:
                         torch.ones((r, s0.shape[1], rr_sl_l.shape[1]), dtype=torch.bool, device=self.dev),
                     )
             self._count("ended_leash", idx, leash_end)
+        # Dedicated TP-1 chase leash (exact sim/battle.py:1462 rally_free_m centre-to-centre metric) + per-target cooldown!
+        chase_leash_ok = None
+        if chase_enabled:
+            ch_cfg = _CH.chase_cfg()
+            ch_leash_m = float(ch_cfg.get("leash_m", 95.0))
+            ch_max_age_s = float(ch_cfg.get("max_age_s", 120.0))
+            ch_cd_s = float(ch_cfg.get("cooldown_s", 20.0))
+            gx = S[..., TR.I["x"]].gather(1, s0)                                             # [r, Gm]
+            gz = S[..., TR.I["z"]].gather(1, s0)                                             # [r, Gm]
+            dist_gn = torch.sqrt(
+                (gx[:, :, None] - S[..., TR.I["x"]][:, None, :]) ** 2
+                + (gz[:, :, None] - S[..., TR.I["z"]][:, None, :]) ** 2
+            )                                                                                # [r, Gm, N]
+            ch_att = on_my & (order["skill"] == 2) & (order["tgt"] >= 0) & order["chase"]
+            ch_drop = torch.zeros_like(ch_att)
+            if bool(ch_att.any()):
+                tc_ch = order["tgt"].clamp(min=0)
+                ch_dist = dist_gn.gather(2, tc_ch[..., None])[..., 0]
+                ch_age = (now - order["born"]).clamp(min=0.0)
+                ch_drop = ch_att & ((ch_dist > ch_leash_m) | (ch_age > ch_max_age_s))
+                if bool(ch_drop.any()):
+                    for ri, gi in ch_drop.nonzero().tolist():
+                        tslot = int(order["tgt"][ri, gi].item())
+                        if tslot >= 0:
+                            self.chase_cd_until[idx[ri], tslot] = now + ch_cd_s
+                    order["skill"] = torch.where(ch_drop, torch.zeros_like(order["skill"]), order["skill"])
+                    order["tgt"] = torch.where(ch_drop, torch.full_like(order["tgt"], -1), order["tgt"])
+                    order["chase"] = order["chase"] & ~ch_drop
+            self._count("ended_chase_leash", idx, ch_drop)
+            cd_ok_n = (now >= self.chase_cd_until[idx])                                      # [r, N]
+            ch_ok_n = (dist_gn <= ch_leash_m) & cd_ok_n[:, None, :]                          # [r, Gm, N]
+            rr_sl_c = rr["slot"].clamp(min=0)                                                # [r, K]
+            chase_leash_ok = torch.where(
+                rr["slot"][:, None, :] >= 0,
+                ch_ok_n.gather(2, rr_sl_c[:, None, :].expand(-1, s0.shape[1], -1)),
+                torch.zeros((r, s0.shape[1], rr_sl_c.shape[1]), dtype=torch.bool, device=self.dev),
+            )
         if bool(oc.get("cap_all", True)):
             me = S.gather(1, s0[..., None].expand(-1, -1, S.shape[-1]))
             out_me = on_my & ((me[..., TR.I["r"]] > 0) | (me[..., TR.I["alive"]] <= 0)) & (order["skill"] == 2)
             order["skill"] = torch.where(out_me, torch.zeros_like(order["skill"]), order["skill"])
             order["tgt"] = torch.where(out_me, torch.full_like(order["tgt"], -1), order["tgt"])
+            order["chase"] = order["chase"] & ~out_me
             self._count("striker_routed", idx, out_me & (order["tgt"] >= -1))
         bind = self.anchor[idx] >= 0
         if bool(bind.any()):
@@ -435,6 +509,7 @@ class Tacticians:
             tc = order["tgt"].clamp(min=0)
             off = on_my & bind[:, None] & (order["tgt"] >= 0) & ~self.target[idx].gather(1, tc)
             order["tgt"] = torch.where(off, torch.full_like(order["tgt"], -1), order["tgt"])
+            order["chase"] = order["chase"] & ~off
             self._count("ended_off_mask", idx, off)
         else:
             bind = None
@@ -448,13 +523,26 @@ class Tacticians:
             tc = order["tgt"].clamp(min=0)
             bad_ul = on_my & ranged[:, None] & (order["tgt"] >= 0) & ~ul_r[k, s0, tc]
             order["tgt"] = torch.where(bad_ul, torch.full_like(order["tgt"], -1), order["tgt"])
+            order["chase"] = order["chase"] & ~bad_ul
             self._count("ended_unit_illegal", idx, bad_ul)
             rr_sl = rr["slot"].clamp(min=0)
             ul_rgk = (ul_r[k[:, :, None], s0[:, :, None], rr_sl[:, None, :]]
                       & (rr["slot"][:, None, :] >= 0) & on_my[:, :, None])
+        chase_slot_valid = None
+        if chase_enabled:
+            ch_post = on_my & (order["skill"] == 2) & (order["tgt"] >= 0) & order["chase"]
+            tc_p = order["tgt"].clamp(min=0)
+            chase_slot_valid = (
+                ch_post
+                & (S[..., TR.I["alive"]].gather(1, tc_p) > 0)
+                & (S[..., TR.I["vis"]].gather(1, tc_p) > 0)
+                & (S[..., TR.I["r"]].gather(1, tc_p) > 0)
+                & ~(S[..., TR.I["s"]].gather(1, tc_p) > 0)
+            )
         fx = OR.Facts(rr, ctx, order, bind=bind, lord_ok=lord_ok,
                       ranged=ranged if has_ranged else None, unit_legal=ul_rgk,
-                      inf_leash_ok=inf_leash_ok)
+                      inf_leash_ok=inf_leash_ok, chase_leash_ok=chase_leash_ok,
+                      chase_slot_valid=chase_slot_valid)
         # ticks in melee (self.mt): this tick counts; the rows read it as fx.mt [r, K]
         seen_m = torch.zeros((r, self.N + 1), dtype=torch.bool, device=self.dev)     # (column N: the empty rows)
         on_m = rr["mask"] & (rr["rows"][..., RW.RI["m"]] > 0.5)
@@ -516,14 +604,22 @@ class Tacticians:
         cur = self.fr_on[idx]
         cur[sel] = ((on | prev["on"]) & ~drop)[on_my]
         self.fr_on[idx] = cur
-        born = torch.where((skill != order["skill"]) | (tgt != order["tgt"]), torch.full_like(order["born"], now),
-                           order["born"])
-        for name, v in (("skill", skill), ("tgt", tgt), ("side", side), ("born", born), ("approach", approach)):
+        changed_ord = (skill != order["skill"]) | (tgt != order["tgt"])
+        born = torch.where(changed_ord, torch.full_like(order["born"], now), order["born"])
+        if chase_enabled:
+            is_att_now = (skill == 2) & (tgt >= 0)
+            tc_now = tgt.clamp(min=0)
+            tgt_rout_now = (S[..., TR.I["r"]].gather(1, tc_now) > 0) & ~(S[..., TR.I["s"]].gather(1, tc_now) > 0)
+            chase_new = torch.where(changed_ord, is_att_now & tgt_rout_now, order["chase"] & is_att_now)
+        else:
+            chase_new = torch.zeros_like(order["chase"])
+        for name, v in (("skill", skill), ("tgt", tgt), ("side", side), ("born", born), ("approach", approach),
+                        ("chase", chase_new)):
             cur = getattr(self, name)[idx]
             cur[sel] = v[on_my]
             getattr(self, name)[idx] = cur
         rec = {"view": view, "skill": skill, "tgt": tgt, "side": side, "change": change, "new_attack": new_att, "bi": bi,
-               "my": my, "approach": approach}
+               "my": my, "approach": approach, "chase": chase_new}
         if bool(ranged.all()):
             self.view_ranged = rec            # (a tick of ranged rows only: infantry and lord views stay untouched)
         elif bind is not None and bool(bind.all()):
@@ -549,7 +645,8 @@ class Tacticians:
         any_m = mem.any(1)
         g = mem.float().argmax(1)[:, None]
         out = {}
-        for name, none in (("skill", 0), ("tgt", -1), ("born", 0.0), ("approach", 0), ("pace", Nt.PACE_ANY)):
+        for name, none in (("skill", 0), ("tgt", -1), ("born", 0.0), ("approach", 0), ("pace", Nt.PACE_ANY),
+                           ("chase", False)):
             v = getattr(self, name).view(self.B, self.G, self.N).gather(1, g)[:, 0]
             out[name] = torch.where(any_m, v, torch.full_like(v, none))
         out["on"] = any_m
@@ -611,6 +708,7 @@ class Units:
         self.skill = torch.zeros((B, N), dtype=torch.long, device=dev)     # (scripts.SKILLS; 0 hold)
         # (drill T0-2: the attack order's approach - tactic/orders.APPROACHES, 0 front - and its battle second)
         self.approach = torch.zeros((B, N), dtype=torch.long, device=dev)
+        self.chase = torch.zeros((B, N), dtype=torch.bool, device=dev)
         self.born = torch.zeros((B, N), device=dev)
         # (drill T0-2: the flank walk's time guard and length, set at the order's first second - scripts.walk_limit)
         self.walk_s = torch.full((B, N), float("inf"), device=dev)
@@ -649,6 +747,8 @@ class Units:
             self.fresh = self.fresh | (o["on"] & ((o["born"] != self.born) | (o["approach"] != self.approach)))
             self.approach = torch.where(o["on"], o["approach"], self.approach)
             self.born = torch.where(o["on"], o["born"], self.born)
+            if "chase" in o:
+                self.chase = torch.where(o["on"], o["chase"], self.chase)
             if "pace" in o:
                 self.pace = torch.where(o["on"], o["pace"], self.pace)
         elif self.targets:
@@ -928,7 +1028,7 @@ class Units:
             self.fresh = torch.zeros_like(self.fresh)
         return {"skill": self.skill, "area": ar, "target": self.prio, "pace": self.pace,
                 "last": self.intended,           # (its own order in force: the last one given)
-                "approach": self.approach, "age": now - self.born, "walk_s": self.walk_s,
+                "approach": self.approach, "chase": self.chase, "age": now - self.born, "walk_s": self.walk_s,
                 "face0": self.face0, "move_s": now - self.move_t}
 
     def note_sent(self, intended, live, now):

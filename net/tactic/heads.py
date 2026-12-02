@@ -58,6 +58,7 @@ import torch.nn as nn
 import torch.nn.functional as F
 
 from net.tactic import cfg
+from net.tactic import chase as CH
 from net.tactic import cols as CL
 from net.tactic import decide as DC
 from net.tactic import orders as OR
@@ -140,8 +141,25 @@ def c_net():
     return cfg()["orders"]["net"]
 
 
+def head_free_legacy(fx):
+    """[R, G] legacy head-free mask using standing open targets ONLY (preserves exact denominators of
+    T0-1, T0-2, TL-1, TS-1..8, and И3 even when orders.chase.on=True)."""
+    w = OR.Walk(fx)
+    opn = torch.stack([w.open_standing(g) for g in range(fx.G)], 1)
+    return fx.able & ~fx.g_m & ~fx.striking & opn.any(2)
+
+
+def head_free_chase(fx):
+    """[R, G] TP-1 chase-eligible head-free mask (uses open_chase ONLY; all-False when chase.on=False)."""
+    if not getattr(fx, "chase_on", False):
+        return torch.zeros_like(fx.able)
+    w = OR.Walk(fx)
+    opn = torch.stack([w.open_chase(g) for g in range(fx.G)], 1)
+    return fx.able & ~fx.g_m & ~fx.striking & opn.any(2)
+
+
 def head_free(fx):
-    """(module doc) [R, G]."""
+    """(module doc) [R, G]: equals head_free_legacy when chase.on=False, else head_free_legacy | head_free_chase."""
     w = OR.Walk(fx)
     opn = torch.stack([w.open(g) for g in range(fx.G)], 1)
     return fx.able & ~fx.g_m & ~fx.striking & opn.any(2)
@@ -210,19 +228,25 @@ class OrderPointer(nn.Module):
         self.l1 = nn.Linear(2 * width + own + pair, h)
         # Zero-init pairwise frontal-angle feature bypass (TS-6: cos angle from target front to shooter g)
         self.l1_front = nn.Linear(1, h, bias=False)
+        # Zero-init TP-1 pairwise chase bypass + routing logit bias (-8.0 -> ~0% false chases at init)
+        self.l1_chase = nn.Linear(CH.CHASE_PAIR_DIM, h, bias=False)
+        self.chase_bias = nn.Parameter(torch.tensor(float(CH.chase_cfg().get("bias_init", -8.0))))
         self.l2 = nn.Linear(h, 1)
         self.null = nn.Linear(width + own, 1)
         with torch.no_grad():
             self.l1_front.weight.zero_()
+            self.l1_chase.weight.zero_()
             self.l2.weight.zero_()
             self.l2.bias.zero_()
             self.null.weight.zero_()
             self.null.bias.fill_(float(c_net()["null_bias"] if null_bias is None else null_bias))
 
-    def logits_all(self, cards, own, g_row, pair, opn, pair_front=None):
+    def logits_all(self, cards, own, g_row, pair, opn, pair_front=None, pair_chase=None, is_router=None):
         """[M, G, 1 + K]: cards [M, K, W] (after the council), own [M, G, OWN], g_row [M, G] my units' rows, pair
         [M, G, K, P], opn [M, G, K] the open keys (closed ones NEG); column 0 the null key.
-        pair_front [M, G, K, 1] optional zero-init pairwise frontal cosine feature."""
+        pair_front [M, G, K, 1] optional zero-init pairwise frontal cosine feature.
+        pair_chase [M, G, K, 3] optional zero-init TP-1 pairwise chase features (active only when chase.on=True).
+        is_router  [M, G, K] bool optional routing-target mask adding learnable `chase_bias`."""
         M, K, W = cards.shape
         G = g_row.shape[1]
         cg = cards.gather(1, g_row[..., None].expand(-1, -1, W))                       # [M, G, W]
@@ -231,7 +255,12 @@ class OrderPointer(nn.Module):
         hdn = self.l1(x)
         if pair_front is not None:
             hdn = hdn + self.l1_front(pair_front)
-        s = self.l2(F.relu(hdn))[..., 0].masked_fill(~opn, NEG)                        # [M, G, K]
+        if pair_chase is not None:
+            hdn = hdn + self.l1_chase(pair_chase)
+        s = self.l2(F.relu(hdn))[..., 0]                                               # [M, G, K]
+        if is_router is not None:
+            s = s + self.chase_bias * is_router.to(s.dtype)
+        s = s.masked_fill(~opn, NEG)
         n = self.null(torch.cat([cg, own], -1))                                         # [M, G, 1]
         return torch.cat([n, s], -1)
 
@@ -258,8 +287,12 @@ def choose_orders(enc, fx, pointer, given=None, greedy=True, extra_pair=None, si
         if extra_pair is not None:
             pr = torch.cat([pr, extra_pair[:, g]], -1)
         pf = cos_front_pair(enc["rows"], fx.g_row[:, g:g + 1]) if "rows" in enc else None
+        pc, ir = None, None
+        if getattr(fx, "chase_on", False) and "rows" in enc:
+            pc = CH.chase_pair_feats(enc["rows"], fx.g_row[:, g:g + 1], pr[:, None], mask=enc.get("mask"))
+            ir = CH.router_mask(enc["rows"], mask=enc.get("mask"))[:, None, :]
         lg = pointer.logits_all(enc["cards"], enc["own"][:, g:g + 1], fx.g_row[:, g:g + 1], pr[:, None],
-                                op[:, None], pair_front=pf)[:, 0]                      # [R, 1 + K]
+                                op[:, None], pair_front=pf, pair_chase=pc, is_router=ir)[:, 0]  # [R, 1 + K]
         lg = torch.where(head[:, g:g + 1], lg, torch.full_like(lg, NEG))
         lg[:, 0] = torch.where(head[:, g], lg[:, 0], torch.zeros_like(lg[:, 0]))       # (not head-free: null only)
         lg_out[:, g] = lg
@@ -470,6 +503,20 @@ def pad_subtype_state(state_dict, module, prefix=""):
         fk = f"{prefix}ptr.l1_front.weight" if hasattr(module, "ptr") else f"{prefix}l1_front.weight"
         if fk not in sd:
             sd[fk] = torch.zeros_like(ptr.l1_front.weight)
+    # Zero-pad TP-1 chase bypasses when loading pre-TP-1 checkpoints (e.g. s4_c1_v2/final.pt) -> exact zero_diff == 0.0
+    enc_mod = getattr(module, "enc", None) if hasattr(module, "enc") else (module if hasattr(module, "chase_row_lin") else None)
+    if enc_mod is not None and hasattr(enc_mod, "chase_row_lin"):
+        ck = f"{prefix}enc.chase_row_lin.weight" if hasattr(module, "enc") else f"{prefix}chase_row_lin.weight"
+        if ck not in sd:
+            sd[ck] = torch.zeros_like(enc_mod.chase_row_lin.weight)
+    if ptr is not None and hasattr(ptr, "l1_chase"):
+        pk = f"{prefix}ptr.l1_chase.weight" if hasattr(module, "ptr") else f"{prefix}l1_chase.weight"
+        if pk not in sd:
+            sd[pk] = torch.zeros_like(ptr.l1_chase.weight)
+    if ptr is not None and hasattr(ptr, "chase_bias"):
+        bk = f"{prefix}ptr.chase_bias" if hasattr(module, "ptr") else f"{prefix}chase_bias"
+        if bk not in sd:
+            sd[bk] = torch.full_like(ptr.chase_bias, float(CH.chase_cfg().get("bias_init", -8.0)))
     return sd
 
 
@@ -493,10 +540,14 @@ class EncoderV2(DC.Encoder):
         self.cols = nn.Linear(len(self.col_names), W)
         self.subtype = nn.Linear(len(SUBTYPE_COLS), W)
         self.own = nn.Linear(OWN, W)
+        # Separate zero-init TP-1 row chase bypass (leaves SUBTYPE_ROW_IDX 0:10 & 10:12 100% untouched!)
+        self.chase_row_lin = nn.Linear(CH.CHASE_ROW_DIM, W, bias=False)
         for layer in (self.cols, self.subtype, self.own):
             with torch.no_grad():
                 layer.weight.zero_()
                 layer.bias.zero_()
+        with torch.no_grad():
+            self.chase_row_lin.weight.zero_()
 
     def load_state_dict(self, state_dict, strict=True, assign=False):
         return super().load_state_dict(pad_subtype_state(state_dict, self), strict=strict, assign=assign)
@@ -506,6 +557,9 @@ class EncoderV2(DC.Encoder):
         s = self.summary(torch.cat([o["map_vec"], o["numbers"], order], 1))
         sub = subtype_feats(inp["rows"], o["mask"])
         x = o["cards"] + self.cols(cols) + _apply_subtype(self.subtype, sub)
+        if CH.chase_on():
+            ch_r = CH.chase_row_feats(inp["rows"], o["mask"], edge_k=inp.get("edge_k"))
+            x = x + self.chase_row_lin(ch_r)
         add = self.own(own) * g_on[..., None].float()                                   # [R, G, W]
         x = x.scatter_add(1, g_row[..., None].expand(-1, -1, x.shape[-1]), add)
         x = torch.where(o["mask"][..., None], x, torch.zeros((), device=x.device))
@@ -566,6 +620,9 @@ class EncoderV3(EncoderV2):
         s = self.summary(torch.cat([o["map_vec"], o["numbers"], order], 1))
         sub = subtype_feats(inp["rows"], o["mask"])
         x = o["cards"] + self.cols(cols) + _apply_subtype(self.subtype, sub) + self.side_rows(s2)
+        if CH.chase_on():
+            ch_r = CH.chase_row_feats(inp["rows"], o["mask"], edge_k=inp.get("edge_k"))
+            x = x + self.chase_row_lin(ch_r)
         add = (self.own(own[..., :OWN]) + self.own_ap(own[..., OWN:])) * g_on[..., None].float()
         x = x.scatter_add(1, g_row[..., None].expand(-1, -1, x.shape[-1]), add)
         x = torch.where(o["mask"][..., None], x, torch.zeros((), device=x.device))
@@ -586,7 +643,7 @@ class PointerV3(OrderPointer):
                 layer.weight.zero_()
                 layer.bias.zero_()
 
-    def logits_all(self, cards, own, g_row, pair, opn, pair_front=None):
+    def logits_all(self, cards, own, g_row, pair, opn, pair_front=None, pair_chase=None, is_router=None):
         M, K, W = cards.shape
         G = g_row.shape[1]
         o16, oa = own[..., :OWN], own[..., OWN:]
@@ -596,7 +653,12 @@ class PointerV3(OrderPointer):
         hdn = self.l1(x) + self.l1_ap(oa)[:, :, None]
         if pair_front is not None:
             hdn = hdn + self.l1_front(pair_front)
-        s = self.l2(F.relu(hdn))[..., 0].masked_fill(~opn, NEG)
+        if pair_chase is not None:
+            hdn = hdn + self.l1_chase(pair_chase)
+        s = self.l2(F.relu(hdn))[..., 0]
+        if is_router is not None:
+            s = s + self.chase_bias * is_router.to(s.dtype)
+        s = s.masked_fill(~opn, NEG)
         n = self.null(torch.cat([cg, o16], -1)) + self.null_ap(oa)
         return torch.cat([n, s], -1)
 
@@ -624,7 +686,8 @@ class TacticNet3(nn.Module):
     def frozen(self):
         return list(self.enc.inp.analysis.parameters()) + list(self.enc.inp.squeeze.parameters())
 
-    NEW = ("enc.own_ap.", "enc.side_rows.", "enc.subtype.", "ptr.l1_ap.", "ptr.null_ap.", "side.")
+    NEW = ("enc.own_ap.", "enc.side_rows.", "enc.subtype.", "enc.chase_row_lin.",
+           "ptr.l1_ap.", "ptr.null_ap.", "ptr.l1_chase.", "ptr.chase_bias", "side.")
 
     def load_state_dict(self, state_dict, strict=True, assign=False):
         return super().load_state_dict(pad_subtype_state(state_dict, self), strict=strict, assign=assign)

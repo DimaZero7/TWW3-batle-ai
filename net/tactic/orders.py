@@ -170,7 +170,7 @@ def _assault_fill(fx, skill, tgt, side, command, exempt=None):
         nu = len(u_sorted)
         ne = len(e_sorted)
         for rank_i, g in enumerate(u_sorted):
-            op_r = w.open(g)[r]  # [K]
+            op_r = w.open_standing(g)[r]  # [K] standing enemies ONLY — never chase routers in _assault_fill!
             if not bool(op_r.any()):
                 continue
             pref_idx = int(round(rank_i * (ne - 1) / max(nu - 1, 1))) if nu > 1 else (ne // 2)
@@ -245,8 +245,10 @@ class Facts:
     """The level's facts at a tick (module doc). Rows k of rr [R, K]; my units g in slot order [R, G] (ctx.rows: their
     row). order {skill, tgt, side} [R, G] the orders in force (tgt: the battle's slot)."""
 
-    def __init__(self, rr, ctx, order, bind=None, lord_ok=None, ranged=None, unit_legal=None, inf_leash_ok=None):
+    def __init__(self, rr, ctx, order, bind=None, lord_ok=None, ranged=None, unit_legal=None, inf_leash_ok=None,
+                 chase_leash_ok=None, chase_slot_valid=None, chase_on=None):
         from sim import geometry
+        from net.tactic import chase as CH
         c = cfg()
         x = rr["rows"]
         RI = RW.RI
@@ -255,6 +257,8 @@ class Facts:
         self.ranged = ranged
         self.unit_legal = unit_legal
         self.inf_leash_ok = inf_leash_ok
+        self.chase_leash_ok = chase_leash_ok
+        self.chase_on = CH.chase_on(chase_on)
         self.mask = rr["mask"]
         self.slot = rr["slot"]
         # mt [R, K]: each row's ticks in melee (lower.Tacticians keeps it in the level's seat and sets it here; a tick
@@ -268,11 +272,23 @@ class Facts:
         self.speed = torch.sqrt(self.vs ** 2 + self.vf ** 2)
         self.m = (x[..., RI["m"]] > 0.5) & self.mask
         self.r = (x[..., RI["r"]] > 0.5) & self.mask
+        self.shattered = (x[..., RI["s"]] > 0.5) & self.mask
         self.lord = x[..., LORD_COL] > 0.5
         self.run = x[..., RUN_COL] * 10.0
         self.mine = (who == RW.OWN_GROUP) & self.mask
         self.enemy = ((who == RW.ENEMY_TARGET) | (who == RW.ENEMY_OTHER)) & self.mask
-        self.valid = self.enemy & ~self.r & ~self.lord                          # [R, K] valid(e)
+        self.valid = self.enemy & ~self.r & ~self.lord                          # [R, K] valid(e): strictly standing!
+        # TP-1 chase-eligible targets: enemy & routing & NOT shattered (enemy Lord IS allowed!).
+        # Never open on ranged rows or anchored (bind) rows.
+        if self.chase_on:
+            ch_ok = self.enemy & self.r & ~self.shattered
+            if ranged is not None:
+                ch_ok = ch_ok & ~ranged[:, None]
+            if bind is not None:
+                ch_ok = ch_ok & ~bind[:, None]
+            self.chase_ok = ch_ok
+        else:
+            self.chase_ok = torch.zeros_like(self.valid)
         # ours: pin.pinned's witnesses of 'bound by ours' - my units (as before); an anchored group's row (bind [R]): the
         # other own groups' units (stage 0: the anchor's infantry), never the anchored unit itself. bind: only the
         # enemies of its parcel's target mask are valid (lower.Tacticians module doc)
@@ -292,6 +308,23 @@ class Facts:
         self.g_row = ctx.rows
         R, G = self.my.shape
         self.R, self.G, self.K = R, G, x.shape[1]
+        # Per-unit TP-1 chase eligibility: melee G0 infantry ONLY (~is_ranged_unit & ~is_lord_unit & ~ranged_row & ~bind)
+        if self.chase_on:
+            is_rng_u = (
+                (x[..., RI["p28"]] > 0.5)
+                | (x[..., RI["p39"]] > 0.5)
+                | (x[..., RI["p41"]] > 0.5)
+                | (x[..., RI["p47"]] > 0.5)
+            ).gather(1, self.g_row)
+            is_lord_u = self.lord.gather(1, self.g_row)
+            cc = ~is_rng_u & ~is_lord_u & (self.my >= 0)
+            if ranged is not None:
+                cc = cc & ~ranged[:, None]
+            if bind is not None:
+                cc = cc & ~bind[:, None]
+            self.can_chase_g = cc
+        else:
+            self.can_chase_g = torch.zeros((R, G), dtype=torch.bool, device=x.device)
         k = torch.arange(R, device=x.device)[:, None]
         self.g_m = self.m[k, self.g_row] & self.able
         # the orders' targets -> rows (-1: no row - hidden, dead, no target)
@@ -302,6 +335,13 @@ class Facts:
         if ranged is not None and unit_legal is not None:
             ul_t = unit_legal.gather(2, self.t_row.clamp(min=0)[..., None])[..., 0]
             self.t_valid = self.t_valid & (~ranged[:, None] | ul_t)
+        if self.chase_on:
+            if chase_slot_valid is not None:
+                # Active chase checked by raw battle slot (so leaving top-K reach_s does NOT drop the chase!)
+                self.t_valid = self.t_valid | chase_slot_valid
+            elif order.get("chase") is not None:
+                ch_row_ok = (self.t_row >= 0) & self.chase_ok.gather(1, self.t_row.clamp(min=0))
+                self.t_valid = self.t_valid | (order["chase"].bool() & ch_row_ok)
         self.attack = order["skill"] == SC.ATTACK
         self.striking = self.able & self.attack & self.t_valid                   # its attack has a valid target
         # my units against the rows: gap, distance, side
@@ -371,8 +411,8 @@ class Walk:
         hs = on & (self.side[:, g] > AXIS)
         self.held[self.k[hs], k[hs], sd[hs]] = sign > 0
 
-    def open(self, g):
-        """[R, K] the enemies open for my unit g now: valid, under the cap, its side free (or the axis).
+    def open_standing(self, g):
+        """[R, K] standing enemies open for my unit g now: valid, under the cap, its side free (or the axis).
         For ranged rows (fx.ranged): strikers cap lifted (99), flank lock lifted, intersected with fx.unit_legal."""
         sd = self.fx.g_side[:, g]                                                  # [R, K]
         held = self.held.gather(2, sd.clamp(min=0)[..., None])[..., 0]
@@ -385,6 +425,23 @@ class Walk:
         if self.fx.unit_legal is not None:
             rng_ok = rng_ok & self.fx.unit_legal[:, g]
         return torch.where(self.fx.ranged[:, None], rng_ok, base)
+
+    def open_chase(self, g):
+        """[R, K] TP-1 routing enemies open for chase by melee G0 infantry unit g (strict cap=1, no flank lock).
+        Returns all-False when `orders.chase.on` is False."""
+        if not getattr(self.fx, "chase_on", False) or not bool(self.fx.chase_ok.any()):
+            return torch.zeros_like(self.fx.valid)
+        ok = self.fx.chase_ok & self.fx.can_chase_g[:, g:g + 1] & (self.count < 1)
+        if getattr(self.fx, "chase_leash_ok", None) is not None:
+            ok = ok & self.fx.chase_leash_ok[:, g]
+        return ok
+
+    def open(self, g):
+        """[R, K] all enemies open for my unit g: standing open | chase open (bit-exact standing when chase.on=False)."""
+        st = self.open_standing(g)
+        if not getattr(self.fx, "chase_on", False):
+            return st
+        return st | self.open_chase(g)
 
     def release(self, g, on):
         """My unit g's attack order ends where on [R] (its count and side freed)."""
@@ -507,6 +564,9 @@ def masks(view, out, allow=(SC.HOLD, SC.ATTACK), with_approach=False):
         bad = (att & ~ok) | (on & ~torch.isin(skill[:, g], torch.tensor(allow, device=skill.device)))
         rejected[:, g] = bad
         a = torch.where(att & w.flank_free(k, ap_out[:, g]), ap_out[:, g], torch.zeros_like(ap_out[:, g]))
+        if getattr(fx, "chase_on", False):
+            is_ch_k = (k >= 0) & fx.chase_ok.gather(1, k.clamp(min=0)[:, None])[:, 0]
+            a = torch.where(att & is_ch_k, torch.zeros_like(a), a)
         ap_out[:, g] = a
         w.give(g, k, ok & ~bad, approach=a if with_approach else None)
         w.release(g, on & ~att & ~bad)

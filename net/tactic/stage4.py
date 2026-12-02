@@ -329,7 +329,7 @@ if torch is not None:
             if not bool(a.any()):
                 continue
             go = a & ~shut_u[:, g] & (v.must[:, g] | free[:, g])
-            op = w.open(g) & ~shut_e
+            op = w.open_standing(g) & ~shut_e
             sd = base._side(fx)
             same = sd == sd[:, g:g + 1, :]
             d = fx.g_dist + torch.arange(G, device=dev)[None, :, None] * 1e-4

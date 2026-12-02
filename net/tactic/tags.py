@@ -61,7 +61,7 @@ def tick(v, lab, teacher):
     bands, kc = _c()["bands"], _c()["kinds"]
     reach = float(oc["reach_m"])
     w = OR.Walk(fx)
-    opn = torch.stack([w.open(g) for g in range(G)], 1)                             # [R, G, K]
+    opn = torch.stack([w.open_standing(g) for g in range(G)], 1)                    # [R, G, K] standing ONLY (legacy denom)
     able, melee = fx.able, v.melee
     head = able & ~melee & ~fx.striking & opn.any(2)
     att = able & (lab["skill"] == SC.ATTACK) & (lab["target"] >= 0) & (
