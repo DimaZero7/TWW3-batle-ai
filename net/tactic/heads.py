@@ -283,14 +283,20 @@ def choose_orders(enc, fx, pointer, given=None, greedy=True, extra_pair=None, si
         ap_out = torch.zeros((R, G), dtype=torch.long, device=dev)
         sl_out = torch.zeros((R, G, len(OR.APPROACHES)), device=dev)
 
+    use_chase = getattr(fx, "chase_on", False) and "rows" in enc
+    sv_cached = enc.get("sv") if use_chase else None
+    if use_chase and sv_cached is None:
+        sv_cached = CH.strategic_value_from_rows(enc["rows"], mask=enc.get("mask"))
+    ir_cached = CH.router_mask(enc["rows"], mask=enc.get("mask"))[:, None, :] if use_chase else None
+
     def one(g, op, pr):
         if extra_pair is not None:
             pr = torch.cat([pr, extra_pair[:, g]], -1)
         pf = cos_front_pair(enc["rows"], fx.g_row[:, g:g + 1]) if "rows" in enc else None
         pc, ir = None, None
-        if getattr(fx, "chase_on", False) and "rows" in enc:
-            pc = CH.chase_pair_feats(enc["rows"], fx.g_row[:, g:g + 1], pr[:, None], mask=enc.get("mask"))
-            ir = CH.router_mask(enc["rows"], mask=enc.get("mask"))[:, None, :]
+        if use_chase:
+            pc = CH.chase_pair_feats(enc["rows"], fx.g_row[:, g:g + 1], pr[:, None], mask=enc.get("mask"), sv=sv_cached)
+            ir = ir_cached
         lg = pointer.logits_all(enc["cards"], enc["own"][:, g:g + 1], fx.g_row[:, g:g + 1], pr[:, None],
                                 op[:, None], pair_front=pf, pair_chase=pc, is_router=ir)[:, 0]  # [R, 1 + K]
         lg = torch.where(head[:, g:g + 1], lg, torch.full_like(lg, NEG))
@@ -557,14 +563,19 @@ class EncoderV2(DC.Encoder):
         s = self.summary(torch.cat([o["map_vec"], o["numbers"], order], 1))
         sub = subtype_feats(inp["rows"], o["mask"])
         x = o["cards"] + self.cols(cols) + _apply_subtype(self.subtype, sub)
+        sv = None
         if CH.chase_on():
-            ch_r = CH.chase_row_feats(inp["rows"], o["mask"], edge_k=inp.get("edge_k"))
+            sv = CH.strategic_value_from_rows(inp["rows"], mask=o["mask"])
+            ch_r = CH.chase_row_feats(inp["rows"], o["mask"], edge_k=inp.get("edge_k"), sv=sv)
             x = x + self.chase_row_lin(ch_r)
         add = self.own(own) * g_on[..., None].float()                                   # [R, G, W]
         x = x.scatter_add(1, g_row[..., None].expand(-1, -1, x.shape[-1]), add)
         x = torch.where(o["mask"][..., None], x, torch.zeros((), device=x.device))
         cards, sm = self.council(x, s, o["mask"])
-        return {"cards": cards, "summary": sm, "mask": o["mask"], "slot": o["slot"], "map": o["map_near"], "own": own, "rows": inp["rows"]}
+        out = {"cards": cards, "summary": sm, "mask": o["mask"], "slot": o["slot"], "map": o["map_near"], "own": own, "rows": inp["rows"]}
+        if sv is not None:
+            out["sv"] = sv
+        return out
 
 
 class TacticNet2(nn.Module):
@@ -620,14 +631,19 @@ class EncoderV3(EncoderV2):
         s = self.summary(torch.cat([o["map_vec"], o["numbers"], order], 1))
         sub = subtype_feats(inp["rows"], o["mask"])
         x = o["cards"] + self.cols(cols) + _apply_subtype(self.subtype, sub) + self.side_rows(s2)
+        sv = None
         if CH.chase_on():
-            ch_r = CH.chase_row_feats(inp["rows"], o["mask"], edge_k=inp.get("edge_k"))
+            sv = CH.strategic_value_from_rows(inp["rows"], mask=o["mask"])
+            ch_r = CH.chase_row_feats(inp["rows"], o["mask"], edge_k=inp.get("edge_k"), sv=sv)
             x = x + self.chase_row_lin(ch_r)
         add = (self.own(own[..., :OWN]) + self.own_ap(own[..., OWN:])) * g_on[..., None].float()
         x = x.scatter_add(1, g_row[..., None].expand(-1, -1, x.shape[-1]), add)
         x = torch.where(o["mask"][..., None], x, torch.zeros((), device=x.device))
         cards, sm = self.council(x, s, o["mask"])
-        return {"cards": cards, "summary": sm, "mask": o["mask"], "slot": o["slot"], "map": o["map_near"], "own": own, "rows": inp["rows"]}
+        out = {"cards": cards, "summary": sm, "mask": o["mask"], "slot": o["slot"], "map": o["map_near"], "own": own, "rows": inp["rows"]}
+        if sv is not None:
+            out["sv"] = sv
+        return out
 
 
 class PointerV3(OrderPointer):

@@ -748,7 +748,7 @@ class Units:
             self.approach = torch.where(o["on"], o["approach"], self.approach)
             self.born = torch.where(o["on"], o["born"], self.born)
             if "chase" in o:
-                self.chase = torch.where(o["on"], o["chase"], self.chase)
+                self.chase = torch.where(o["on"], o["chase"], torch.zeros_like(self.chase))
             if "pace" in o:
                 self.pace = torch.where(o["on"], o["pace"], self.pace)
         elif self.targets:

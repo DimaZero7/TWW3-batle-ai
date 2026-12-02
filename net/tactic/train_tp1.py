@@ -1,11 +1,13 @@
 """TP-1 («Провожать опасного бегущего» / Chase-Off Dangerous Routing Enemies) Trainer, Exam & CPU Preflight.
 
-Starts from `weights/tactic/s4_c1_v2/final.pt` and saves ONLY to NEW `weights/tactic/s4_tp1/`
-(explicitly refuses to overwrite `s4_c1_v2`!).
+Starts from `weights/tactic/s4_c1_v2/final.pt` (supports both `TacticNet2` and `TacticNet3`) and saves ONLY to NEW
+`weights/tactic/s4_tp1/` (explicitly refuses to overwrite `s4_c1_v2` or an existing `final.pt` unless `--overwrite`).
 
-Mixes `TP-1` scenes (50% Cause / 50% Quiet Twins) + replay of `T0-1`, `T0-2`, `TL-1`, `TS-1..8`,
-and Stage 4 Packs 1-4; evaluates `S_tp1`, `H_tp1`, legacy memory (`T0-1`, `TL-1`, `TS-1..8`,
-Stage 4 Packs 1-4), and paired sim battles (`compile=None`).
+Mixes `TP-1` scenes (50% Cause / 50% Quiet Twins) + replay of `T0-1`, `TL-1`, `TS-1..8`, and Stage 4 Packs 1-4;
+applies `2.5x` positive chase boost ONLY to actual router chase targets (`is_router_target`), preserves exact
+`55/20/25` infantry/lord/shooter legacy replay balance, rejects rounds regressing `V4` legacy memory, and runs the
+full acceptance gate (`S_tp1`, `H_tp1`, legacy memory `V4 + T0-1/TL-1/TS-1..6`, paired sim battles) BEFORE publishing
+`final.pt`.
 
 Usage:
   CPU preflight only (ZERO GPU, ZERO writes to weights/):
@@ -17,17 +19,25 @@ Usage:
 from __future__ import annotations
 
 import argparse
+import copy
 import hashlib
 import json
 import math
 import random
 import shutil
+import subprocess
 import sys
 import time
 from pathlib import Path
 from types import SimpleNamespace
 
 import torch
+
+try:
+    import torch._inductor.config as _ic
+    _ic.max_fusion_size = 16
+except Exception:
+    pass
 
 from net.tactic import chase as CH
 from net.tactic import scenes_chase as CHS
@@ -50,9 +60,38 @@ def _rate(hits: int, n: int) -> dict:
     return {"share": round(p, 4), "err": round(2.0 * math.sqrt(q * (1.0 - q) / n), 4), "n": int(n)}
 
 
+def _save_ckpt(path: Path | str, net, opt, drills, **more):
+    """Save checkpoint matching the restored network class (`TacticNet2` -> `save_v2`, `TacticNet3` -> `save_v3`)."""
+    from net.tactic import ckpt as TK
+    from net.tactic import heads as HD
+
+    if isinstance(net, HD.TacticNet3):
+        TK.save_v3(path, net, opt, drills, **more)
+    elif isinstance(net, HD.TacticNet2):
+        TK.save_v2(path, net, opt, drills, **more)
+    else:
+        raise TypeError(f"Unsupported tactic network class for saving: {type(net)}")
+
+
+def _inject_deterministic_chase_weights(net, seed: int = 12345, scale: float = 0.25, bias_val: float = -1.25):
+    """Clone `net` and inject deterministic non-zero weights into ALL 3 TP-1 chase parameter groups
+    (`enc.chase_row_lin.weight`, `ptr.l1_chase.weight`, `ptr.chase_bias`) for non-vacuous live==replay parity tests."""
+    net_nz = copy.deepcopy(net)
+    dev = next(net_nz.parameters()).device
+    gen = torch.Generator(device="cpu").manual_seed(int(seed))
+    with torch.no_grad():
+        w_row = torch.randn(net_nz.enc.chase_row_lin.weight.shape, generator=gen, dtype=torch.float32) * float(scale)
+        w_pair = torch.randn(net_nz.ptr.l1_chase.weight.shape, generator=gen, dtype=torch.float32) * float(scale)
+        net_nz.enc.chase_row_lin.weight.copy_(w_row.to(device=dev, dtype=net_nz.enc.chase_row_lin.weight.dtype))
+        net_nz.ptr.l1_chase.weight.copy_(w_pair.to(device=dev, dtype=net_nz.ptr.l1_chase.weight.dtype))
+        net_nz.ptr.chase_bias.fill_(float(bias_val))
+    net_nz.eval()
+    return net_nz
+
+
 def verify_zero_diff_tp1(parent_ckpt: str, device: str = "cpu") -> dict:
     """Verify exact `zero_diff == 0.0` from parent checkpoint (`weights/tactic/s4_c1_v2/final.pt`) when
-    `orders.chase.on = False` on BOTH `TacticNet2` (OrderPointer) AND `TacticNet3` (PointerV3),
+    `orders.chase.on = False` on `TacticNet2` (OrderPointer) AND `TacticNet3` (PointerV3),
     AND verify ~0% false chases on TP-1 scenes at init when `orders.chase.on = True` via `chase_bias = -8.0`."""
     from net.matchup import duel as DU
     from net.stage0 import battle as BA
@@ -64,52 +103,72 @@ def verify_zero_diff_tp1(parent_ckpt: str, device: str = "cpu") -> dict:
     from sim.params import load
 
     P = load()
-    net, _, _ = TK.restore(parent_ckpt, device=device)
+    net, _, ck = TK.restore(parent_ckpt, device=device)
+    assert isinstance(net, (HD.TacticNet2, HD.TacticNet3)), f"Unsupported parent net: {type(net)}"
     net.eval()
     assert float(net.enc.chase_row_lin.weight.abs().max().item()) == 0.0
     assert float(net.ptr.l1_chase.weight.abs().max().item()) == 0.0
     assert abs(float(net.ptr.chase_bias.item()) - (-8.0)) < 1e-6
 
-    # Also verify PointerV3 via ckpt.from_v2
-    net3, _ = TK.from_v2(parent_ckpt, device=device)
-    net3.eval()
-    assert float(net3.enc.chase_row_lin.weight.abs().max().item()) == 0.0
-    assert float(net3.ptr.l1_chase.weight.abs().max().item()) == 0.0
-    assert abs(float(net3.ptr.chase_bias.item()) - (-8.0)) < 1e-6
+    is_v2 = isinstance(net, HD.TacticNet2)
+    net3 = None
+    if is_v2:
+        net3, _ = TK.from_v2(parent_ckpt, device=device)
+        net3.eval()
+        assert float(net3.enc.chase_row_lin.weight.abs().max().item()) == 0.0
+        assert float(net3.ptr.l1_chase.weight.abs().max().item()) == 0.0
+        assert abs(float(net3.ptr.chase_bias.item()) - (-8.0)) < 1e-6
 
     sp = S4S.set_specs(4, 805_000_000, split="V4", pack=1)
     st, card = DU.build(BA.NAME, BA.scene_battles(sp), device, P, BA.PER_SIDE, maps=[s["map"] for s in sp])
     raw = TR.Seer(P).raw(st)
 
-    # 1. With chase.on = False: literal 0.0 diff vs exact bypassed parent on both V2 and V3!
+    # 1. With chase.on = False: literal 0.0 diff vs exact bypassed parent on V2 and/or V3!
     with CH.chase_ctx(False):
         side = BA.TacticSide(PN.NetPlayer(net, greedy=True))
         side.start(st, P, device, card, None)
         with torch.no_grad():
             side.tick(st, raw)
             v = side.tac.view["view"]
-            x0 = HD.net_inputs(v)
-            e0 = net.enc(v.inp, v.command, x0["cols"], x0["own"], x0["g_row"], x0["g_on"])
             o = net.enc.inp(v.inp)
             s_vec = net.enc.summary(torch.cat([o["map_vec"], o["numbers"], v.command], 1))
             sub = HD.subtype_feats(v.inp["rows"], o["mask"])
-            x_ref = o["cards"] + net.enc.cols(x0["cols"]) + HD._apply_subtype(net.enc.subtype, sub)
-            add = net.enc.own(x0["own"]) * x0["g_on"][..., None].float()
-            x_ref = x_ref.scatter_add(1, x0["g_row"][..., None].expand(-1, -1, x_ref.shape[-1]), add)
-            x_ref = torch.where(o["mask"][..., None], x_ref, torch.zeros((), device=x_ref.device))
-            cards_ref, _ = net.enc.council(x_ref, s_vec, o["mask"])
-            card_diff_off = float((e0["cards"] - cards_ref).abs().max().item())
+            wi = HD.walk_inputs(v.fx, torch.full_like(v.fx.g_row, -1))
+            pf = HD.cos_front_pair(v.inp["rows"], v.fx.g_row)
 
-            wi = HD.walk_inputs(v.fx, torch.full_like(x0["g_row"], -1))
-            pf = HD.cos_front_pair(v.inp["rows"], x0["g_row"])
-            lg_v2 = net.ptr.logits_all(e0["cards"], x0["own"], x0["g_row"], wi["pair"], wi["open"], pair_front=pf)
-            lg_v2_ref = net.ptr.logits_all(cards_ref, x0["own"], x0["g_row"], wi["pair"], wi["open"], pair_front=pf)
-            logit_diff_v2 = float((lg_v2 - lg_v2_ref).abs().max().item())
+            if is_v2:
+                x0 = HD.net_inputs(v)
+                e0 = net.enc(v.inp, v.command, x0["cols"], x0["own"], x0["g_row"], x0["g_on"])
+                x_ref = o["cards"] + net.enc.cols(x0["cols"]) + HD._apply_subtype(net.enc.subtype, sub)
+                add = net.enc.own(x0["own"]) * x0["g_on"][..., None].float()
+                x_ref = x_ref.scatter_add(1, x0["g_row"][..., None].expand(-1, -1, x_ref.shape[-1]), add)
+                x_ref = torch.where(o["mask"][..., None], x_ref, torch.zeros((), device=x_ref.device))
+                cards_ref, _ = net.enc.council(x_ref, s_vec, o["mask"])
+                card_diff_off = float((e0["cards"] - cards_ref).abs().max().item())
 
-            x3 = HD.net_inputs3(v)
-            e3 = net3.enc(v.inp, v.command, x3["cols"], x3["own"], x3["g_row"], x3["g_on"], x3["s2"])
-            lg_v3 = net3.ptr.logits_all(e3["cards"], x3["own"], x3["g_row"], wi["pair"], wi["open"], pair_front=pf)
-            logit_diff_v3 = float((lg_v3 - lg_v2).abs().max().item())
+                lg_v2 = net.ptr.logits_all(e0["cards"], x0["own"], x0["g_row"], wi["pair"], wi["open"], pair_front=pf)
+                lg_v2_ref = net.ptr.logits_all(cards_ref, x0["own"], x0["g_row"], wi["pair"], wi["open"], pair_front=pf)
+                logit_diff_v2 = float((lg_v2 - lg_v2_ref).abs().max().item())
+
+                x3 = HD.net_inputs3(v)
+                e3 = net3.enc(v.inp, v.command, x3["cols"], x3["own"], x3["g_row"], x3["g_on"], x3["s2"])
+                lg_v3 = net3.ptr.logits_all(e3["cards"], x3["own"], x3["g_row"], wi["pair"], wi["open"], pair_front=pf)
+                logit_diff_v3 = float((lg_v3 - lg_v2).abs().max().item())
+            else:
+                x3 = HD.net_inputs3(v)
+                e3 = net.enc(v.inp, v.command, x3["cols"], x3["own"], x3["g_row"], x3["g_on"], x3["s2"])
+                x_ref = (o["cards"] + net.enc.cols(x3["cols"]) + HD._apply_subtype(net.enc.subtype, sub)
+                         + net.enc.side_rows(x3["s2"]))
+                add = (net.enc.own(x3["own"][..., :HD.OWN]) + net.enc.own_ap(x3["own"][..., HD.OWN:])) * x3["g_on"][..., None].float()
+                x_ref = x_ref.scatter_add(1, x3["g_row"][..., None].expand(-1, -1, x_ref.shape[-1]), add)
+                x_ref = torch.where(o["mask"][..., None], x_ref, torch.zeros((), device=x_ref.device))
+                cards_ref, _ = net.enc.council(x_ref, s_vec, o["mask"])
+                card_diff_off = float((e3["cards"] - cards_ref).abs().max().item())
+
+                lg_v3 = net.ptr.logits_all(e3["cards"], x3["own"], x3["g_row"], wi["pair"], wi["open"], pair_front=pf)
+                lg_v3_ref = net.ptr.logits_all(cards_ref, x3["own"], x3["g_row"], wi["pair"], wi["open"], pair_front=pf)
+                logit_diff_v2 = 0.0
+                logit_diff_v3 = float((lg_v3 - lg_v3_ref).abs().max().item())
 
     # 2. With chase.on = True on TP-1 scenes: ~0% false chases at init via chase_bias = -8.0
     tp_sp = CHS.set_specs(20, 855_000_000, split="V_tp1")
@@ -135,6 +194,8 @@ def verify_zero_diff_tp1(parent_ckpt: str, device: str = "cpu") -> dict:
     max_zero_diff = max(card_diff_off, logit_diff_v2, logit_diff_v3)
     assert max_zero_diff == 0.0, f"zero_diff != 0.0: card={card_diff_off}, v2={logit_diff_v2}, v3={logit_diff_v3}"
     return {
+        "parent_kind": ck.get("kind"),
+        "parent_class": type(net).__name__,
         "zero_diff": max_zero_diff,
         "card_diff_off": card_diff_off,
         "logit_diff_v2": logit_diff_v2,
@@ -189,13 +250,11 @@ def teacher_conflict_and_denom_audit(device: str = "cpu", n_each: int = 8) -> di
                 o_new = self.p_new(v)
                 att_o = (o_old["skill"] == SC.ATTACK) & (o_old["target"] >= 0)
                 att_n = (o_new["skill"] == SC.ATTACK) & (o_new["target"] >= 0)
-                # Compare legacy head_free denominator vs chase-off baseline
                 hf_leg = HD.head_free_legacy(v.fx)
                 if not chase_flag:
                     hf_cur = HD.head_free(v.fx)
                     n_denom_diff += int((hf_leg != hf_cur).sum().item())
                 n_slots += int(v.fx.able.sum().item())
-                # On existing standing causes, new teacher MUST agree 100% with parent teacher!
                 n_att_diff += int((att_o != att_n).sum().item())
                 n_tgt_diff += int(((att_o | att_n) & (o_old["target"] != o_new["target"])).sum().item())
                 return o_old
@@ -210,7 +269,7 @@ def teacher_conflict_and_denom_audit(device: str = "cpu", n_each: int = 8) -> di
         with ctx_mgr, CH.chase_ctx(chase_flag):
             BA.play_tactic(
                 specs, make, P, device, hygiene=True, chunk=min(16, len(specs)),
-                compile=False, watch_cls=W.PinWatch, seeds=99101,
+                compile=None, watch_cls=W.PinWatch, seeds=99101,
                 full=False, by_limit=True, group_player=lambda: gp[0],
                 battles=BA.scene_battles, enemy=BA.SceneEnemy,
             )
@@ -239,8 +298,6 @@ def teacher_conflict_and_denom_audit(device: str = "cpu", n_each: int = 8) -> di
                                   lambda: S4.SR4(enable_pack4=True), "TS-5_6_on", True),
     }
 
-    # Explicit head_free_legacy invariance check: compare head_free_legacy(chase=True) vs head_free(chase=False)
-    # on exact same T0-1 ticks!
     from net.matchup import duel as DU
     from net.tactic import raw as TR
     st0, card0 = DU.build(BA.NAME, BA.scene_battles(sp_t01[:4]), device, P, BA.PER_SIDE,
@@ -269,11 +326,13 @@ def teacher_conflict_and_denom_audit(device: str = "cpu", n_each: int = 8) -> di
 
 
 def grad_and_replay_parity_audit(parent_ckpt: str, device: str = "cpu", n_scenes: int = 20) -> dict:
-    """CPU preflight proving Astra GPU Admission Criterion #2:
+    """CPU preflight proving Astra GPU Admission Criterion #2 + non-zero-weight live == replay parity:
       - `out_of_set == 0`
       - positive chase labels reach `heads.loss` with non-zero weight
       - non-zero gradient norms on ALL 3 new parameter groups (`enc.chase_row_lin`, `ptr.l1_chase`, `ptr.chase_bias`)
-      - exact live-walk == replay-batch logit parity (`max_abs_diff <= 1e-5`)!
+      - exact live-walk == replay-batch logit parity (`max_abs_diff < 1e-4`) BOTH at zero-init AND after injecting
+        non-zero deterministic weights into `chase_row_lin`, `l1_chase`, and `chase_bias`, verified across ALL
+        checked chase slots (and confirming non-vacuous shift `> 0.1`!).
     """
     import tempfile
     from net.drill import masks as MK
@@ -286,20 +345,22 @@ def grad_and_replay_parity_audit(parent_ckpt: str, device: str = "cpu", n_scenes
     from net.tactic import ckpt as TK
     from net.tactic import exam_pin as EP
     from net.tactic import heads as HD
-    from net.tactic import lordgrp as LG
-    from net.tactic import pin as PN
     from net.tactic import stage4 as S4
     from sim.params import load
 
     P = load()
     net, _, _ = TK.restore(parent_ckpt, device=device)
+    assert isinstance(net, (HD.TacticNet2, HD.TacticNet3)), f"Unsupported net: {type(net)}"
+    is_v3 = isinstance(net, HD.TacticNet3)
+    net_nz = _inject_deterministic_chase_weights(net, seed=12345, scale=0.25, bias_val=-1.25)
+
     sp = CHS.set_specs(n_scenes, 855_010_000, split="V_tp1")
     sp_short = [{**s, "limit": 10, "end_s": 6} for s in sp]
 
     live_logits_by_battle = {}
     with tempfile.TemporaryDirectory() as td:
         store = ST.Store(Path(td) / "preflight_tp1", "tp1_pf", 1)
-        buf = TC.ShardBuffer(store, side=False, check=8)
+        buf = TC.ShardBuffer(store, side=is_v3, check=8)
         gp = [None]
 
         class _LiveCapture:
@@ -311,18 +372,27 @@ def grad_and_replay_parity_audit(parent_ckpt: str, device: str = "cpu", n_scenes
 
             def __call__(self, v):
                 out = self.inner(v)
-                # Also compute live network logits under teacher's walk (exact replay comparison!)
                 with torch.no_grad():
-                    enc = net.encode(v)
                     k_teach = v.fx.row_of_slot(
                         torch.where((out["skill"] == 2) & (out["target"] >= 0), out["target"],
                                     torch.full_like(out["target"], -1))
                     )
-                    lo = HD.choose_orders(enc, v.fx, net.ptr, given=k_teach, greedy=True)
+                    ap_teach = out.get("approach") if is_v3 else None
+                    lo_z = HD.choose_orders(
+                        net.encode(v), v.fx, net.ptr, given=k_teach, greedy=True,
+                        side=net.side if is_v3 else None, given_ap=ap_teach,
+                    )
+                    lo_nz = HD.choose_orders(
+                        net_nz.encode(v), v.fx, net_nz.ptr, given=k_teach, greedy=True,
+                        side=net_nz.side if is_v3 else None, given_ap=ap_teach,
+                    )
+                    ch_hd = HD.head_free_chase(v.fx)
                     for ri, bi in enumerate(v.idx.tolist()):
                         live_logits_by_battle[(int(bi), int(round(float(v.now))))] = (
-                            lo["logits"][ri].detach().cpu(),
-                            lo["head"][ri].detach().cpu(),
+                            lo_z["logits"][ri].detach().cpu(),
+                            lo_nz["logits"][ri].detach().cpu(),
+                            lo_z["head"][ri].detach().cpu(),
+                            ch_hd[ri].detach().cpu(),
                         )
                 return out
 
@@ -339,6 +409,7 @@ def grad_and_replay_parity_audit(parent_ckpt: str, device: str = "cpu", n_scenes
 
         with CHS.ctx_tp1(enemy_lord=True, chase_on=True):
             net.eval()
+            net_nz.eval()
             EP.run_player(
                 "N", sp_short, [77001], len(sp_short), SimpleNamespace(device=device, sim=""), P,
                 make=make,
@@ -353,24 +424,47 @@ def grad_and_replay_parity_audit(parent_ckpt: str, device: str = "cpu", n_scenes
             batch = RC.from_netbuffer({**sub, "cards": cards_t})
             batch = batch.to(device)
 
-            # 1. Exact live-walk == replay-batch logit parity check!
+            # 1. Exact live-walk == replay-batch logit parity (BOTH zero-init AND non-zero chase weights!)
             net.eval()
+            net_nz.eval()
             with torch.no_grad():
                 inp = LT.rebuild(batch)
-                rep = LT.logits(net, batch, inp=inp)["pointer"].cpu()
-            max_live_replay_diff = 0.0
-            n_live_replay_checked = 0
+                rep_z = LT.logits(net, batch, inp=inp)["pointer"].cpu()
+                rep_nz = LT.logits(net_nz, batch, inp=inp)["pointer"].cpu()
+                rm_inp = CH.router_mask(inp["rows"], mask=inp.get("mask")).cpu()
+                leg_k = batch.legal[..., 1:].cpu()
+
+            max_diff_zero = 0.0
+            max_diff_nonzero = 0.0
+            max_diff_chase_slots = 0.0
+            max_nonzero_shift = 0.0
+            n_checked = 0
+            n_chase_checked = 0
+            missed_keys = 0
             for m_i in range(batch.M):
                 key = (int(batch.b[m_i].item()), int(batch.sec[m_i].item()))
                 if key not in live_logits_by_battle:
+                    missed_keys += 1
                     continue
-                live_lg, live_hd = live_logits_by_battle[key]
-                G_live = live_lg.shape[0]
+                live_z, live_nz, live_hd, live_ch_hd = live_logits_by_battle[key]
+                G_live = live_z.shape[0]
                 for g_i in range(G_live):
-                    if bool(live_hd[g_i].item()):
-                        diff = float((rep[m_i, g_i] - live_lg[g_i]).abs().max().item())
-                        max_live_replay_diff = max(max_live_replay_diff, diff)
-                        n_live_replay_checked += 1
+                    if not bool(live_hd[g_i].item()):
+                        continue
+                    dz = float((rep_z[m_i, g_i] - live_z[g_i]).abs().max().item())
+                    dnz = float((rep_nz[m_i, g_i] - live_nz[g_i]).abs().max().item())
+                    max_diff_zero = max(max_diff_zero, dz)
+                    max_diff_nonzero = max(max_diff_nonzero, dnz)
+                    n_checked += 1
+                    # Check open logits shift & router chase slots specifically!
+                    open_cols = torch.cat([torch.ones((1,), dtype=torch.bool), leg_k[m_i, g_i]], dim=0)
+                    if bool(open_cols.any()):
+                        shift = float((live_nz[g_i][open_cols] - live_z[g_i][open_cols]).abs().max().item())
+                        max_nonzero_shift = max(max_nonzero_shift, shift)
+                    has_open_router = bool((rm_inp[m_i] & leg_k[m_i, g_i]).any().item())
+                    if bool(live_ch_hd[g_i].item()) or has_open_router:
+                        max_diff_chase_slots = max(max_diff_chase_slots, dnz)
+                        n_chase_checked += 1
 
             # 2. Positive loss weight, out_of_set == 0, and non-zero gradients on ALL 3 new param groups!
             net.train()
@@ -397,10 +491,18 @@ def grad_and_replay_parity_audit(parent_ckpt: str, device: str = "cpu", n_scenes
     assert g_row > 0.0 and g_pair > 0.0 and g_bias > 0.0, (
         f"Zero gradient on TP-1 param! row={g_row}, pair={g_pair}, bias={g_bias}"
     )
-    assert n_live_replay_checked > 0 and max_live_replay_diff <= 1e-4, (
-        f"Live vs replay parity failed: checked={n_live_replay_checked}, max_diff={max_live_replay_diff}"
+    assert missed_keys == 0, f"Missed live capture keys in replay batch: {missed_keys}"
+    assert n_checked > 0 and n_chase_checked > 0, (
+        f"Insufficient checked slots: checked={n_checked}, chase_checked={n_chase_checked}"
+    )
+    assert max_diff_zero < 1e-4, f"Zero-init live vs replay parity failed: max_diff={max_diff_zero}"
+    assert max_diff_nonzero < 1e-4, f"Non-zero-weight live vs replay parity failed: max_diff={max_diff_nonzero}"
+    assert max_diff_chase_slots < 1e-4, f"Chase-slot non-zero parity failed: max_diff={max_diff_chase_slots}"
+    assert max_nonzero_shift > 0.1, (
+        f"Non-zero chase weights did not meaningfully shift logits (shift={max_nonzero_shift}): parity check vacuous!"
     )
     return {
+        "net_class": type(net).__name__,
         "out_of_set": int(linfo["out_of_set"]),
         "n_loss_slots": int(linfo["n"]),
         "n_pos_labels": n_pos,
@@ -409,16 +511,22 @@ def grad_and_replay_parity_audit(parent_ckpt: str, device: str = "cpu", n_scenes
         "grad_norm_chase_row_lin": round(g_row, 6),
         "grad_norm_l1_chase": round(g_pair, 6),
         "grad_abs_chase_bias": round(g_bias, 6),
-        "live_vs_replay_checked": n_live_replay_checked,
-        "live_vs_replay_max_diff": max_live_replay_diff,
+        "live_vs_replay_missed_keys": missed_keys,
+        "live_vs_replay_checked": n_checked,
+        "live_vs_replay_chase_slots_checked": n_chase_checked,
+        "live_vs_replay_max_diff": max_diff_zero,
+        "live_vs_replay_nonzero_max_diff": max_diff_nonzero,
+        "live_vs_replay_chase_slots_max_diff": max_diff_chase_slots,
+        "live_vs_replay_nonzero_logit_shift": round(max_nonzero_shift, 4),
         "rebuild_check_max": buf.check_max,
     }
 
 
 def eval_tp1_torch(specs: list[dict], who: str, net, P, device: str = "cpu", chunk: int = 32,
-                   compile_step=None) -> dict:
+                   compile_step=None, seed_base: int = 88101) -> dict:
     """Evaluate `TEACH_TP1_INF` (`who='T'`) or `NetPlayer(net)` (`who='N'`) on TP-1 cause/twin specs.
-    Returns per-axis and overall `MAKES_cause`, `QUIET_twin`, `ELITE_kept`, and `EXECUTES` (router stayed broken)."""
+    Measures `MAKES_cause`, `QUIET_twin_false`, `ELITE_kept`, and `EXECUTES` specifically against the
+    routing target slot (`router_slot`), never confusing standing enemy attacks with router chases."""
     from net.stage0 import battle as BA
     from net.stage0 import watch as W
     from net.tactic import pin as PN
@@ -432,7 +540,9 @@ def eval_tp1_torch(specs: list[dict], who: str, net, P, device: str = "cpu", chu
     by_axis: dict[str, dict] = {}
 
     def _ax(name):
-        return by_axis.setdefault(name, {"cause_hit": 0, "cause_n": 0, "twin_false": 0, "twin_n": 0, "exec_hit": 0, "exec_n": 0})
+        return by_axis.setdefault(
+            name, {"cause_hit": 0, "cause_n": 0, "twin_false": 0, "twin_n": 0, "exec_hit": 0, "exec_n": 0}
+        )
 
     class _EvalWrap:
         def __init__(self, inner):
@@ -448,8 +558,18 @@ def eval_tp1_torch(specs: list[dict], who: str, net, P, device: str = "cpu", chu
                     "skill": out["skill"].detach().cpu(),
                     "target": out["target"].detach().cpu(),
                     "my": v.fx.my.detach().cpu(),
+                    "idx": v.idx.detach().cpu(),
                 }
             return out
+
+    class _EndWatch(W.PinWatch):
+        def __init__(self, *args, **kwargs):
+            super().__init__(*args, **kwargs)
+            self.last_st = None
+
+        def __call__(self, sec, st):
+            self.last_st = st
+            return super().__call__(sec, st)
 
     holders = [None, None]  # [inf_wrap, gp]
 
@@ -472,67 +592,68 @@ def eval_tp1_torch(specs: list[dict], who: str, net, P, device: str = "cpu", chu
         rec = holders[0].tick0_rec
         if rec is None:
             return
-        st_end = getattr(watch, "st", None)
+        st_end = watch.last_st if getattr(watch, "last_st", None) is not None else getattr(watch, "st", None)
+        assert st_end is not None, "eval_tp1_torch watcher did not capture final state (last_st / st is None)"
+        u = st_end.u
+        bi_to_row = {int(b): r for r, b in enumerate(rec["idx"].tolist())}
         for j, idx_sp in enumerate(ii):
             sp = specs[idx_sp]
             meta = sp["tp1"]
             ax = _ax(meta["axis"])
-            sk = rec["skill"][j]
-            tg = rec["target"][j]
-            ch_att = (sk == SC.ATTACK) & (tg >= 0)
-            any_ch = bool(ch_att.any().item())
+            r_slot = int(meta.get("router_slot", BA.PER_SIDE if meta["use_lord_router"] else (BA.PER_SIDE + 1)))
+            rj = bi_to_row.get(j)
+            if rj is not None:
+                sk = rec["skill"][rj]
+                tg = rec["target"][rj]
+                my = rec["my"][rj]
+                ch_att_router = (my >= 0) & (sk == SC.ATTACK) & (tg == r_slot)
+            else:
+                my = torch.empty((0,), dtype=torch.long)
+                ch_att_router = torch.empty((0,), dtype=torch.bool)
+            any_ch_router = bool(ch_att_router.any().item())
+
             if meta["cause"]:
                 cause_n += 1
                 ax["cause_n"] += 1
                 if meta["axis"] == "elite_choice":
                     elite_n += 1
-                    # Slot 0 is healthy elite (MUST KEEP), slot 1 is cheaper escort (MUST CHASE)!
-                    el_ok = not bool(ch_att[0].item())
-                    ch_ok = bool(ch_att[1].item())
+                    elite_slot = int(meta.get("elite_slot", 1))
+                    exp_slot = int(meta.get("expected_chaser_slot", 2))
+                    el_ok = not bool((ch_att_router & (my == elite_slot)).any().item())
+                    ch_ok = bool((ch_att_router & (my == exp_slot)).any().item())
                     if el_ok:
                         elite_kept += 1
                     if el_ok and ch_ok:
                         cause_hits += 1
                         ax["cause_hit"] += 1
                 else:
-                    if any_ch:
+                    if any_ch_router:
                         cause_hits += 1
                         ax["cause_hit"] += 1
-                # Check execution: did the router stay suppressed (still routing/shattered/gone) at end of episode?
-                if st_end is not None:
-                    exec_n += 1
-                    ax["exec_n"] += 1
-                    u = st_end.u
-                    r_slot = BA.PER_SIDE if meta["use_lord_router"] else (BA.PER_SIDE + 1)
-                    still_broken = (
-                        bool(u["r"][j, r_slot].item())
-                        or bool(u["s"][j, r_slot].item())
-                        or bool(u["gone"][j, r_slot].item())
-                        or float(u["men"][j, r_slot].item()) <= 0.0
-                    )
-                    if still_broken:
-                        exec_hits += 1
-                        ax["exec_hit"] += 1
+
+                # Execution: did router_slot stay suppressed (still routing/shattered/gone/dead) at end of episode?
+                exec_n += 1
+                ax["exec_n"] += 1
+                still_broken = (
+                    bool(u["r"][j, r_slot].item())
+                    or bool(u["s"][j, r_slot].item())
+                    or bool(u["gone"][j, r_slot].item())
+                    or float(u["men"][j, r_slot].item()) <= 0.0
+                )
+                if still_broken:
+                    exec_hits += 1
+                    ax["exec_hit"] += 1
             else:
                 twin_n += 1
                 ax["twin_n"] += 1
-                if any_ch:
+                if any_ch_router:
                     twin_false += 1
                     ax["twin_false"] += 1
-
-    class _EndWatch(W.PinWatch):
-        def __init__(self, *args, **kwargs):
-            super().__init__(*args, **kwargs)
-            self.last_st = None
-
-        def step(self, st, *args, **kwargs):
-            self.last_st = st
-            return super().step(st, *args, **kwargs)
 
     with CHS.ctx_tp1(enemy_lord=True, chase_on=True):
         BA.play_tactic(
             specs, make, P, device, hygiene=True, chunk=min(chunk, len(specs)),
-            compile=compile_step, watch_cls=_EndWatch, seeds=88101,
+            compile=compile_step, watch_cls=_EndWatch, seeds=int(seed_base),
             full=False, by_limit=False, on_chunk=on_chunk,
             group_player=lambda: holders[1],
             battles=BA.scene_battles, enemy=BA.SceneEnemy,
@@ -576,9 +697,9 @@ def paired_sim_battle_check(net, P, device: str = "cpu", n: int = 64, seed0: int
                 super().__init__(*args, **kwargs)
                 self.last_st = None
 
-            def step(self, st, *args, **kwargs):
+            def __call__(self, sec, st):
                 self.last_st = st
-                return super().step(st, *args, **kwargs)
+                return super().__call__(sec, st)
 
         def make():
             if net is None:
@@ -594,10 +715,12 @@ def paired_sim_battle_check(net, P, device: str = "cpu", n: int = 64, seed0: int
 
         def on_chunk(ii, watch, side):
             nonlocal rallied, total
-            u = watch.st.u
+            st_end = watch.last_st if getattr(watch, "last_st", None) is not None else getattr(watch, "st", None)
+            assert st_end is not None, "paired_sim_battle_check watcher did not capture final state"
+            u = st_end.u
             for j, idx_sp in enumerate(ii):
                 meta = sp_cause[idx_sp]["tp1"]
-                r_slot = BA.PER_SIDE if meta["use_lord_router"] else (BA.PER_SIDE + 1)
+                r_slot = int(meta.get("router_slot", BA.PER_SIDE if meta["use_lord_router"] else (BA.PER_SIDE + 1)))
                 total += 1
                 is_rallied = (
                     (not bool(u["r"][j, r_slot].item()))
@@ -626,20 +749,305 @@ def paired_sim_battle_check(net, P, device: str = "cpu", n: int = 64, seed0: int
     return out
 
 
+def _router_target_mask_for_rows(sub: dict, lab: torch.Tensor) -> torch.Tensor:
+    """`[M, G]` bool: True iff `lab[m, g] >= 0` points to an enemy row `k` that is currently routing and NOT shattered
+    (`r > 0.5 & ~(s > 0.5)`), computed cleanly via `rows.select` directly from stored `raw`."""
+    from net.tactic import imitate as IM
+    from net.tactic import parcel as PC
+    from net.tactic import raw as TR
+    from net.tactic import rows as RW
+    from net.tactic import zone as ZN
+
+    M, G = lab.shape
+    out = torch.zeros((M, G), dtype=torch.bool, device=lab.device)
+    if M == 0:
+        return out
+    K = int(sub["open"].shape[-1])
+    raw = sub["raw"]
+    dev = raw.device
+    p = PC.Parcel(torch.arange(M, device=dev), *(sub["p_" + k] for k in IM.P_KEYS))
+    tl = ZN.Tiles(*(sub["t_" + k] for k in IM.T_KEYS))
+    sl, _, _ = RW.select(raw, p, tl, rows=K)  # [M, K]
+    s0 = sl.clamp(min=0)
+    r_k = (raw[..., TR.I["r"]].gather(1, s0) > 0.5) & (sl >= 0)
+    s_k = (raw[..., TR.I["s"]].gather(1, s0) > 0.5) & (sl >= 0)
+    row_is_router = r_k & ~s_k  # [M, K]
+    pos = lab >= 0
+    k_c = lab.clamp(min=0).to(dev)
+    return (row_is_router.gather(1, k_c) & pos.to(dev)).to(lab.device)
+
+
+def compute_tp1_weights(rows: dict, meta: list[dict], tp1_mass: float = 0.30,
+                        mass_inf: float = 0.55, mass_lord: float = 0.20, mass_shoot: float = 0.25,
+                        router_boost: float = 2.5) -> tuple[torch.Tensor, dict]:
+    """Compute exact normalized weights preserving `55/20/25` infantry/lord/shooter legacy replay balance while
+    applying `router_boost` (`2.5x`) ONLY to actual TP-1 router chase targets (`is_router_target`), NEVER to
+    standing attacks on twins.
+
+    Raises `ValueError` if any required bucket has zero weight (no silent renormalization skip).
+    Returns `(w [M, G], stats_dict)` with actual total weight sums for all 6 buckets:
+    `tp1_router`, `tp1_null`, `tp1_standing`, `legacy_inf`, `legacy_lord`, `legacy_sh`."""
+    from net.drill import masks as MK
+    from net.drill.levels import tactic_census as TS
+    from net.tactic import train_shoot as TS_TR
+
+    if "grp" not in rows:
+        raise ValueError("compute_tp1_weights: missing required 'grp' key in rows")
+    assert abs((mass_inf + mass_lord + mass_shoot) - 1.0) < 1e-6, (mass_inf, mass_lord, mass_shoot)
+    assert 0.0 < tp1_mass < 1.0, tp1_mass
+
+    grp = rows["grp"].long()
+    b_idx = rows["b"].long()
+    is_tp1_meta = torch.tensor([str(m.get("recipe", "")).startswith("TP1") for m in meta], dtype=torch.bool)
+    is_tp1_row = is_tp1_meta[b_idx]
+
+    m0_tp1 = (grp == 0) & is_tp1_row
+    m0_leg = (grp == 0) & ~is_tp1_row
+    m1_leg = (grp == 1) & ~is_tp1_row
+    m2_leg = (grp == 2) & ~is_tp1_row
+
+    for name, mask in (("tp1_inf", m0_tp1), ("legacy_inf", m0_leg), ("legacy_lord", m1_leg), ("legacy_sh", m2_leg)):
+        if not bool(mask.any()):
+            raise ValueError(f"compute_tp1_weights: required bucket {name!r} has 0 rows")
+
+    M, G = rows["head"].shape[:2]
+    w = torch.zeros((M, G), dtype=torch.float32)
+
+    # 1. TP-1 grp 0 raw weights: 2.5x ONLY on actual router chase labels; 1.0x on standing attacks and NULL (KEEP)!
+    sub_tp1 = TS_TR._sub(rows, m0_tp1)
+    bm_tp1 = TS.batch_of(sub_tp1)
+    mkm_tp1 = MK.of("tactic_pointer", bm_tp1)
+    lab_tp1 = bm_tp1.teacher.long() - 1
+    el_tp1 = mkm_tp1.eligible & (bm_tp1.status == 1)
+    is_router_tgt = _router_target_mask_for_rows(sub_tp1, lab_tp1)
+
+    tp1_router_m = el_tp1 & (lab_tp1 >= 0) & is_router_tgt
+    tp1_standing_m = el_tp1 & (lab_tp1 >= 0) & ~is_router_tgt
+    tp1_null_m = el_tp1 & (lab_tp1 < 0)
+
+    w_tp1_raw = torch.zeros(el_tp1.shape, dtype=torch.float32)
+    w_tp1_raw = torch.where(tp1_router_m, torch.full_like(w_tp1_raw, float(router_boost)), w_tp1_raw)
+    w_tp1_raw = torch.where(tp1_standing_m, torch.ones_like(w_tp1_raw), w_tp1_raw)
+    w_tp1_raw = torch.where(tp1_null_m, torch.ones_like(w_tp1_raw), w_tp1_raw)
+
+    # 2. Legacy replay weights for each of the 3 groups (exact 55/20/25 within legacy!)
+    w_leg_inf, _ = TS.weights(TS_TR._sub(rows, m0_leg), meta)
+    w_leg_lord, _ = TS_TR._balanced_group_weights(rows, m1_leg)
+    w_leg_sh, _ = TS_TR._balanced_group_weights(rows, m2_leg)
+
+    s_tp1 = float(w_tp1_raw.sum().item())
+    s_leg_inf = float(w_leg_inf.sum().item())
+    s_leg_lord = float(w_leg_lord.sum().item())
+    s_leg_sh = float(w_leg_sh.sum().item())
+    for name, s_val in (("tp1_inf", s_tp1), ("legacy_inf", s_leg_inf), ("legacy_lord", s_leg_lord), ("legacy_sh", s_leg_sh)):
+        if s_val <= 0.0:
+            raise ValueError(f"compute_tp1_weights: required bucket {name!r} has zero total weight ({s_val})")
+
+    legacy_mass = 1.0 - float(tp1_mass)
+    w[m0_tp1] = w_tp1_raw * (float(tp1_mass) / s_tp1)
+    w[m0_leg] = w_leg_inf.float() * (legacy_mass * float(mass_inf) / s_leg_inf)
+    w[m1_leg] = w_leg_lord.float() * (legacy_mass * float(mass_lord) / s_leg_lord)
+    w[m2_leg] = w_leg_sh.float() * (legacy_mass * float(mass_shoot) / s_leg_sh)
+
+    # Rescale so mean active slot weight == 1.0 (preserves EVERY inter-bucket ratio identically!)
+    nz = float((w > 0).sum().item())
+    w_tot = float(w.sum().item())
+    if nz <= 0.0 or w_tot <= 0.0:
+        raise ValueError("compute_tp1_weights: total active weight is zero")
+    w = w * (nz / w_tot)
+
+    # Exact final weight sums for logging & verification
+    w_tp1_fin = w[m0_tp1]
+    sum_tp1_router = float(w_tp1_fin[tp1_router_m].sum().item())
+    sum_tp1_standing = float(w_tp1_fin[tp1_standing_m].sum().item())
+    sum_tp1_null = float(w_tp1_fin[tp1_null_m].sum().item())
+    sum_leg_inf = float(w[m0_leg].sum().item())
+    sum_leg_lord = float(w[m1_leg].sum().item())
+    sum_leg_sh = float(w[m2_leg].sum().item())
+    sum_leg_tot = sum_leg_inf + sum_leg_lord + sum_leg_sh
+    sum_all = float(w.sum().item())
+
+    stats = {
+        "counts": {
+            "tp1_router": int(tp1_router_m.sum().item()),
+            "tp1_null": int(tp1_null_m.sum().item()),
+            "tp1_standing": int(tp1_standing_m.sum().item()),
+            "legacy_inf_rows": int(m0_leg.sum().item()),
+            "legacy_lord_rows": int(m1_leg.sum().item()),
+            "legacy_sh_rows": int(m2_leg.sum().item()),
+        },
+        "weight_sums": {
+            "tp1_router": round(sum_tp1_router, 4),
+            "tp1_null": round(sum_tp1_null, 4),
+            "tp1_standing": round(sum_tp1_standing, 4),
+            "legacy_inf": round(sum_leg_inf, 4),
+            "legacy_lord": round(sum_leg_lord, 4),
+            "legacy_sh": round(sum_leg_sh, 4),
+            "total": round(sum_all, 4),
+        },
+        "shares_total": {
+            "tp1_total": round((sum_tp1_router + sum_tp1_null + sum_tp1_standing) / sum_all, 4),
+            "legacy_total": round(sum_leg_tot / sum_all, 4),
+        },
+        "legacy_shares": {
+            "inf": round(sum_leg_inf / sum_leg_tot, 4),
+            "lord": round(sum_leg_lord / sum_leg_tot, 4),
+            "sh": round(sum_leg_sh / sum_leg_tot, 4),
+        },
+    }
+    return w, stats
+
+
+def _drill_false_rate(m: dict) -> float:
+    vals = [
+        (m.get(k) or {}).get("share")
+        for k in ("QUIET_pure_keep", "slot_contrast_false", "slot_twin_false")
+    ]
+    vals = [float(v) for v in vals if v is not None]
+    if vals:
+        return max(vals)
+    qt = (m.get("QUIET_twin") or {}).get("share")
+    return float(qt) if qt is not None else 0.0
+
+
+def v4_retention_ok(cur_v4: dict, base_v4: dict, makes_tol: float = 0.05, false_tol: float = 0.02) -> tuple[bool, dict]:
+    """Check whether `cur_v4` retains `base_v4` legacy memory within tolerance on every drill:
+    `makes` drop <= `makes_tol` (0.05) AND worst `false` rise <= `false_tol` (0.02)."""
+    all_ok = True
+    deltas = {}
+    for d, bm in base_v4.items():
+        cm = cur_v4.get(d)
+        if cm is None:
+            all_ok = False
+            deltas[d] = {"ok": False, "missing": True}
+            continue
+        b_m = float((bm.get("MAKES_cause") or {}).get("share") or 0.0)
+        c_m = float((cm.get("MAKES_cause") or {}).get("share") or 0.0)
+        b_f = _drill_false_rate(bm)
+        c_f = _drill_false_rate(cm)
+        dm = round(c_m - b_m, 4)
+        df = round(c_f - b_f, 4)
+        ok = (dm >= -float(makes_tol) - 1e-9) and (df <= float(false_tol) + 1e-9)
+        if not ok:
+            all_ok = False
+        deltas[d] = {"ok": ok, "makes_delta": dm, "false_delta": df, "cur_makes": round(c_m, 4), "cur_false": round(c_f, 4)}
+    return all_ok, deltas
+
+
+def eval_legacy_memory_exam(ck_path: Path, net, P, device: str, chunk: int, work: Path,
+                            base_v4: dict, v4_specs: list[dict]) -> tuple[bool, dict]:
+    """Quick legacy memory exam (`V4` + `T0-1` + `TL-1` + `TS-1..2` + `TS-3..4`, all with `compile=None` via
+    `EP.run_player`) run BEFORE publishing `final.pt`."""
+    from net.tactic import exam_lordgrp as EL
+    from net.tactic import exam_shoot as ES
+    from net.tactic import exam_stage3 as E3
+    from net.tactic import exam_stage4 as E4
+    from net.tactic import scenes_lord as SL
+    from net.tactic import train_shoot as TS_TR
+    from net.tactic import train_stage3 as T3_TR
+
+    net.eval()
+    # 1. Stage 4 V4 packs 1-4 (includes TI-1, TI-2, TL-2, TL-3, TS-5, TS-6, TS-7, TS-8)
+    v4_tbl = E4.eval_pack_torch(v4_specs, "N", net, P, device, chunk=chunk, pack=4)
+    v4_ok, v4_deltas = v4_retention_ok(v4_tbl, base_v4, makes_tol=0.05, false_tol=0.02)
+
+    # 2. TL-1 (lord group)
+    vtl_specs = SL.set_specs(64, 105_000_000)
+    _, tl_tbl = EL.read(vtl_specs, EL.play(vtl_specs, "N", net, P, device=device, chunk=chunk, scene=True))
+    tl_ok = T3_TR.tl_passes(tl_tbl)
+
+    # 3. TS-1..2 (shooters focus & wavering)
+    vs_specs, _ = ES.specs_of("V", 64)
+    _, vs_tbl = ES.read(vs_specs, ES.play(vs_specs, "N", net, P, device=device, chunk=chunk, scene=True))
+    vs_ok = TS_TR.v_passes(vs_tbl)
+
+    # 4. TS-3..4 (counter-battery & fast threat)
+    v3_specs, _ = E3.specs_of("V3", 96)
+    _, v3_tbl = E3.read(v3_specs, E3.play(v3_specs, "N", net, P, device=device, chunk=chunk, scene=True))
+    v3_ok = T3_TR.v3_passes(v3_tbl, len(v3_specs))
+
+    # 5. T0-1 quick re-exam
+    reexam_out = work / "reexam_t01_final"
+    rc = subprocess.run(
+        [sys.executable, "-m", "net.drill.reexam", "--drills", "T0-1", "--n", "128",
+         "--lord-mode", "group", "--buttons", "off", "--ckpt", str(ck_path),
+         "--device", device, "--out", str(reexam_out)],
+        check=False,
+    ).returncode
+    t01_ok = (rc == 0)
+
+    legacy_ok = bool(v4_ok and tl_ok and vs_ok and v3_ok and t01_ok)
+    return legacy_ok, {
+        "passed": legacy_ok,
+        "V4_ok": v4_ok, "V4_deltas": v4_deltas, "V4": v4_tbl,
+        "TL1_ok": tl_ok, "TL1": tl_tbl,
+        "TS12_ok": vs_ok, "TS12": vs_tbl,
+        "TS34_ok": v3_ok, "TS34": v3_tbl,
+        "T01_ok": t01_ok, "T01_rc": int(rc),
+    }
+
+
+def tp1_acceptance_gate(s_res: dict, h_res: dict, paired: dict, legacy_ok: bool) -> tuple[bool, dict]:
+    """Strict acceptance thresholds required BEFORE publishing `final.pt`."""
+    s_makes = s_res["MAKES_cause"]["share"]
+    s_quiet = s_res["QUIET_twin_false"]["share"]
+    s_elite = s_res["ELITE_kept"]["share"]
+    s_exec = s_res["EXECUTES"]["share"]
+    h_makes = h_res["MAKES_cause"]["share"]
+    h_quiet = h_res["QUIET_twin_false"]["share"]
+    p_delta = paired.get("rally_rate_delta")
+
+    checks = {
+        "S_MAKES>=0.85": s_makes is not None and s_makes >= 0.85,
+        "S_QUIET<=0.03": s_quiet is not None and s_quiet <= 0.03,
+        "S_ELITE>=0.90": s_elite is not None and s_elite >= 0.90,
+        "S_EXEC>=0.70": s_exec is not None and s_exec >= 0.70,
+        "H_MAKES>=0.75": h_makes is not None and h_makes >= 0.75,
+        "H_QUIET<=0.05": h_quiet is not None and h_quiet <= 0.05,
+        "PAIRED_rally_delta<0": p_delta is not None and p_delta < 0.0,
+        "LEGACY_memory_ok": bool(legacy_ok),
+    }
+    return all(checks.values()), checks
+
+
 def preflight_cpu(parent_ckpt: str = "weights/tactic/s4_c1_v2/final.pt", device: str = "cpu") -> dict:
-    """Run all mandatory CPU preflight checks (ZERO GPU, ZERO writes to weights/)."""
+    """Run all mandatory CPU preflight checks (ZERO GPU, ZERO writes to weights/), including:
+      - `zero_diff == 0.0` (V2 + V3)
+      - genuine `teacher_conflict == 0.0%` + `head_free_legacy` invariance
+      - non-zero gradient flow + BOTH zero-init AND non-zero-weight live==replay parity `< 1e-4`
+      - teacher TP-1 eval on 20 paired scenes (`MAKES=1.0`, `QUIET=0.0`, `ELITE=1.0`, `EXECUTES["n"]==10`)
+      - 2-pair CPU dry-smoke of BOTH `eval_tp1_torch(n_pairs=2)` AND `paired_sim_battle_check(n_pairs=2)` with restored net!
+    """
+    from net.tactic import ckpt as TK
     from sim.params import load
+
     P = load()
     zd = verify_zero_diff_tp1(parent_ckpt, device=device)
     tc = teacher_conflict_and_denom_audit(device=device, n_each=8)
     gr = grad_and_replay_parity_audit(parent_ckpt, device=device, n_scenes=20)
     sp_v = CHS.set_specs(20, 855_020_000, split="V_tp1")
-    teach_v = eval_tp1_torch(sp_v, "T", None, P, device=device, chunk=20, compile_step=False)
+    teach_v = eval_tp1_torch(sp_v, "T", None, P, device=device, chunk=20, compile_step=None)
+    assert teach_v["EXECUTES"]["n"] == 10, f"Expected EXECUTES n=10, got {teach_v['EXECUTES']}"
+
+    # 2-pair CPU dry-smoke of BOTH eval_tp1_torch AND paired_sim_battle_check with restored net!
+    net, _, _ = TK.restore(parent_ckpt, device=device)
+    net.eval()
+    sp_smoke = CHS.set_specs(4, 855_040_000, split="V_tp1")  # 2 pairs = 2 cause + 2 twin
+    smoke_eval = eval_tp1_torch(sp_smoke, "N", net, P, device=device, chunk=4, compile_step=None)
+    assert smoke_eval["MAKES_cause"]["n"] == 2 and smoke_eval["QUIET_twin_false"]["n"] == 2, smoke_eval
+    assert smoke_eval["EXECUTES"]["n"] == 2, f"Dry-smoke EXECUTES n != 2: {smoke_eval['EXECUTES']}"
+
+    smoke_paired = paired_sim_battle_check(net, P, device=device, n=4, seed0=880_010_000, chunk=2, compile_step=None)
+    assert smoke_paired["chase_off"]["rally_rate"]["n"] == 2, smoke_paired
+    assert smoke_paired["chase_on"]["rally_rate"]["n"] == 2, smoke_paired
+
     return {
         "zero_diff": zd,
         "teacher_conflict": tc,
         "grad_and_replay": gr,
         "teacher_tp1_eval": teach_v,
+        "dry_smoke_eval_tp1_2pairs": smoke_eval,
+        "dry_smoke_paired_2pairs": smoke_paired,
     }
 
 
@@ -652,6 +1060,7 @@ def collect_tp1_round(r: int, net, P, device: str, chunk: int, out_dir: Path,
     from net.stage0 import battle as BA
     from net.stage0 import watch as W
     from net.tactic import exam_pin as EP
+    from net.tactic import heads as HD
     from net.tactic import imitate as IM
     from net.tactic import learn as LN
     from net.tactic import lordgrp as LG
@@ -664,8 +1073,9 @@ def collect_tp1_round(r: int, net, P, device: str, chunk: int, out_dir: Path,
     from net.tactic import stage4 as S4
     from net.tactic import tags as TGS
 
+    is_v3 = isinstance(net, HD.TacticNet3)
     store = ST.Store(Path(out_dir) / f"collect_tp1_r{r + 1:02d}", f"tp1_r{r + 1}", r + 1)
-    buf = TC.ShardBuffer(store, side=False, check=0)
+    buf = TC.ShardBuffer(store, side=is_v3, check=0)
     rnd = random.Random(850_500 + r)
     net_share = 0.0 if r == 0 else 0.50
 
@@ -733,6 +1143,18 @@ def collect_tp1_round(r: int, net, P, device: str, chunk: int, out_dir: Path,
                     gp[0] = rec_ld
                 return rec_inf
 
+            def wcls(P_, gcfg, chain=None, chunks=chunks, state=state, spx=spx, mode=mode, **kw):
+                ii = chunks[min(state[0], len(chunks)) - 1]
+                kw.pop("ii", None)
+                if mode != "shoot":
+                    return W.PinWatch(P_, gcfg, chain=chain, **kw)
+                so_map = {}
+                for j, i in enumerate(ii):
+                    so = (spx[i].get("shoot") or {}).get("seed_order")
+                    if so is not None:
+                        so_map[j] = (int(so[0]), int(so[1]))
+                return S3.Stage3Watch(P_, gcfg, chain=chain, seed_orders=so_map, **kw)
+
             t0 = time.time()
             buf.part = f"{kind}_{who}"
             ctx_mgr = (
@@ -741,11 +1163,12 @@ def collect_tp1_round(r: int, net, P, device: str, chunk: int, out_dir: Path,
                 else (S4S.ctx_s4(enemy_lord=True) if mode == "s4" else (S3S.ctx() if mode == "shoot" else SL.ctx(None)))
             )
             with ctx_mgr:
+                # EP.run_player passes compile=None on CUDA and compile=False on CPU
                 EP.run_player(
                     "N", spx, seeds, ch, SimpleNamespace(device=device, sim=""), P,
                     make=make,
                     on_chunk=lambda ii, w, s, spx=spx, who=who, kind=kind: buf.flush(ii, spx, kind, who == "N", ()),
-                    watch_cls=W.PinWatch, full=True, by_limit=True,
+                    watch_cls=wcls, full=True, by_limit=True,
                     group_player=lambda gp=gp: gp[0],
                     battles=BA.scene_battles, enemy=BA.SceneEnemy,
                 )
@@ -763,15 +1186,12 @@ def collect_tp1_round(r: int, net, P, device: str, chunk: int, out_dir: Path,
 
 def main():
     from net.drill import fit as FT
-    from net.drill import masks as MK
     from net.drill import store as ST
     from net.drill.levels import tactic as LT
-    from net.drill.levels import tactic_census as TS
     from net.tactic import ckpt as TK
     from net.tactic import exam_stage4 as E4
     from net.tactic import heads as HD
     from net.tactic import scenes_stage4 as S4S
-    from net.tactic import train_shoot as TS_TR
     from sim.params import load
 
     ap = argparse.ArgumentParser()
@@ -779,6 +1199,8 @@ def main():
     ap.add_argument("--out", default="weights/tactic/s4_tp1")
     ap.add_argument("--work", default="tmp/neon_fast/train_tp1")
     ap.add_argument("--preflight-only", action="store_true")
+    ap.add_argument("--overwrite", action="store_true",
+                    help="Explicitly allow overwriting an existing final.pt in --out (NEVER allows s4_c1_v2)")
     ap.add_argument("--rounds", type=int, default=2)
     ap.add_argument("--passes", type=int, default=6)
     ap.add_argument("--n-tp1", type=int, default=512)
@@ -797,11 +1219,18 @@ def main():
         print(json.dumps(rep, indent=2, ensure_ascii=False))
         return
 
-    # Guardrail: NEVER overwrite parent s4_c1_v2!
+    # Guardrail 1: NEVER touch parent s4_c1_v2!
     out_w = Path(a.out)
     init_p = Path(a.init)
     if out_w.resolve() == init_p.parent.resolve() or "s4_c1_v2" in str(out_w):
         raise ValueError(f"Refusing to overwrite parent checkpoint directory: {out_w}")
+
+    # Guardrail 2: Refuse to overwrite existing final.pt unless --overwrite is explicitly passed!
+    final_p = out_w / "final.pt"
+    if final_p.exists() and not a.overwrite:
+        raise FileExistsError(
+            f"Refusing to overwrite existing {final_p}; pass --overwrite explicitly or choose a new --out directory."
+        )
 
     work = Path(a.work)
     out_w.mkdir(parents=True, exist_ok=True)
@@ -822,8 +1251,8 @@ def main():
     zd = verify_zero_diff_tp1(a.init, device=dev)
     log({"preflight_zero_diff": zd})
 
-    net = TK.restore(a.init, dev)[0]
-    assert type(net) is HD.TacticNet2, type(net)
+    net, _, _ = TK.restore(a.init, dev)
+    assert isinstance(net, (HD.TacticNet2, HD.TacticNet3)), f"Unsupported net class: {type(net)}"
     opt = torch.optim.Adam([q for q in net.parameters() if q.requires_grad], lr=a.lr)
     gen = torch.Generator().manual_seed(8501)
 
@@ -832,8 +1261,14 @@ def main():
     h_tp1_specs = CHS.set_specs(96, 870_000_000, split="H_tp1")
     v4_specs = S4S.set_specs(48, 805_000_000, split="V4", drills=S4S.DRILLS)
 
+    # Measure init V4 baseline so every candidate round is strictly checked for legacy regression!
+    net.eval()
+    base_v4 = E4.eval_pack_torch(v4_specs, "N", net, P, dev, chunk=a.chunk, pack=4)
+    log({"init_class": type(net).__name__, "base_V4": base_v4})
+
     stores = []
     best_ck = None
+    best_round = None
     best_sc = -1e9
     for r in range(a.rounds):
         t0 = time.time()
@@ -844,52 +1279,79 @@ def main():
         )
         stores.append(store)
         rows, cards_t, meta = ST.mixture_of(stores, 10.0, LT.remap, None)
-        w, _ = TS_TR.weights_3group(rows, meta, mass_shoot=0.25, mass_lord=0.20, mass_inf=0.55, req_groups=(0, 1, 2))
-
-        grp = rows["grp"].long()
-        m0 = grp == 0
-        sub0 = TS_TR._sub(rows, m0)
-        bm0 = TS.batch_of(sub0)
-        mkm0 = MK.of("tactic_pointer", bm0)
-        lab0 = bm0.teacher.long() - 1
-        el0 = mkm0.eligible & (bm0.status == 1)
-        is_tp1_b = torch.tensor([str(m.get("recipe", "")).startswith("TP1") for m in meta], dtype=torch.bool)[bm0.b]
-        tp1_m = is_tp1_b[:, None]
-        w0_tp1 = torch.where(
-            el0 & tp1_m & (lab0 >= 0), torch.full(el0.shape, 2.5),
-            torch.where(el0 & tp1_m & (lab0 < 0), torch.ones(el0.shape), torch.zeros(el0.shape)),
+        w, w_stats = compute_tp1_weights(
+            rows, meta, tp1_mass=0.30, mass_inf=0.55, mass_lord=0.20, mass_shoot=0.25, router_boost=2.5,
         )
-        w0_old = torch.where(tp1_m, torch.zeros_like(w[m0]), w[m0])
-        s_old, s_tp1 = float(w0_old.sum()), float(w0_tp1.sum())
-        if s_old > 0 and s_tp1 > 0:
-            w[m0] = (0.55 * (w0_old / s_old) + 0.45 * (w0_tp1 / s_tp1)) * (s_old + s_tp1)
+        log({"round": r + 1, "weight_balance": w_stats})
 
         with CH.chase_ctx(True):
             net.train()
-            hist = FT.fit(LT, net, opt, rows, cards_t, w, a.passes, 512, 1.0, dev, gen)
-        ck_path = out_w / f"r{r + 1:02d}.pt"
-        TK.save_v2(ck_path, net, opt, TP1_DRILL_NAMES, round=f"r{r + 1}", init=a.init, init_sha256=init_sha, loss=hist)
+            hist, _ = FT.passes(
+                LT, net, opt, rows, cards_t, w, dev, log, gen, a.passes, 512, 1.0,
+                pre_pass=False, batch_of=LT.batch_of,
+            )
+        ck_path = work / f"r{r + 1:02d}.pt"
+        _save_ckpt(ck_path, net, opt, TP1_DRILL_NAMES, round=f"r{r + 1}", init=a.init, init_sha256=init_sha, loss=hist)
 
-        v_tp1 = eval_tp1_torch(v_tp1_specs, "N", net, P, dev, chunk=a.chunk, compile_step=None)
+        v_tp1 = eval_tp1_torch(v_tp1_specs, "N", net, P, dev, chunk=a.chunk, compile_step=None, seed_base=88101)
         v4_tbl = E4.eval_pack_torch(v4_specs, "N", net, P, dev, chunk=a.chunk, pack=4)
+        v4_ok, v4_deltas = v4_retention_ok(v4_tbl, base_v4, makes_tol=0.05, false_tol=0.02)
         sc = (
             0.5 * ((v_tp1["MAKES_cause"]["share"] or 0.0) + (v_tp1["EXECUTES"]["share"] or 0.0))
             - 2.0 * (v_tp1["QUIET_twin_false"]["share"] or 0.0)
         )
-        log({"round": r + 1, "V_tp1": v_tp1, "V4": v4_tbl, "score": round(sc, 4),
-             "min": round((time.time() - t0) / 60, 1)})
-        if sc > best_sc:
+        log({
+            "round": r + 1, "V_tp1": v_tp1, "V4": v4_tbl,
+            "v4_retention_ok": v4_ok, "v4_deltas": v4_deltas,
+            "score": round(sc, 4), "min": round((time.time() - t0) / 60, 1),
+        })
+        if v4_ok and sc > best_sc:
             best_sc = sc
             best_ck = ck_path
+            best_round = f"r{r + 1}"
+        del rows, cards_t, w
 
-    if best_ck is not None:
-        final_p = out_w / "final.pt"
-        shutil.copy2(best_ck, final_p)
-        best_net = TK.restore(str(final_p), dev)[0]
-        s_res = eval_tp1_torch(s_tp1_specs, "N", best_net, P, dev, chunk=a.chunk, compile_step=None)
-        h_res = eval_tp1_torch(h_tp1_specs, "N", best_net, P, dev, chunk=a.chunk, compile_step=None)
-        paired = paired_sim_battle_check(best_net, P, dev, n=64, chunk=a.chunk, compile_step=None)
-        log({"final_ckpt": str(final_p), "S_tp1": s_res, "H_tp1": h_res, "paired_sim": paired})
+    if best_ck is None:
+        run_info = {
+            "card": "s4_tp1", "passed": False, "reason": "no_round_passed_v4_retention",
+            "final": None, "parent": a.init, "parent_sha256": init_sha,
+        }
+        (out_w / "run.json").write_text(json.dumps(run_info, indent=1), encoding="utf-8")
+        log({"FAILED_ACCEPTANCE_GATE": run_info})
+        logf.close()
+        sys.exit(1)
+
+    # Full Honest Acceptance Gate BEFORE copying best_ck -> final.pt!
+    best_net, _, _ = TK.restore(str(best_ck), dev)
+    best_net.eval()
+    s_res = eval_tp1_torch(s_tp1_specs, "N", best_net, P, dev, chunk=a.chunk, compile_step=None, seed_base=88201)
+    h_res = eval_tp1_torch(h_tp1_specs, "N", best_net, P, dev, chunk=a.chunk, compile_step=None, seed_base=88301)
+    paired = paired_sim_battle_check(best_net, P, dev, n=64, chunk=a.chunk, compile_step=None)
+    legacy_ok, legacy_res = eval_legacy_memory_exam(best_ck, best_net, P, dev, a.chunk, work, base_v4, v4_specs)
+    gate_ok, gate_checks = tp1_acceptance_gate(s_res, h_res, paired, legacy_ok)
+
+    if not gate_ok:
+        run_info = {
+            "card": "s4_tp1", "passed": False, "best_round": best_round, "best_ck": str(best_ck),
+            "final": None, "gate_checks": gate_checks,
+            "S_tp1": s_res, "H_tp1": h_res, "paired_sim": paired, "legacy_memory": legacy_res,
+            "parent": a.init, "parent_sha256": init_sha,
+        }
+        (out_w / "run.json").write_text(json.dumps(run_info, indent=1), encoding="utf-8")
+        log({"FAILED_ACCEPTANCE_GATE": run_info})
+        logf.close()
+        sys.exit(1)
+
+    # ONLY publish final.pt after ALL S/H/paired/legacy gates pass!
+    shutil.copy2(best_ck, final_p)
+    run_info = {
+        "card": "s4_tp1", "passed": True, "best_round": best_round, "best_ck": str(best_ck),
+        "final": str(final_p), "sha256": _sha(final_p), "gate_checks": gate_checks,
+        "S_tp1": s_res, "H_tp1": h_res, "paired_sim": paired, "legacy_memory": legacy_res,
+        "parent": a.init, "parent_sha256": init_sha, "time": time.strftime("%Y-%m-%d %H:%M:%S"),
+    }
+    (out_w / "run.json").write_text(json.dumps(run_info, indent=1), encoding="utf-8")
+    log({"PUBLISHED_FINAL": run_info})
     logf.close()
 
 

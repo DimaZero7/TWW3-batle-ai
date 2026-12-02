@@ -315,9 +315,12 @@ def _make_pair(seed: int, axis: str, held: str | None = None):
                 "axis": axis,
                 "cause": not is_twin,
                 "use_lord_router": use_lord_router,
+                "router_slot": PER_SIDE if use_lord_router else (PER_SIDE + 1),
                 "single_g0": single_g0,
                 "expected_escort_idx": None if is_twin else esc_idx,
+                "expected_chaser_slot": None if is_twin else (1 + esc_idx),
                 "elite_idx": 0 if axis == "elite_choice" else None,
+                "elite_slot": 1 if axis == "elite_choice" else None,
                 "held": held,
             },
         }

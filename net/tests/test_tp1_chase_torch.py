@@ -418,18 +418,20 @@ def test_6_tp1_teacher_quiet_twins_quota_grads_and_replay_parity():
     P = load()
     # 1. Verify all 10 axes (20 paired scenes = 10 cause + 10 quiet twins): 100% teacher MAKES & 0% false twin!
     sp = CHS.set_specs(20, 855_030_000, split="V_tp1")
-    res = TTP1.eval_tp1_torch(sp, "T", None, P, device="cpu", chunk=20, compile_step=False)
+    res = TTP1.eval_tp1_torch(sp, "T", None, P, device="cpu", chunk=20, compile_step=None)
     assert res["MAKES_cause"]["share"] == 1.0, res
     assert res["QUIET_twin_false"]["share"] == 0.0, res
     assert res["ELITE_kept"]["share"] == 1.0, res
+    assert res["EXECUTES"]["n"] == 10, res
 
     # 2. Verify held-out H_tp1 axes (dist_band 70-85m, army_size 7v5, map kho_wastes_01)
     sp_h = CHS.set_specs(6, 870_000_000, split="H_tp1")
-    res_h = TTP1.eval_tp1_torch(sp_h, "T", None, P, device="cpu", chunk=6, compile_step=False)
+    res_h = TTP1.eval_tp1_torch(sp_h, "T", None, P, device="cpu", chunk=6, compile_step=None)
     assert res_h["MAKES_cause"]["share"] == 1.0, res_h
     assert res_h["QUIET_twin_false"]["share"] == 0.0, res_h
+    assert res_h["EXECUTES"]["n"] == 3, res_h
 
-    # 3. Verify out_of_set == 0, gradient flow into ALL 3 new params, and live == replay logit parity!
+    # 3. Verify out_of_set == 0, gradient flow into ALL 3 new params, and zero + non-zero live == replay parity!
     ckpt = Path("weights/tactic/s4_c1_v2/final.pt")
     if ckpt.is_file():
         gr = TTP1.grad_and_replay_parity_audit(str(ckpt), device="cpu", n_scenes=20)
@@ -438,7 +440,12 @@ def test_6_tp1_teacher_quiet_twins_quota_grads_and_replay_parity():
         assert gr["grad_norm_chase_row_lin"] > 0.0
         assert gr["grad_norm_l1_chase"] > 0.0
         assert gr["grad_abs_chase_bias"] > 0.0
-        assert gr["live_vs_replay_max_diff"] <= 1e-4
+        assert gr["live_vs_replay_missed_keys"] == 0
+        assert gr["live_vs_replay_max_diff"] < 1e-4
+        assert gr["live_vs_replay_nonzero_max_diff"] < 1e-4
+        assert gr["live_vs_replay_chase_slots_max_diff"] < 1e-4
+        assert gr["live_vs_replay_chase_slots_checked"] > 0
+        assert gr["live_vs_replay_nonzero_logit_shift"] > 0.1
 
 
 def test_7_sim_bridge_full_chase_parity_through_gate():
@@ -535,3 +542,154 @@ def test_7_sim_bridge_full_chase_parity_through_gate():
 
     assert saw_chase, "Expected active chase order during ticks 0..9!"
     assert saw_shatter_clear, "Expected chase order to clear cleanly after shatter at t=10!"
+
+
+def test_8_pregpu_blocker_fixes_cache_weights_watcher_and_stale_chase(tmp_path):
+    """Covers Astra pre-GPU blockers 1-5 and Opus polish items 6-7:
+      - `_CP_UNIT_CACHE` actually populates on default `params=None`
+      - `Units.write` clears stale `chase` to `False` when `~o["on"]`
+      - `paired_sim_battle_check` works cleanly with non-zero `n` and zero `AttributeError`
+      - `compute_tp1_weights` applies `2.5x` ONLY on `is_router_target` (NOT standing attacks) and preserves exact
+        `55/20/25` infantry/lord/shooter legacy balance
+      - `v4_retention_ok` rejects `makes` drop > 0.05 or `false` rise > 0.02
+      - `_save_ckpt` supports BOTH `TacticNet2` and `TacticNet3`
+    """
+    from net.operative import groups as GR
+    from net.operative import lower as LW
+    from net.tactic import chase as CH
+    from net.tactic import ckpt as TK
+    from net.tactic import decide as DC
+    from net.tactic import heads as HD
+    from net.tactic import raw as TR
+    from net.tactic import train_tp1 as TTP1
+    from net.unit import ckpt as UT
+    from sim import scenario
+    from sim.params import load
+
+    P = load()
+
+    # 1. Opus #6: _CP_UNIT_CACHE populates cleanly on default params=None
+    CH._CP_UNIT_CACHE = None
+    tbl1 = CH._load_cp_units()
+    assert CH._CP_UNIT_CACHE is not None and CH._CP_UNIT_CACHE is tbl1
+    assert CH._load_cp_units() is tbl1
+
+    # 2. Opus #7: Units.write clears stale `chase` when unit leaves active group (~o["on"])
+    from net.stage0 import battle as BA
+    army = {
+        "attacker": 1,
+        "sides": {
+            1: {"faction": "wh_main_emp_empire", "units": [
+                {"key": "wh_main_emp_inf_swordsmen", "x": 0.0, "z": 0.0, "b": 0.0},
+            ]},
+            2: {"faction": "wh_main_emp_empire", "units": [
+                {"key": "wh_main_emp_cha_general_0", "x": 0.0, "z": 50.0, "b": 180.0, "general": True},
+            ]},
+        },
+    }
+    st = scenario.build([army], P)
+    st.u["r"][0, 1] = True
+    card = UT.cards(st, "cpu")
+    raw = TR.Seer(P).raw(st)
+    with CH.chase_ctx(True):
+        me = BA.TacticSide(CH.TEACH_TP1_INF())
+        me.start(st, P, "cpu", card, None)
+        me.tick(st, raw)
+        # Force chase=True on slot 0, then deactivate all groups (o["on"] becomes False) -> units.chase MUST clear!
+        me.units.chase[0, 0] = True
+        me.tac.active[:] = False
+        me.units.write(me.tac)
+        assert not bool(me.units.chase[0, 0].item()), "Stale chase flag must clear to False when ~o['on']!"
+
+    # 3. Astra #1: paired_sim_battle_check 2-pair CPU dry-smoke (zero AttributeError, n == 2)
+    paired = TTP1.paired_sim_battle_check(None, P, device="cpu", n=4, seed0=880_020_000, chunk=2, compile_step=None)
+    assert paired["chase_off"]["rally_rate"]["n"] == 2
+    assert paired["chase_on"]["rally_rate"]["n"] == 2
+
+    # 4. Astra #4: v4_retention_ok enforces makes drop <= 0.05 and false rise <= 0.02
+    base_v4 = {
+        "TI1": {"MAKES_cause": {"share": 0.90}, "QUIET_pure_keep": {"share": 0.01}},
+        "TS6": {"MAKES_cause": {"share": 0.88}, "slot_twin_false": {"share": 0.02}},
+    }
+    ok_good, _ = TTP1.v4_retention_ok(
+        {"TI1": {"MAKES_cause": {"share": 0.86}, "QUIET_pure_keep": {"share": 0.03}},
+         "TS6": {"MAKES_cause": {"share": 0.85}, "slot_twin_false": {"share": 0.03}}},
+        base_v4,
+    )
+    assert ok_good
+    ok_bad_m, _ = TTP1.v4_retention_ok(
+        {"TI1": {"MAKES_cause": {"share": 0.84}, "QUIET_pure_keep": {"share": 0.01}},
+         "TS6": {"MAKES_cause": {"share": 0.88}, "slot_twin_false": {"share": 0.02}}},
+        base_v4,
+    )
+    assert not ok_bad_m
+    ok_bad_f, _ = TTP1.v4_retention_ok(
+        {"TI1": {"MAKES_cause": {"share": 0.90}, "QUIET_pure_keep": {"share": 0.04}},
+         "TS6": {"MAKES_cause": {"share": 0.88}, "slot_twin_false": {"share": 0.02}}},
+        base_v4,
+    )
+    assert not ok_bad_f
+
+    # 5. Astra #5: _save_ckpt supports BOTH TacticNet2 and TacticNet3 round-trip
+    n2 = HD.TacticNet2(card=False)
+    p2 = tmp_path / "net2.pt"
+    TTP1._save_ckpt(p2, n2, None, TTP1.TP1_DRILL_NAMES)
+    r2, _, ck2 = TK.restore(str(p2), "cpu")
+    assert type(r2) is HD.TacticNet2 and ck2["kind"] == TK.KIND2
+
+    n3 = HD.TacticNet3(card=False)
+    p3 = tmp_path / "net3.pt"
+    TTP1._save_ckpt(p3, n3, None, TTP1.TP1_DRILL_NAMES)
+    r3, _, ck3 = TK.restore(str(p3), "cpu")
+    assert type(r3) is HD.TacticNet3 and ck3["kind"] == TK.KIND3
+
+    # 6. Astra #3: compute_tp1_weights exact 55/20/25 legacy shares + 2.5x ONLY on router targets (NOT standing!)
+    from types import SimpleNamespace
+    from net.drill import store as ST
+    from net.drill.levels import tactic as LT
+    from net.drill.levels import tactic_collect as TC
+    from net.stage0 import watch as W
+    from net.tactic import exam_pin as EP
+    from net.tactic import scenes_chase as CHS
+    from net.tactic import scenes_stage4 as S4S
+    from net.tactic import stage4 as S4
+
+    store_w = ST.Store(tmp_path / "wtest", "wtest", 1)
+    buf_w = TC.ShardBuffer(store_w, side=False, check=0)
+    sp_tp1_s = [{**s, "limit": 10, "end_s": 6} for s in CHS.set_specs(4, 855_050_000, split="V_tp1")]
+    sp_s4_s = [{**s, "limit": 25, "end_s": 20} for s in S4S.set_specs(6, 805_050_000, split="V4", drills=("TI1", "TL2_LORD", "TS6"))]
+    for kind, spx, is_tp1 in (("tp1_s", sp_tp1_s, True), ("s4_s", sp_s4_s, False)):
+        gp_w = [None]
+        def _mk(is_tp1=is_tp1, gp_w=gp_w):
+            inf = CH.TEACH_TP1_INF() if is_tp1 else S4.TEACH_S4_INF()
+            main = TC.Seen(inf)
+            buf_w.seen = main
+            rec_inf = CH.make_record_inf_tp1(main, hook=buf_w.hook(False)) if is_tp1 else S4.make_record_inf_s4(main, hook=buf_w.hook(False))
+            rec_ld = S4.make_record_lord_s4(S4.LT4(enable_tl3=True), hook=buf_w.hook(False), enable_tl3=True)
+            rec_sh = S4.make_record_shoot_s4(S4.SR4(enable_pack4=True), hook=buf_w.hook(False), enable_pack4=True)
+            gp_w[0] = (rec_ld, rec_sh)
+            return rec_inf
+        ctx_m = CHS.ctx_tp1(enemy_lord=True, chase_on=True) if is_tp1 else S4S.ctx_s4(enemy_lord=True)
+        with ctx_m:
+            EP.run_player(
+                "N", spx, [77101], len(spx), SimpleNamespace(device="cpu", sim=""), P,
+                make=_mk,
+                on_chunk=lambda ii, w, s, spx=spx, kind=kind: buf_w.flush(ii, spx, kind, False, ()),
+                watch_cls=W.PinWatch, full=False, by_limit=False,
+                group_player=lambda gp_w=gp_w: gp_w[0],
+                battles=BA.scene_battles, enemy=BA.SceneEnemy,
+            )
+    rows_w, _, meta_w = ST.mixture_of([store_w], 10.0, LT.remap, None)
+    w_all, w_st = TTP1.compute_tp1_weights(rows_w, meta_w, tp1_mass=0.30, mass_inf=0.55, mass_lord=0.20, mass_shoot=0.25)
+    assert abs(w_st["legacy_shares"]["inf"] - 0.55) < 1e-3, w_st
+    assert abs(w_st["legacy_shares"]["lord"] - 0.20) < 1e-3, w_st
+    assert abs(w_st["legacy_shares"]["sh"] - 0.25) < 1e-3, w_st
+    assert abs(w_st["shares_total"]["tp1_total"] - 0.30) < 1e-3, w_st
+    assert w_st["weight_sums"]["tp1_router"] > 0.0 and w_st["weight_sums"]["tp1_null"] > 0.0, w_st
+    # Verify per-slot weight ratio router vs null is exact 2.5x
+    per_router = w_st["weight_sums"]["tp1_router"] / max(w_st["counts"]["tp1_router"], 1)
+    per_null = w_st["weight_sums"]["tp1_null"] / max(w_st["counts"]["tp1_null"], 1)
+    assert abs((per_router / per_null) - 2.5) < 1e-3, (per_router, per_null, w_st)
+    if w_st["counts"]["tp1_standing"] > 0:
+        per_stand = w_st["weight_sums"]["tp1_standing"] / w_st["counts"]["tp1_standing"]
+        assert abs((per_stand / per_null) - 1.0) < 1e-3, (per_stand, per_null, w_st)

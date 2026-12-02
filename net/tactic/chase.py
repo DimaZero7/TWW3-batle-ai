@@ -88,9 +88,10 @@ def _cp_of_passport(u: dict, abilities: dict) -> tuple[float, float, float]:
 
 def _load_cp_units(params=None) -> dict[str, tuple[float, float, float]]:
     global _CP_UNIT_CACHE
-    if params is None and _CP_UNIT_CACHE is not None:
+    use_default = params is None
+    if use_default and _CP_UNIT_CACHE is not None:
         return _CP_UNIT_CACHE
-    if params is None:
+    if use_default:
         from sim.params import load
         params = load()
     from net.cards import passport as PP
@@ -103,7 +104,7 @@ def _load_cp_units(params=None) -> dict[str, tuple[float, float, float]]:
     for k, u in (params.units or {}).items():
         if k not in out:
             out[k] = _cp_of_passport(u, abilities)
-    if params is None:
+    if use_default:
         _CP_UNIT_CACHE = out
     return out
 
@@ -168,37 +169,55 @@ def _cp_table(device: torch.device):
     return _CP_TENSOR_CACHE[key]
 
 
+@torch.no_grad()
 def cp_from_card(card: torch.Tensor, strict: bool = False) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
     """Resolve `(cp_fixed, cp_missile, cost)` identically in sim, bridge, and replay batches from passport
     vectors `card [..., 69]`.
     - Exact passport match (`max_abs_diff < 1e-3`): uses exact `(cp_fixed, cp_missile, cost)` from `sim/params.py`.
     - All-zero padding slot: returns `(0, 0, 0)`.
     - Non-zero unknown passport: raises `ValueError` if `strict=True`, else decodes `cost = expm1(p27 * log1p(5000))`
-      (NEVER silently substitutes `0.0` for a real unit with cost > 0)."""
+      (NEVER silently substitutes `0.0` for a real unit with cost > 0).
+    Evaluates only non-zero slots in bounded chunks to avoid `[R, K, P, 69]` VRAM spikes."""
     vecs, cpf, cpm, costs, _, _ = _cp_table(card.device)
     p69 = card[..., :vecs.shape[-1]].to(torch.float32)
     nonzero = p69.abs().amax(-1) > 1e-6
     out_f = torch.zeros(card.shape[:-1], dtype=card.dtype, device=card.device)
     out_m = torch.zeros_like(out_f)
     out_c = torch.zeros_like(out_f)
-    if not bool(nonzero.any()):
+    flat_nz = nonzero.reshape(-1)
+    if not bool(flat_nz.any()):
         return out_f, out_m, out_c
-    diff = (p69[..., None, :] - vecs).abs().amax(-1)
-    best_d, best_i = diff.min(-1)
-    hit = nonzero & (best_d < 1e-3)
-    unknown = nonzero & ~hit
+    p_nz = p69.reshape(-1, p69.shape[-1])[flat_nz]
+    n_nz = p_nz.shape[0]
+    best_d = torch.empty((n_nz,), dtype=torch.float32, device=card.device)
+    best_i = torch.empty((n_nz,), dtype=torch.long, device=card.device)
+    chunk_sz = 2048
+    for s_i in range(0, n_nz, chunk_sz):
+        e_i = min(s_i + chunk_sz, n_nz)
+        d_ch = (p_nz[s_i:e_i, None, :] - vecs).abs().amax(-1)
+        bd, bi = d_ch.min(-1)
+        best_d[s_i:e_i] = bd
+        best_i[s_i:e_i] = bi
+    hit = best_d < 1e-3
+    unknown = ~hit
+    nz_f = torch.zeros((n_nz,), dtype=card.dtype, device=card.device)
+    nz_m = torch.zeros_like(nz_f)
+    nz_c = torch.zeros_like(nz_f)
     if bool(unknown.any()):
         if strict:
             raise ValueError(
                 f"Unknown unit passport vector encountered in cp_from_card (max_diff={float(best_d[unknown].min()):.4f})"
             )
-        cost_fb = torch.expm1(p69[..., 27].clamp(min=0.0) * LOG1P_5000).clamp(min=0.0).to(card.dtype)
-        out_f = torch.where(unknown, cost_fb, out_f)
-        out_c = torch.where(unknown, cost_fb, out_c)
+        cost_fb = torch.expm1(p_nz[..., 27].clamp(min=0.0) * LOG1P_5000).clamp(min=0.0).to(card.dtype)
+        nz_f = torch.where(unknown, cost_fb, nz_f)
+        nz_c = torch.where(unknown, cost_fb, nz_c)
     if bool(hit.any()):
-        out_f = torch.where(hit, cpf[best_i].to(card.dtype), out_f)
-        out_m = torch.where(hit, cpm[best_i].to(card.dtype), out_m)
-        out_c = torch.where(hit, costs[best_i].to(card.dtype), out_c)
+        nz_f = torch.where(hit, cpf[best_i].to(card.dtype), nz_f)
+        nz_m = torch.where(hit, cpm[best_i].to(card.dtype), nz_m)
+        nz_c = torch.where(hit, costs[best_i].to(card.dtype), nz_c)
+    out_f.reshape(-1)[flat_nz] = nz_f
+    out_m.reshape(-1)[flat_nz] = nz_m
+    out_c.reshape(-1)[flat_nz] = nz_c
     return out_f, out_m, out_c
 
 
@@ -336,7 +355,7 @@ def router_mask(rows: torch.Tensor, mask: torch.Tensor | None = None) -> torch.T
 
 
 def chase_row_feats(rows: torch.Tensor, mask: torch.Tensor | None = None,
-                    edge_k: torch.Tensor | None = None) -> torch.Tensor:
+                    edge_k: torch.Tensor | None = None, sv: torch.Tensor | None = None) -> torch.Tensor:
     """`[M, K, 4]` zero-init row bypass features:
       0: `r * (1 - s)` (routing, not shattered)
       1: `s` (shattered)
@@ -347,7 +366,8 @@ def chase_row_feats(rows: torch.Tensor, mask: torch.Tensor | None = None,
     r = (rows[..., RI["r"]] > 0.5).to(rows.dtype)
     s = (rows[..., RI["s"]] > 0.5).to(rows.dtype)
     r_only = r * (1.0 - s)
-    sv = strategic_value_from_rows(rows, mask=mask)
+    if sv is None:
+        sv = strategic_value_from_rows(rows, mask=mask)
     sv_log = torch.log1p(sv.clamp(min=0.0)) / LOG1P_5000
     if edge_k is None:
         edge_n = torch.full_like(sv_log, min(default_map_half() / 100.0, 4.0))
@@ -360,14 +380,15 @@ def chase_row_feats(rows: torch.Tensor, mask: torch.Tensor | None = None,
 
 
 def chase_pair_feats(rows: torch.Tensor, g_row: torch.Tensor, pair: torch.Tensor,
-                     mask: torch.Tensor | None = None) -> torch.Tensor:
+                     mask: torch.Tensor | None = None, sv: torch.Tensor | None = None) -> torch.Tensor:
     """`[M, G, K, 3]` zero-init pair bypass features (identical in live walk AND replay batch!):
       0: `clamp(sv_g / sv_k, 0, 3) / 3.0` (0 when `sv_k <= 0`)
       1: `clamp((run_g - 0.985 * run_k) / 5.0, -2, 2)` (chase catchability speed margin)
       2: `chase_held_k` (`1.0` iff enemy `k` already has an active striker/chaser: `pair[..., 5] >= 0.25`)
     """
     RI = RW.RI
-    sv = strategic_value_from_rows(rows, mask=mask)                        # [M, K]
+    if sv is None:
+        sv = strategic_value_from_rows(rows, mask=mask)                    # [M, K]
     sv_g = sv.gather(1, g_row)                                             # [M, G]
     sv_k = sv[:, None, :]                                                  # [M, 1, K]
     sv_ratio = torch.where(
