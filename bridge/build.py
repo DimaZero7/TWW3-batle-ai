@@ -319,7 +319,10 @@ def nn_arena_config(args, run_config):
     if getattr(args, "arena_json", None) is not None:
         # an arena dict written elsewhere (game: the stage 0 armies against the game's AI)
         arena = json.loads(Path(args.arena_json).read_text(encoding="utf-8"))
-        army = {"from_file": str(args.arena_json)}
+        if args.army_swap:
+            arena = dict(arena, name=f"{arena['name']}_swap",
+                         sides={"own": arena["sides"]["enemy"], "enemy": arena["sides"]["own"]})
+        army = {"from_file": str(args.arena_json), **({"swap": True} if args.army_swap else {})}
     elif args.army_from_run is not None:
         # an old run's armies and deployment (game/arena/army_from_run.py): its manifest, not the generator
         from game.arena import army_from_run
@@ -607,11 +610,11 @@ def check_args(parser, args):
             parser.error("--army-from-run and --army-seed are two sources of armies: give one")
         if not (args.army_from_run / "manifest.json").exists():
             parser.error(f"--army-from-run: no manifest.json in {args.army_from_run}")
-    generated = args.army_seed is not None or args.army_from_run is not None
+    generated = args.army_seed is not None or args.army_from_run is not None or getattr(args, "arena_json", None) is not None
     if args.army_seed is not None and not arena:
         parser.error("--army-seed is for nn-arena and human")
     if args.army_swap and not generated:
-        parser.error("--army-swap is for --army-seed and --army-from-run")
+        parser.error("--army-swap is for --army-seed, --army-from-run, and --arena-json")
     if args.map and not arena:
         parser.error("--map is for nn-arena and human")
     if args.deploy != "script" and args.target != "nn-arena":
