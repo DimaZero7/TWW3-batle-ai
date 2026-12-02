@@ -233,6 +233,7 @@ class TacticChain:
             self.start_info["op"] = "holder:" + self.op_arm
         self.op_level, self.op_axes, self.op_next_s, self.op_notes = None, None, None, []
         self._plan_opening_ptr = None
+        self._unseen_search_t = -1e9
         if self.battle_plan is not None:
             self.start_info["battle_plan"] = self.battle_plan
         if self.op_net is not None:
@@ -408,12 +409,81 @@ class TacticChain:
                 self._plan_opening_ptr = None
                 while self.op_next_s <= sec:
                     self.op_next_s += 10
+            # Attacker unseen-enemy anti-stall (v9): when we are attacking (task=='destroy') and all
+            # defending enemies are hidden behind terrain/LoS (f is None), advance cohesively toward
+            # the opposing deployment side every 30s until an enemy becomes visible (defenders KEEP).
+            unseen_exec = "KEEP"
+            unseen_reason = "unseen"
+            if (
+                self.op_task == "destroy"
+                and float(sec) >= 10.0
+                and (float(sec) - float(getattr(self, "_unseen_search_t", -1e9))) >= 30.0
+                and self.side.tac is not None
+            ):
+                from net.tactic import decide as _DC
+                from net.strategist import s1_branch as _S1B
+                tac = self.side.tac
+                I = TR.I
+                S0 = r[0]
+                ok0 = (S0[:, I["alive"]] > 0) & ~(S0[:, I["r"]] > 0) & ~(S0[:, I["s"]] > 0)
+                g0_ok = tac.mine[0] & ok0
+                if bool(g0_ok.any().item()):
+                    gx = float(S0[g0_ok, I["x"]].float().mean().item())
+                    gz = float(S0[g0_ok, I["z"]].float().mean().item())
+                    nav_m = self.op_level.nav[0] if hasattr(self.op_level, "nav") else None
+                    # Aim toward opposing map zone center (or along current G0 heading if flat/unknown)
+                    tx_goal, tz_goal = None, None
+                    mp_doc = (self._last_doc or {}).get("map") if isinstance(self._last_doc, dict) else None
+                    if mp_doc and mp_doc != "flat":
+                        try:
+                            from net.operative import nav as _NAV
+                            fld = _NAV._find_map_folder(str(mp_doc))
+                            if fld is not None:
+                                za, zb = _S1B.map_zones(fld.name)
+                                da = _math.hypot(gx - float(za["x"]), gz - float(za["z"]))
+                                db = _math.hypot(gx - float(zb["x"]), gz - float(zb["z"]))
+                                opp = zb if da < db else za
+                                tx_goal, tz_goal = float(opp["x"]), float(opp["z"])
+                        except Exception:
+                            tx_goal = None
+                    if tx_goal is not None:
+                        dx_s, dz_s = tx_goal - gx, tz_goal - gz
+                        dist_s = _math.hypot(dx_s, dz_s)
+                        if dist_s > 1e-3:
+                            ux_s, uz_s = dx_s / dist_s, dz_s / dist_s
+                            step_m = min(140.0, max(60.0, dist_s))
+                            search_h = _math.degrees(_math.atan2(ux_s, uz_s)) % 360.0
+                        else:
+                            search_h = float(tac.heading[0].item()) % 360.0
+                            ux_s, uz_s = _math.sin(_math.radians(search_h)), _math.cos(_math.radians(search_h))
+                            step_m = 100.0
+                    else:
+                        search_h = float(tac.heading[0].item()) % 360.0
+                        ux_s, uz_s = _math.sin(_math.radians(search_h)), _math.cos(_math.radians(search_h))
+                        step_m = 120.0
+                    tx = gx + ux_s * step_m
+                    tz = gz + uz_s * step_m
+                    if nav_m is not None:
+                        tx, tz = nav_m.clamp_xy(tx, tz, margin=60.0)
+                    geo = self.op_level.geo
+                    geo.blocked = self.op_level.blocked[0]
+                    geo.nav = nav_m
+                    geo._apply(
+                        self.side, r, 0, (tx, tz, search_h), self.units, None,
+                        verb=_DC.VERBS.index("hold"),
+                        allow_ranged_retire=False,
+                        preserve_g2_world_slots=False,
+                    )
+                    self._unseen_search_t = float(sec)
+                    unseen_exec = "LM"
+                    unseen_reason = "unseen_attacker_advance"
             self.times["op_ms"] = (time.perf_counter() - t_op) * 1000
             self.op_notes.append({
-                "sec": float(sec), "kind": self.op_kind, "net_ptr": "KEEP", "exec_ptr": "KEEP", "ptr": "KEEP",
-                "o1_maneuver": "KEEP", "o1_net_maneuver": "KEEP", "plan_doctrine": plan_doctrine,
+                "sec": float(sec), "kind": self.op_kind, "net_ptr": "KEEP", "exec_ptr": unseen_exec, "ptr": unseen_exec,
+                "o1_maneuver": "ASSAULT_FRONT" if unseen_exec == "LM" else "KEEP",
+                "o1_net_maneuver": "KEEP", "plan_doctrine": plan_doctrine,
                 "crest_xy": list(crest_xy) if crest_xy is not None else None,
-                "reason": "unseen", "outr_override": False,
+                "reason": unseen_reason, "outr_override": False,
             })
             return {}
         while self.op_next_s <= sec:
