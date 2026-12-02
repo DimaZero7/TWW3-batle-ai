@@ -23,6 +23,7 @@ import copy
 import hashlib
 import json
 import math
+import os
 import random
 import shutil
 import subprocess
@@ -947,32 +948,37 @@ def eval_legacy_memory_exam(ck_path: Path, net, P, device: str, chunk: int, work
     from net.tactic import train_stage3 as T3_TR
 
     net.eval()
-    # 1. Stage 4 V4 packs 1-4 (includes TI-1, TI-2, TL-2, TL-3, TS-5, TS-6, TS-7, TS-8)
-    v4_tbl = E4.eval_pack_torch(v4_specs, "N", net, P, device, chunk=chunk, pack=4)
-    v4_ok, v4_deltas = v4_retention_ok(v4_tbl, base_v4, makes_tol=0.05, false_tol=0.02)
+    # Evaluate candidate legacy retention WITH chase_on=True (Astra sign-off fix: compare parent chase-OFF vs candidate chase-ON!)
+    with CH.chase_ctx(True):
+        # 1. Stage 4 V4 packs 1-4 (includes TI-1, TI-2, TL-2, TL-3, TS-5, TS-6, TS-7, TS-8)
+        v4_tbl = E4.eval_pack_torch(v4_specs, "N", net, P, device, chunk=chunk, pack=4)
+        v4_ok, v4_deltas = v4_retention_ok(v4_tbl, base_v4, makes_tol=0.05, false_tol=0.02)
 
-    # 2. TL-1 (lord group)
-    vtl_specs = SL.set_specs(64, 105_000_000)
-    _, tl_tbl = EL.read(vtl_specs, EL.play(vtl_specs, "N", net, P, device=device, chunk=chunk, scene=True))
-    tl_ok = T3_TR.tl_passes(tl_tbl)
+        # 2. TL-1 (lord group)
+        vtl_specs = SL.set_specs(64, 105_000_000)
+        _, tl_tbl = EL.read(vtl_specs, EL.play(vtl_specs, "N", net, P, device=device, chunk=chunk, scene=True))
+        tl_ok = T3_TR.tl_passes(tl_tbl)
 
-    # 3. TS-1..2 (shooters focus & wavering)
-    vs_specs, _ = ES.specs_of("V", 64)
-    _, vs_tbl = ES.read(vs_specs, ES.play(vs_specs, "N", net, P, device=device, chunk=chunk, scene=True))
-    vs_ok = TS_TR.v_passes(vs_tbl)
+        # 3. TS-1..2 (shooters focus & wavering)
+        vs_specs, _ = ES.specs_of("V", 64)
+        _, vs_tbl = ES.read(vs_specs, ES.play(vs_specs, "N", net, P, device=device, chunk=chunk, scene=True))
+        vs_ok = TS_TR.v_passes(vs_tbl)
 
-    # 4. TS-3..4 (counter-battery & fast threat)
-    v3_specs, _ = E3.specs_of("V3", 96)
-    _, v3_tbl = E3.read(v3_specs, E3.play(v3_specs, "N", net, P, device=device, chunk=chunk, scene=True))
-    v3_ok = T3_TR.v3_passes(v3_tbl, len(v3_specs))
+        # 4. TS-3..4 (counter-battery & fast threat)
+        v3_specs, _ = E3.specs_of("V3", 96)
+        _, v3_tbl = E3.read(v3_specs, E3.play(v3_specs, "N", net, P, device=device, chunk=chunk, scene=True))
+        v3_ok = T3_TR.v3_passes(v3_tbl, len(v3_specs))
 
-    # 5. T0-1 quick re-exam
+    # 5. T0-1 quick re-exam with BAI_CHASE_ON=1 in subprocess
     reexam_out = work / "reexam_t01_final"
+    env_on = dict(os.environ)
+    env_on["BAI_CHASE_ON"] = "1"
     rc = subprocess.run(
         [sys.executable, "-m", "net.drill.reexam", "--drills", "T0-1", "--n", "128",
          "--lord-mode", "group", "--buttons", "off", "--ckpt", str(ck_path),
          "--device", device, "--out", str(reexam_out)],
         check=False,
+        env=env_on,
     ).returncode
     t01_ok = (rc == 0)
 
@@ -1263,8 +1269,9 @@ def main():
 
     # Measure init V4 baseline so every candidate round is strictly checked for legacy regression!
     net.eval()
-    base_v4 = E4.eval_pack_torch(v4_specs, "N", net, P, dev, chunk=a.chunk, pack=4)
-    log({"init_class": type(net).__name__, "base_V4": base_v4})
+    with CH.chase_ctx(False):
+        base_v4 = E4.eval_pack_torch(v4_specs, "N", net, P, dev, chunk=a.chunk, pack=4)
+    log({"init_class": type(net).__name__, "base_V4_chase_off": base_v4})
 
     stores = []
     best_ck = None
@@ -1294,7 +1301,8 @@ def main():
         _save_ckpt(ck_path, net, opt, TP1_DRILL_NAMES, round=f"r{r + 1}", init=a.init, init_sha256=init_sha, loss=hist)
 
         v_tp1 = eval_tp1_torch(v_tp1_specs, "N", net, P, dev, chunk=a.chunk, compile_step=None, seed_base=88101)
-        v4_tbl = E4.eval_pack_torch(v4_specs, "N", net, P, dev, chunk=a.chunk, pack=4)
+        with CH.chase_ctx(True):
+            v4_tbl = E4.eval_pack_torch(v4_specs, "N", net, P, dev, chunk=a.chunk, pack=4)
         v4_ok, v4_deltas = v4_retention_ok(v4_tbl, base_v4, makes_tol=0.05, false_tol=0.02)
         sc = (
             0.5 * ((v_tp1["MAKES_cause"]["share"] or 0.0) + (v_tp1["EXECUTES"]["share"] or 0.0))

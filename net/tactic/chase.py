@@ -10,6 +10,7 @@ from __future__ import annotations
 import contextlib
 import copy
 import math
+import os
 
 import torch
 
@@ -32,16 +33,27 @@ def chase_cfg() -> dict:
     return (tcfg().get("orders") or {}).get("chase") or {}
 
 
+_CTX_DEPTH: int = 0
+
+
 def chase_on(override: bool | None = None) -> bool:
-    """True iff TP-1 chase-off mode is enabled (default False -> bit-exact legacy)."""
+    """True iff TP-1 chase-off mode is enabled (default False -> bit-exact legacy).
+    Respects `BAI_CHASE_ON=1` env var when no explicit `chase_ctx` is active (for subprocesses like `reexam` & WH3)."""
     if override is not None:
         return bool(override)
+    if _CTX_DEPTH == 0:
+        env = os.environ.get("BAI_CHASE_ON")
+        if env in ("1", "true", "TRUE", "on"):
+            return True
+        if env in ("0", "false", "FALSE", "off"):
+            return False
     return bool(chase_cfg().get("on", False))
 
 
 @contextlib.contextmanager
 def chase_ctx(on: bool = True, **overrides):
     """Temporarily toggle `orders.chase.on` (and optional sub-keys) inside `net/config/tactic.json` cache."""
+    global _CTX_DEPTH
     orders = tcfg()["orders"]
     had = "chase" in orders
     old = copy.deepcopy(orders.get("chase"))
@@ -49,9 +61,11 @@ def chase_ctx(on: bool = True, **overrides):
     cur["on"] = bool(on)
     cur.update(overrides)
     orders["chase"] = cur
+    _CTX_DEPTH += 1
     try:
         yield cur
     finally:
+        _CTX_DEPTH -= 1
         if had:
             orders["chase"] = old
         else:
