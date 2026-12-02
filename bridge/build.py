@@ -311,6 +311,8 @@ def nn_arena_config(args, run_config):
     from sim import arena as nn_scenario
     # The side that wins on timeout defends: the game's AI when ours attacks (--own-role; default defend).
     own_role = args.own_role or "defend"
+    if getattr(args, "full_swap", False):
+        own_role = "attack" if own_role == "defend" else "defend"
     enemy_role = "defend" if own_role == "attack" else "attack"
     defender = "enemy" if enemy_role == "defend" else "own"
     duration_s = max(3600, args.timeout + TIMEOUT_MARGIN_S)
@@ -319,29 +321,34 @@ def nn_arena_config(args, run_config):
     if getattr(args, "arena_json", None) is not None:
         # an arena dict written elsewhere (game: the stage 0 armies against the game's AI)
         arena = json.loads(Path(args.arena_json).read_text(encoding="utf-8"))
-        if args.army_swap:
+        if args.army_swap or getattr(args, "full_swap", False):
             arena = dict(arena, name=f"{arena['name']}_swap",
                          sides={"own": arena["sides"]["enemy"], "enemy": arena["sides"]["own"]})
-        army = {"from_file": str(args.arena_json), **({"swap": True} if args.army_swap else {})}
+        army = {"from_file": str(args.arena_json),
+                **({"swap": True} if (args.army_swap or getattr(args, "full_swap", False)) else {})}
     elif args.army_from_run is not None:
         # an old run's armies and deployment (game/arena/army_from_run.py): its manifest, not the generator
         from game.arena import army_from_run
-        arena, army = army_from_run.load(args.army_from_run, swap=args.army_swap,
+        do_swap = bool(args.army_swap or getattr(args, "full_swap", False))
+        arena, army = army_from_run.load(args.army_from_run, swap=do_swap,
                                          replace=dict(x.split("=", 1) for x in args.army_replace or ()))
     elif args.army_seed is not None:
         from sim.armies import generate
+        do_swap = bool(args.army_swap or getattr(args, "full_swap", False))
         arena = generate.battle(args.army_seed, armies=args.armies)
-        if args.army_swap:
+        if do_swap:
             # the other half of a swapped pair: our side takes the generator's enemy army
             arena = dict(arena, name=f"{arena['name']}_swap",
                          sides={"own": arena["sides"]["enemy"], "enemy": arena["sides"]["own"]})
-        army = {"seed": args.army_seed, "split": generate.split(args.army_seed), "swap": args.army_swap,
+        army = {"seed": args.army_seed, "split": generate.split(args.army_seed), "swap": do_swap,
                 "armies": args.armies,
                 "budget": arena["budget"],
                 "side_budget": {s: arena["sides"][s]["budget"] for s in nn_scenario.SIDES},
                 "template": {s: arena["sides"][s]["army"] for s in nn_scenario.SIDES}}
     else:
         arena = nn_scenario.load_arena()          # sim/config/arena.json: the same army on both sides
+    if getattr(args, "flip_sides", False) or getattr(args, "full_swap", False):
+        arena = dict(arena, flip_sides=True, name=f"{arena.get('name', 'arena')}_flip")
     if args.deploy == "strategist":
         arena = strategist_zone(arena)
     if args.map:
@@ -488,7 +495,11 @@ def parser_of():
     parser.add_argument("--armies", choices=("v1", "v2", "v3"), default="v1",
                         help="--army-seed: the generator's scheme (sim/armies/generate.py); v3 the training's")
     parser.add_argument("--army-swap", action="store_true",
-                        help="--army-seed / --army-from-run: the armies swapped (our side gets the enemy army)")
+                        help="--army-seed / --army-from-run / --arena-json: the armies swapped (our side gets the enemy army)")
+    parser.add_argument("--flip-sides", action="store_true",
+                        help="nn-arena, human: swap west/east deployment sides on the map (own takes East/+x facing 270 deg)")
+    parser.add_argument("--full-swap", action="store_true",
+                        help="nn-arena, human: full mirror swap of armies, west/east map sides, and attacker/defender role")
     parser.add_argument("--arena-json", type=Path, metavar="FILE",
                         help="nn-arena, human: the arena dict (sim/arena.py shape: sides own / enemy with units' slot, "
                              "key, men, forward, lateral, width) from a JSON file instead of the generator")
@@ -615,6 +626,10 @@ def check_args(parser, args):
         parser.error("--army-seed is for nn-arena and human")
     if args.army_swap and not generated:
         parser.error("--army-swap is for --army-seed, --army-from-run, and --arena-json")
+    if (args.flip_sides or args.full_swap) and not arena:
+        parser.error("--flip-sides / --full-swap are for nn-arena and human")
+    if args.full_swap and not generated:
+        parser.error("--full-swap requires --army-seed, --army-from-run, or --arena-json")
     if args.map and not arena:
         parser.error("--map is for nn-arena and human")
     if args.deploy != "script" and args.target != "nn-arena":
