@@ -3628,6 +3628,141 @@ def test_stage4_v7_o1_endgame_zone_lock_and_single_g0_no_g2_pullback():
     )
 
 
+def test_stage4_v8_calm_reeval_no_wavering_churn_before_12s():
+    """Stage 4 v8 (`shootgrp.unlock_shooter_reeval`, `calm=True`):
+      - Before 12s (`age=5s`): does NOT unlock for a wavering ordinary enemy.
+      - Before 12s (`age=5s`): DOES unlock for an urgent `>= 1.35x` HP threat while narrowing
+        `unit_legal[b, i]` in-place strictly to `{t_cur, urgent_hp}`.
+      - At `age=12s`: DOES unlock for a wavering ordinary enemy.
+    """
+    from net.tactic import raw as TR
+    from net.tactic import shootgrp as SG
+    from net.unit import scripts as SC
+
+    I = TR.I
+    N = 4
+    raw = torch.zeros((1, N, len(TR.RAW)), dtype=torch.float32)
+    card = torch.zeros((1, N, 69), dtype=torch.float32)
+
+    # Slot 0: own shooter
+    raw[0, 0, I["side"]] = 1.0; raw[0, 0, I["alive"]] = 1.0; raw[0, 0, I["range"]] = 145.0; raw[0, 0, I["ammo"]] = 20.0
+    # Slots 1, 2, 3: live visible enemies at 100m
+    for j, zj in ((1, 0.0), (2, 10.0), (3, -10.0)):
+        raw[0, j, I["side"]] = 2.0; raw[0, j, I["alive"]] = 1.0; raw[0, j, I["vis"]] = 1.0
+        raw[0, j, I["x"]] = 100.0; raw[0, j, I["z"]] = zj
+    # Slot 2: wavering ordinary enemy
+    raw[0, 2, I["w"]] = 1.0
+
+    shooters = torch.zeros((1, N), dtype=torch.bool); shooters[0, 0] = True
+
+    class _DummyTac:
+        B = 1
+        G = 3
+
+        def __init__(self, born_t=0.0):
+            self.skill = torch.full((3, N), SC.HOLD, dtype=torch.long)
+            self.tgt = torch.full((3, N), -1, dtype=torch.long)
+            self.side = torch.zeros((3, N), dtype=torch.long)
+            self.born = torch.full((3, N), born_t, dtype=torch.float32)
+            self.skill[2, 0] = SC.ATTACK
+            self.tgt[2, 0] = 1
+
+    # 1. age=5s with only wavering ordinary enemy (slot 2) + steady ordinary (slot 3): MUST NOT unlock
+    tac1 = _DummyTac(born_t=0.0)
+    leg1 = torch.zeros((1, N, N), dtype=torch.bool)
+    leg1[0, 0, 1] = True; leg1[0, 0, 2] = True; leg1[0, 0, 3] = True
+    n1 = SG.unlock_shooter_reeval(tac1, raw, card, shooters, leg1, now=5.0, calm=True, out_saved={})
+    assert n1 == 0, f"Expected 0 unlocks at age=5s for wavering ordinary enemy, got {n1}"
+    assert int(tac1.tgt[2, 0].item()) == 1
+    assert bool(leg1[0, 0, 2].item()) and bool(leg1[0, 0, 3].item())
+
+    # 2. age=5s with urgent HP threat at slot 3 (monster col 44 -> 2.1x score >= 1.35x): MUST unlock & narrow leg_i to {1, 3}
+    card_hp = card.clone()
+    card_hp[0, 3, SG.HIGH_PRIORITY_LARGE_COLS[2]] = 1.0
+    tac2 = _DummyTac(born_t=0.0)
+    leg2 = torch.zeros((1, N, N), dtype=torch.bool)
+    leg2[0, 0, 1] = True; leg2[0, 0, 2] = True; leg2[0, 0, 3] = True
+    saved2 = {}
+    n2 = SG.unlock_shooter_reeval(tac2, raw, card_hp, shooters, leg2, now=5.0, calm=True, out_saved=saved2)
+    assert n2 == 1, f"Expected 1 unlock at age=5s for urgent HP threat, got {n2}"
+    assert int(tac2.tgt[2, 0].item()) == -1 and (0, 0) in saved2
+    assert bool(leg2[0, 0, 1].item()) is True, "t_cur must remain legal after narrowing"
+    assert bool(leg2[0, 0, 3].item()) is True, "urgent HP threat must remain legal after narrowing"
+    assert bool(leg2[0, 0, 2].item()) is False, "non-HP wavering enemy must be masked out before 12s"
+
+    # 3. age=12s with wavering ordinary enemy (slot 2): MUST unlock
+    tac3 = _DummyTac(born_t=0.0)
+    leg3 = torch.zeros((1, N, N), dtype=torch.bool)
+    leg3[0, 0, 1] = True; leg3[0, 0, 2] = True; leg3[0, 0, 3] = True
+    saved3 = {}
+    n3 = SG.unlock_shooter_reeval(tac3, raw, card, shooters, leg3, now=12.0, calm=True, out_saved=saved3)
+    assert n3 == 1, f"Expected 1 unlock at age=12s for wavering enemy, got {n3}"
+    assert int(tac3.tgt[2, 0].item()) == -1 and (0, 0) in saved3
+
+
+def test_stage4_v8_shooter_calm_melee_brace_no_flicker():
+    """Stage 4 v8 (`scripts.Unit.intend`, `shooter_calm=True`):
+      - Shooter in melee (`m=1`) retains `O.ATTACK` on `lt` while `gap <= STICK_M`.
+      - When `lt` routes while still in melee / touching another enemy, transitions cleanly to `O.HOLD`
+        (no spam re-order onto a second touching enemy), and stays `O.HOLD` across brief `m=0` flicker
+        while an enemy melee unit is still `<= TOUCH_M`.
+      - Legacy `shooter_calm=False` remains untouched.
+    """
+    from net.unit import scripts as SC
+    from net.unit import view as V
+    from sim import orders as O
+
+    I = V.I
+    N = 3
+    raw = torch.zeros((1, N, len(V.RAW)), dtype=torch.float32)
+    # Slot 0: own shooter in melee
+    raw[0, 0, I["side"]] = 1.0; raw[0, 0, I["alive"]] = 1.0; raw[0, 0, I["range"]] = 145.0; raw[0, 0, I["ammo"]] = 20.0
+    raw[0, 0, I["front"]] = 20.0; raw[0, 0, I["depth"]] = 8.0; raw[0, 0, I["m"]] = 1.0
+    # Slot 1: enemy 1 in melee within STICK_M (gap = 14 - 8 = 6.0 <= 8.0)
+    raw[0, 1, I["side"]] = 2.0; raw[0, 1, I["alive"]] = 1.0; raw[0, 1, I["vis"]] = 1.0; raw[0, 1, I["m"]] = 1.0
+    raw[0, 1, I["front"]] = 20.0; raw[0, 1, I["depth"]] = 8.0; raw[0, 1, I["z"]] = 14.0
+    # Slot 2: enemy 2 touching in melee (gap = 10 - 8 = 2.0 <= TOUCH_M=4.0)
+    raw[0, 2, I["side"]] = 2.0; raw[0, 2, I["alive"]] = 1.0; raw[0, 2, I["vis"]] = 1.0; raw[0, 2, I["m"]] = 1.0
+    raw[0, 2, I["front"]] = 20.0; raw[0, 2, I["depth"]] = 8.0; raw[0, 2, I["z"]] = 10.0
+
+    ar = {
+        "x": torch.zeros((1, N)), "z": torch.zeros((1, N)), "b": torch.zeros((1, N)),
+        "front": torch.full((1, N), 48.0), "depth": torch.full((1, N), 48.0),
+    }
+    own = torch.tensor([[True, False, False]])
+    last_att = O.hold(1, N, "cpu")
+    last_att.kind[0, 0] = O.ATTACK
+    last_att.target[0, 0] = 1
+    last_att.run[0, 0] = True
+    ord_u = {
+        "skill": torch.tensor([[SC.ATTACK, SC.HOLD, SC.HOLD]], dtype=torch.long),
+        "area": ar,
+        "target": torch.tensor([[2, -1, -1]], dtype=torch.long),
+        "pace": torch.zeros((1, N), dtype=torch.long),
+        "last": last_att,
+    }
+
+    # 1. In melee with valid last target within STICK_M (6m): retains O.ATTACK on lt=1 (no re-order onto enemy 2)
+    o_keep = SC.Unit(shooter_calm=True).intend(raw, ord_u, own)
+    assert int(o_keep.kind[0, 0]) == O.ATTACK and int(o_keep.target[0, 0]) == 1
+
+    # 2. lt=1 routes while still in melee and enemy 2 is touching: calm transitions cleanly to O.HOLD; legacy attacks enemy 2
+    raw_routed = raw.clone()
+    raw_routed[0, 1, I["r"]] = 1.0
+    o_calm_hold = SC.Unit(shooter_calm=True).intend(raw_routed, ord_u, own)
+    assert int(o_calm_hold.kind[0, 0]) == O.HOLD and int(o_calm_hold.target[0, 0]) == -1
+    o_leg = SC.Unit(shooter_calm=False).intend(raw_routed, ord_u, own)
+    assert int(o_leg.kind[0, 0]) == O.ATTACK and int(o_leg.target[0, 0]) == 2
+
+    # 3. Brief m=0 flicker while enemy 2 is still touching (m=1, gap<=TOUCH_M) and last was HOLD: stays O.HOLD
+    raw_flicker = raw_routed.clone()
+    raw_flicker[0, 0, I["m"]] = 0.0
+    last_hold = O.hold(1, N, "cpu")
+    ord_flicker = {**ord_u, "last": last_hold}
+    o_calm_flicker = SC.Unit(shooter_calm=True).intend(raw_flicker, ord_flicker, own)
+    assert int(o_calm_flicker.kind[0, 0]) == O.HOLD and int(o_calm_flicker.target[0, 0]) == -1
+
+
 
 
 

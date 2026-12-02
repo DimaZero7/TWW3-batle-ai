@@ -505,6 +505,15 @@ class Unit:
         busy = (att & main_ok & ~is_rng) | wd
         hit = own & (j >= 0) & ~busy & (~is_rng | f.melee)
         o = _set(o, hit, O.ATTACK, target=j, run=True, face=-1.0)
+        if self.shooter_calm and last is not None:
+            lt = last.target
+            same = (last.kind == O.ATTACK) & f.valid(lt) & (f.gap_to(lt) <= STICK_M)
+            touching = (f.foe & f.melee[:, None, :] & (f.gap <= TOUCH_M)).any(2)
+            brace = own & is_rng & ~wd & (o.kind != O.WITHDRAW)
+            brace &= f.melee | (touching & ((last.kind == O.HOLD) | same))
+            retain = f.melee & same
+            o = _set(o, brace & retain, O.ATTACK, target=lt, run=last.run, face=-1.0)
+            o = _set(o, brace & ~retain, O.HOLD, x=x, z=z, target=-1, run=False, face=-1.0)
         return o
 
     def flank(self, f, raw, on, tgt, ap, age, last, main_ok, walk_s=None, face0=None, move_s=None):
