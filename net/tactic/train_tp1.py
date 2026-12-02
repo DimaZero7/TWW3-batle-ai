@@ -576,9 +576,11 @@ def eval_tp1_torch(specs: list[dict], who: str, net, P, device: str = "cpu", chu
 
     def make():
         if who == "T":
+            from net.tactic import lordgrp as LG
+            from net.tactic import stage3 as S3
             inf = CH.TEACH_TP1_INF()
-            ld = S4.LT4(enable_tl3=True)
-            sh = S4.SR4(enable_pack4=True)
+            ld = LG.LT()
+            sh = S3.SR3()
         else:
             inf = PN.NetPlayer(net.eval(), greedy=True)
             ld = PN.NetPlayer(net.eval(), greedy=True)
@@ -778,12 +780,60 @@ def _router_target_mask_for_rows(sub: dict, lab: torch.Tensor) -> torch.Tensor:
     return (row_is_router.gather(1, k_c) & pos.to(dev)).to(lab.device)
 
 
+def _bayes_grp_weights(rows: dict, m_sel: torch.Tensor, att_mul: float = 1.0) -> torch.Tensor:
+    """Pure Bayes-calibrated per-slot weights on `rows[m_sel]`: `att_mul` for ATTACK, `1.0` for KEEP."""
+    from net.drill import masks as MK
+    from net.drill.levels import tactic_census as TS
+    from net.tactic import train_shoot as TS_TR
+
+    bm = TS.batch_of(TS_TR._sub(rows, m_sel))
+    mkm = MK.of("tactic_pointer", bm)
+    labm = bm.teacher.long() - 1
+    elm = mkm.eligible & (bm.status == 1)
+    return torch.where(
+        elm & (labm >= 0),
+        torch.full(elm.shape, float(att_mul), dtype=torch.float32),
+        torch.where(elm & (labm < 0), torch.ones(elm.shape, dtype=torch.float32), torch.zeros(elm.shape, dtype=torch.float32)),
+    )
+
+
+def _mix_s4_ti_weights(rows: dict, m_sel: torch.Tensor, meta: list[dict], base_w: torch.Tensor,
+                       att_mul: float = 2.0, s4_mass: float = 0.28) -> torch.Tensor:
+    """Guarantee `S4.TI` (`TI1`/`TI2`) `s4_mass` share of legacy infantry weight (matching `train_stage4.py` Pack 1)
+    so `TI1`/`TI2` are never drowned out by `T0-1` rows."""
+    from net.drill import masks as MK
+    from net.drill.levels import tactic_census as TS
+    from net.tactic import train_shoot as TS_TR
+
+    sub = TS_TR._sub(rows, m_sel)
+    bm = TS.batch_of(sub)
+    mkm = MK.of("tactic_pointer", bm)
+    labm = bm.teacher.long() - 1
+    elm = mkm.eligible & (bm.status == 1)
+    is_s4_b = torch.tensor([str(m.get("recipe", "")).startswith("S4.TI") for m in meta], dtype=torch.bool)[bm.b]
+    is_s4_m = is_s4_b[:, None]
+    w_s4 = torch.where(
+        elm & (labm >= 0) & is_s4_m,
+        torch.full(elm.shape, float(att_mul), dtype=torch.float32),
+        torch.where(elm & (labm < 0) & is_s4_m, torch.ones(elm.shape, dtype=torch.float32), torch.zeros(elm.shape, dtype=torch.float32)),
+    )
+    w_old = torch.where(is_s4_m, torch.zeros_like(base_w), base_w.float())
+    s_old = float(w_old.sum().item())
+    s_s4 = float(w_s4.sum().item())
+    if s_old > 0.0 and s_s4 > 0.0:
+        rem = max(1.0 - float(s4_mass), 0.1)
+        return (rem * (w_old / s_old) + float(s4_mass) * (w_s4 / s_s4)) * (s_old + s_s4)
+    return w_s4 if s_s4 > 0.0 else base_w.float()
+
+
 def compute_tp1_weights(rows: dict, meta: list[dict], tp1_mass: float = 0.30,
                         mass_inf: float = 0.55, mass_lord: float = 0.20, mass_shoot: float = 0.25,
-                        router_boost: float = 2.5) -> tuple[torch.Tensor, dict]:
+                        router_boost: float = 2.5, legacy_att_mul: float = 1.0,
+                        ti_att_mul: float = 2.0, ti_mass: float = 0.28) -> tuple[torch.Tensor, dict]:
     """Compute exact normalized weights preserving `55/20/25` infantry/lord/shooter legacy replay balance while
-    applying `router_boost` (`2.5x`) ONLY to actual TP-1 router chase targets (`is_router_target`), NEVER to
-    standing attacks on twins.
+    applying `router_boost` ONLY to actual TP-1 router chase targets (`is_router_target`), NEVER to
+    standing attacks on twins, and preserving `S4.TI` (`TI1`/`TI2`) mass + Bayes-calibrated lord/shooter heads
+    matching `s4_c1_v2` (Pack 1).
 
     Raises `ValueError` if any required bucket has zero weight (no silent renormalization skip).
     Returns `(w [M, G], stats_dict)` with actual total weight sums for all 6 buckets:
@@ -814,7 +864,7 @@ def compute_tp1_weights(rows: dict, meta: list[dict], tp1_mass: float = 0.30,
     M, G = rows["head"].shape[:2]
     w = torch.zeros((M, G), dtype=torch.float32)
 
-    # 1. TP-1 grp 0 raw weights: 2.5x ONLY on actual router chase labels; 1.0x on standing attacks and NULL (KEEP)!
+    # 1. TP-1 grp 0 raw weights: `router_boost` ONLY on actual router chase labels; 1.0x on standing attacks and NULL (KEEP)!
     sub_tp1 = TS_TR._sub(rows, m0_tp1)
     bm_tp1 = TS.batch_of(sub_tp1)
     mkm_tp1 = MK.of("tactic_pointer", bm_tp1)
@@ -832,9 +882,16 @@ def compute_tp1_weights(rows: dict, meta: list[dict], tp1_mass: float = 0.30,
     w_tp1_raw = torch.where(tp1_null_m, torch.ones_like(w_tp1_raw), w_tp1_raw)
 
     # 2. Legacy replay weights for each of the 3 groups (exact 55/20/25 within legacy!)
-    w_leg_inf, _ = TS.weights(TS_TR._sub(rows, m0_leg), meta)
-    w_leg_lord, _ = TS_TR._balanced_group_weights(rows, m1_leg)
-    w_leg_sh, _ = TS_TR._balanced_group_weights(rows, m2_leg)
+    w_leg_inf_base, _ = TS.weights(TS_TR._sub(rows, m0_leg), meta)
+    if float(legacy_att_mul) != 1.0:
+        bm0 = TS.batch_of(TS_TR._sub(rows, m0_leg))
+        mkm0 = MK.of("tactic_pointer", bm0)
+        lab0 = bm0.teacher.long() - 1
+        el0 = mkm0.eligible & (bm0.status == 1)
+        w_leg_inf_base = torch.where(el0 & (lab0 >= 0), w_leg_inf_base.float() * float(legacy_att_mul), w_leg_inf_base.float())
+    w_leg_inf = _mix_s4_ti_weights(rows, m0_leg, meta, w_leg_inf_base, att_mul=float(ti_att_mul), s4_mass=float(ti_mass))
+    w_leg_lord = _bayes_grp_weights(rows, m1_leg, att_mul=float(legacy_att_mul))
+    w_leg_sh = _bayes_grp_weights(rows, m2_leg, att_mul=float(legacy_att_mul))
 
     s_tp1 = float(w_tp1_raw.sum().item())
     s_leg_inf = float(w_leg_inf.sum().item())
@@ -950,8 +1007,8 @@ def eval_legacy_memory_exam(ck_path: Path, net, P, device: str, chunk: int, work
     net.eval()
     # Evaluate candidate legacy retention WITH chase_on=True (Astra sign-off fix: compare parent chase-OFF vs candidate chase-ON!)
     with CH.chase_ctx(True):
-        # 1. Stage 4 V4 packs 1-4 (includes TI-1, TI-2, TL-2, TL-3, TS-5, TS-6, TS-7, TS-8)
-        v4_tbl = E4.eval_pack_torch(v4_specs, "N", net, P, device, chunk=chunk, pack=4)
+        # 1. Stage 4 V4 Pack 1 (TI-1, TI-2 — exact drills trained in parent s4_c1_v2!)
+        v4_tbl = E4.eval_pack_torch(v4_specs, "N", net, P, device, chunk=chunk, pack=1)
         v4_ok, v4_deltas = v4_retention_ok(v4_tbl, base_v4, makes_tol=0.05, false_tol=0.02)
 
         # 2. TL-1 (lord group)
@@ -1086,7 +1143,7 @@ def collect_tp1_round(r: int, net, P, device: str, chunk: int, out_dir: Path,
     net_share = 0.0 if r == 0 else 0.50
 
     tp1_specs = CHS.set_specs(n_tp1, 850_000_000 + 100_000 * r, split="train") if n_tp1 > 0 else []
-    s4_specs = S4S.set_specs(n_s4, 800_000_000 + 100_000 * r, split="train", drills=S4S.DRILLS) if n_s4 > 0 else []
+    s4_specs = S4S.set_specs(n_s4, 800_000_000 + 100_000 * r, split="train", pack=1) if n_s4 > 0 else []
     s3_specs = S3S.set_specs(n_s3, 300_000_000 + 100_000 * r) if n_s3 > 0 else []
     shoot_specs = SS.set_specs(n_shoot, 200_000_000 + 100_000 * r) if n_shoot > 0 else []
     lord_specs = SL.set_specs(n_lord, 100_000_000 + 100_000 * r) if n_lord > 0 else []
@@ -1121,9 +1178,9 @@ def collect_tp1_round(r: int, net, P, device: str, chunk: int, out_dir: Path,
                 state[0] += 1
                 if who == "T":
                     if mode == "tp1":
-                        inf, ld, sh = CH.TEACH_TP1_INF(), S4.LT4(enable_tl3=True), S4.SR4(enable_pack4=True)
+                        inf, ld, sh = CH.TEACH_TP1_INF(), LG.LT(), S3.SR3()
                     elif mode == "s4":
-                        inf, ld, sh = S4.TEACH_S4_INF(), S4.LT4(enable_tl3=True), S4.SR4(enable_pack4=True)
+                        inf, ld, sh = S4.TEACH_S4_INF(), LG.LT(), S3.SR3()
                     else:
                         inf, ld, sh = EP.build_under("TEACH"), LG.LT(), S3.SR3()
                 else:
@@ -1138,11 +1195,8 @@ def collect_tp1_round(r: int, net, P, device: str, chunk: int, out_dir: Path,
                     rec_inf = S4.make_record_inf_s4(main, hook=buf.hook(who == "N"))
                 else:
                     rec_inf = TGS.Record(main, EP.build_under("TEACH"), hook=buf.hook(who == "N"))
-                rec_ld = S4.make_record_lord_s4(ld, hook=buf.hook(who == "N"), enable_tl3=True) if mode in ("tp1", "s4") else TGC.LRecord(ld, hook=buf.hook(who == "N"))
-                if mode in ("tp1", "s4"):
-                    rec_sh = S4.make_record_shoot_s4(sh, hook=buf.hook(who == "N"), enable_pack4=True)
-                    gp[0] = (rec_ld, rec_sh)
-                elif mode == "shoot":
+                rec_ld = TGC.LRecord(ld, hook=buf.hook(who == "N"))
+                if mode in ("tp1", "s4", "shoot"):
                     rec_sh = S3.make_record_s3(sh, hook=buf.hook(who == "N"))
                     gp[0] = (rec_ld, rec_sh)
                 else:
@@ -1217,8 +1271,15 @@ def main():
     ap.add_argument("--n-t01", type=int, default=128)
     ap.add_argument("--chunk", type=int, default=64)
     ap.add_argument("--lr", type=float, default=3e-4)
+    ap.add_argument("--cal-passes", type=int, default=6)
+    ap.add_argument("--cal-muls", default="1.0,0.70,0.50")
+    ap.add_argument("--cal-lr", type=float, default=5e-5)
     ap.add_argument("--device", default="cuda" if torch.cuda.is_available() else "cpu")
     a = ap.parse_args()
+    cal_muls = [float(x) for x in a.cal_muls.split(",") if x.strip()]
+
+    if a.device == "cuda" and torch.cuda.is_available():
+        torch.set_float32_matmul_precision("high")
 
     if a.preflight_only:
         rep = preflight_cpu(parent_ckpt=a.init, device=a.device)
@@ -1265,18 +1326,41 @@ def main():
     v_tp1_specs = CHS.set_specs(64, 855_000_000, split="V_tp1")
     s_tp1_specs = CHS.set_specs(128, 860_000_000, split="S_tp1")
     h_tp1_specs = CHS.set_specs(96, 870_000_000, split="H_tp1")
-    v4_specs = S4S.set_specs(48, 805_000_000, split="V4", drills=S4S.DRILLS)
+    v4_specs = S4S.set_specs(48, 805_000_000, split="V4", pack=1)
 
-    # Measure init V4 baseline so every candidate round is strictly checked for legacy regression!
+    # Measure init V4 Pack 1 baseline (TI-1 + TI-2) so every candidate round is strictly checked for legacy regression!
     net.eval()
     with CH.chase_ctx(False):
-        base_v4 = E4.eval_pack_torch(v4_specs, "N", net, P, dev, chunk=a.chunk, pack=4)
+        base_v4 = E4.eval_pack_torch(v4_specs, "N", net, P, dev, chunk=a.chunk, pack=1)
     log({"init_class": type(net).__name__, "base_V4_chase_off": base_v4})
 
     stores = []
     best_ck = None
     best_round = None
     best_sc = -1e9
+
+    def _eval_and_track(cand_tag: str, ck_path: Path, hist_log, t_start: float):
+        nonlocal best_ck, best_round, best_sc
+        _save_ckpt(ck_path, net, opt, TP1_DRILL_NAMES, round=cand_tag, init=a.init, init_sha256=init_sha, loss=hist_log)
+        v_tp1 = eval_tp1_torch(v_tp1_specs, "N", net, P, dev, chunk=a.chunk, compile_step=None, seed_base=88101)
+        with CH.chase_ctx(True):
+            v4_tbl = E4.eval_pack_torch(v4_specs, "N", net, P, dev, chunk=a.chunk, pack=1)
+        v4_ok, v4_deltas = v4_retention_ok(v4_tbl, base_v4, makes_tol=0.05, false_tol=0.02)
+        sc = (
+            0.5 * ((v_tp1["MAKES_cause"]["share"] or 0.0) + (v_tp1["EXECUTES"]["share"] or 0.0))
+            - 2.0 * (v_tp1["QUIET_twin_false"]["share"] or 0.0)
+        )
+        log({
+            "cand": cand_tag, "V_tp1": v_tp1, "V4": v4_tbl,
+            "v4_retention_ok": v4_ok, "v4_deltas": v4_deltas,
+            "score": round(sc, 4), "min": round((time.time() - t_start) / 60, 1),
+        })
+        if v4_ok and sc > best_sc:
+            best_sc = sc
+            best_ck = ck_path
+            best_round = cand_tag
+        return v4_ok, sc
+
     for r in range(a.rounds):
         t0 = time.time()
         store = collect_tp1_round(
@@ -1287,7 +1371,8 @@ def main():
         stores.append(store)
         rows, cards_t, meta = ST.mixture_of(stores, 10.0, LT.remap, None)
         w, w_stats = compute_tp1_weights(
-            rows, meta, tp1_mass=0.30, mass_inf=0.55, mass_lord=0.20, mass_shoot=0.25, router_boost=2.5,
+            rows, meta, tp1_mass=0.30, mass_inf=0.55, mass_lord=0.20, mass_shoot=0.25,
+            router_boost=2.0, legacy_att_mul=1.0, ti_att_mul=2.0, ti_mass=0.28,
         )
         log({"round": r + 1, "weight_balance": w_stats})
 
@@ -1297,26 +1382,35 @@ def main():
                 LT, net, opt, rows, cards_t, w, dev, log, gen, a.passes, 512, 1.0,
                 pre_pass=False, batch_of=LT.batch_of,
             )
-        ck_path = work / f"r{r + 1:02d}.pt"
-        _save_ckpt(ck_path, net, opt, TP1_DRILL_NAMES, round=f"r{r + 1}", init=a.init, init_sha256=init_sha, loss=hist)
+        pre_tag = f"r{r + 1:02d}_precal" if (a.cal_passes > 0 and r + 1 >= 2) else f"r{r + 1:02d}"
+        _eval_and_track(pre_tag, work / f"{pre_tag}.pt", hist, t0)
 
-        v_tp1 = eval_tp1_torch(v_tp1_specs, "N", net, P, dev, chunk=a.chunk, compile_step=None, seed_base=88101)
-        with CH.chase_ctx(True):
-            v4_tbl = E4.eval_pack_torch(v4_specs, "N", net, P, dev, chunk=a.chunk, pack=4)
-        v4_ok, v4_deltas = v4_retention_ok(v4_tbl, base_v4, makes_tol=0.05, false_tol=0.02)
-        sc = (
-            0.5 * ((v_tp1["MAKES_cause"]["share"] or 0.0) + (v_tp1["EXECUTES"]["share"] or 0.0))
-            - 2.0 * (v_tp1["QUIET_twin_false"]["share"] or 0.0)
-        )
-        log({
-            "round": r + 1, "V_tp1": v_tp1, "V4": v4_tbl,
-            "v4_retention_ok": v4_ok, "v4_deltas": v4_deltas,
-            "score": round(sc, 4), "min": round((time.time() - t0) / 60, 1),
-        })
-        if v4_ok and sc > best_sc:
-            best_sc = sc
-            best_ck = ck_path
-            best_round = f"r{r + 1}"
+        # Post-calibration passes after round >= 2 (exact train_stage4.py pattern: strip twin false positives!)
+        if a.cal_passes > 0 and r + 1 >= 2:
+            precal_sd = copy.deepcopy({k: v.detach().cpu() for k, v in net.state_dict().items()})
+            for mul in cal_muls:
+                net.load_state_dict({k: v.to(dev) for k, v in precal_sd.items()})
+                wc, wc_stats = compute_tp1_weights(
+                    rows, meta, tp1_mass=0.30, mass_inf=0.55, mass_lord=0.20, mass_shoot=0.25,
+                    router_boost=float(mul), legacy_att_mul=0.85, ti_att_mul=1.5, ti_mass=0.28,
+                )
+                opt_cal = torch.optim.Adam([q for q in net.parameters() if q.requires_grad], lr=a.cal_lr)
+                log({"cal_passes": a.cal_passes, "cal_router_boost": mul, "cal_lr": a.cal_lr, "weight_balance": wc_stats})
+                with CH.chase_ctx(True):
+                    net.train()
+                    cal_hist, _ = FT.passes(
+                        LT, net, opt_cal, rows, cards_t, wc, dev, log, gen, a.cal_passes, 512, 1.0,
+                        pre_pass=False, batch_of=LT.batch_of,
+                    )
+                cal_tag = f"r{r + 1:02d}_cal{int(round(mul * 100))}"
+                _eval_and_track(cal_tag, work / f"{cal_tag}.pt", cal_hist, t0)
+                del wc, opt_cal
+            if best_ck is not None and best_ck.exists():
+                net.load_state_dict(TK.restore(str(best_ck), dev)[0].state_dict())
+            else:
+                net.load_state_dict({k: v.to(dev) for k, v in precal_sd.items()})
+            del precal_sd
+
         del rows, cards_t, w
 
     if best_ck is None:

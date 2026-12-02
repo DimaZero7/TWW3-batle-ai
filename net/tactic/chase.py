@@ -18,7 +18,7 @@ from net.tactic import cfg as tcfg
 from net.tactic import raw as TR
 from net.tactic import rows as RW
 
-CHASE_ROW_DIM = 4       # [r*(1-s), s, log1p(sv)/log1p(5000), clamp(edge_k/100, 0, 4)]
+CHASE_ROW_DIM = 6       # [r*(1-s), s, log1p(sv)/log1p(5000), clamp(edge_k/100, 0, 4), near_en_prox, sh_threat_prox]
 CHASE_PAIR_DIM = 3      # [clamp(sv_g/sv_k, 0, 3)/3, clamp((run_g - 0.985*run_k)/5, -2, 2), chase_held_k]
 LOG1P_5000 = math.log1p(5000.0)
 CK_INF_TP1 = 13         # cause kind code for TP-1 chase-off (alongside stage4 CK_INF_PIN=1, TI1=11, TI2=12)
@@ -370,15 +370,19 @@ def router_mask(rows: torch.Tensor, mask: torch.Tensor | None = None) -> torch.T
 
 def chase_row_feats(rows: torch.Tensor, mask: torch.Tensor | None = None,
                     edge_k: torch.Tensor | None = None, sv: torch.Tensor | None = None) -> torch.Tensor:
-    """`[M, K, 4]` zero-init row bypass features:
+    """`[M, K, 6]` zero-init row bypass features (100% observable from `rows` -> live == replay == sim == bridge):
       0: `r * (1 - s)` (routing, not shattered)
       1: `s` (shattered)
       2: `log1p(sv) / log1p(5000)` (exact strategic value log-scaled)
       3: `clamp(edge_k / 100.0, 0, 4)` (distance to nearest map edge / 100 m)
+      4: `near_en_prox` (`1 - clamp(min_dist(own_i, stand_en)/100, 0, 1)` on own rows, 0 on enemy rows)
+      5: `sh_threat_prox` (`1 - clamp(min_unscreened_dist(own_sh, stand_en)/100, 0, 1)` on own rows, 0 on enemy rows)
     """
     RI = RW.RI
-    r = (rows[..., RI["r"]] > 0.5).to(rows.dtype)
-    s = (rows[..., RI["s"]] > 0.5).to(rows.dtype)
+    r_b = rows[..., RI["r"]] > 0.5
+    s_b = rows[..., RI["s"]] > 0.5
+    r = r_b.to(rows.dtype)
+    s = s_b.to(rows.dtype)
     r_only = r * (1.0 - s)
     if sv is None:
         sv = strategic_value_from_rows(rows, mask=mask)
@@ -387,7 +391,35 @@ def chase_row_feats(rows: torch.Tensor, mask: torch.Tensor | None = None,
         edge_n = torch.full_like(sv_log, min(default_map_half() / 100.0, 4.0))
     else:
         edge_n = (edge_k.to(rows.dtype) / 100.0).clamp(0.0, 4.0)
-    out = torch.stack([r_only, s, sv_log, edge_n], dim=-1)
+
+    # Pairwise Euclidean distances in meters from zone-local (right, forward) * 100.0
+    valid = mask if mask is not None else (rows[..., :69].abs().amax(-1) > 1e-6)
+    own_all = valid & ((rows[..., RI["own_group"]] > 0.5) | (rows[..., RI["own_other"]] > 0.5))
+    en_all = valid & ((rows[..., RI["enemy_target"]] > 0.5) | (rows[..., RI["enemy_other"]] > 0.5))
+    stand_own = own_all & ~r_b & ~s_b
+    stand_en = en_all & ~r_b & ~s_b
+    is_missile = rows[..., RI["p28"]] > 0.5
+    own_sh = stand_own & is_missile
+    own_mel = stand_own & ~is_missile
+
+    rx = rows[..., RI["right"]] * 100.0
+    rf = rows[..., RI["forward"]] * 100.0
+    dist_kk = torch.hypot(rx[..., :, None] - rx[..., None, :], rf[..., :, None] - rf[..., None, :])  # [..., K, K]
+    big = torch.full_like(dist_kk, 1e6)
+
+    # Col 4: continuous proximity of each own unit to nearest standing enemy (crisis_near)
+    d_en_i = torch.where(stand_en[..., None, :], dist_kk, big).amin(-1)
+    near_en_prox = torch.where(own_all, 1.0 - (d_en_i / 100.0).clamp(0.0, 1.0), torch.zeros_like(d_en_i))
+
+    # Col 5: continuous unscreened standing-enemy proximity to any own shooter (crisis_shoot)
+    d_mel_e = torch.where(own_mel[..., :, None], dist_kk, big).amin(-2)  # [..., K]
+    screened = (d_mel_e[..., None, :] < dist_kk) | (d_mel_e[..., None, :] <= 25.0)
+    unscr_se = own_sh[..., :, None] & stand_en[..., None, :] & ~screened
+    d_unscr = torch.where(unscr_se, dist_kk, big).amin(dim=(-2, -1))  # [...]
+    sh_prox = (1.0 - (d_unscr / 100.0).clamp(0.0, 1.0))[..., None].expand_as(d_en_i)
+    sh_threat_prox = torch.where(own_all, sh_prox, torch.zeros_like(d_en_i))
+
+    out = torch.stack([r_only, s, sv_log, edge_n, near_en_prox, sh_threat_prox], dim=-1)
     if mask is not None:
         out = out * mask[..., None].to(out.dtype)
     return out
