@@ -4470,3 +4470,362 @@ def test_v5_mountain_oblique_left_deploy_cover(tmp_path):
     for pname in ("CLOSE_TO_MIDRANGE", "OBLIQUE_RIGHT"):
         pl_b = S1B._deploy_plan_units(emp_keys, P.units, oz_b, fd_b["centre"], pname, anchor_info=anc_b, G=G_b)
         assert all(int(CR._node(G_b, "blk", u["x"], u["z"])) == 0 for u in pl_b), f"brt_hills_01 {pname} blocked!"
+
+
+def test_v6_shooter_target_loss_emits_single_hold():
+    """Astra v6 Fix 1 regression:
+      - Between 5s tactic ticks (tgt >= 0, target just routed -> ~main_ok), calm shooter emits O.KEEP to avoid
+        ATTACK -> HOLD -> ATTACK double-order APM inflation (keeping ksl_plains_01 <= 2.5 APM).
+      - As soon as tactician clears the target (tgt == -1 after end_on_rout + NO_TGT, even if last.kind became
+        O.KEEP during the intra-tick wait!), Unit.intend emits ONE O.HOLD(face=-1.0) so WH3 cancels explicit
+        attack_unit(routing_enemy) while keeping FAW ON.
+      - reissue.Gate counts the ATTACK -> HOLD transition once (sent += 1), then deduplicates tick 2 O.HOLD
+        (sent unchanged!)."""
+    from net.common import reissue as RI
+    from net.unit import scripts as SC
+    from net.unit import view as V
+    from sim import orders as O
+
+    I = V.I
+    raw = torch.zeros((1, 2, len(V.RAW)))
+    # Unit 0: stationary own shooter with ammo out of melee
+    raw[0, 0, I["side"]] = 1.0
+    raw[0, 0, I["alive"]] = 1.0
+    raw[0, 0, I["range"]] = 145.0
+    raw[0, 0, I["ammo"]] = 20.0
+    raw[0, 0, I["front"]] = 24.0
+    raw[0, 0, I["depth"]] = 6.0
+    raw[0, 0, I["mv"]] = 0.0
+    # Unit 1: enemy within range (standing first, then routing)
+    raw[0, 1, I["side"]] = 2.0
+    raw[0, 1, I["alive"]] = 1.0
+    raw[0, 1, I["vis"]] = 1.0
+    raw[0, 1, I["z"]] = 90.0
+    raw[0, 1, I["front"]] = 24.0
+    raw[0, 1, I["depth"]] = 6.0
+
+    ar = {
+        "x": torch.zeros((1, 2)), "z": torch.zeros((1, 2)), "b": torch.zeros((1, 2)),
+        "front": torch.full((1, 2), 48.0), "depth": torch.full((1, 2), 48.0),
+    }
+    own = torch.tensor([[True, False]])
+    live = torch.tensor([[True, False]])
+    u_calm = SC.Unit(shooter_calm=True)
+    gate = RI.Gate(1, 2, "cpu")
+
+    # Tick 0: enemy standing -> shooter issues ATTACK(1), gate sends it (sent=1)
+    ord0 = {
+        "skill": torch.tensor([[SC.ATTACK, SC.HOLD]]),
+        "area": ar,
+        "target": torch.tensor([[1, -1]], dtype=torch.long),
+        "pace": torch.zeros((1, 2), dtype=torch.long),
+        "last": gate.last.clone(),
+    }
+    i0 = u_calm.intend(raw, ord0, own)
+    assert int(i0.kind[0, 0]) == O.ATTACK and int(i0.target[0, 0]) == 1
+    g0 = gate.apply(i0, live)
+    assert int(g0.kind[0, 0]) == O.ATTACK and float(gate.sent[0, 0]) == 1.0
+
+    # Tick 1 (intra-5s-tick): enemy 1 routs while tgt is still 1 (>= 0) -> quiet_lost emits O.KEEP (sent stays 1!)
+    raw_routed = raw.clone()
+    raw_routed[0, 1, I["r"]] = 1.0
+    i1 = u_calm.intend(raw_routed, {**ord0, "last": g0.clone()}, own)
+    assert int(i1.kind[0, 0]) == O.KEEP
+    g1 = gate.apply(i1, live)
+    assert int(g1.kind[0, 0]) == O.KEEP and float(gate.sent[0, 0]) == 1.0
+
+    # Tick 2 (tactic tick clears target -> tgt=-1, skill=SC.ATTACK, last=O.KEEP!):
+    # MUST break O.KEEP lock and emit O.HOLD(face=-1.0), gate counts ATTACK -> HOLD once (sent=2)!
+    ord_cleared = {
+        **ord0,
+        "target": torch.tensor([[-1, -1]], dtype=torch.long),
+        "last": g1.clone(),
+    }
+    i2 = u_calm.intend(raw_routed, ord_cleared, own)
+    assert int(i2.kind[0, 0]) == O.HOLD, f"Expected O.HOLD when tgt cleared (tgt=-1), got kind={int(i2.kind[0, 0])}"
+    assert float(i2.face[0, 0]) == -1.0, f"Expected face=-1.0, got {float(i2.face[0, 0])}"
+    g2 = gate.apply(i2, live)
+    assert int(g2.kind[0, 0]) == O.HOLD and float(gate.sent[0, 0]) == 2.0
+
+    # Tick 3: still tgt=-1, last=O.HOLD -> emits O.HOLD(face=-1.0), Gate deduplicates (sent stays 2!)
+    i3 = u_calm.intend(raw_routed, {**ord_cleared, "last": g2.clone()}, own)
+    assert int(i3.kind[0, 0]) == O.HOLD and float(i3.face[0, 0]) == -1.0
+    g3 = gate.apply(i3, live)
+    assert int(g3.kind[0, 0]) == O.HOLD and float(gate.sent[0, 0]) == 2.0, (
+        f"reissue.Gate failed to deduplicate repeated O.HOLD: sent={float(gate.sent[0, 0])}"
+    )
+
+    # Also verify direct ATTACK -> tgt=-1 (without intervening O.KEEP) emits O.HOLD(face=-1.0) immediately!
+    i_dir = u_calm.intend(raw_routed, {**ord_cleared, "last": g0.clone()}, own)
+    assert int(i_dir.kind[0, 0]) == O.HOLD and float(i_dir.face[0, 0]) == -1.0
+
+
+def test_v6_endgame_destroy_leash_paired():
+    """Astra v6 Fix 2 regression (paired test):
+      - Case A (slow melee alternative exists): fast Skaven runner (5.40 at 57m) & slinger (4.20 at 117m)
+        stay LEASHED for free destroy-verb infantry (run=2.80) in leash_end, Walk.open, AND _assault_fill.
+      - Case B (all enemy melee gone): Skaven slingers (4.20 at 117m) & night runners (5.40 at 57m)
+        become legal in ONE unified mask -> existing attacks are KEPT and HOLD units are assigned ATTACK
+        via _assault_fill.
+      - Case C (verb == 'hold'): legacy leash stays 100% intact even when all enemy melee are gone."""
+    from net.common import branch_rollout as BR
+    from net.tactic import decide as DC
+    from net.tactic import orders as OR
+    from net.tactic import raw as TR
+    from net.unit import scripts as SC
+    from sim import params as PR
+
+    P = PR.load()
+    st, card, maps = BR.build_showcase_batch(1, per_side=12, map_name="flat", P=P, device="cpu", attacker=1)
+
+    captured = {}
+
+    class _InspectPlayer:
+        def __init__(self, run_fill=False):
+            self.run_fill = run_fill
+
+        def __call__(self, view):
+            fx = view.fx
+            captured["fx"] = fx
+            captured["open"] = [OR.Walk(fx).open(g).clone() for g in range(fx.G)]
+            sk = view.order["skill"].clone()
+            tg = view.order["tgt"].clone()
+            sd = view.order["side"].clone()
+            if self.run_fill:
+                sk = OR.fill_default(fx, sk, tg, SC.HOLD, command=view.command, side=sd)
+            return {"skill": sk, "target": tg, "side": sd, **view.frames()}
+
+    player = _InspectPlayer(run_fill=False)
+    ctrl = BR.StackController(st, card, P, player, att=[1], map_names=maps, visible=True)
+    raw0 = ctrl.seer.raw(st)
+    ctrl.tick_tactic(st, raw0)
+
+    g0_sl = ctrl.tac.mine[0].nonzero()[:, 0].tolist()
+    en_all = ((st.u["side"][0] == 2) & (st.u["men"][0] > 0) & ~st.u["lord"][0]).nonzero()[:, 0].tolist()
+    assert len(g0_sl) >= 3 and len(en_all) >= 3
+    u_att, u_att2, u_hold = g0_sl[0], g0_sl[1], g0_sl[2]
+    e_melee, e_runner, e_slinger = en_all[0], en_all[1], en_all[2]
+
+    # Configure clean card roles: e_melee is slow melee, e_runner & e_slinger are ranged skirmishers
+    c_mod = card.clone()
+    c_mod[0, :, 28] = 0.0; c_mod[0, :, 39] = 0.0; c_mod[0, :, 40] = 0.0
+    c_mod[0, :, 41] = 0.0; c_mod[0, :, 43] = 0.0; c_mod[0, :, 47] = 0.0
+    for si in (e_runner, e_slinger):
+        c_mod[0, si, 28] = 1.0
+        c_mod[0, si, 39] = 1.0
+
+    I = TR.I
+    rb = raw0.clone()
+    rb[0, :, I["m"]] = 0.0
+    rb[0, :, I["r"]] = 0.0
+    rb[0, :, I["s"]] = 0.0
+    rb[0, :, I["vis"]] = 1.0
+    rb[0, :, I["front"]] = 20.0
+    rb[0, :, I["depth"]] = 8.0
+    rb[0, :, I["b"]] = 0.0
+    rb[0, :, I["range"]] = 0.0
+    # Rout all other non-test enemies so only e_melee, e_runner, e_slinger stand
+    for si in en_all[3:]:
+        rb[0, si, I["r"]] = 1.0
+    # Own melee infantry (Greatswords run=2.80 -> 1.45*2.80 = 4.06)
+    for idx_u, si in enumerate(g0_sl):
+        rb[0, si, I["x"]] = (idx_u - 1) * 25.0
+        rb[0, si, I["z"]] = 0.0
+        rb[0, si, I["run"]] = 2.80
+    # e_melee (slow melee, 3.40 <= 4.06) at z=75 (edge_d ~ 67m)
+    rb[0, e_melee, I["x"]] = 0.0;   rb[0, e_melee, I["z"]] = 75.0;  rb[0, e_melee, I["run"]] = 3.40; rb[0, e_melee, I["range"]] = 0.0
+    # e_runner (Skaven Night Runner, 5.40 > 4.06) at z=65 (edge_d ~ 57m > 35m -> too_fast)
+    rb[0, e_runner, I["x"]] = -25.0; rb[0, e_runner, I["z"]] = 65.0; rb[0, e_runner, I["run"]] = 5.40; rb[0, e_runner, I["range"]] = 90.0
+    # e_slinger (Skaven Slinger, 4.20 > 4.06) at z=125 (edge_d ~ 117m > 110m -> too_fast & too_far)
+    rb[0, e_slinger, I["x"]] = 0.0;  rb[0, e_slinger, I["z"]] = 125.0; rb[0, e_slinger, I["run"]] = 4.20; rb[0, e_slinger, I["range"]] = 90.0
+
+    # --- Case A: slow melee alternative exists (verb == 'destroy') ---
+    ctrl.tac.order[0].zero_()
+    ctrl.tac.order[0, DC.VERBS.index("destroy")] = 1.0
+    ctrl.tac.lm_breakout[0] = False
+    ctrl.tac.skill[0, :] = SC.HOLD
+    ctrl.tac.tgt[0, :] = -1
+    ctrl.tac.skill[0, u_att] = SC.ATTACK; ctrl.tac.tgt[0, u_att] = e_runner
+    player.run_fill = True
+    ctrl.tac.tick(rb, c_mod, P.map_half, now=5.0, rows=ctrl.wrap._rows(0))
+
+    fx_a = captured["fx"]
+    g_u_att = fx_a.my[0].tolist().index(u_att)
+    g_u_hold = fx_a.my[0].tolist().index(u_hold)
+    r_melee = int(fx_a.row_of_slot(torch.tensor([[e_melee]]))[0, 0].item())
+    r_runner = int(fx_a.row_of_slot(torch.tensor([[e_runner]]))[0, 0].item())
+    r_slinger = int(fx_a.row_of_slot(torch.tensor([[e_slinger]]))[0, 0].item())
+    # In Walk.open (unified mask), e_runner & e_slinger MUST be masked out while e_melee is OPEN!
+    assert bool(captured["open"][g_u_att][0, r_runner].item()) is False
+    assert bool(captured["open"][g_u_att][0, r_slinger].item()) is False
+    assert bool(captured["open"][g_u_hold][0, r_melee].item()) is True
+    # _assault_fill MUST NOT assign e_runner or e_slinger while slow melee e_melee exists!
+    for si in g0_sl:
+        t_si = int(ctrl.tac.tgt[0, si].item())
+        assert t_si not in (e_runner, e_slinger), f"Unit {si} chased fast ranged {t_si} while slow melee existed!"
+
+    # --- Case B: all enemy melee gone (e_melee routs!) -> Skaven slingers & runners become legal ---
+    rb_end = rb.clone()
+    rb_end[0, e_melee, I["r"]] = 1.0
+
+    # B1: Existing attacks on e_runner (5.40 at 57m) and e_slinger (4.20 at 117m) are KEPT!
+    ctrl.tac.skill[0, :] = SC.HOLD
+    ctrl.tac.tgt[0, :] = -1
+    ctrl.tac.skill[0, u_att] = SC.ATTACK;  ctrl.tac.tgt[0, u_att] = e_runner
+    ctrl.tac.skill[0, u_att2] = SC.ATTACK; ctrl.tac.tgt[0, u_att2] = e_slinger
+    player.run_fill = False
+    ctrl.tac.tick(rb_end, c_mod, P.map_half, now=10.0, rows=ctrl.wrap._rows(0))
+    assert int(ctrl.tac.skill[0, u_att].item()) == SC.ATTACK and int(ctrl.tac.tgt[0, u_att].item()) == e_runner
+    assert int(ctrl.tac.skill[0, u_att2].item()) == SC.ATTACK and int(ctrl.tac.tgt[0, u_att2].item()) == e_slinger
+
+    # B2: From HOLD, _assault_fill assigns ATTACK onto e_runner and e_slinger!
+    ctrl.tac.skill[0, :] = SC.HOLD
+    ctrl.tac.tgt[0, :] = -1
+    player.run_fill = True
+    ctrl.tac.tick(rb_end, c_mod, P.map_half, now=15.0, rows=ctrl.wrap._rows(0))
+    assigned_tgts = {int(ctrl.tac.tgt[0, si].item()) for si in g0_sl if int(ctrl.tac.skill[0, si].item()) == SC.ATTACK}
+    assert assigned_tgts & {e_runner, e_slinger}, f"Expected endgame _assault_fill to target slinger/runner, got {assigned_tgts}"
+    assert e_runner in assigned_tgts and e_slinger in assigned_tgts, (
+        f"Expected BOTH runner (5.40) and slinger (4.20 at 117m) assigned, got {assigned_tgts}"
+    )
+
+    # --- Case C: verb == 'hold' stays 100% legacy even with zero enemy melee ---
+    ctrl.tac.order[0].zero_()
+    ctrl.tac.order[0, DC.VERBS.index("hold")] = 1.0
+    ctrl.tac.skill[0, u_att] = SC.ATTACK; ctrl.tac.tgt[0, u_att] = e_runner
+    player.run_fill = False
+    ctrl.tac.tick(rb_end, c_mod, P.map_half, now=20.0, rows=ctrl.wrap._rows(0))
+    assert int(ctrl.tac.skill[0, u_att].item()) == SC.HOLD and int(ctrl.tac.tgt[0, u_att].item()) == -1
+
+
+def test_v6_follow_ranged_rejects_any_backward_slot():
+    """Astra v6 Fix 3 regression (mirrors `20261202-201122` t=10s Skaven ASSAULT on `gen_mountains_01`):
+      - East-side Skaven deployed at `272.8125 deg` rotating to `~309-312 deg` on opening `deploy -> LM`.
+      - At `t=10s`, G0 has advanced only slightly (+30m..+50m) along heading: a naive `follow_ranged_on_lm`
+        would rotate/pull back a wing shooter (like `grun_sl_1` at `(168.6, 38.62)`) backward along `(ax_x, ax_z)`.
+      - Fix 3 computes the full candidate placement (including rigid pullback + bounds clamp) BEFORE mutating
+        state and rejects the entire follow (`return False`, ZERO mutation!) if ANY alive moved shooter's final
+        world slot has `dot(final_xy - live_xy, (ax_x, ax_z)) < -1e-3`.
+      - Once G0 advances far enough (+140m), `follow_ranged_on_lm` returns `True` and EVERY alive shooter moves
+        non-backward along `(ax_x, ax_z)`."""
+    from net.common import branch_rollout as BR
+    from sim import params as PR
+
+    P = PR.load()
+    tac_p = _load_tac_player("cpu")
+    st, card, maps = BR.build_showcase_batch(1, per_side=20, map_name="gen_mountains_01", P=P, device="cpu", attacker=1)
+    u = st.u
+    own = (u["side"][0] == 1) & (u["men"][0] > 0)
+    sh = own & (u["range"][0] > 0)
+    mel = own & ~sh & ~u["lord"][0]
+    en = (u["side"][0] == 2) & (u["men"][0] > 0)
+
+    g0_coords = [
+        (107.47, -186.65), (109.53, -144.70), (111.60, -102.75), (113.66, -60.80),
+        (115.72, -18.85), (118.17, 31.09), (120.23, 73.04), (122.29, 114.99),
+        (124.35, 156.94), (136.47, -167.05),
+    ]
+    g2_coords = [
+        (160.36, -129.17), (163.11, -73.24), (165.85, -17.31),
+        (168.60, 38.62), (171.35, 94.56), (140.92, 4.94),
+    ]
+    mel_sl = mel.nonzero()[:, 0].tolist()
+    sh_sl = sh.nonzero()[:, 0].tolist()
+    en_sl = en.nonzero()[:, 0].tolist()
+
+    for k, i in enumerate(mel_sl):
+        u["x"][0, i], u["z"][0, i] = g0_coords[k % len(g0_coords)]
+    for k, i in enumerate(sh_sl):
+        u["x"][0, i], u["z"][0, i] = g2_coords[k % len(g2_coords)]
+        if k >= len(g2_coords):
+            u["men"][0, i] = 0
+    for k, i in enumerate(en_sl):
+        u["x"][0, i] = -125.0 + (k % 3) * 14.0
+        u["z"][0, i] = 195.0 + (k - len(en_sl) / 2.0) * 12.0
+    u["b"][0, own] = 272.8125
+    u["vis"][0, en] = True
+
+    ctrl = BR.StackController(st, card, P, tac_p, att=[1], map_names=maps, visible=True)
+    raw0 = ctrl.seer.raw(st)
+    ctrl.tick_tactic(st, raw0)
+
+    g2_alive = [j for j in ctrl.tac.mine[2].nonzero()[:, 0].tolist() if int(u["men"][0, j].item()) > 0]
+    assert len(g2_alive) == 6
+    ctrl.tac.heading[2] = 272.8125
+    ctrl.wrap.groups0.heading[0, 2] = 272.8125
+    cx2_0, cz2_0 = float(ctrl.tac.cx[2].item()), float(ctrl.tac.cz[2].item())
+    hr2_0 = math.radians(272.8125)
+    c2_0, s2_0 = math.cos(hr2_0), math.sin(hr2_0)
+    for j in g2_alive:
+        dx, dz = float(u["x"][0, j].item()) - cx2_0, float(u["z"][0, j].item()) - cz2_0
+        ctrl.tac.fr["s"][2, j] = dx * c2_0 - dz * s2_0
+        ctrl.tac.fr["f"][2, j] = dx * s2_0 + dz * c2_0
+        ctrl.tac.fr_on[2, j] = True
+    ctrl.units.write(ctrl.tac)
+
+    # Opening deploy -> LM at t=0
+    f0 = ctrl.level.facts(ctrl.wrap, raw0, card, 0, 0.0)
+    ctrl.level.apply(ctrl.wrap, raw0, 0, "LM", f0, ctrl.units, 0.0, card=card)
+    ctrl.level.geo.blocked = ctrl.level.blocked[0]
+    ctrl.level.geo.nav = ctrl.level.nav[0]
+
+    g0_sl = ctrl.tac.mine[0].nonzero()[:, 0].tolist()
+    g0_orig = {i: (float(u["x"][0, i].item()), float(u["z"][0, i].item())) for i in g0_sl}
+    h_m = math.radians(float(f0["fc"]["h"]))
+
+    # Snapshots before t=10s follow attempt
+    cx_snap = float(ctrl.tac.cx[2].item())
+    cz_snap = float(ctrl.tac.cz[2].item())
+    h_snap = float(ctrl.tac.heading[2].item())
+    w_snap = {j: (float(ctrl.units.area["x"][0, j].item()), float(ctrl.units.area["z"][0, j].item())) for j in g2_alive}
+    live_xy = {j: (float(u["x"][0, j].item()), float(u["z"][0, j].item())) for j in g2_alive}
+
+    # Slight G0 advance at t=10s (+38m, matching ~10s of 3.8 m/s Skaven march): MUST reject (no backward shooter slot!)
+    for adv_m in (30.0, 38.0, 48.0):
+        for i in g0_sl:
+            u["x"][0, i] = g0_orig[i][0] + adv_m * math.sin(h_m)
+            u["z"][0, i] = g0_orig[i][1] + adv_m * math.cos(h_m)
+        raw_t10 = ctrl.seer.raw(st)
+        moved = ctrl.level.geo.follow_ranged_on_lm(
+            ctrl.wrap, raw_t10, card, 0, ctrl.units, own_rng=70.0, visible=True, sec=10.0,
+        )
+        assert moved is False, f"follow_ranged_on_lm should reject slight t=10s G0 advance (+{adv_m}m) with backward wing slot!"
+        # Verify ZERO mutation of tac / units!
+        assert float(ctrl.tac.cx[2].item()) == cx_snap
+        assert float(ctrl.tac.cz[2].item()) == cz_snap
+        assert float(ctrl.tac.heading[2].item()) == h_snap
+        for j in g2_alive:
+            assert abs(float(ctrl.units.area["x"][0, j].item()) - w_snap[j][0]) < 1e-6
+            assert abs(float(ctrl.units.area["z"][0, j].item()) - w_snap[j][1]) < 1e-6
+
+    # Full G0 advance (+140m): follow_ranged_on_lm returns True AND every single alive shooter advances >= -1e-3!
+    for i in g0_sl:
+        u["x"][0, i] = g0_orig[i][0] + 140.0 * math.sin(h_m)
+        u["z"][0, i] = g0_orig[i][1] + 140.0 * math.cos(h_m)
+    raw_t25 = ctrl.seer.raw(st)
+    # Compute exact advance axis (ax_x, ax_z) matching follow_ranged_on_lm
+    inf_cx = sum(float(u["x"][0, i].item()) for i in g0_sl) / len(g0_sl)
+    inf_cz = sum(float(u["z"][0, i].item()) for i in g0_sl) / len(g0_sl)
+    en_cx = sum(float(u["x"][0, i].item()) for i in en_sl) / len(en_sl)
+    en_cz = sum(float(u["z"][0, i].item()) for i in en_sl) / len(en_sl)
+    ux, uz = en_cx - inf_cx, en_cz - inf_cz
+    d_ie = math.hypot(ux, uz)
+    ux, uz = ux / d_ie, uz / d_ie
+    sh_cx = sum(live_xy[j][0] for j in g2_alive) / len(g2_alive)
+    sh_cz = sum(live_xy[j][1] for j in g2_alive) / len(g2_alive)
+    d_ig = math.hypot(inf_cx - sh_cx, inf_cz - sh_cz)
+    ax_x, ax_z = ux, uz
+    if d_ig > 55.0:
+        g2g0_ux, g2g0_uz = (inf_cx - sh_cx) / d_ig, (inf_cz - sh_cz) / d_ig
+        if g2g0_ux * ux + g2g0_uz * uz > 0.25:
+            ax_x, ax_z = g2g0_ux, g2g0_uz
+
+    followed = ctrl.level.geo.follow_ranged_on_lm(
+        ctrl.wrap, raw_t25, card, 0, ctrl.units, own_rng=70.0, visible=True, sec=25.0,
+    )
+    assert followed is True, "follow_ranged_on_lm must advance G2 once G0 advances +140m!"
+    for j in g2_alive:
+        fx_j = float(ctrl.units.area["x"][0, j].item())
+        fz_j = float(ctrl.units.area["z"][0, j].item())
+        fwd_j = (fx_j - live_xy[j][0]) * ax_x + (fz_j - live_xy[j][1]) * ax_z
+        assert fwd_j >= -1e-3, f"Alive shooter {j} moved backward by {fwd_j:.2f}m on accepted follow!"

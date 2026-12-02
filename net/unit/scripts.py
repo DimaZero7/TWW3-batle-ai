@@ -322,9 +322,11 @@ class Unit:
         att_run = (pace != Nt.PACE_SLOW) & (~is_rng | f.melee)
         o = _set(o, att_go, O.ATTACK, target=tgt, run=att_run, face=-1.0)
         if self.shooter_calm and last is not None:
-            # Calm shooter: when target just died/routed (~main_ok) while stationary with ammo out of melee,
-            # leave O.KEEP (do nothing) instead of spamming ATTACK -> HOLD -> ATTACK between 5s tactic ticks!
-            quiet_lost = (att & ~att_go & is_rng & ammo_ok & ~f.melee & ~main_ok
+            # Calm shooter: while tactician still holds a target (tgt >= 0) that just died/routed/occluded
+            # (~main_ok) between 5s tactic ticks, emit O.KEEP to prevent ATTACK -> HOLD -> ATTACK double-orders;
+            # once tactician clears the target (tgt < 0, e.g. end_on_rout + NO_TGT), emit ONE O.HOLD(face=-1)
+            # so WH3 cancels explicit attack_unit(routing_enemy) while keeping FAW ON (reissue.Gate deduplicates!).
+            quiet_lost = (att & ~att_go & is_rng & ammo_ok & ~f.melee & ~main_ok & (tgt >= 0)
                           & ((last.kind == O.ATTACK) | (last.kind == O.KEEP)) & ~(_c(raw, "mv") > 0))
             o = _set(o, att & ~att_go & ~quiet_lost, O.HOLD, x=x, z=z, run=False, face=-1.0)
         else:
@@ -491,7 +493,9 @@ class Unit:
             n_s = f.nearest(f.foe)
             turn_deg = 45.0 if self.shooter_calm else 30.0
             off_s = f.off_front(n_s)
-            near_ok = ((f.gap_to(n_s) <= rng_val + 40.0) | (off_s >= 60.0)) if self.shooter_calm else torch.ones_like(own)
+            ns_c = n_s.clamp(min=0)
+            d_ns = torch.sqrt((x.gather(1, ns_c) - x) ** 2 + (z.gather(1, ns_c) - z) ** 2)
+            near_ok = ((d_ns <= rng_val) | (off_s >= 60.0)) if self.shooter_calm else torch.ones_like(own)
             idle_turn = (own & is_rng & ~f.melee & (o.kind == O.HOLD) & (o.face < 0)
                          & ~(_c(raw, "fire") > 0) & ~(_c(raw, "mv") > 0)
                          & (n_s >= 0) & near_ok & (off_s >= turn_deg))

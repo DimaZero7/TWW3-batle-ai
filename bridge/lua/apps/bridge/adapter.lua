@@ -300,8 +300,16 @@ function M.start(opts)
         if order.kind == 'hold' and handle.chain then
             -- Under the chain a hold is the simulator's: stand and fire at will, no target of the bridge's (08.11:
             -- the bridge's pick of the nearest - a fast, side-stepping unit - walked and turned the held jezzails 35 s
-            -- of 40 without a shot). A shooter shooting standing is not halted (a halt restarts its aim).
-            if shooter(it.unit) and services.firing(seen[it.name], recent(it.name)) then
+            -- of 40 without a shot). A shooter shooting standing is not halted (a halt restarts its aim), UNLESS its
+            -- current engine target or previous explicit attack target is routing/shattered/dead (otherwise halt is
+            -- skipped and WH3 keeps the explicit attack_unit order locked on the routing enemy).
+            local me = seen[it.name]
+            local tg_row = me and type(me.t) == 'string' and seen[me.t] or nil
+            local prev = current[it.name]
+            local prev_row = prev and prev.kind == 'attack' and prev.target and seen[prev.target] or nil
+            local on_down = (tg_row ~= nil and services.down(tg_row))
+                or (prev_row ~= nil and services.down(prev_row))
+            if shooter(it.unit) and not on_down and services.firing(me, recent(it.name)) then
                 orders.set_fire_at_will(uc, true)
                 return 'kept', deferred
             end

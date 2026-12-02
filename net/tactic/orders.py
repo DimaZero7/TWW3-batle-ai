@@ -141,7 +141,10 @@ def _assault_fill(fx, skill, tgt, side, command, exempt=None):
         u_list = elig[r].nonzero()[:, 0].tolist()
         if not u_list:
             continue
-        e_valid = fx.valid[r].nonzero()[:, 0].tolist()
+        e_valid_mask = fx.valid[r]
+        if getattr(fx, "inf_leash_ok", None) is not None:
+            e_valid_mask = e_valid_mask & fx.inf_leash_ok[r, u_list].any(dim=0)
+        e_valid = e_valid_mask.nonzero()[:, 0].tolist()
         if not e_valid:
             continue
         # Restrict LM assault targets to front-band enemies (fx.f points toward the enemy, so smaller fx.f is closer

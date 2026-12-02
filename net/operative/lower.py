@@ -340,33 +340,87 @@ class Tacticians:
                             torch.full_like(is_destroy_row, 60.0, dtype=gap_mat.dtype),
                         ),
                     )                                                                  # [r]
-                    if bool(att_l.any()):
-                        tc_l = order["tgt"].clamp(min=0)
-                        tg_l = S.gather(1, tc_l[..., None].expand(-1, -1, S.shape[-1]))
-                        tgt_run = tg_l[..., TR.I["run"]]
-                        tg_free = ~(tg_l[..., TR.I["m"]] > 0)
-                        edge_d = gap_mat[k, s0, tc_l]
-                        too_far = edge_d > max_leash_d[:, None]
-                        too_fast = (tgt_run > 1.45 * own_run.clamp(min=0.1)) & (edge_d > 35.0)
-                        leash_end = att_l & is_inf_u & me_free & tg_free & (too_far | too_fast)
-                        if bool(leash_end.any()):
-                            order["skill"] = torch.where(leash_end, torch.zeros_like(order["skill"]), order["skill"])
-                            order["tgt"] = torch.where(leash_end, torch.full_like(order["tgt"], -1), order["tgt"])
-                    # Mask out unengaged fast/distant targets for unengaged melee infantry inside Walk.open(g)
-                    # so player/masks cannot ping-pong re-pick the exact same leashed target on the very same tick!
-                    rr_sl_l = rr["slot"].clamp(min=0)                                        # [r, K]
-                    tg_k_free = ~(S[..., TR.I["m"]].gather(1, rr_sl_l) > 0)                  # [r, K]
-                    tg_k_run = S[..., TR.I["run"]].gather(1, rr_sl_l)                        # [r, K]
-                    edge_d_gk = gap_mat[k[:, :, None], s0[:, :, None], rr_sl_l[:, None, :]]  # [r, Gm, K]
-                    too_far_gk = edge_d_gk > max_leash_d[:, None, None]
-                    too_fast_gk = (tg_k_run[:, None, :] > 1.45 * own_run[:, :, None].clamp(min=0.1)) & (edge_d_gk > 35.0)
-                    inf_leash_ok = ~(
+                    # Unified leash mask over all battle slots N for each free melee infantry unit g: [r, Gm, N].
+                    # One mask governs leash_end (actual target slot), fx.inf_leash_ok (Walk.open), and _assault_fill!
+                    tg_n_free = ~(S[..., TR.I["m"]] > 0)                                     # [r, N]
+                    tg_n_run = S[..., TR.I["run"]]                                           # [r, N]
+                    all_n = torch.arange(self.N, device=self.dev)[None, None, :]
+                    edge_d_gn = gap_mat[k[:, :, None], s0[:, :, None], all_n]                # [r, Gm, N]
+                    too_far_gn = edge_d_gn > max_leash_d[:, None, None]                      # [r, Gm, N]
+                    too_fast_gn = (
+                        (tg_n_run[:, None, :] > 1.45 * own_run[:, :, None].clamp(min=0.1))
+                        & (edge_d_gn > 35.0)
+                    )                                                                        # [r, Gm, N]
+                    leashed_gn = (
                         on_my[:, :, None]
                         & is_inf_u[:, :, None]
                         & me_free[:, :, None]
-                        & tg_k_free[:, None, :]
-                        & (rr["slot"][:, None, :] >= 0)
-                        & (too_far_gk | too_fast_gk)
+                        & tg_n_free[:, None, :]
+                        & (too_far_gn | too_fast_gn)
+                    )                                                                        # [r, Gm, N]
+                    # Endgame fallback (verb == 'destroy' ONLY; verb == 'hold' stays 100% bit-exact legacy):
+                    # While any visible standing non-lord slow melee enemy exists for unit g, standard leash
+                    # stays in force (infantry never chases fast wolves or >110m enemies while melee remains).
+                    # Once NO slow melee enemy remains (e.g. only Skaven slingers/runners left), lift too_fast
+                    # and too_far on remaining foot enemies (or all remaining valid enemies if only cavalry/wolves
+                    # remain) so destroy-verb infantry finishes the endgame cleanly instead of freezing in HOLD.
+                    if bool(is_destroy_row.any()):
+                        en_side = S[..., TR.I["side"]]                                       # [r, N]
+                        my_side = torch.where(
+                            self.mine[idx], en_side, torch.zeros_like(en_side)
+                        ).amax(1)                                                            # [r]
+                        en_valid_n = (
+                            (S[..., TR.I["alive"]] > 0)
+                            & (en_side > 0)
+                            & (en_side != my_side[:, None])
+                            & ~(S[..., TR.I["r"]] > 0)
+                            & ~(S[..., TR.I["s"]] > 0)
+                            & (S[..., TR.I["vis"]] > 0)
+                        )                                                                    # [r, N]
+                        en_is_ranged_n = S[..., TR.I["range"]] > 0                           # [r, N]
+                        en_superfast_n = tg_n_run >= 6.5                                     # [r, N]
+                        if card is not None:
+                            en_valid_n = en_valid_n & ~(c_r[..., _TS.LORD_CARD] > 0.5)
+                            en_is_ranged_n = (
+                                en_is_ranged_n
+                                | (c_r[..., 28] > 0.5)
+                                | (c_r[..., 39] > 0.5)
+                                | (c_r[..., 41] > 0.5)
+                                | (c_r[..., 47] > 0.5)
+                            )
+                            en_superfast_n = (
+                                en_superfast_n
+                                | (c_r[..., 40] > 0.5)
+                                | (c_r[..., 41] > 0.5)
+                                | (c_r[..., 43] > 0.5)
+                            )
+                        en_slow_for_g = tg_n_run[:, None, :] <= 1.45 * own_run[:, :, None].clamp(min=0.1)
+                        has_slow_melee = (
+                            en_valid_n[:, None, :] & ~en_is_ranged_n[:, None, :] & en_slow_for_g
+                        ).any(dim=2)                                                         # [r, Gm]
+                        en_foot_valid = en_valid_n & ~en_superfast_n                         # [r, N]
+                        has_foot_en = en_foot_valid.any(dim=1)                               # [r]
+                        endgame_pool = torch.where(has_foot_en[:, None], en_foot_valid, en_valid_n)
+                        lift_endgame = (
+                            is_destroy_row[:, None, None]
+                            & ~has_slow_melee[:, :, None]
+                            & endgame_pool[:, None, :]
+                        )                                                                    # [r, Gm, N]
+                        leashed_gn = leashed_gn & ~lift_endgame
+
+                    inf_leash_ok_n = ~leashed_gn                                             # [r, Gm, N]
+                    if bool(att_l.any()):
+                        tc_l = order["tgt"].clamp(min=0)
+                        leash_end = att_l & ~inf_leash_ok_n.gather(2, tc_l[..., None])[..., 0]
+                        if bool(leash_end.any()):
+                            order["skill"] = torch.where(leash_end, torch.zeros_like(order["skill"]), order["skill"])
+                            order["tgt"] = torch.where(leash_end, torch.full_like(order["tgt"], -1), order["tgt"])
+                    # Project unified mask onto rr["slot"] for Walk.open(g) and _assault_fill!
+                    rr_sl_l = rr["slot"].clamp(min=0)                                        # [r, K]
+                    inf_leash_ok = torch.where(
+                        rr["slot"][:, None, :] >= 0,
+                        inf_leash_ok_n.gather(2, rr_sl_l[:, None, :].expand(-1, s0.shape[1], -1)),
+                        torch.ones((r, s0.shape[1], rr_sl_l.shape[1]), dtype=torch.bool, device=self.dev),
                     )
             self._count("ended_leash", idx, leash_end)
         if bool(oc.get("cap_all", True)):

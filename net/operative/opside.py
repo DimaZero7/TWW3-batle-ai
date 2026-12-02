@@ -1534,46 +1534,26 @@ class OpScript:
             )
             r2_overrides.update(clr_overrides)
 
-        shift_m = math.hypot(cx2 - cur_cx2, cz2 - cur_cz2)
-        # Keep 28m group-level deadband while within <= 70m and in range (prevent 10s jitter!),
-        # but NEVER freeze a > 70m lagging G2 group behind advancing G0!
-        if any_in_range and (not lagging_gt_70) and shift_m < 28.0:
-            return False
-        if shift_m < 15.0 and not r2_overrides:
-            return False
-
-        B = tac.B
-        g = side.groups0.clone()
-        g.cx = tac.cx.view(B, tac.G).clone()
-        g.cz = tac.cz.view(B, tac.G).clone()
-        g.heading = tac.heading.view(B, tac.G).clone()
-        g.cx[b, 2], g.cz[b, 2], g.heading[b, 2] = cx2, cz2, h_deg
-        g.verb[b, 2] = DC.VERBS.index("hold")
-        side.groups0.cx[b, 2] = g.cx[b, 2]
-        side.groups0.cz[b, 2] = g.cz[b, 2]
-        side.groups0.heading[b, 2] = g.heading[b, 2]
-        task = torch.zeros((B, tac.G), dtype=torch.bool, device=tac.dev)
-        task[b, 2] = True
-        task = task & g.on
-        tac.apply(g, task, task.clone(), side.hidden(raw))
-        if r2_overrides:
-            for i, (ns, nf) in r2_overrides.items():
-                tac.fr["s"][r2, i] = ns
-                tac.fr["f"][r2, i] = nf
-                tac.fr_on[r2, i] = True
-        # Strict post-apply G2-behind-G0 invariant in world coordinates onto both (ux, uz) and G0's forward axis:
-        # Shift G2 zone RIGIDLY backwards with _clamp_pt + _pt_blocked_or_oob validation!
+        # Compute the COMPLETE candidate placement (including G2-behind-G0 rigid pullback and final map-bounds
+        # clamping) BEFORE mutating tac / side.groups0 / units, then reject the entire follow if ANY moved alive
+        # shooter's final world slot moves backward along the forward advance axis (ax_x, ax_z)!
+        cand_cx2, cand_cz2 = float(cx2), float(cz2)
+        h2_rad_cand = h_deg * TR.DEG
+        c2_cand, s2_cand = math.cos(h2_rad_cand), math.sin(h2_rad_cand)
+        cand_s = {
+            ii: float(r2_overrides[ii][0]) if ii in r2_overrides else float(tac.fr["s"][r2, ii].item())
+            for ii in sh_sl
+        }
+        cand_f = {
+            ii: float(r2_overrides[ii][1]) if ii in r2_overrides else float(tac.fr["f"][r2, ii].item())
+            for ii in sh_sl
+        }
+        cand_slot_changed = bool(r2_overrides)
         if sh_sl:
-            g2_cx_now, g2_cz_now = float(tac.cx[r2].item()), float(tac.cz[r2].item())
-            h2_deg_now = float(tac.heading[r2].item())
-            h2_rad_now = h2_deg_now * TR.DEG
-            c2_now, s2_now = math.cos(h2_rad_now), math.sin(h2_rad_now)
-            s_now_m = {ii: float(tac.fr["s"][r2, ii].item()) for ii in sh_sl}
-            f_now_m = {ii: float(tac.fr["f"][r2, ii].item()) for ii in sh_sl}
             g0_rear_world_f = (inf_cx * ax_x + inf_cz * ax_z) + inf_rear
             max_g2_u = max(
-                (g2_cx_now + s_now_m[ii] * c2_now + f_now_m[ii] * s2_now) * ax_x
-                + (g2_cz_now - s_now_m[ii] * s2_now + f_now_m[ii] * c2_now) * ax_z
+                (cand_cx2 + cand_s[ii] * c2_cand + cand_f[ii] * s2_cand) * ax_x
+                + (cand_cz2 - cand_s[ii] * s2_cand + cand_f[ii] * c2_cand) * ax_z
                 for ii in sh_sl
             )
             pull_f = max_g2_u - (g0_rear_world_f - 18.0 - 4.0)
@@ -1583,13 +1563,15 @@ class OpScript:
                 h0_lm = float(tac.heading[r0].item()) * TR.DEG
                 c0_lm, s0_lm = math.cos(h0_lm), math.sin(h0_lm)
                 g0_cx_lm, g0_cz_lm = float(tac.cx[r0].item()), float(tac.cz[r0].item())
-                f_g0_zone_h0 = min(g0_cx_lm * s0_lm + g0_cz_lm * c0_lm + float(tac.fr["f"][r0, ii].item()) for ii in inf_fr_sl) - 4.0
+                f_g0_zone_h0 = min(
+                    g0_cx_lm * s0_lm + g0_cz_lm * c0_lm + float(tac.fr["f"][r0, ii].item()) for ii in inf_fr_sl
+                ) - 4.0
                 f_g0_live_h0 = _live_g0_rear_f(S, inf_ok.nonzero()[:, 0].tolist(), s0_lm, c0_lm)
                 # Non-LS cohesive follow: anchor to live G0 rear so a stale rear G0 zone never pulls G2 backwards!
                 f_g0_rear_h0 = f_g0_live_h0 if f_g0_live_h0 is not None else f_g0_zone_h0
                 max_g2_h0 = max(
-                    (g2_cx_now + s_now_m[ii] * c2_now + f_now_m[ii] * s2_now) * s0_lm
-                    + (g2_cz_now - s_now_m[ii] * s2_now + f_now_m[ii] * c2_now) * c0_lm
+                    (cand_cx2 + cand_s[ii] * c2_cand + cand_f[ii] * s2_cand) * s0_lm
+                    + (cand_cz2 - cand_s[ii] * s2_cand + cand_f[ii] * c2_cand) * c0_lm
                     for ii in sh_sl
                 )
                 pull_h0 = max_g2_h0 - (f_g0_rear_h0 - 18.0 - 4.0)
@@ -1602,37 +1584,69 @@ class OpScript:
                 dz2_lm = float(tac.rows[r2]) * tile_lm / 2
                 hw_lm = {ii: float(tac.fr["hw"][r2, ii].item()) for ii in sh_sl}
                 hd_lm = {ii: float(tac.fr["hd"][r2, ii].item()) for ii in sh_sl}
-                ncx2, ncz2, pb_ov = self._safe_rigid_pull_back(
-                    g2_cx_now, g2_cz_now, h2_deg_now, pull_f, s_pull, c_pull,
-                    sh_sl, s_now_m, f_now_m, hz2=hz2_lm, dz2=dz2_lm, hw_map=hw_lm, hd_map=hd_lm,
+                cand_cx2, cand_cz2, pb_ov = self._safe_rigid_pull_back(
+                    cand_cx2, cand_cz2, h_deg, pull_f, s_pull, c_pull,
+                    sh_sl, cand_s, cand_f, hz2=hz2_lm, dz2=dz2_lm, hw_map=hw_lm, hd_map=hd_lm,
                 )
-                tac.cx[r2] = ncx2
-                tac.cz[r2] = ncz2
-                side.groups0.cx[b, 2] = tac.cx[r2]
-                side.groups0.cz[b, 2] = tac.cz[r2]
-                for ii, (ns, nf) in pb_ov.items():
-                    tac.fr["s"][r2, ii] = ns
-                    tac.fr["f"][r2, ii] = nf
-                    tac.fr_on[r2, ii] = True
+                if pb_ov:
+                    cand_slot_changed = True
+                    for ii, (ns, nf) in pb_ov.items():
+                        cand_s[ii] = float(ns)
+                        cand_f[ii] = float(nf)
             # Guarantee every final G2 world position lies strictly inside [-480, 480] / map bounds even on flat maps!
             xb0_lm, xb1_lm, zb0_lm, zb1_lm = self._bounds_xy(32.0)
-            g2_cx_cl = max(xb0_lm, min(xb1_lm, float(tac.cx[r2].item())))
-            g2_cz_cl = max(zb0_lm, min(zb1_lm, float(tac.cz[r2].item())))
-            tac.cx[r2] = g2_cx_cl
-            tac.cz[r2] = g2_cz_cl
-            side.groups0.cx[b, 2] = g2_cx_cl
-            side.groups0.cz[b, 2] = g2_cz_cl
+            cand_cx2 = max(xb0_lm, min(xb1_lm, cand_cx2))
+            cand_cz2 = max(zb0_lm, min(zb1_lm, cand_cz2))
             for ii in sh_sl:
-                si_cur = float(tac.fr["s"][r2, ii].item())
-                fi_cur = float(tac.fr["f"][r2, ii].item())
-                wx_i = g2_cx_cl + si_cur * c2_now + fi_cur * s2_now
-                wz_i = g2_cz_cl - si_cur * s2_now + fi_cur * c2_now
+                wx_i = cand_cx2 + cand_s[ii] * c2_cand + cand_f[ii] * s2_cand
+                wz_i = cand_cz2 - cand_s[ii] * s2_cand + cand_f[ii] * c2_cand
                 wx_c = max(xb0_lm, min(xb1_lm, wx_i))
                 wz_c = max(zb0_lm, min(zb1_lm, wz_i))
                 if abs(wx_c - wx_i) > 1e-4 or abs(wz_c - wz_i) > 1e-4:
-                    dx_i, dz_i = wx_c - g2_cx_cl, wz_c - g2_cz_cl
-                    tac.fr["s"][r2, ii] = dx_i * c2_now - dz_i * s2_now
-                    tac.fr["f"][r2, ii] = dx_i * s2_now + dz_i * c2_now
+                    dx_i, dz_i = wx_c - cand_cx2, wz_c - cand_cz2
+                    cand_s[ii] = dx_i * c2_cand - dz_i * s2_cand
+                    cand_f[ii] = dx_i * s2_cand + dz_i * c2_cand
+                    cand_slot_changed = True
+
+            # Per-shooter forward-only world-slot guard: reject the entire follow if ANY alive moved shooter's
+            # final world position steps backward along the advance axis (ax_x, ax_z)!
+            for ii in sh_sl:
+                final_wx = cand_cx2 + cand_s[ii] * c2_cand + cand_f[ii] * s2_cand
+                final_wz = cand_cz2 - cand_s[ii] * s2_cand + cand_f[ii] * c2_cand
+                fwd_delta = (final_wx - float(x[ii].item())) * ax_x + (final_wz - float(z[ii].item())) * ax_z
+                if fwd_delta < -1e-3:
+                    return False
+        else:
+            if (cand_cx2 - sh_cx) * ax_x + (cand_cz2 - sh_cz) * ax_z < -1e-3:
+                return False
+
+        shift_m = math.hypot(cand_cx2 - cur_cx2, cand_cz2 - cur_cz2)
+        # Keep 28m group-level deadband while within <= 70m and in range (prevent 10s jitter!),
+        # but NEVER freeze a > 70m lagging G2 group behind advancing G0!
+        if any_in_range and (not lagging_gt_70) and shift_m < 28.0:
+            return False
+        if shift_m < 15.0 and not cand_slot_changed:
+            return False
+
+        B = tac.B
+        g = side.groups0.clone()
+        g.cx = tac.cx.view(B, tac.G).clone()
+        g.cz = tac.cz.view(B, tac.G).clone()
+        g.heading = tac.heading.view(B, tac.G).clone()
+        g.cx[b, 2], g.cz[b, 2], g.heading[b, 2] = cand_cx2, cand_cz2, h_deg
+        g.verb[b, 2] = DC.VERBS.index("hold")
+        side.groups0.cx[b, 2] = g.cx[b, 2]
+        side.groups0.cz[b, 2] = g.cz[b, 2]
+        side.groups0.heading[b, 2] = g.heading[b, 2]
+        task = torch.zeros((B, tac.G), dtype=torch.bool, device=tac.dev)
+        task[b, 2] = True
+        task = task & g.on
+        tac.apply(g, task, task.clone(), side.hidden(raw))
+        if sh_sl and cand_slot_changed:
+            for ii in sh_sl:
+                tac.fr["s"][r2, ii] = cand_s[ii]
+                tac.fr["f"][r2, ii] = cand_f[ii]
+                tac.fr_on[r2, ii] = True
         if getattr(side, "escort_group", False) and getattr(side, "escort", None) is not None and tac.G >= 4:
             from net.tactic import escort as ESC
             ESC.sync_escort_to_ranged_zone(side, raw, b)

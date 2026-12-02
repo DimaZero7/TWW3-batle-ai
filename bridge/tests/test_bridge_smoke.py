@@ -213,6 +213,66 @@ def test_hold_face_no_spin_guard():
         local c6 = tick(6, "unit own_gsword_1 hold face 180.00 width 40.0 stop_fire 1")
         assert(#c6 == 1 and c6[1].op == 'stop_firing',
             "Case 6 expected stop_firing before formation, got " .. (#c6 > 0 and c6[1].op or "none"))
+
+        -- 6. v6 Fix 1 Lua guard: shooter in mode chain attacking a target that just routed while still firing
+        --    MUST execute orders.halt(uc) (cancelling explicit attack_unit while keeping fire_at_will ON)!
+        local sh_state = {fire = true, tgt = 'en_1', en_r = false}
+        local fake_sh = {
+            name = 'own_xbow_1',
+            number_of_men_alive = function() return 90 end,
+            is_routing = function() return false end,
+            is_shattered = function() return false end,
+            ammo_left = function() return 20 end,
+            missile_range = function() return 160 end,
+            is_in_melee = function() return false end,
+            bearing = function() return 0 end,
+            is_moving = function() return false end,
+            position = function() return {get_x = function() return 0 end, get_z = function() return 0 end} end,
+            ordered_width = function() return 24 end,
+            owned_non_passive_special_abilities = function() return {} end,
+        }
+        local fake_en = {
+            name = 'en_1',
+            number_of_men_alive = function() return 60 end,
+            is_routing = function() return sh_state.en_r end,
+            is_shattered = function() return false end,
+        }
+        local faw_last = nil
+        package.loaded['apps.orders.adapter'].set_fire_at_will = function(uc, en) faw_last = en end
+        package.loaded['apps.orders.adapter'].attack_ranged = function(uc, enemy, run, free_fire)
+            calls[#calls + 1] = {op = 'attack_ranged', u = uc.u.name, tg = enemy.name}
+        end
+        local h2 = adapter.start({
+            army = {},
+            own = {{name = 'own_xbow_1', unit = fake_sh}},
+            enemies = {{name = 'en_1', unit = fake_en}},
+            vector = function(x, z) return {x = x, z = z} end,
+            rows = function()
+                return {
+                    {n = 'own_xbow_1', side = 1, men = 90, mv = false, m = false, fire = sh_state.fire, a = 20, t = sh_state.tgt},
+                    {n = 'en_1', side = 2, men = 60, r = sh_state.en_r, s = false},
+                }
+            end,
+            meta = {batch = 'b2'},
+            emit = function() end,
+            now_ms = function() return 2000 end,
+            model_ms = function() return 2000 end,
+        })
+        local function tick2(move_n, line)
+            calls = {}
+            h2.decide()
+            fake_orders_text = "tww3_bai_nn_orders 1\nmove " .. move_n .. "\nbatch b2\nmode chain\n" .. line .. "\nend\n"
+            h2.poll()
+            return calls
+        end
+        -- Attack standing enemy en_1
+        sh_state.en_r = false; sh_state.fire = true; sh_state.tgt = 'en_1'
+        tick2(1, "unit own_xbow_1 attack en_1 0")
+        -- Now en_1 routs while own_xbow_1 is still firing (fire=true, recent=true) -> hold MUST call halt AND keep FAW=true!
+        sh_state.en_r = true; sh_state.fire = true; sh_state.tgt = 'en_1'
+        local c7 = tick2(2, "unit own_xbow_1 hold")
+        assert(#c7 == 1 and c7[1].op == 'halt' and faw_last == true,
+            "Case 7 expected halt + FAW=true on routing target, got " .. (#c7 > 0 and c7[1].op or "none"))
         return true
     end
     """
