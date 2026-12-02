@@ -251,7 +251,14 @@ class TacticChain:
                 if isinstance(cxy_bp, (list, tuple)) and len(cxy_bp) >= 2:
                     self.o1_crest_xy = (float(cxy_bp[0]), float(cxy_bp[1]))
                 else:
-                    self.o1_crest_xy = O1B.find_best_crest_xy(doc.get("map"), n_units=max(len(self.members), 1))
+                    oz_doc = doc.get("zones", {}).get("own") if isinstance(doc.get("zones"), dict) else None
+                    own_xy = (
+                        (float(x[0, mine[0]].mean().item()), float(z[0, mine[0]].mean().item()))
+                        if bool(mine[0].any().item()) else None
+                    )
+                    self.o1_crest_xy = O1B.find_best_crest_xy(
+                        doc.get("map"), own_zone=oz_doc, n_units=max(len(self.members), 1), own_xy=own_xy
+                    )
                 self.op_next_s = 0 if init_ptr in ("LR", "LS", "LM") else 10
                 self._plan_opening_ptr = str(init_ptr) if init_ptr in ("LR", "LS", "LM") else None
                 self.start_info["crest_xy"] = list(self.o1_crest_xy) if self.o1_crest_xy is not None else None

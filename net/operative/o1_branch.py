@@ -127,8 +127,11 @@ def find_best_crest_xy(
     map_name: Optional[str],
     own_zone: Optional[Dict[str, float]] = None,
     n_units: int = 10,
+    own_xy: Optional[Tuple[float, float]] = None,
 ) -> Optional[Tuple[float, float]]:
     """Find best friendly ridge crest (x, z) inside `own_zone` via crest.find (cached, pure Python).
+    When `own_zone` is None and `own_xy` is provided, selects whichever side of `S1B.map_zones` is
+    closer to `own_xy` (preventing --full-swap East armies from picking the enemy's West crest!).
     Returns None on flat maps or when no valid ridge exists."""
     if not map_name or map_name == "flat":
         return None
@@ -140,7 +143,13 @@ def find_best_crest_xy(
             return None
         mp_key = folder.name
     if own_zone is None:
-        oz, _ = S1B.map_zones(mp_key)
+        za, zb = S1B.map_zones(mp_key)
+        if own_xy is not None:
+            da = math.hypot(float(own_xy[0]) - float(za["x"]), float(own_xy[1]) - float(za["z"]))
+            db = math.hypot(float(own_xy[0]) - float(zb["x"]), float(own_xy[1]) - float(zb["z"]))
+            oz = zb if db < da else za
+        else:
+            oz = za
     else:
         oz = own_zone
     ckey = (
@@ -716,6 +725,7 @@ def legal_o1_maneuvers(
     # HOLD_CREST (action 1) is for advancing onto / holding a forward crest, NEVER for turning 180 deg backwards
     # post-contact or into an approaching enemy (< 180m)! (RETIRE_REVERSE action 6 is the deliberate retreat move.)
     crest_behind_close = False
+    crest_past_enemy = False
     if has_crest:
         if "crest_fwd_from_g0" in facts:
             crest_fwd = float(facts["crest_fwd_from_g0"])
@@ -728,8 +738,9 @@ def legal_o1_maneuvers(
             crest_fwd = 0.0
         en_main_d = float(facts.get("en_main_front_dist", facts.get("front_gap", 999.0)))
         crest_behind_close = (crest_fwd < -35.0) and (en_main_d < 180.0)
-    hold_crest_ok = has_crest and (not melee) and (not had_c) and (not crest_behind_close)
-    retire_ok = has_crest and (not melee) and (not had_c) and (not crest_behind_close)
+        crest_past_enemy = crest_fwd >= (en_main_d - 35.0)
+    hold_crest_ok = has_crest and (not melee) and (not had_c) and (not crest_behind_close) and (not crest_past_enemy)
+    retire_ok = has_crest and (not melee) and (not had_c) and (not crest_behind_close) and (not crest_past_enemy)
     front_gap = float(facts.get("front_gap", 999.0))
     g0_stand_n = int(facts.get("g0_standing_n", 99))
     line_intact_open = (front_gap >= 35.0) and (g0_stand_n >= 2)
@@ -1129,8 +1140,16 @@ def extract_live_o1_by_battle(
         if isinstance(bp0, dict) and isinstance(bp0.get("crest_xy"), (list, tuple)) and len(bp0["crest_xy"]) >= 2:
             crest_xy = (float(bp0["crest_xy"][0]), float(bp0["crest_xy"][1]))
         else:
-            n_own0 = sum(1 for u in (doc0.get("units") or []) if int(u.get("side", 0)) == 1)
-            crest_xy = find_best_crest_xy(mp0, n_units=max(n_own0 - 1, 1))
+            own_u0 = [u for u in (doc0.get("units") or []) if int(u.get("side", 0)) == 1]
+            n_own0 = len(own_u0)
+            own_xy0 = (
+                (
+                    sum(float(u.get("x", 0.0)) for u in own_u0) / n_own0,
+                    sum(float(u.get("z", 0.0)) for u in own_u0) / n_own0,
+                )
+                if n_own0 > 0 else None
+            )
+            crest_xy = find_best_crest_xy(mp0, n_units=max(n_own0 - 1, 1), own_xy=own_xy0)
 
         for tk in ticks:
             doc = tk["doc"]
@@ -1412,7 +1431,7 @@ def should_cancel_backwards(
             gz = float(facts.get("g0_cz", float(fc["C"][1])))
             crest_fwd = (float(z_target[0]) - gx) * ux + (float(z_target[1]) - gz) * uz
             en_main_d = float(facts.get("en_main_front_dist", facts.get("front_gap", 999.0)))
-            if crest_fwd < -35.0 and en_main_d < 180.0:
+            if (crest_fwd < -35.0 and en_main_d < 180.0) or (crest_fwd >= en_main_d - 35.0):
                 return True
         return False
     if z_target is None or maneuver_name not in ("ADVANCE_MIDRANGE", "ASSAULT_FRONT", "PRESS_BATTERY"):
