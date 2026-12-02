@@ -204,7 +204,7 @@ def build(target, run_config, dependencies=None, scenario=None, kv=None, out=Non
         assert target in KV_TARGETS, f"--kv is for the probes {KV_TARGETS}"
         run_config = dict(run_config, kv=kv, kv_label=kvtable.label(kv))
     if fair_vh:
-        assert target == "nn-arena", "--fair-vh is for nn-arena only"
+        assert target in ("nn-arena", "human"), "--fair-vh is for nn-arena and human only"
         run_config = dict(run_config, fair_vh=True)
     spec = dict(TARGETS[target])
     if entry:                                # (--mem-diag only)
@@ -626,8 +626,8 @@ def check_args(parser, args):
         parser.error("--mem-diag is for nn-arena --own-ai net only (bridge/config/memreader.json mem_diag)")
     if args.kv and args.target not in KV_TARGETS:
         parser.error(f"--kv is for the probes: {', '.join(KV_TARGETS)}")
-    if args.fair_vh and args.target != "nn-arena":
-        parser.error("--fair-vh is for nn-arena only")
+    if args.fair_vh and args.target not in ("nn-arena", "human"):
+        parser.error("--fair-vh is for nn-arena and human only")
     if args.target in PROBES:
         plans = tuple(probe_module(args.target).PLANS)
         plan = getattr(args, PROBES[args.target][1])

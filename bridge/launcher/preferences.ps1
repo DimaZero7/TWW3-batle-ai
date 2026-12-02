@@ -37,6 +37,17 @@ $GraphicsPresets.ultrafull['gfx_fullscreen'] = 'true'
 $GraphicsPresets.ultrafull['gfx_gpu'] = '""NVIDIA GeForce RTX 5070 Ti""'
 $GraphicsPresets.ultrafull['gfx_gpu_select'] = 0
 
+# 'lowfull': lowest graphics quality at native fullscreen resolution on RTX (human play without tiny window).
+$GraphicsPresets.lowfull = [ordered]@{}
+foreach ($k in $GraphicsPresets.low.Keys) {
+    if ($k -notin @('x_res', 'y_res', 'gfx_resolution_scale')) {
+        $GraphicsPresets.lowfull[$k] = $GraphicsPresets.low[$k]
+    }
+}
+$GraphicsPresets.lowfull['gfx_fullscreen'] = 'true'
+$GraphicsPresets.lowfull['gfx_gpu'] = '""NVIDIA GeForce RTX 5070 Ti""'
+$GraphicsPresets.lowfull['gfx_gpu_select'] = 0
+
 function Set-PreferenceValues {
     param([Parameter(Mandatory = $true)][string]$Text, [Parameter(Mandatory = $true)]$Values)
     foreach ($key in $Values.Keys) {

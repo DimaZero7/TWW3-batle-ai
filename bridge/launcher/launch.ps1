@@ -42,7 +42,7 @@ param(
     # sees the end of the battle; then the usual cleanup (bridge/launcher/watch.ps1 uses it).
     [int]$LingerSeconds = 0,
     # A graphics preset for this run only (bridge/launcher/preferences.ps1); empty: the user's own.
-    [ValidateSet('', 'ultra', 'ultrafull', 'low')][string]$Graphics = '',
+    [ValidateSet('', 'ultra', 'ultrafull', 'low', 'lowfull')][string]$Graphics = '',
     # The engine's step for this run (ms a tick): the console command set_model_tick_time_ms on the game's command
     # line (reverse/notes/tick_step.md; the retail game accepts it, probe of 14.11); 0 - off, the engine chooses
     # (100 ms, 200 above 5000 men). -TickPlacement 'first' puts it before game_startup_mode, 'last' after the mod list.
@@ -305,7 +305,7 @@ if ((Get-FileHash -LiteralPath $installedPack).Hash.ToLowerInvariant() -ne $mani
 
 # Fair difficulty. A backup left by an interrupted run is the user's file: put it back first.
 $fairDifficulty = $BattleDifficulty
-if ($fairDifficulty -ge 2 -and $Target -eq 'nn-arena' -and -not $manifest.fair_vh) {
+if ($fairDifficulty -ge 2 -and $Target -in @('nn-arena', 'human') -and -not $manifest.fair_vh) {
     throw "BattleDifficulty $fairDifficulty requires a --fair-vh build (zeroes the hidden -2/-4 player morale penalty in _kv_morale_tables)."
 }
 if ($Slot -gt 0) {
