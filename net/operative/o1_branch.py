@@ -46,6 +46,7 @@ except Exception:
 from net.common import battle_plan as BP
 from net.common import branch_rollout as BR
 from net.common import sim_live_mask as B1
+from net.operative import lines as OL
 from net.operative import nav as NAV
 from net.operative import o4_outranged as O4
 from net.strategist import crest as CR
@@ -554,6 +555,7 @@ def _build_o1_vector(
         "enemy_max_rng": e_mrng,
         "outranged": outranged,
         "front_gap": front_gap,
+        "e_close": float(e_close * 5.0),
         "en_main_front_dist": float(en_main_front_dist),
         "crest_fwd_from_g0": float(crest_fwd_from_g0),
         "g0_cx": g0_cx, "g0_cz": g0_cz,
@@ -691,12 +693,14 @@ def legal_o1_maneuvers(
     front_gap = float(facts.get("front_gap", 999.0))
     g0_stand_n = int(facts.get("g0_standing_n", 99))
     line_intact_open = (front_gap >= 35.0) and (g0_stand_n >= 2)
+    comes_ms = float(OL.geo_conf()["comes_ms"])
+    en_closing = float(facts.get("e_close", 999.0)) > comes_ms
     leg = [
         True,                                                 # 0: KEEP
         hold_crest_ok,                                        # 1: HOLD_CREST
         has_rng and (not melee) and line_intact_open,         # 2: ADVANCE_MIDRANGE
         (not melee) and line_intact_open,                     # 3: ASSAULT_FRONT
-        near_150 and (not melee) and line_intact_open,        # 4: STOP_BRACE
+        near_150 and (not melee) and line_intact_open and en_closing,  # 4: STOP_BRACE (only vs closing enemy!)
         has_bat and (not melee) and line_intact_open,         # 5: PRESS_BATTERY
         retire_ok,                                            # 6: RETIRE_REVERSE
         had_c and has_flanker and (t_since_c >= 25.0 or en_rout),  # 7: ROLL_UP_FLANK (requires >=1 free flanker!)
@@ -1393,7 +1397,7 @@ def apply_o1_maneuver(
     trks_c = getattr(ctrl, "o1_trackers", None)
     if trks_c is not None and b < len(trks_c) and trks_c[b] is not None:
         trks_c[b].note_maneuver(int(maneuver_idx), float(sec))
-    ctrl.level.sync_lm_verb(ctrl.wrap, raw, ctrl.setup.card, b, f=f4)
+    ctrl.level.sync_lm_verb(ctrl.wrap, raw, ctrl.setup.card, b, f=f4, sec=float(sec))
     return True
 
 

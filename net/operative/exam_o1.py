@@ -103,7 +103,7 @@ class O1Side(BA.TacticSide):
                 continue
             f = self.level.facts(self.wrap, raw, card, b, sec)
             if f is None:
-                self.level.sync_lm_verb(self.wrap, raw, card, b)
+                self.level.sync_lm_verb(self.wrap, raw, card, b, sec=float(sec))
                 continue
             order = self.level.order[b]
             lab, why = AD.teach(f, c)
@@ -125,7 +125,7 @@ class O1Side(BA.TacticSide):
                 self.n_change[b] += 1
                 self.moved_t[b] = True
             else:
-                self.level.sync_lm_verb(self.wrap, raw, card, b, f=f)
+                self.level.sync_lm_verb(self.wrap, raw, card, b, f=f, sec=float(sec))
             lp = self.level.lord(self.wrap, raw, b, f)
             if lp is not None:
                 self.lord_new[b] = lp

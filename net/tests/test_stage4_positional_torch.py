@@ -3628,6 +3628,221 @@ def test_stage4_v7_o1_endgame_zone_lock_and_single_g0_no_g2_pullback():
     )
 
 
+def test_stage4_vh_fixA_lm_stall_switches_to_destroy():
+    """Fix A regression: sync_lm_verb switches a cliff-stalled LM order at real_gap > 75m (e.g. 164m)
+    from 'hold' -> 'destroy' ONLY after initial march (order_age >= 20s) when G0 has stopped
+    (own_v_max < still_ms & mv=0) AND enemy is NOT closing (e_close_max < comes_ms), while NOT
+    triggering prematurely, while G0 is marching, or while enemy is closing; and once in 'destroy',
+    tactician + lower.py leash allow G0 infantry to issue ATTACK orders at 164m."""
+    from net.common import branch_rollout as BR
+    from net.operative import lines as LN
+    from net.tactic import decide as DC
+    from net.tactic import raw as TR
+    from net.unit import scripts as SC
+    from sim import params as PR
+
+    P = PR.load()
+    tac_p = _load_tac_player("cpu")
+    h_idx = DC.VERBS.index("hold")
+    d_idx = DC.VERBS.index("destroy")
+
+    st, card, maps = BR.build_showcase_batch(1, per_side=20, map_name="ksl_plains_01", P=P, device="cpu", attacker=1)
+    u = st.u
+    own = (u["side"][0] == 1) & (u["men"][0] > 0)
+    en = (u["side"][0] == 2) & (u["men"][0] > 0)
+    u["x"][0, own] = -82.0
+    u["z"][0, own] = 0.0
+    u["x"][0, en] = 82.0
+    u["z"][0, en] = 0.0
+    u["vx"][0, :] = 0.0
+    u["vz"][0, :] = 0.0
+    u["mv"][0, :] = False
+    u["m"][0, :] = False
+    u["vis"][0, en] = True
+
+    ctrl = BR.StackController(st, card, P, tac_p, att=[1], map_names=maps, visible=True)
+    raw = ctrl.seer.raw(st)
+    ctrl.tick_tactic(st, raw)
+    f0 = ctrl.level.facts(ctrl.wrap, raw, card, 0, 3.0)
+    assert f0 is not None
+    ctrl.level.apply(ctrl.wrap, raw, 0, "LM", f0, ctrl.units, 3.0, card=card)
+    assert float(ctrl.tac.order[0, h_idx].item()) == 1.0
+    assert LN.real_g0_enemy_gap(ctrl.wrap, raw, card, 0, visible=True) > 150.0
+
+    # 1. Too early (age = 15s < 20s) -> must NOT flip yet
+    assert ctrl.level.sync_lm_verb(ctrl.wrap, raw, card, 0, sec=18.0) is False
+    assert float(ctrl.tac.order[0, h_idx].item()) == 1.0
+
+    # 2. G0 still marching (mv=1) -> must NOT flip
+    g0_sl = ctrl.tac.mine[0].nonzero()[:, 0].tolist()
+    raw_mv = raw.clone()
+    raw_mv[0, g0_sl[0], TR.I["mv"]] = 1.0
+    assert ctrl.level.sync_lm_verb(ctrl.wrap, raw_mv, card, 0, sec=35.0) is False
+    assert float(ctrl.tac.order[0, h_idx].item()) == 1.0
+
+    # 3. G0 still moving by raw velocity (vx=3.0 >= still_ms) -> must NOT flip
+    raw_vel = raw.clone()
+    raw_vel[0, g0_sl[0], TR.I["vx"]] = 3.0
+    assert ctrl.level.sync_lm_verb(ctrl.wrap, raw_vel, card, 0, sec=35.0) is False
+    assert float(ctrl.tac.order[0, h_idx].item()) == 1.0
+
+    # 4. Enemy closing toward G0 (en vx = -3.0 -> e_close = 3.0 >= comes_ms) -> must NOT flip
+    en_sl = en.nonzero()[:, 0].tolist()
+    raw_en_close = raw.clone()
+    raw_en_close[0, en_sl, TR.I["vx"]] = -3.0
+    assert ctrl.level.sync_lm_verb(ctrl.wrap, raw_en_close, card, 0, sec=35.0) is False
+    assert float(ctrl.tac.order[0, h_idx].item()) == 1.0
+
+    # 5. G0 stopped (mv=0, vx/vz=0), enemy stationary (vx/vz=0), age >= 20s -> flips LM to 'destroy'!
+    assert ctrl.level.sync_lm_verb(ctrl.wrap, raw, card, 0, sec=35.0) is True
+    assert float(ctrl.tac.order[0, d_idx].item()) == 1.0
+    assert ctrl.level.order[0]["skill"] == LN.SKILLS.index("attack")
+
+    # 6. End-to-end check: once verb == 'destroy' at 164m, tactician assigns SC.ATTACK orders to G0 infantry!
+    ctrl.sec = 35
+    ctrl.tick_tactic(st, raw)
+    g0_skills = [int(ctrl.tac.skill[0, i].item()) for i in g0_sl]
+    assert any(sk == SC.ATTACK for sk in g0_skills), f"Expected G0 ATTACK orders at 164m under destroy, got {g0_skills}"
+
+
+def test_stage4_vh_fixB_stop_brace_masked_vs_stationary_enemy():
+    """Fix B regression: extract_o1_from_sim and extract_o1_from_live_doc expose real m/s 'e_close' in facts,
+    and legal_o1_maneuvers masks STOP_BRACE (action 4) when e_close <= comes_ms (stationary enemy) while
+    allowing STOP_BRACE when enemy is actively closing (e_close > comes_ms)."""
+    from net.common import branch_rollout as BR
+    from net.operative import lines as LN
+    from net.operative import o1_branch as O1B
+    from sim import params as PR
+
+    P = PR.load()
+    tac_p = _load_tac_player("cpu")
+    sb_idx = O1B.MANEUVERS.index("STOP_BRACE")
+    comes_ms = float(LN.geo_conf()["comes_ms"])
+
+    base_facts = {
+        "melee": False, "g0_melee": False, "has_crest": False, "has_battery": False,
+        "enemy_near_150": True, "own_ranged_n": 4, "front_gap": 135.0, "g0_standing_n": 10,
+        "had_contact": False, "t_since_contact": 0.0, "enemy_routed_any": False,
+    }
+    # Stationary enemy (e_close = 0.0 <= comes_ms) -> STOP_BRACE masked out!
+    assert O1B.legal_o1_maneuvers({**base_facts, "e_close": 0.0})[sb_idx] is False
+    assert O1B.legal_o1_maneuvers({**base_facts, "e_close": comes_ms})[sb_idx] is False
+    # Closing enemy (e_close > comes_ms) -> STOP_BRACE allowed!
+    assert O1B.legal_o1_maneuvers({**base_facts, "e_close": comes_ms + 1.5})[sb_idx] is True
+    # Backward compat: omitted e_close defaults to closing (999.0) -> allowed
+    assert O1B.legal_o1_maneuvers(base_facts)[sb_idx] is True
+
+    # Verify both sim and live extractors expose e_close cleanly
+    st, card, maps = BR.build_showcase_batch(1, per_side=12, map_name="ksl_plains_01", P=P, device="cpu", attacker=1)
+    u = st.u
+    own = (u["side"][0] == 1) & (u["men"][0] > 0)
+    en = (u["side"][0] == 2) & (u["men"][0] > 0)
+    u["x"][0, own] = -60.0
+    u["z"][0, own] = 0.0
+    u["x"][0, en] = 60.0
+    u["z"][0, en] = 0.0
+    u["vx"][0, :] = 0.0
+    u["vz"][0, :] = 0.0
+    u["m"][0, :] = False
+    u["vis"][0, en] = True
+    ctrl = BR.StackController(st, card, P, tac_p, att=[1], map_names=maps, visible=True)
+    ctrl.tick_tactic(st, ctrl.seer.raw(st))
+    _, f_sim_still = O1B.extract_o1_from_sim(st, ctrl, 0)
+    assert abs(f_sim_still["e_close"]) < 1e-4
+    assert O1B.legal_o1_maneuvers(f_sim_still)[sb_idx] is False
+
+    u["vx"][0, en] = -3.2
+    _, f_sim_close = O1B.extract_o1_from_sim(st, ctrl, 0)
+    assert f_sim_close["e_close"] > 2.5
+    assert O1B.legal_o1_maneuvers(f_sim_close)[sb_idx] is True
+
+    live_doc_still = {
+        "t": 20000.0,
+        "units": [
+            {"n": "o1", "side": 1, "key": "wh_main_emp_inf_halberdiers", "x": -60.0, "z": 0.0, "vx": 0.0, "vz": 0.0, "men": 120, "hp": 1.0, "mp": 1.0, "v": True},
+            {"n": "o2", "side": 1, "key": "wh_main_emp_inf_halberdiers", "x": -60.0, "z": 20.0, "vx": 0.0, "vz": 0.0, "men": 120, "hp": 1.0, "mp": 1.0, "v": True},
+            {"n": "e1", "side": 2, "key": "wh_main_emp_inf_halberdiers", "x": 60.0, "z": 0.0, "vx": 0.0, "vz": 0.0, "men": 120, "hp": 1.0, "mp": 1.0, "v": True},
+        ],
+    }
+    _, f_live_still = O1B.extract_o1_from_live_doc(live_doc_still, P.units, sec=20.0)
+    assert abs(f_live_still["e_close"]) < 1e-4
+    assert O1B.legal_o1_maneuvers(f_live_still)[sb_idx] is False
+
+    live_doc_close = {
+        "t": 20000.0,
+        "units": [
+            {"n": "o1", "side": 1, "key": "wh_main_emp_inf_halberdiers", "x": -60.0, "z": 0.0, "vx": 0.0, "vz": 0.0, "men": 120, "hp": 1.0, "mp": 1.0, "v": True},
+            {"n": "o2", "side": 1, "key": "wh_main_emp_inf_halberdiers", "x": -60.0, "z": 20.0, "vx": 0.0, "vz": 0.0, "men": 120, "hp": 1.0, "mp": 1.0, "v": True},
+            {"n": "e1", "side": 2, "key": "wh_main_emp_inf_halberdiers", "x": 60.0, "z": 0.0, "vx": -3.0, "vz": 0.0, "men": 120, "hp": 1.0, "mp": 1.0, "v": True},
+        ],
+    }
+    _, f_live_close = O1B.extract_o1_from_live_doc(live_doc_close, P.units, sec=20.0)
+    assert f_live_close["e_close"] > 2.5
+    assert O1B.legal_o1_maneuvers(f_live_close)[sb_idx] is True
+
+
+def test_stage4_vh_fixC_s2_masks_assault_on_hold_when_not_outranged():
+    """Fix C regression: legal_plans_for_names / legal_s1_plans masks ASSAULT when task='hold' and our side
+    has >= 2 ranged units and is NOT outranged (Empire vs Skaven classic), while keeping ASSAULT legal when
+    task='destroy' OR when enemy outranges us (WLC / Jezzails > own_eff_rng + 40m). Also verifies OBLIQUE_LEFT
+    and OBLIQUE_RIGHT produce BattlePlan with initial_op_ptr == 'KEEP'."""
+    from net.common import battle_plan as BP
+    from net.strategist import crest as CR
+    from net.strategist import s1_branch as S1B
+    from net.strategist import s1_ground as SG
+    from sim import params as PR
+
+    P = PR.load()
+    G = SG.ground("ksl_plains_01")
+    oz, _ = S1B.map_zones("ksl_plains_01")
+    fd = CR.find(G, oz, 10)
+    a_idx = list(BP.S2_PLANS).index("ASSAULT")
+
+    emp_keys = (
+        ["wh_main_emp_cha_general_0"]
+        + ["wh_main_emp_inf_halberdiers"] * 10
+        + ["wh_main_emp_inf_handgunners"] * 3
+        + ["wh_main_emp_inf_crossbowmen"] * 6
+    )
+    skv_classic_keys = (
+        ["wh2_main_skv_cha_warlord_0"]
+        + ["wh2_main_skv_inf_clanrats_1"] * 13
+        + ["wh2_main_skv_inf_skavenslave_slingers_0"] * 6
+    )
+    skv_outrange_keys = (
+        ["wh2_main_skv_cha_warlord_0"]
+        + ["wh2_main_skv_inf_clanrats_1"] * 15
+        + ["wh2_main_skv_art_warp_lightning_cannon"] * 4
+    )
+
+    # 1. task='hold' + Empire (9 shooters, 145m) vs Skaven classic (not outranged) -> ASSAULT masked out!
+    leg_hold = S1B.legal_plans_for_names(
+        BP.S2_PLANS, fd, G, oz, own_keys=emp_keys, en_keys=skv_classic_keys, passports=P.units, task="hold"
+    )
+    assert leg_hold[a_idx] is False, f"ASSAULT must be masked on hold when not outranged! legal={leg_hold}"
+    assert sum(1 for v in leg_hold if v) >= 1
+
+    # 2. task='destroy' -> ASSAULT stays legal!
+    leg_destroy = S1B.legal_plans_for_names(
+        BP.S2_PLANS, fd, G, oz, own_keys=emp_keys, en_keys=skv_classic_keys, passports=P.units, task="destroy"
+    )
+    assert leg_destroy[a_idx] is True, f"ASSAULT must remain legal on destroy! legal={leg_destroy}"
+
+    # 3. task='hold' + enemy outranges us (WLC 420m > 145+40m) -> ASSAULT stays legal!
+    leg_outr = S1B.legal_plans_for_names(
+        BP.S2_PLANS, fd, G, oz, own_keys=emp_keys, en_keys=skv_outrange_keys, passports=P.units, task="hold"
+    )
+    assert leg_outr[a_idx] is True, f"ASSAULT must remain legal on hold when outranged! legal={leg_outr}"
+
+    # 4. OBLIQUE_LEFT / OBLIQUE_RIGHT produce initial_op_ptr == 'KEEP'
+    own_u = [{"key": k, "n": f"u_{i}"} for i, k in enumerate(emp_keys)]
+    en_u = [{"key": k, "n": f"e_{i}"} for i, k in enumerate(skv_classic_keys)]
+    for pname in ("OBLIQUE_LEFT", "OBLIQUE_RIGHT"):
+        bp = BP.plan_from_s1_action(pname, own_u, en_u, P.units, task="hold")
+        assert bp.initial_op_ptr == "KEEP", f"{pname} expected initial_op_ptr='KEEP', got {bp.initial_op_ptr}"
+
+
+
 
 
 

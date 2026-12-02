@@ -1243,7 +1243,10 @@ class StrategistS1Branch(StrategistS3):
             plan_names = BP.S1_PLANS
         else:
             plan_names = BP.S2_PLANS
-        legal = S1B.legal_plans_for_names(plan_names, fd, G, mz, own_keys=own_keys, passports=self.P.units, anchor_info=anc)
+        legal = S1B.legal_plans_for_names(
+            plan_names, fd, G, mz,
+            own_keys=own_keys, en_keys=en_keys, passports=self.P.units, anchor_info=anc, task=self.task,
+        )
         feat_full = S1B.extract_s1_features(own_keys, en_keys, fd, G, mz, self.P.units, task=self.task, anchor_info=anc)
         feat = feat_full[:int(self.net.in_dim)]
 

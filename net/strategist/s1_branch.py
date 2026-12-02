@@ -354,14 +354,18 @@ def legal_plans_for_names(
     own_zone: Dict[str, float],
     *,
     own_keys: Optional[Sequence[str]] = None,
+    en_keys: Optional[Sequence[str]] = None,
     passports: Optional[Dict[str, Any]] = None,
     anchor_info: Optional[Dict[str, Any]] = None,
+    task: str = "destroy",
 ) -> List[bool]:
     """Geometry-only availability mask over any `plan_names` list (S2_PLANS or legacy S1_PLANS; ZERO tactical heuristics!):
     - HOLD_CREST_k: ridge k exists and is geometrically valid.
     - REVERSE_SLOPE_k: HOLD_CREST_k is valid AND the final clamped deployed formation passes `_verify_final_layout`
       (`edge_margin_m=4.0`) AND sits meaningfully behind the ridge crest (`front_proj <= -8.0 m`).
-    - CLOSE_TO_MIDRANGE, ASSAULT: always geometrically available.
+    - CLOSE_TO_MIDRANGE: always geometrically available.
+    - ASSAULT: available unless `task == 'hold'` with own ranged fire (`own_ranged_n >= 2`) and NOT outranged by
+      the enemy (same rule as `battle_plan.py:248-265`, keeping at least 1 other plan legal).
     - OBLIQUE_LEFT / OBLIQUE_RIGHT (Astra #4 pure geometry mask — NEVER masked by ratio!):
       `len(melee) >= 5` AND final layout passes `_verify_final_layout` with 0 errors."""
     cands = fd.get("cands") or []
@@ -419,6 +423,25 @@ def legal_plans_for_names(
             legal.append(_verify_final_layout(placed_ob, G, own_zone, edge_margin_m=4.0))
         else:
             legal.append(False)
+
+    if (
+        str(task) == "hold"
+        and own_keys is not None
+        and en_keys is not None
+        and passports is not None
+        and "ASSAULT" in plan_names
+    ):
+        bp_chk = BP.assess_battle_plan(
+            [{"key": str(k)} for k in own_keys],
+            [{"key": str(k)} for k in en_keys],
+            passports,
+            task="hold",
+        )
+        outranged_pre = bp_chk.enemy_long_rng >= max(BP.LONG_RANGE_MIN_M, bp_chk.own_eff_rng + BP.OUTRANGE_DIFF_M)
+        if bp_chk.own_ranged_count >= BP.MIN_MIDRANGE_SHOOTERS and not outranged_pre:
+            a_idx = list(plan_names).index("ASSAULT")
+            if legal[a_idx] and sum(1 for v in legal if v) > 1:
+                legal[a_idx] = False
     return legal
 
 
@@ -428,12 +451,22 @@ def legal_s1_plans(
     own_zone: Dict[str, float],
     *,
     own_keys: Optional[Sequence[str]] = None,
+    en_keys: Optional[Sequence[str]] = None,
     passports: Optional[Dict[str, Any]] = None,
     anchor_info: Optional[Dict[str, Any]] = None,
+    task: str = "destroy",
 ) -> List[bool]:
-    """Geometry-only availability mask over the 8 S2 plans (`ACTIONS`)."""
+    """Geometry/role availability mask over the 8 S2 plans (`ACTIONS`)."""
     return legal_plans_for_names(
-        ACTIONS, fd, G, own_zone, own_keys=own_keys, passports=passports, anchor_info=anchor_info
+        ACTIONS,
+        fd,
+        G,
+        own_zone,
+        own_keys=own_keys,
+        en_keys=en_keys,
+        passports=passports,
+        anchor_info=anchor_info,
+        task=task,
     )
 
 
@@ -1386,7 +1419,9 @@ def generate_s1_scenes(
         n_find = min(max(len(own_k) - 1, 1), 10)
         fd = CR.find(G, oz, n_find)
         anc = _plan_anchor_info(fd, G, oz)
-        legal = legal_s1_plans(fd, G, oz, own_keys=own_k, passports=P.units, anchor_info=anc)
+        legal = legal_s1_plans(
+            fd, G, oz, own_keys=own_k, en_keys=en_k, passports=P.units, anchor_info=anc, task=arch["task"]
+        )
         feats = extract_s1_features(own_k, en_k, fd, G, oz, P.units, task=arch["task"], anchor_info=anc)
         en_script = random.Random(scene_seed + 99).choice(["ai_like", "human", "hold_shoot"])
         scenes.append({

@@ -572,7 +572,7 @@ class TacticChain:
                 self.o1_last_m_t = float(sec)
                 if self.o1_tracker is not None:
                     self.o1_tracker.note_maneuver(self.o1_last_m, float(sec))
-        self.op_level.sync_lm_verb(self.side, r, self.card, 0, f=f4)
+        self.op_level.sync_lm_verb(self.side, r, self.card, 0, f=f4, sec=float(sec))
 
         ranged_followed = O1B.step_o1_ranged_follow(
             self.op_level, self.side, r, self.card, 0, self.units, facts, exec_man=exec_man, sec=float(sec),
@@ -730,7 +730,7 @@ class TacticChain:
             op_reason = "melee_masked"
         if ptr is not None:
             self.op_level.apply(self.side, r, 0, ptr, f_en, self.units, sec, card=self.card)
-        self.op_level.sync_lm_verb(self.side, r, self.card, 0, f=f_en)
+        self.op_level.sync_lm_verb(self.side, r, self.card, 0, f=f_en, sec=float(sec))
         # Combined-arms cohesive shooter escort: advance Group 2 behind advancing/fighting infantry on LM/LR!
         ranged_followed = False
         cur_ord = self.op_level.order[0]
@@ -797,7 +797,7 @@ class TacticChain:
             self.next_tac = sec
         if sec >= self.next_tac:
             if self.op_level is not None and self.side.applied:
-                self.op_level.sync_lm_verb(self.side, r, self.card, 0)
+                self.op_level.sync_lm_verb(self.side, r, self.card, 0, sec=float(sec))
             tac = self.side.tick(r, self.card, self.bounds, now=float(sec))
             self.units.write(tac)
             ESC.apply_escort_facing(self.side, self.units)

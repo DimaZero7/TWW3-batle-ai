@@ -276,7 +276,7 @@ class StackController:
     def tick_tactic(self, st: S.State, raw: torch.Tensor) -> None:
         if self.wrap.applied:
             for b in range(self.level.B):
-                self.level.sync_lm_verb(self.wrap, raw, self.setup.card, b)
+                self.level.sync_lm_verb(self.wrap, raw, self.setup.card, b, sec=float(self.sec))
         self.wrap.tick(raw, self.setup.card, self.bounds, now=float(self.sec), sim=st)
         self.units.write(self.tac)
         if getattr(self.wrap, "escort_group", False) and getattr(self.wrap, "escort", None) is not None:
@@ -450,7 +450,7 @@ class BranchSnapshot:
         for name in (
             "skill", "tgt", "side", "approach", "born", "pace", "mt", "active", "mine", "target",
             "seed", "cx", "cz", "heading", "line", "rows", "cols", "tmask", "order",
-            "fr_on", "out", "last", "tile", "anchor", "lord_ok", "ranged_row",
+            "fr_on", "out", "last", "tile", "anchor", "lord_ok", "ranged_row", "lm_breakout",
         ):
             setattr(t, name, _slice_rg_tensor(getattr(t_src, name), B_src, G, idx))
         t.fr = {k: _slice_rg_tensor(v, B_src, G, idx) for k, v in t_src.fr.items()}

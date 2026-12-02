@@ -36,6 +36,7 @@ MOTION = ("own_v_mean", "own_v_max", "e_close_mean", "e_close_max", "e_v_mean", 
 PLACE_M = 1024.0      # (operative.json place_m: positions / 1024 m)
 SPEED_MS = 3.0        # (speeds / 3 m/s: the infantry's run, sim/config/units.json speed.run)
 LM_DESTROY_GAP_M = 75.0   # LM/sync_lm_verb keeps cohesive verb='hold' while real_gap > 75m; switches to 'destroy' <= 75m
+LM_STALL_MIN_AGE_S = 20.0  # Minimum age (s) of an LM order before a stopped G0 vs non-closing enemy switches to 'destroy'
 LS_CLOSE_DESTROY_GAP_M = 55.0  # Even under LS, never lock G0 in passive 'hold' once enemy closes <= 55m or in melee
 FAST_ENEMY_RUN_MS = 6.5   # Ignore isolated fast wolf-rats / light cav (run >= 6.5 m/s) unless no slow enemies remain
 
@@ -219,35 +220,88 @@ class Level:
         self.order[b] = {"skill": int(skill), "ptr": ptr, "zone": z_final, "goal": gl, "born": float(sec)}
         self.moved[b] = True
 
-    def sync_lm_verb(self, side, raw, card, b, f=None):
+    def sync_lm_verb(self, side, raw, card, b, f=None, sec=None):
         """Upgrade G0 verb from 'hold' -> 'destroy' whenever G0 is in melee (`g0_in_melee`) OR within close contact
-        (`real_gap <= 55m` even under `ptr == 'LS'`, or `real_gap <= 75m` for non-LS), where `real_gap` is the true 2D
-        physical distance from live standing G0 infantry to the nearest standing non-fast enemy main-body unit!
+        (`real_gap <= 55m` even under `ptr == 'LS'`, or `real_gap <= 75m` for non-LS), OR when `ptr == 'LM'` has
+        stalled after initial march (`order_age >= 20s`, G0 stopped: `own_v_max < still_ms` & no G0 `mv`, enemy not
+        closing: `e_close_max < comes_ms`, `real_gap > 75m`, e.g. cliff-shortened LM line).
         Keeps advancing infantry wall & 18m corridors intact in 'hold' all the way to 75m charge distance, and never
-        locks G0 in passive 'hold' once enemies close to <= 55m or enter melee."""
+        locks G0 in passive 'hold' once enemies close to <= 55m, enter melee, or LM stalls without contact."""
         from net.tactic import decide as DC
+        from net.tactic import side as TS
         o = self.order[b] if b < len(self.order) else None
         is_ls = isinstance(o, dict) and o.get("ptr") == "LS"
+        is_lm = isinstance(o, dict) and o.get("ptr") == "LM"
         tac = getattr(side, "tac", None)
         if tac is None:
             return False
         r0 = b * tac.G
         d_idx = DC.VERBS.index("destroy")
-        if float(tac.order[r0, d_idx].item()) > 0.5:
-            return False
         S = raw[b]
         I = TR.I
         ok = (S[:, I["alive"]] > 0) & ~(S[:, I["r"]] > 0) & ~(S[:, I["s"]] > 0)
-        g0_in_melee = bool((tac.mine[r0] & ok & (S[:, I["m"]] > 0)).any().item())
+        g0_ok = tac.mine[r0] & ok
+        g0_in_melee = bool((g0_ok & (S[:, I["m"]] > 0)).any().item())
+        if float(tac.order[r0, d_idx].item()) > 0.5:
+            if hasattr(tac, "lm_breakout") and bool(tac.lm_breakout[r0].item()):
+                if g0_in_melee or real_g0_enemy_gap(side, raw, card, b, visible=self.visible) <= 110.0:
+                    tac.lm_breakout[r0] = False
+            return False
+        lm_stalled = False
         if not g0_in_melee:
             real_gap = real_g0_enemy_gap(side, raw, card, b, visible=self.visible)
             if is_ls:
                 if real_gap > LS_CLOSE_DESTROY_GAP_M:
                     return False
             elif real_gap > LM_DESTROY_GAP_M:
-                return False
+                cur_sec = float(sec) if sec is not None else (
+                    float(f["sec"]) if isinstance(f, dict) and f.get("sec") is not None else None
+                )
+                if (
+                    is_lm
+                    and cur_sec is not None
+                    and math.isfinite(real_gap)
+                    and (cur_sec - float(o.get("born", 0.0))) >= LM_STALL_MIN_AGE_S
+                    and bool(g0_ok.any())
+                ):
+                    gc = geo_conf()
+                    still_ms = float(gc["still_ms"])
+                    comes_ms = float(gc["comes_ms"])
+                    vx = S[:, I["vx"]].float()
+                    vz = S[:, I["vz"]].float()
+                    sp = torch.sqrt(vx * vx + vz * vz)
+                    own_v_max = float(sp[g0_ok].max().item())
+                    own_mv_any = bool((S[g0_ok, I["mv"]] > 0).any().item())
+                    if (own_v_max < still_ms) and (not own_mv_any):
+                        own_side = int(round(float(S[g0_ok.nonzero()[0, 0], I["side"]].item())))
+                        foe = ok & (S[:, I["side"]].round().long() != own_side) & (S[:, I["side"]] > 0)
+                        if self.visible:
+                            foe = foe & (S[:, I["vis"]] > 0)
+                        if card is not None:
+                            lord = card[b, :, TS.LORD_CARD] > 0.5
+                            foe_nl = foe & ~lord
+                            if bool(foe_nl.any()):
+                                foe = foe_nl
+                        if bool(foe.any()):
+                            is_fast = S[:, I["run"]] >= (FAST_ENEMY_RUN_MS - 1e-4)
+                            if card is not None:
+                                is_fast = is_fast | (card[b, :, 5] >= (FAST_ENEMY_RUN_MS / 10.0) - 1e-4)
+                            foe_main = foe & ~is_fast
+                            en_use = foe_main if bool(foe_main.any()) else foe
+                            cx = S[g0_ok, I["x"]].float().mean()
+                            cz = S[g0_ok, I["z"]].float().mean()
+                            tx = cx - S[en_use, I["x"]].float()
+                            tz = cz - S[en_use, I["z"]].float()
+                            tn = torch.sqrt(tx * tx + tz * tz).clamp(min=1e-6)
+                            e_close = (vx[en_use] * tx + vz[en_use] * tz) / tn
+                            e_close_max = float(e_close.max().item())
+                            lm_stalled = e_close_max < comes_ms
+                if not lm_stalled:
+                    return False
         tac.order[r0, :len(DC.VERBS)] = 0.0
         tac.order[r0, d_idx] = 1.0
+        if hasattr(tac, "lm_breakout"):
+            tac.lm_breakout[r0] = bool(lm_stalled)
         if getattr(side, "groups0", None) is not None:
             side.groups0.verb[b, 0] = d_idx
         if isinstance(o, dict):

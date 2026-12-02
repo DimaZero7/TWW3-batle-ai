@@ -98,6 +98,7 @@ class Tacticians:
         self.view_ranged = None
         self.lord_ok = torch.zeros(R, dtype=torch.bool, device=device)   # (an anchored row may target the enemy lord)
         self.ranged_row = torch.zeros(R, dtype=torch.bool, device=device)
+        self.lm_breakout = torch.zeros(R, dtype=torch.bool, device=device)  # (Fix A: stalled-LM destroy breakout >110m)
         self.by_battle = False                 # (View.idx by battle: tactic/side.Side group mode sets it)
 
     def _lcount(self, name, bi, v):
@@ -147,6 +148,7 @@ class Tacticians:
         o[torch.arange(self.R, device=self.dev), vb] = 1.0
         o[torch.arange(self.R, device=self.dev), len(DC.VERBS) + pc] = 1.0
         self.order = torch.where(t[:, None], o, self.order)
+        self.lm_breakout = torch.where(t, torch.zeros_like(self.lm_breakout), self.lm_breakout)
         self.fr_on = self.fr_on & ~fresh[:, None]
         self.out = self.out & ~fresh[:, None]
         # (the orders in force start anew with the frames; a move of the same members keeps them)
@@ -328,10 +330,15 @@ class Tacticians:
                         S[..., TR.I["front"]], S[..., TR.I["depth"]],
                     )
                     is_destroy_row = self.order[idx, DC.VERBS.index("destroy")] > 0.5  # [r]
+                    is_breakout_row = is_destroy_row & self.lm_breakout[idx]           # [r]
                     max_leash_d = torch.where(
-                        is_destroy_row,
-                        torch.full_like(is_destroy_row, 110.0, dtype=gap_mat.dtype),
-                        torch.full_like(is_destroy_row, 60.0, dtype=gap_mat.dtype),
+                        is_breakout_row,
+                        torch.full_like(is_destroy_row, 400.0, dtype=gap_mat.dtype),
+                        torch.where(
+                            is_destroy_row,
+                            torch.full_like(is_destroy_row, 110.0, dtype=gap_mat.dtype),
+                            torch.full_like(is_destroy_row, 60.0, dtype=gap_mat.dtype),
+                        ),
                     )                                                                  # [r]
                     if bool(att_l.any()):
                         tc_l = order["tgt"].clamp(min=0)
