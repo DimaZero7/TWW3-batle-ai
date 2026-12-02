@@ -1198,3 +1198,138 @@ def repair_g2_cliff_split(
             overrides[uid] = (nx, nz)
 
     return overrides
+
+
+def is_slot_laterally_covered(
+    sh_s: float,
+    sh_f: float,
+    sh_hd: float,
+    g0_sf: Sequence[Tuple[float, float, float, float]],
+    *,
+    lat_margin_m: float = 14.0,
+    min_edge_clear_m: float = 6.0,
+) -> bool:
+    """True iff shooter slot `(sh_s, sh_f)` (half-depth `sh_hd`) is laterally covered behind live `G0` infantry
+    `g0_sf = [(g_s, g_f, g_hw, g_hd), ...]` along the combat forward axis:
+      1. At least one live `G0` unit lies within lateral cover reach `|g_s - sh_s| <= g_hw + lat_margin_m`
+         (covers both direct rear slots and 18 m direct-fire corridors, while rejecting unguarded flank overhang).
+      2. At least one such laterally-covering `G0` unit has its rear edge `(g_f - g_hd)` strictly ahead of
+         the shooter's front edge `(sh_f + sh_hd)` by `>= min_edge_clear_m`."""
+    if not g0_sf:
+        return False
+    sh_front = float(sh_f) + float(sh_hd)
+    for g_s, g_f, g_hw, g_hd in g0_sf:
+        if abs(float(g_s) - float(sh_s)) <= float(g_hw) + float(lat_margin_m):
+            if (float(g_f) - float(g_hd)) - sh_front >= float(min_edge_clear_m):
+                return True
+    return False
+
+
+def nudge_displaced_shooter(
+    ux0: float,
+    uz0: float,
+    hs_u: float,
+    hf_u: float,
+    g0_boxes: Sequence[Tuple[float, float, float, float]],
+    other_boxes: Sequence[Tuple[float, float, float, float]],
+    own_zone: Dict[str, float],
+    is_blocked: Any,
+    *,
+    edge_pad: float = 4.0,
+    min_clearances: Sequence[float] = (36.0, 25.0, 12.0),
+    lat_margin_m: float = 14.0,
+    min_edge_clear_m: float = 8.0,
+) -> Optional[Tuple[float, float]]:
+    """Shared sim+bridge local cliff/rock avoidance ONLY for a displaced `G2` shooter whose initial slot
+    is blocked/OOB inside `own_zone`:
+      - Searches passable, in-zone, non-overlapping slots that lie:
+        1) within `G0`'s covered lateral flank span `[g0_s_lo, g0_s_hi]`,
+        2) laterally covered behind the local `G0` front (`is_slot_laterally_covered`), and
+        3) closest to the original shooter row depth & lateral slot (penalizing forward protrusion).
+      - Tries clearance tiers in `min_clearances` (`36 m -> 25 m -> 12 m`) with rectangle non-overlap checks.
+      - Returns `(nx, nz)` or `None` (caller falls back to legacy passable nudge only if even 12 m finds nothing)."""
+    if not g0_boxes:
+        return None
+    zx, zz = float(own_zone["x"]), float(own_zone["z"])
+    zrad = math.radians(float(own_zone["b"]))
+    cz, sz = math.cos(zrad), math.sin(zrad)
+    s_lim = float(own_zone["front"]) / 2.0 - float(edge_pad) - float(hs_u)
+    f_lim = float(own_zone["depth"]) / 2.0 - float(edge_pad) - float(hf_u)
+    if s_lim <= 0.0 or f_lim <= 0.0:
+        return None
+
+    s0 = (float(ux0) - zx) * cz - (float(uz0) - zz) * sz
+    f0 = (float(ux0) - zx) * sz + (float(uz0) - zz) * cz
+
+    g0_sf: List[Tuple[float, float, float, float]] = []
+    for gx, gz, g_hs, g_hf in g0_boxes:
+        gs = (float(gx) - zx) * cz - (float(gz) - zz) * sz
+        gf = (float(gx) - zx) * sz + (float(gz) - zz) * cz
+        g0_sf.append((gs, gf, float(g_hs), float(g_hf)))
+    g0_s_lo = min(gs - g_hs for gs, _, g_hs, _ in g0_sf)
+    g0_s_hi = max(gs + g_hs for gs, _, g_hs, _ in g0_sf)
+
+    oth_sf: List[Tuple[float, float, float, float]] = []
+    for ox, oz, o_hs, o_hf in other_boxes:
+        os_l = (float(ox) - zx) * cz - (float(oz) - zz) * sz
+        of_l = (float(ox) - zx) * sz + (float(oz) - zz) * cz
+        oth_sf.append((os_l, of_l, float(o_hs), float(o_hf)))
+
+    ds_grid = (0.0, -10.0, 10.0, -20.0, 20.0, -30.0, 30.0, -40.0, 40.0, -50.0, 50.0, -60.0, 60.0, -70.0, 70.0, -80.0, 80.0)
+    df_grid = (0.0, -10.0, 10.0, -20.0, 20.0, -30.0, 30.0, -40.0, 40.0, -50.0, -60.0)
+    anchors_s = [s0]
+    s_clamped = max(g0_s_lo, min(g0_s_hi, s0))
+    if abs(s_clamped - s0) > 1.0:
+        anchors_s.append(s_clamped)
+
+    seen = set()
+    cands: List[Tuple[float, float, float, float, float]] = []
+    for sa in anchors_s:
+        for df in df_grid:
+            fc = f0 + df
+            if abs(fc) > f_lim:
+                continue
+            for ds in ds_grid:
+                sc = sa + ds
+                if abs(sc) > s_lim:
+                    continue
+                if sc < g0_s_lo - 1e-6 or sc > g0_s_hi + 1e-6:
+                    continue
+                key = (round(sc, 2), round(fc, 2))
+                if key in seen:
+                    continue
+                seen.add(key)
+                if not is_slot_laterally_covered(
+                    sc, fc, float(hf_u), g0_sf,
+                    lat_margin_m=lat_margin_m, min_edge_clear_m=min_edge_clear_m,
+                ):
+                    continue
+                nx = zx + sc * cz + fc * sz
+                nz = zz - sc * sz + fc * cz
+                if is_blocked(nx, nz):
+                    continue
+                fwd_pen = 500.0 if (fc > f0 + 4.0) else 0.0
+                cost = (sc - s0) ** 2 + 2.5 * (fc - f0) ** 2 + fwd_pen
+                cands.append((cost, sc, fc, nx, nz))
+
+    if not cands:
+        return None
+    cands.sort(key=lambda t: t[0])
+
+    hs_f, hf_f = float(hs_u), float(hf_u)
+    for min_d in min_clearances:
+        min_d2 = float(min_d) * float(min_d)
+        for _, sc, fc, nx, nz in cands:
+            ok = True
+            for os_l, of_l, o_hs, o_hf in oth_sf:
+                ds_o = sc - os_l
+                df_o = fc - of_l
+                if (ds_o * ds_o + df_o * df_o) < min_d2:
+                    ok = False
+                    break
+                if abs(ds_o) < (hs_f + o_hs + 2.0) and abs(df_o) < (hf_f + o_hf + 2.0):
+                    ok = False
+                    break
+            if ok:
+                return (float(nx), float(nz))
+    return None

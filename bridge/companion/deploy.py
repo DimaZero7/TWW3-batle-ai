@@ -1044,24 +1044,46 @@ class StrategistS3:
                         if not nav_map.is_blocked_pt(ux0, uz0, r_m=0.0, margin=4.0):
                             continue
                         placed_ok = False
-                        for min_d2 in (1296.0, 625.0, 144.0):
-                            for _, ds, df in nudge_steps:
-                                nx = ux0 + ds * cz_z + df * sz_z
-                                nz = uz0 - ds * sz_z + df * cz_z
-                                sl = (nx - zx0) * cz_z - (nz - zz0) * sz_z
-                                fl = (nx - zx0) * sz_z + (nz - zz0) * cz_z
-                                if abs(sl) > hs_n or abs(fl) > hf_n:
-                                    continue
-                                if nav_map.is_blocked_pt(nx, nz, r_m=2.0, margin=8.0):
-                                    continue
-                                if any((nx - op[0]) ** 2 + (nz - op[1]) ** 2 < min_d2
-                                       for onm, op in places.items() if onm != nm):
-                                    continue
-                                places[nm] = (nx, nz, ub0, uw0)
+                        if nm in g2_names:
+                            # Displaced G2 shooter: search covered passable slot behind local G0 front within
+                            # G0 flank span & closest to original row depth (36m -> 25m -> 12m with non-overlap).
+                            def _box_hf_hs(u_nm, p_tup):
+                                px_, pz_, pb_, pw_ = p_tup
+                                db_ = math.radians(float(pb_) - zb)
+                                d_half_ = 1.0 if u_nm.endswith("_lord") else 4.0
+                                hs_ = 0.5 * float(pw_) * abs(math.cos(db_)) + d_half_ * abs(math.sin(db_))
+                                hf_ = 0.5 * float(pw_) * abs(math.sin(db_)) + d_half_ * abs(math.cos(db_))
+                                return (float(px_), float(pz_), hs_, hf_)
+
+                            _, _, hs_u, hf_u = _box_hf_hs(nm, places[nm])
+                            g0_b = [_box_hf_hs(gn, places[gn]) for gn in g0_names if gn in places]
+                            oth_b = [_box_hf_hs(onm, op) for onm, op in places.items() if onm != nm]
+                            cov_pt = FM.nudge_displaced_shooter(
+                                ux0, uz0, hs_u, hf_u, g0_b, oth_b, own_zone, _is_blk_pt,
+                                edge_pad=edge_pad + 2.0, min_clearances=(36.0, 25.0, 12.0),
+                            )
+                            if cov_pt is not None:
+                                places[nm] = (cov_pt[0], cov_pt[1], ub0, uw0)
                                 placed_ok = True
-                                break
-                            if placed_ok:
-                                break
+                        if not placed_ok:
+                            for min_d2 in (1296.0, 625.0, 144.0):
+                                for _, ds, df in nudge_steps:
+                                    nx = ux0 + ds * cz_z + df * sz_z
+                                    nz = uz0 - ds * sz_z + df * cz_z
+                                    sl = (nx - zx0) * cz_z - (nz - zz0) * sz_z
+                                    fl = (nx - zx0) * sz_z + (nz - zz0) * cz_z
+                                    if abs(sl) > hs_n or abs(fl) > hf_n:
+                                        continue
+                                    if nav_map.is_blocked_pt(nx, nz, r_m=2.0, margin=8.0):
+                                        continue
+                                    if any((nx - op[0]) ** 2 + (nz - op[1]) ** 2 < min_d2
+                                           for onm, op in places.items() if onm != nm):
+                                        continue
+                                    places[nm] = (nx, nz, ub0, uw0)
+                                    placed_ok = True
+                                    break
+                                if placed_ok:
+                                    break
                 # Step 3: if any G2 shooter is STILL separated from G0 by an impassable cliff wall or >15m below G0,
                 # nudge ONLY those G2 shooters onto the clear side of the cliff (>= 18m behind G0, inside own_zone)!
                 rem_sp, rem_lw = _split_low_p(places)

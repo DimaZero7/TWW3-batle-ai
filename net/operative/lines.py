@@ -211,7 +211,16 @@ class Level:
             skill = SKILLS.index("hold")
         else:
             raise ValueError(ptr)
-        g._apply(side, raw, b, zone, units, frames, verb=verb, allow_ranged_retire=(ptr == "LS"))
+        prev_ord = self.order[b] if b < len(self.order) else None
+        prev_ptr = prev_ord.get("ptr") if isinstance(prev_ord, dict) else None
+        preserve_g2 = (ptr == "L0") or (
+            ptr == "LM" and ((prev_ptr == "deploy") or (prev_ord is None and not self.moved[b]))
+        )
+        g._apply(
+            side, raw, b, zone, units, frames, verb=verb,
+            allow_ranged_retire=(ptr == "LS"),
+            preserve_g2_world_slots=preserve_g2,
+        )
         goal = g.goal[b]
         gl = (float(goal[0]), float(goal[1])) if goal is not None else (float(fc["C"][0]), float(fc["C"][1]))
         # Record actual clamped G0 zone from tac (in case rear-border guard shifted G0 forward to keep G2 behind!)

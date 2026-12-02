@@ -4125,21 +4125,348 @@ def test_v4_wide_deploy_and_max_tiles(tmp_path):
     assert m_br["g2_w"] >= 220.0 and m_br["blocked"] == 0, f"Bridge G2 width/blocked failed: {m_br}"
 
 
+def test_v5_l0_double_stop_brace_preserves_g2():
+    """Astra v5 Fix 1 & 2 regression:
+      1. Two consecutive `L0` (`STOP_BRACE`) calls preserve world targets (`units.area`, `tac.cx/cz/heading`,
+         `tac.fr`) of all safe `G2` slots bit-for-bit, even when enemy is outside firing range or heading rotates
+         (where `_g2_should_freeze` returns False).
+      2. If ONE `G2` slot is unsafe (ahead of local G0 cover OR on a blocked cell via `nav`-only with `blocked=None`),
+         `L0` repairs ONLY that 1 unsafe slot behind cover / off the obstacle while preserving world targets of all
+         other safe `G2` slots bit-for-bit."""
+    import numpy as np
+    from net.common import branch_rollout as BR
+    from net.operative import nav as NAV
+    from sim import params as PR
+
+    P = PR.load()
+    tac_p = _load_tac_player("cpu")
+    st, card, maps = BR.build_showcase_batch(1, per_side=20, map_name="ksl_plains_01", P=P, device="cpu", attacker=1)
+    u = st.u
+    own = (u["side"][0] == 1) & (u["men"][0] > 0)
+    sh = own & (u["range"][0] > 0)
+    mel = own & ~sh & ~u["lord"][0]
+    en = (u["side"][0] == 2) & (u["men"][0] > 0)
+
+    mel_sl = mel.nonzero()[:, 0].tolist()
+    sh_sl = sh.nonzero()[:, 0].tolist()
+    en_sl = en.nonzero()[:, 0].tolist()
+    # Deploy G0 at x=-120 (facing east 90 deg), G2 staggered behind at x=-155..-180, enemy far southeast (out of range!)
+    for k, i in enumerate(mel_sl):
+        u["x"][0, i] = -120.0 + (8.0 if k % 2 == 0 else -12.0)
+        u["z"][0, i] = (k - (len(mel_sl) - 1) / 2.0) * 32.0
+    for k, i in enumerate(sh_sl):
+        u["x"][0, i] = -155.0 if k < 5 else -182.0
+        u["z"][0, i] = ((k if k < 5 else (k - 5)) - 2.0) * 40.0
+    for k, i in enumerate(en_sl):
+        u["x"][0, i] = 160.0
+        u["z"][0, i] = -80.0 + (k - len(en_sl) / 2.0) * 14.0
+    u["b"][0, own] = 90.0
+    u["vis"][0, en] = True
+
+    ctrl = BR.StackController(st, card, P, tac_p, att=[1], map_names=maps, visible=True)
+    raw = ctrl.seer.raw(st)
+    ctrl.tick_tactic(st, raw)
+    g2_sl = ctrl.tac.mine[2].nonzero()[:, 0].tolist()
+    assert len(g2_sl) >= 6
+
+    def _g2_world():
+        return {
+            j: (float(ctrl.units.area["x"][0, j].item()), float(ctrl.units.area["z"][0, j].item()))
+            for j in g2_sl
+        }
+
+    # Align G2 frames cleanly to their deployed world slots before L0
+    cx2_0, cz2_0 = float(ctrl.tac.cx[2].item()), float(ctrl.tac.cz[2].item())
+    h2_0 = float(ctrl.tac.heading[2].item())
+    hr2_0 = math.radians(h2_0)
+    c2_0, s2_0 = math.cos(hr2_0), math.sin(hr2_0)
+    for j in g2_sl:
+        dx, dz = float(u["x"][0, j].item()) - cx2_0, float(u["z"][0, j].item()) - cz2_0
+        ctrl.tac.fr["s"][2, j] = dx * c2_0 - dz * s2_0
+        ctrl.tac.fr["f"][2, j] = dx * s2_0 + dz * c2_0
+        ctrl.tac.fr_on[2, j] = True
+    ctrl.units.write(ctrl.tac)
+    w_before = _g2_world()
+
+    # Two consecutive L0 calls (t=20s, t=30s) -> world targets & G2 zone state stay bit-exact!
+    for sec_t in (20.0, 30.0):
+        f_l0 = ctrl.level.facts(ctrl.wrap, raw, card, 0, sec_t)
+        assert f_l0 is not None
+        ctrl.level.apply(ctrl.wrap, raw, 0, "L0", f_l0, ctrl.units, sec_t, card=card)
+        w_after = _g2_world()
+        assert abs(float(ctrl.tac.cx[2].item()) - cx2_0) < 1e-4
+        assert abs(float(ctrl.tac.cz[2].item()) - cz2_0) < 1e-4
+        assert abs(float(ctrl.tac.heading[2].item()) - h2_0) < 1e-4
+        for j in g2_sl:
+            d_j = math.hypot(w_after[j][0] - w_before[j][0], w_after[j][1] - w_before[j][1])
+            assert d_j < 1e-3, f"L0 at t={sec_t}s moved safe G2 slot {j} by {d_j:.2f}m!"
+
+    # Case 2a: 1 slot protrudes ahead of G0 cover -> ONLY that slot is repaired; all others stay bit-exact!
+    bad_j = g2_sl[0]
+    dx_bad, dz_bad = (-95.0) - cx2_0, (0.0) - cz2_0  # x=-95 is +25m AHEAD of G0 at x=-120!
+    ctrl.tac.fr["s"][2, bad_j] = dx_bad * c2_0 - dz_bad * s2_0
+    ctrl.tac.fr["f"][2, bad_j] = dx_bad * s2_0 + dz_bad * c2_0
+    ctrl.units.write(ctrl.tac)
+    w_pre_rep = _g2_world()
+    f_l0_rep = ctrl.level.facts(ctrl.wrap, raw, card, 0, 40.0)
+    ctrl.level.apply(ctrl.wrap, raw, 0, "L0", f_l0_rep, ctrl.units, 40.0, card=card)
+    w_post_rep = _g2_world()
+    assert w_post_rep[bad_j][0] < -130.0, f"Unsafe protruding slot {bad_j} not pulled behind G0: {w_post_rep[bad_j]}"
+    for j in g2_sl:
+        if j == bad_j:
+            continue
+        d_j = math.hypot(w_post_rep[j][0] - w_pre_rep[j][0], w_post_rep[j][1] - w_pre_rep[j][1])
+        assert d_j < 1e-3, f"Safe G2 slot {j} moved by {d_j:.2f}m when repairing only slot {bad_j}!"
+
+    # Case 2b: `blocked=None` + `nav`-only with 1 blocked boulder under slot `blk_j` -> ONLY `blk_j` moves off rock!
+    blk_j = g2_sl[1]
+    bx, bz = w_post_rep[blk_j]
+    grid = np.zeros((257, 257), dtype=np.uint8)
+    ix = int(round((bx - (-512.0)) / 4.0))
+    iz = int(round((bz - (-512.0)) / 4.0))
+    grid[max(0, iz - 2):iz + 3, max(0, ix - 2):ix + 3] = 1
+    nav_only = NAV.NavMap(blocked=(grid, -512.0, -512.0, 4.0), heights=None)
+    ctrl.level.blocked[0] = None
+    ctrl.level.nav[0] = nav_only
+    f_l0_blk = ctrl.level.facts(ctrl.wrap, raw, card, 0, 50.0)
+    ctrl.level.apply(ctrl.wrap, raw, 0, "L0", f_l0_blk, ctrl.units, 50.0, card=card)
+    w_post_blk = _g2_world()
+    assert not nav_only.is_blocked_pt(w_post_blk[blk_j][0], w_post_blk[blk_j][1], r_m=6.0, margin=32.0), (
+        f"nav-only L0 left slot {blk_j} on blocked rock at {w_post_blk[blk_j]}"
+    )
+    for j in g2_sl:
+        if j == blk_j:
+            continue
+        d_j = math.hypot(w_post_blk[j][0] - w_post_rep[j][0], w_post_blk[j][1] - w_post_rep[j][1])
+        assert d_j < 1e-3, f"Safe G2 slot {j} moved by {d_j:.2f}m when repairing nav-blocked slot {blk_j}!"
 
 
+def test_v5_opening_lm_preserves_g2_and_follows():
+    """Astra v5 Fix 3 regression (mirrors `20261202-185152` on `gen_mountains_01`):
+      - East-side Skaven ASSAULT deployed at `272.8125 deg` rotating to `~309.1 deg` toward NW enemy on opening
+        `deploy -> LM` through `Level.apply`.
+      - Even though `own_grun_sl_1` at `(168.6, 38.62)` projects ~67 m AHEAD of global `q25(G0)-4` along `309.1 deg`,
+        its laterally nearest live `G0` infantry sits ~55 m ahead of it -> ALL 6 G2 slots keep their EXACT world
+        targets (ZERO backward fling `168.6 -> 253.7`!).
+      - Then when `G0` actually marches `+90 m` forward, `follow_ranged_on_lm` returns True and advances G2 behind G0."""
+    from net.common import branch_rollout as BR
+    from sim import params as PR
+
+    P = PR.load()
+    tac_p = _load_tac_player("cpu")
+    st, card, maps = BR.build_showcase_batch(1, per_side=20, map_name="gen_mountains_01", P=P, device="cpu", attacker=1)
+    u = st.u
+    own = (u["side"][0] == 1) & (u["men"][0] > 0)
+    sh = own & (u["range"][0] > 0)
+    mel = own & ~sh & ~u["lord"][0]
+    en = (u["side"][0] == 2) & (u["men"][0] > 0)
+
+    # Exact 185152 east-side infantry + 6-shooter layout facing 272.8125 deg (west)
+    g0_coords_185152 = [
+        (107.47, -186.65), (109.53, -144.70), (111.60, -102.75), (113.66, -60.80),
+        (115.72, -18.85), (118.17, 31.09), (120.23, 73.04), (122.29, 114.99),
+        (124.35, 156.94), (136.47, -167.05),
+    ]
+    g2_coords_185152 = [
+        (160.36, -129.17),  # slinger_1
+        (163.11, -73.24),   # nrun_1
+        (165.85, -17.31),   # nrun_2
+        (168.60, 38.62),    # grun_sl_1 (the 168.6 -> 253.7 victim!)
+        (171.35, 94.56),    # slinger_2
+        (140.92, 4.94),     # grun_1 (corridor shooter)
+    ]
+    mel_sl = mel.nonzero()[:, 0].tolist()
+    sh_sl = sh.nonzero()[:, 0].tolist()
+    en_sl = en.nonzero()[:, 0].tolist()
+
+    for k, i in enumerate(mel_sl):
+        gx, gz = g0_coords_185152[k % len(g0_coords_185152)]
+        u["x"][0, i] = gx
+        u["z"][0, i] = gz
+    for k, i in enumerate(sh_sl):
+        sx, sz = g2_coords_185152[k % len(g2_coords_185152)]
+        u["x"][0, i] = sx
+        u["z"][0, i] = sz
+        if k >= len(g2_coords_185152):
+            u["men"][0, i] = 0  # keep exact 6 alive shooters matching 185152
+    # Place enemy NW so heading rotates from 272.8125 deg -> ~309.1 deg!
+    for k, i in enumerate(en_sl):
+        u["x"][0, i] = -125.0 + (k % 3) * 14.0
+        u["z"][0, i] = 195.0 + (k - len(en_sl) / 2.0) * 12.0
+    u["b"][0, own] = 272.8125
+    u["vis"][0, en] = True
+
+    ctrl = BR.StackController(st, card, P, tac_p, att=[1], map_names=maps, visible=True)
+    raw0 = ctrl.seer.raw(st)
+    ctrl.tick_tactic(st, raw0)
+
+    g2_alive = [j for j in ctrl.tac.mine[2].nonzero()[:, 0].tolist() if int(u["men"][0, j].item()) > 0]
+    assert len(g2_alive) == 6
+    # Anchor G2 frames exactly to their deployed 185152 world positions at heading 272.8125
+    ctrl.tac.heading[2] = 272.8125
+    ctrl.wrap.groups0.heading[0, 2] = 272.8125
+    cx2_0, cz2_0 = float(ctrl.tac.cx[2].item()), float(ctrl.tac.cz[2].item())
+    hr2_0 = math.radians(272.8125)
+    c2_0, s2_0 = math.cos(hr2_0), math.sin(hr2_0)
+    for j in g2_alive:
+        dx, dz = float(u["x"][0, j].item()) - cx2_0, float(u["z"][0, j].item()) - cz2_0
+        ctrl.tac.fr["s"][2, j] = dx * c2_0 - dz * s2_0
+        ctrl.tac.fr["f"][2, j] = dx * s2_0 + dz * c2_0
+        ctrl.tac.fr_on[2, j] = True
+    ctrl.units.write(ctrl.tac)
+    w_deploy = {j: (float(ctrl.units.area["x"][0, j].item()), float(ctrl.units.area["z"][0, j].item())) for j in g2_alive}
+    grun_sl_idx = min(g2_alive, key=lambda j: math.hypot(w_deploy[j][0] - 168.60, w_deploy[j][1] - 38.62))
+
+    # Opening deploy -> LM through Level.apply (heading rotates 272.8 -> ~309 deg!)
+    f0 = ctrl.level.facts(ctrl.wrap, raw0, card, 0, 0.0)
+    assert f0 is not None and ctrl.level.order[0]["ptr"] == "deploy"
+    h_rot = abs((float(f0["fc"]["h"]) - 272.8125 + 180.0) % 360.0 - 180.0)
+    assert 25.0 <= h_rot <= 50.0, f"Expected ~36 deg heading rotation like 185152, got {h_rot:.1f} deg"
+
+    ctrl.level.apply(ctrl.wrap, raw0, 0, "LM", f0, ctrl.units, 0.0, card=card)
+    w_after_lm = {j: (float(ctrl.units.area["x"][0, j].item()), float(ctrl.units.area["z"][0, j].item())) for j in g2_alive}
+    for j in g2_alive:
+        shift_j = math.hypot(w_after_lm[j][0] - w_deploy[j][0], w_after_lm[j][1] - w_deploy[j][1])
+        assert shift_j < 1e-3, (
+            f"Opening deploy->LM flung safe G2 slot {j} from {w_deploy[j]} to {w_after_lm[j]} (shift={shift_j:.1f}m)!"
+        )
+    assert abs(w_after_lm[grun_sl_idx][0] - 168.60) < 0.5, f"grun_sl_1 moved off 168.6: {w_after_lm[grun_sl_idx]}"
+
+    # Same-cycle follow_ranged_on_lm at t=0 must NOT fling G2 backwards before G0 moves!
+    ctrl.level.geo.blocked = ctrl.level.blocked[0]
+    ctrl.level.geo.nav = ctrl.level.nav[0]
+    assert ctrl.level.geo.follow_ranged_on_lm(
+        ctrl.wrap, raw0, card, 0, ctrl.units, own_rng=70.0, visible=True, sec=0.0,
+    ) is False
+
+    # Now G0 marches +140 m toward NW enemy -> follow_ranged_on_lm advances G2 smoothly behind G0!
+    g0_sl = ctrl.tac.mine[0].nonzero()[:, 0].tolist()
+    h_m = math.radians(float(f0["fc"]["h"]))
+    dx_m, dz_m = 140.0 * math.sin(h_m), 140.0 * math.cos(h_m)
+    for i in g0_sl:
+        u["x"][0, i] = float(u["x"][0, i].item()) + dx_m
+        u["z"][0, i] = float(u["z"][0, i].item()) + dz_m
+    raw20 = ctrl.seer.raw(st)
+    followed = ctrl.level.geo.follow_ranged_on_lm(
+        ctrl.wrap, raw20, card, 0, ctrl.units, own_rng=70.0, visible=True, sec=20.0,
+    )
+    assert followed is True, "follow_ranged_on_lm must advance G2 once G0 actually moves forward!"
+    mean_x0 = sum(w_deploy[j][0] for j in g2_alive) / len(g2_alive)
+    mean_z0 = sum(w_deploy[j][1] for j in g2_alive) / len(g2_alive)
+    mean_x1 = sum(float(ctrl.units.area["x"][0, j].item()) for j in g2_alive) / len(g2_alive)
+    mean_z1 = sum(float(ctrl.units.area["z"][0, j].item()) for j in g2_alive) / len(g2_alive)
+    prog_fwd = (mean_x1 - mean_x0) * math.sin(h_m) + (mean_z1 - mean_z0) * math.cos(h_m)
+    assert prog_fwd > 25.0, (
+        f"Expected G2 to advance forward along h_m behind G0: prog={prog_fwd:.1f}m "
+        f"(({mean_x0:.1f},{mean_z0:.1f}) -> ({mean_x1:.1f},{mean_z1:.1f}))"
+    )
 
 
+def test_v5_mountain_oblique_left_deploy_cover(tmp_path):
+    """Astra v5 Fix 4 regression (reproduces `20261202-184754` on real `gen_mountains_01` `passable.npz`):
+      - Empire 10+9+lord under `OBLIQUE_LEFT` in BOTH `bridge/companion/deploy.py` AND `net/strategist/s1_branch.py`:
+        * `blocked == 0`, `errors == 0` (zero overlaps / OOB),
+        * EVERY shooter lies strictly inside `G0`'s covered lateral flank span AND laterally covered behind local
+          `G0` front (`FM.is_slot_laterally_covered`), including displaced `own_xbow_1` and `own_xbow_4`
+          (never flung to `(-134.84, -67.39)` ahead/outside `own_sword_2`!).
+      - `brt_hills_01` (`CLOSE_TO_MIDRANGE` and `OBLIQUE_RIGHT`) remains completely clean & wide."""
+    from bridge.companion import deploy as DP
+    from net.common import formation as FM
+    from net.strategist import crest as CR
+    from net.strategist import s1_branch as S1B
+    from sim.params import load as load_params
 
+    P = load_params()
+    emp_keys = [
+        "wh_main_emp_cha_general_0",
+        "wh_main_emp_inf_spearmen_1", "wh_main_emp_inf_spearmen_1",
+        "wh_main_emp_inf_swordsmen", "wh_main_emp_inf_swordsmen",
+        "wh_main_emp_inf_greatswords", "wh_main_emp_inf_greatswords", "wh_main_emp_inf_greatswords",
+        "wh_main_emp_inf_halberdiers", "wh_main_emp_inf_halberdiers", "wh_main_emp_inf_halberdiers",
+        "wh_main_emp_inf_handgunners", "wh_main_emp_inf_handgunners", "wh_main_emp_inf_handgunners",
+        "wh2_dlc13_emp_inf_huntsmen_0", "wh2_dlc13_emp_inf_huntsmen_0",
+        "wh_main_emp_inf_crossbowmen", "wh_main_emp_inf_crossbowmen",
+        "wh_main_emp_inf_crossbowmen", "wh_main_emp_inf_crossbowmen",
+    ]
+    oz_m, _ = S1B.map_zones("gen_mountains_01")
+    G_m = CR.ground("gen_mountains_01")
+    fd_m = CR.find(G_m, oz_m, 10)
+    anc_m = S1B._plan_anchor_info(fd_m, G_m, oz_m)
 
+    def _is_ranged(k):
+        return float(((P.units.get(k) or {}).get("missile") or {}).get("range_m") or 0.0) > 0.0
 
+    def _verify_cover(label, units_list, oz, G):
+        zx, zz, zb = float(oz["x"]), float(oz["z"]), math.radians(float(oz["b"]))
+        cz, sz = math.cos(zb), math.sin(zb)
+        g0_sf, g2_sf = [], []
+        n_blk = 0
+        for u in units_list:
+            ux, uz, uw = float(u["x"]), float(u["z"]), float(u["width"])
+            if int(CR._node(G, "blk", ux, uz)) != 0:
+                n_blk += 1
+            if u.get("general", False):
+                continue
+            sl = (ux - zx) * cz - (uz - zz) * sz
+            fl = (ux - zx) * sz + (uz - zz) * cz
+            if _is_ranged(u["key"]):
+                g2_sf.append((u.get("name", u["key"]), sl, fl, 0.5 * uw, 4.0))
+            else:
+                g0_sf.append((sl, fl, 0.5 * uw, 4.0))
+        assert n_blk == 0, f"{label}: expected blocked == 0, got {n_blk}"
+        assert len(g0_sf) == 10 and len(g2_sf) == 9, f"{label}: unexpected counts g0={len(g0_sf)}, g2={len(g2_sf)}"
+        g0_s_lo = min(gs - ghw for gs, _, ghw, _ in g0_sf)
+        g0_s_hi = max(gs + ghw for gs, _, ghw, _ in g0_sf)
+        for nm, sh_s, sh_f, _, sh_hd in g2_sf:
+            assert g0_s_lo - 1e-3 <= sh_s <= g0_s_hi + 1e-3, (
+                f"{label}: shooter {nm} s={sh_s:.1f} outside G0 flank span [{g0_s_lo:.1f}, {g0_s_hi:.1f}]!"
+            )
+            assert FM.is_slot_laterally_covered(sh_s, sh_f, sh_hd, g0_sf, lat_margin_m=14.0, min_edge_clear_m=8.0), (
+                f"{label}: shooter {nm} at (s={sh_s:.1f}, f={sh_f:.1f}) NOT covered behind local G0 front!"
+            )
 
+    # 1. Sim path (s1_branch._deploy_plan_units)
+    pl_sim = S1B._deploy_plan_units(emp_keys, P.units, oz_m, fd_m["centre"], "OBLIQUE_LEFT", anchor_info=anc_m, G=G_m)
+    _verify_cover("sim gen_mountains_01 OBLIQUE_LEFT", pl_sim, oz_m, G_m)
 
+    # 2. Bridge path (deploy.py) with OBLIQUE_LEFT forced (exact 184754 roster & map)
+    net_ol = S1B.StratBranchNet(in_dim=S1B.S1_FEAT_DIM, n_actions=S1B.N_ACTIONS).eval()
+    with torch.no_grad():
+        net_ol.head.weight.zero_()
+        net_ol.head.bias.zero_()
+        net_ol.head.bias[S1B.ACTIONS.index("OBLIQUE_LEFT")] = 10.0
+    ck_ol = tmp_path / "s2_v5_obl_left.pt"
+    S1B.save_s1_branch(ck_ol, net_ol)
+    strat_ol = DP.make(str(ck_ol), task="hold", device="cpu")
+    doc_m = _make_map_doc("gen_mountains_01")
+    for u in doc_m["units"]:
+        if u["side"] == 2 and not u["n"].endswith("_lord"):
+            u["key"] = "wh2_main_skv_inf_clanrats_1"
+            u["ow"] = 32.0
+    _, rec_m = strat_ol.decide(doc_m)
+    assert rec_m["plan_name"] == "OBLIQUE_LEFT" and rec_m["errors"] == 0, f"Bridge deploy failed: {rec_m}"
+    br_units = [
+        {
+            "name": u["n"],
+            "key": u["key"],
+            "x": rec_m["places"][u["n"]][0],
+            "z": rec_m["places"][u["n"]][1],
+            "width": rec_m["places"][u["n"]][3],
+            "general": u["n"].endswith("_lord"),
+        }
+        for u in doc_m["units"] if u["side"] == 1
+    ]
+    _verify_cover("bridge gen_mountains_01 OBLIQUE_LEFT", br_units, doc_m["zones"]["own"], G_m)
+    # Explicitly confirm own_xbow_1 is no longer flung to (-134.84, -67.39) ahead of own_sword_2!
+    xb1_x, xb1_z = rec_m["places"]["own_xbow_1"][0], rec_m["places"]["own_xbow_1"][1]
+    sw2_x = rec_m["places"]["own_sword_2"][0]
+    assert xb1_x < sw2_x - 16.0 and xb1_z > -30.0, f"own_xbow_1 still exposed: ({xb1_x:.2f}, {xb1_z:.2f})"
 
-
-
-
-
-
-
-
-
+    # 3. brt_hills_01 remains completely unchanged & clean (all shooters passable -> untouched!)
+    oz_b, _ = S1B.map_zones("brt_hills_01")
+    G_b = CR.ground("brt_hills_01")
+    fd_b = CR.find(G_b, oz_b, 10)
+    anc_b = S1B._plan_anchor_info(fd_b, G_b, oz_b)
+    for pname in ("CLOSE_TO_MIDRANGE", "OBLIQUE_RIGHT"):
+        pl_b = S1B._deploy_plan_units(emp_keys, P.units, oz_b, fd_b["centre"], pname, anchor_info=anc_b, G=G_b)
+        assert all(int(CR._node(G_b, "blk", u["x"], u["z"])) == 0 for u in pl_b), f"brt_hills_01 {pname} blocked!"

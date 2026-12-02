@@ -1303,24 +1303,43 @@ def _deploy_plan_units(
                     ux0, uz0 = float(u["x"]), float(u["z"])
                     hs_u, hf_u = _unit_half_extents(u, zb)
                     nudged = False
-                    for min_d2 in (625.0, 144.0):
-                        for _, ds, df in nudge_steps:
-                            nx = ux0 + ds * cz + df * sz
-                            nz = uz0 - ds * sz + df * cz
-                            sl = (nx - zx) * cz - (nz - zz) * sz
-                            fl = (nx - zx) * sz + (nz - zz) * cz
-                            if abs(sl) + hs_u > half_f or abs(fl) + hf_u > half_d:
-                                continue
-                            if int(CR._node(G, "blk", nx, nz)) != 0:
-                                continue
-                            if any((nx - float(o["x"])) ** 2 + (nz - float(o["z"])) ** 2 < min_d2
-                                   for oi, o in enumerate(placed) if oi != ui_idx):
-                                continue
-                            u["x"], u["z"] = nx, nz
+                    if _is_ranged_d(u):
+                        # Displaced G2 shooter: search covered passable slot behind local G0 front within
+                        # G0 flank span & closest to original row depth (36m -> 25m -> 12m with non-overlap).
+                        g0_b = [
+                            (float(o["x"]), float(o["z"]), *_unit_half_extents(o, zb))
+                            for o in placed if (not o.get("general", False)) and (not _is_ranged_d(o))
+                        ]
+                        oth_b = [
+                            (float(o["x"]), float(o["z"]), *_unit_half_extents(o, zb))
+                            for oi, o in enumerate(placed) if oi != ui_idx
+                        ]
+                        cov_pt = FM.nudge_displaced_shooter(
+                            ux0, uz0, hs_u, hf_u, g0_b, oth_b, own_zone, _seg_blk_g,
+                            edge_pad=edge_pad_f, min_clearances=(36.0, 25.0, 12.0),
+                        )
+                        if cov_pt is not None:
+                            u["x"], u["z"] = cov_pt
                             nudged = True
-                            break
-                        if nudged:
-                            break
+                    if not nudged:
+                        for min_d2 in (625.0, 144.0):
+                            for _, ds, df in nudge_steps:
+                                nx = ux0 + ds * cz + df * sz
+                                nz = uz0 - ds * sz + df * cz
+                                sl = (nx - zx) * cz - (nz - zz) * sz
+                                fl = (nx - zx) * sz + (nz - zz) * cz
+                                if abs(sl) + hs_u > half_f or abs(fl) + hf_u > half_d:
+                                    continue
+                                if int(CR._node(G, "blk", nx, nz)) != 0:
+                                    continue
+                                if any((nx - float(o["x"])) ** 2 + (nz - float(o["z"])) ** 2 < min_d2
+                                       for oi, o in enumerate(placed) if oi != ui_idx):
+                                    continue
+                                u["x"], u["z"] = nx, nz
+                                nudged = True
+                                break
+                            if nudged:
+                                break
             # Step 3: if any G2 shooter is STILL separated from G0 by an impassable cliff wall or >15m below G0,
             # nudge ONLY those G2 shooters onto the clear side of the cliff (>= 18m behind G0, inside own_zone)!
             rem_sp, rem_lw = _split_low(placed)
