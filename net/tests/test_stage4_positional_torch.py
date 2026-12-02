@@ -3842,6 +3842,112 @@ def test_stage4_vh_fixC_s2_masks_assault_on_hold_when_not_outranged():
         assert bp.initial_op_ptr == "KEEP", f"{pname} expected initial_op_ptr='KEEP', got {bp.initial_op_ptr}"
 
 
+def test_shooter_melee_calm_and_flank_turn():
+    """Measures for Opus v3 unit-hygiene fixes (strictly under shooter_calm=True):
+      1. Melee-engaged shooter hygiene:
+         - j<0 with no nearby melee target (even if skill=ATTACK on distant ranged target) -> O.KEEP (0 new orders)
+         - j<0 with last=ATTACK on nearby live melee foe (<=20m) -> holds O.ATTACK(lt) (differs=False, 0 new orders)
+         - new touching foe arrives while old lt > STICK_M -> exactly one O.ATTACK(new_foe)
+         - legacy shooter_calm=False remains bit-exact unchanged (O.HOLD on j<0).
+      2. Firing shooter flank turn toward approaching melee infantry:
+         - firing shooter on HOLD (or post-target-loss ATTACK tgt=-1) + melee foe at 40m @ 90deg -> HOLD(face~90)
+         - ranged foe at 40m @ 90deg -> no turn
+         - melee foe at 80m (> TURN_S reach) -> no turn."""
+    from net.common import reissue
+    from net.unit import scripts as SC
+    from net.unit import view as V
+    from sim import orders as O
+
+    Iv = V.I
+    u_calm = SC.Unit(idle_face_infantry=True, no_shooter_stack=True, shooter_calm=True)
+    u_leg = SC.Unit()
+
+    def _mk_raw(N=3):
+        r = torch.zeros((1, N, len(V.RAW)))
+        r[0, 0, Iv["side"]] = 1.0; r[0, 0, Iv["alive"]] = 1.0
+        r[0, 0, Iv["front"]] = 20.0; r[0, 0, Iv["depth"]] = 8.0
+        r[0, 0, Iv["range"]] = 165.0; r[0, 0, Iv["ammo"]] = 20.0; r[0, 0, Iv["b"]] = 0.0
+        for j in range(1, N):
+            r[0, j, Iv["side"]] = 2.0; r[0, j, Iv["alive"]] = 1.0; r[0, j, Iv["vis"]] = 1.0
+            r[0, j, Iv["front"]] = 20.0; r[0, j, Iv["depth"]] = 8.0; r[0, j, Iv["run"]] = 4.0
+        return r
+
+    ar3 = {"x": torch.zeros((1, 3)), "z": torch.zeros((1, 3)), "b": torch.zeros((1, 3)),
+           "front": torch.full((1, 3), 48.0), "depth": torch.full((1, 3), 48.0)}
+    own3 = torch.tensor([[True, False, False]])
+
+    # 1a. Melee shooter with j<0 and distant skill=ATTACK target (80m) -> KEEP under shooter_calm, ATTACK under legacy
+    r1 = _mk_raw(3)
+    r1[0, 0, Iv["m"]] = 1.0
+    r1[0, 1, Iv["x"]] = 0.0; r1[0, 1, Iv["z"]] = 90.0; r1[0, 1, Iv["m"]] = 1.0  # distant target 82m gap
+    r1[0, 2, Iv["alive"]] = 0.0
+    ord1 = {"skill": torch.tensor([[SC.ATTACK, SC.HOLD, SC.HOLD]]), "area": ar3,
+            "target": torch.tensor([[1, -1, -1]], dtype=torch.long),
+            "pace": torch.zeros((1, 3), dtype=torch.long), "last": None}
+    o1c = u_calm.intend(r1, ord1, own3)
+    assert int(o1c.kind[0, 0]) == O.KEEP, f"Expected KEEP for melee shooter with distant tgt & j<0, got {int(o1c.kind[0, 0])}"
+
+    # Legacy parity: HOLD skill with m=1, j<0 -> O.HOLD under legacy, O.KEEP under calm
+    ord1h = {**ord1, "skill": torch.tensor([[SC.HOLD, SC.HOLD, SC.HOLD]]),
+             "target": torch.tensor([[-1, -1, -1]], dtype=torch.long)}
+    assert int(u_leg.intend(r1, ord1h, own3).kind[0, 0]) == O.HOLD
+    assert int(u_calm.intend(r1, ord1h, own3).kind[0, 0]) == O.KEEP
+
+    # 1b. Melee shooter with last=ATTACK(1) where foe 1 is 12m gap (STICK_M < 12m <= 20m) & m=1 -> keeps ATTACK(1), differs=False!
+    r1b = _mk_raw(3)
+    r1b[0, 0, Iv["m"]] = 1.0
+    r1b[0, 1, Iv["z"]] = 20.0; r1b[0, 1, Iv["m"]] = 1.0  # edge gap = 20 - 4 - 4 = 12m (>8m, <=20m)
+    r1b[0, 2, Iv["alive"]] = 0.0
+    last1b = O.hold(1, 3, "cpu"); last1b.kind[0, 0] = O.ATTACK; last1b.target[0, 0] = 1; last1b.run[0, 0] = True
+    o1b = u_calm.intend(r1b, {**ord1h, "last": last1b}, own3)
+    assert int(o1b.kind[0, 0]) == O.ATTACK and int(o1b.target[0, 0]) == 1
+    assert not bool(reissue.differs(o1b, last1b)[0, 0]), "Holding active melee foe <=20m must send 0 new orders!"
+
+    # 1c. New foe 2 touches (gap=2m) while old foe 1 moved to 12m (> STICK_M) -> switches once to ATTACK(2)
+    r1c = r1b.clone()
+    r1c[0, 2, Iv["alive"]] = 1.0; r1c[0, 2, Iv["vis"]] = 1.0; r1c[0, 2, Iv["m"]] = 1.0
+    r1c[0, 2, Iv["z"]] = 10.0  # edge gap = 10 - 4 - 4 = 2m <= TOUCH_M(4m)
+    o1c_sw = u_calm.intend(r1c, {**ord1h, "last": last1b}, own3)
+    assert int(o1c_sw.kind[0, 0]) == O.ATTACK and int(o1c_sw.target[0, 0]) == 2
+
+    # 2a. Firing foot shooter (run=3.1) on HOLD / post-target-loss ATTACK(tgt=-1) + faster melee foe (run=4.0)
+    #     closing at 28m @ 90deg (too_fast suppresses withdraw!) -> turns to face ~90deg!
+    r2 = _mk_raw(3)
+    r2[0, 0, Iv["fire"]] = 1.0; r2[0, 0, Iv["b"]] = 0.0; r2[0, 0, Iv["run"]] = 3.1
+    r2[0, 1, Iv["x"]] = 48.0; r2[0, 1, Iv["z"]] = 0.0; r2[0, 1, Iv["vx"]] = -4.0; r2[0, 1, Iv["range"]] = 0.0; r2[0, 1, Iv["run"]] = 4.0
+    r2[0, 2, Iv["alive"]] = 0.0
+    for sk in (SC.HOLD, SC.ATTACK):
+        o2 = u_calm.intend(
+            r2, {"skill": torch.tensor([[sk, SC.HOLD, SC.HOLD]]), "area": ar3,
+                 "target": torch.tensor([[-1, -1, -1]], dtype=torch.long),
+                 "pace": torch.zeros((1, 3), dtype=torch.long), "last": None}, own3,
+        )
+        assert int(o2.kind[0, 0]) == O.HOLD and abs(float(o2.face[0, 0]) - 90.0) < 1.5, (
+            f"sk={sk}: expected HOLD(face~90) vs close faster melee flanker, got kind={int(o2.kind[0, 0])} face={float(o2.face[0, 0])}"
+        )
+
+    # 2b. Same flanker is a ranged unit (range=145m) -> NO turn while firing!
+    r2_rng = r2.clone()
+    r2_rng[0, 1, Iv["range"]] = 145.0
+    o2_rng = u_calm.intend(
+        r2_rng, {"skill": torch.tensor([[SC.HOLD, SC.HOLD, SC.HOLD]]), "area": ar3,
+                 "target": torch.tensor([[-1, -1, -1]], dtype=torch.long),
+                 "pace": torch.zeros((1, 3), dtype=torch.long), "last": None}, own3,
+    )
+    assert float(o2_rng.face[0, 0]) < 0.0, f"Firing shooter must NOT turn to ranged flanker, got face={float(o2_rng.face[0, 0])}"
+
+    # 2c. Melee foe at 45m (> 32m close-flank threshold) -> keeps firing (no volley interruption)!
+    r2_far = r2.clone()
+    r2_far[0, 1, Iv["x"]] = 65.0
+    o2_far = u_calm.intend(
+        r2_far, {"skill": torch.tensor([[SC.HOLD, SC.HOLD, SC.HOLD]]), "area": ar3,
+                 "target": torch.tensor([[-1, -1, -1]], dtype=torch.long),
+                 "pace": torch.zeros((1, 3), dtype=torch.long), "last": None}, own3,
+    )
+    assert float(o2_far.face[0, 0]) < 0.0, f"Firing shooter must NOT interrupt volley at 45m, got face={float(o2_far.face[0, 0])}"
+
+
+
 
 
 

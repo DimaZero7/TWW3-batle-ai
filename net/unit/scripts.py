@@ -388,7 +388,24 @@ class Unit:
         # the reflexes
         if self.turn:
             n = f.nearest(f.foe)
-            standing_in = base & (skill != COUNTER) & in_frame & ~f.melee & ~(is_rng & (_c(raw, "fire") > 0)) & (n >= 0)
+            if self.shooter_calm:
+                # Foot shooters cannot withdraw from faster melee infantry (too_fast); only when an UNSCREENED,
+                # faster melee flanker closes inside <= 32m (where withdraw was suppressed), face it instead of
+                # taking a rear/flank charge — never interrupt volleys at 40-48m!
+                nc_t = n.clamp(min=0)
+                own_run_t = _c(raw, "run")
+                n_run_t = own_run_t.gather(1, nc_t)
+                n_is_melee_foe = ~(_c(raw, "range").gather(1, nc_t) > 0)
+                n_faster = (own_run_t > 0.1) & (own_run_t < 5.5) & (n_run_t >= 1.05 * own_run_t.clamp(min=0.1))
+                rng_hold_flank = (
+                    is_rng & (o.kind == O.HOLD) & n_is_melee_foe & n_faster & (f.gap_to(n) <= 32.0)
+                )
+                standing_in = (
+                    ((base & (skill != COUNTER) & in_frame & ~(is_rng & (_c(raw, "fire") > 0))) | rng_hold_flank)
+                    & ~f.melee & (n >= 0)
+                )
+            else:
+                standing_in = base & (skill != COUNTER) & in_frame & ~f.melee & ~(is_rng & (_c(raw, "fire") > 0)) & (n >= 0)
             side_on = standing_in & f.coming(n) & (f.gap_to(n) <= f.reach(n, TURN_S)) & (f.off_front(n) > FRONT_DEG)
             o = _set(o, side_on, O.HOLD, x=x, z=z, run=False, face=f.bearing(n))
         # retreat reflex ('Укрыться') for loaded shooters out of melee:
@@ -505,6 +522,25 @@ class Unit:
         busy = (att & main_ok & ~is_rng) | wd
         hit = own & (j >= 0) & ~busy & (~is_rng | f.melee)
         o = _set(o, hit, O.ATTACK, target=j, run=True, face=-1.0)
+        if self.shooter_calm and bool((own & is_rng & f.melee & ~wd).any()):
+            # Melee-engaged shooter hygiene (sim.json contact.fresh_why): never reset to HOLD or redirect onto a
+            # distant ranged target while locked in melee; keep an active nearby melee attack (<=20m), else KEEP
+            # when nobody new is touching (j < 0), and only issue a new ATTACK when a new touching foe arrives.
+            rm = own & is_rng & f.melee & ~wd
+            if last is not None:
+                lt_m = torch.where(last.kind == O.ATTACK, last.target, torch.full_like(last.target, -1))
+                lt_ok = (
+                    (last.kind == O.ATTACK)
+                    & f.valid(lt_m)
+                    & f.melee.gather(1, lt_m.clamp(min=0))
+                    & (f.gap_to(lt_m) <= 20.0)
+                )
+                keep_lt = rm & (j < 0) & lt_ok
+                o = _set(o, keep_lt, O.ATTACK, target=lt_m, run=True, face=-1.0)
+                keep_rm = rm & (j < 0) & ~lt_ok
+                o = _set(o, keep_rm, O.KEEP, target=-1, run=False, face=-1.0)
+            else:
+                o = _set(o, rm & (j < 0), O.KEEP, target=-1, run=False, face=-1.0)
         return o
 
     def flank(self, f, raw, on, tgt, ap, age, last, main_ok, walk_s=None, face0=None, move_s=None):
