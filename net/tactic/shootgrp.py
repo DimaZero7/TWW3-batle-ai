@@ -618,17 +618,19 @@ def unlock_shooter_reeval(
                 cur_is_wav = bool(wav_b[t_cur].item())
                 wav_other = other_leg & wav_b
                 hp_other = other_leg & hp_b
-                if age < hold_age_s:
-                    if not cur_is_hp:
-                        urgent = hp_other & (scores >= CALM_SCORE_RATIO * cur_sc)
-                        if bool(urgent.any().item()):
-                            urgent[t_cur] = True
-                            leg_i &= urgent
-                            should_unlock = True
-                elif (not cur_is_wav) and bool(wav_other.any().item()):
+                if (not cur_is_wav) and bool(wav_other.any().item()):
+                    # Exception (b): wavering TS-2 target available while current target is steady
                     should_unlock = True
-                elif float(scores[other_leg].max().item()) >= CALM_SCORE_RATIO * cur_sc:
-                    should_unlock = True
+                elif (not cur_is_hp) and bool(hp_other.any().item()):
+                    # Exception (c): high-prio threat enters range while shooting low-prio/expendable AND >= 1.35x score
+                    best_hp_sc = float(scores[hp_other].max().item())
+                    if best_hp_sc >= CALM_SCORE_RATIO * cur_sc:
+                        should_unlock = True
+                elif age >= hold_age_s:
+                    # After >= 12s hold: only unlock if another legal target is >= 1.35x higher priority
+                    best_other_sc = float(scores[other_leg].max().item())
+                    if best_other_sc >= CALM_SCORE_RATIO * cur_sc:
+                        should_unlock = True
             else:
                 # Legacy behavior (exact V_shoot parity when calm=False)
                 if (not cur_is_hp) and has_hp:
