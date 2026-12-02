@@ -20,7 +20,7 @@ import torch
 from net.tactic import cfg
 from net.unit import zmap as Z
 
-MAX_TILES = 12          # 10 units -> 3 x 4
+MAX_TILES = 16          # up to 16 tiles (4 x 4) covering G0 = 13 Skaven without changing tactic weights
 
 
 def grid(n, line=False):

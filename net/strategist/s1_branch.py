@@ -1010,6 +1010,9 @@ def _deploy_plan_units(
         rad = math.radians(heading)
         ca, sa = math.cos(rad), math.sin(rad)
         max_half_s = max(half_f - 12.0, 40.0)
+        f_scan = (0.0, -25.0) if is_rev else (0.0, 20.0, -25.0)
+        sL, sR = FM.passable_lateral_span(cx, cz_p, heading, max_half_s, f_samples=f_scan, G=G, own_zone=own_zone)
+        span_width_m = max(0.0, sR - sL)
 
         if is_obl and len(melee_u) >= 3:
             ob_side = -1 if plan_name == "OBLIQUE_LEFT" else 1
@@ -1019,6 +1022,7 @@ def _deploy_plan_units(
                 max_half_s=max_half_s,
                 anchor_info=anchor_info,
                 use_corridors=True,
+                span_width_m=span_width_m,
             )
             # Keep Row 1 strike front near anchor (f=0) while shifting gently if deep
             placed_ob: List[Dict[str, Any]] = []
@@ -1038,15 +1042,27 @@ def _deploy_plan_units(
             return placed_ob
 
         # Standard / Reverse Slope / Close / Assault
-        # Role-split melee into Row 1 & Row 2
+        # Terrain-aware front-row width (matching bridge/companion/deploy.py 100%)
         n_m = len(melee_u)
-        m1 = melee_u[:min(6, (n_m + 2) // 2)] if n_m > 6 else list(melee_u)
+        n_direct = sum(1 for u in ranged_u if u["direct"]) if use_corridors else 0
+        min_f = min(6, (n_m + 2) // 2) if n_m > 6 else n_m
+        n1 = FM.choose_front_row_count(
+            melee_u, span_width_m,
+            n_corridors=n_direct,
+            melee_gap_m=FM.MELEE_GAP_M,
+            corridor_m=FM.CORRIDOR_GAP_M,
+            min_front=min_f,
+            max_front=6 if is_rev else 10,
+        )
+        m1 = melee_u[:n1]
         m2 = melee_u[len(m1):]
         ws1 = [float(u["w"]) for u in m1]
         ws2 = [float(u["w"]) for u in m2]
+        row_half_cap = min(max_half_s, max(100.0, 0.5 * span_width_m)) if span_width_m > 0.0 else max_half_s
         m_step = 40.0
         r1_xs, r1_oh = FM._row_coords_with_corridors(ws1, m_step, FM.MELEE_GAP_M, [])
-        r1_xs = FM._fit_row_within_span(r1_xs, ws1, max_half_s)
+        r1_xs = FM._fit_row_within_span(r1_xs, ws1, row_half_cap)
+        r1_oh = max((abs(x) + 0.5 * w for x, w in zip(r1_xs, ws1)), default=0.0)
         r1_dbs = [0.0] * len(m1)
         r2_xs: List[float] = []
         if m2:
@@ -1070,7 +1086,7 @@ def _deploy_plan_units(
                         tog += 1
             else:
                 r2_xs, _ = FM._row_coords_with_corridors(ws2, m_step, FM.MELEE_GAP_M, [])
-            r2_xs = FM._fit_row_within_span(r2_xs, ws2, max_half_s)
+            r2_xs = FM._fit_row_within_span(r2_xs, ws2, row_half_cap)
 
         corr_sh_items: List[Dict[str, Any]] = []
         rem_sh = list(ranged_u)
@@ -1078,19 +1094,19 @@ def _deploy_plan_units(
             m_rows = [m1, m2] if m2 else [m1]
             m_coords = [(r1_xs, r1_oh)] + ([(r2_xs, max((abs(x) + w / 2.0 for x, w in zip(r2_xs, ws2)), default=0.0))] if m2 else [])
             cres = FM.apply_corridors_to_standard_rows(
-                m_rows, m_coords, ranged_u, max_half_s=max_half_s, m_step_eff=m_step, melee_gap_m=FM.MELEE_GAP_M
+                m_rows, m_coords, ranged_u, max_half_s=row_half_cap, m_step_eff=m_step, melee_gap_m=FM.MELEE_GAP_M
             )
             r1_xs = cres["r1_xs"]
             r1_dbs = cres["r1_dbs"]
+            r1_oh = max((abs(x) + 0.5 * w for x, w in zip(r1_xs, ws1)), default=0.0)
             if m2:
                 r2_xs = cres["r2_xs"]
             corr_sh_items = cres["corridor_shooters"]
             rem_sh = cres["remaining_shooters"]
 
-        # Compact depth spacing for REVERSE_SLOPE so 20v20 fits 22m behind crest without clamping forward!
-        m2_step = 24.0 if is_rev else 34.0
-        sh_gap = 20.0 if is_rev else 32.0
-        r2_step = 22.0 if is_rev else 32.0
+        # Compact depth spacing (matching bridge/companion/deploy.py 100%)
+        m2_step = 24.0 if is_rev else 28.0
+        r2_step = 20.0 if is_rev else 22.0
 
         local_items: List[Dict[str, Any]] = []
         for u, sx, db_u in zip(m1, r1_xs, r1_dbs):
@@ -1105,7 +1121,7 @@ def _deploy_plan_units(
             f_cs = -20.0 if is_rev else float(cs_it["f_rel_r1"])
             local_items.append({"id": u["id"], "s": float(cs_it["s"]), "f": f_cs, "db": float(cs_it["db"]), "w": float(cs_it["w"]), "prio": 2})
 
-        lord_f = -14.0 if is_rev else (-17.0 if m2 else -18.0)
+        lord_f = -14.0 if is_rev else (-14.0 if m2 else -18.0)
         lord_s = 0.0 if (len(m1) % 2 == 1 or not m1) else -20.0
         # Keep lord clear of corridor shooters at f ~ -24
         if any(abs(lord_s - float(cs["s"])) < 18.0 for cs in corr_sh_items):
@@ -1113,19 +1129,25 @@ def _deploy_plan_units(
         local_items.append({"id": 0, "s": lord_s, "f": lord_f, "db": 0.0, "w": float(lord_rec[0]["w"]), "prio": 2})
 
         if rem_sh:
-            r1 = rem_sh[:min(5, (len(rem_sh) + 1) // 2)] if len(rem_sh) > 5 else rem_sh
-            r2 = rem_sh[len(r1):]
-            if corr_sh_items:
-                min_cs_f = min((-20.0 if is_rev else float(cs["f_rel_r1"])) for cs in corr_sh_items)
-                cur_f = min(cur_f, min_cs_f) - sh_gap
+            front_half = r1_oh if (m1 and r1_oh > 0.0) else max_half_s
+            sh_half_cap = min(front_half, max(60.0, 0.5 * span_width_m)) if span_width_m > 0.0 else front_half
+            sh_rows = FM.choose_shooter_rows(
+                rem_sh, 2.0 * sh_half_cap, min_step_m=FM.SHOOTER_MIN_STEP_M, unit_w_m=30.0, max_row1=9
+            )
+            if is_rev:
+                cur_f = (-m2_step - 20.0) if m2 else (-40.0 if corr_sh_items else (-24.0 if m1 else 0.0))
             else:
-                cur_f -= sh_gap
-            for r_row in (r1, r2):
+                cur_f = (-m2_step - 22.0) if m2 else (-44.0 if corr_sh_items else (-32.0 if m1 else 0.0))
+            for r_row in sh_rows:
                 if not r_row:
                     continue
                 ws_r = [min(float(u["w"]), 32.0) for u in r_row]
-                xs_r, _ = FM._row_coords_with_corridors(ws_r, 38.0, FM.SHOOTER_GAP_M, [])
-                xs_r = FM._fit_row_within_span(xs_r, ws_r, max_half_s)
+                step_r = FM.wide_shooter_step(
+                    len(r_row), sh_half_cap, unit_w_m=max(ws_r, default=30.0),
+                    min_step_m=FM.SHOOTER_MIN_STEP_M, max_step_m=56.0,
+                )
+                xs_r, _ = FM._row_coords_with_corridors(ws_r, step_r, FM.SHOOTER_GAP_M, [])
+                xs_r = FM._fit_row_within_span(xs_r, ws_r, min(sh_half_cap, max_half_s), min_gap=4.0)
                 for u, sx, wr in zip(r_row, xs_r, ws_r):
                     local_items.append({"id": u["id"], "s": sx, "f": cur_f, "db": 0.0, "w": wr, "prio": 2})
                 cur_f -= r2_step

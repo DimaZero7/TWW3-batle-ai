@@ -3947,6 +3947,185 @@ def test_shooter_melee_calm_and_flank_turn():
     assert float(o2_far.face[0, 0]) < 0.0, f"Firing shooter must NOT interrupt volley at 45m, got face={float(o2_far.face[0, 0])}"
 
 
+def test_v4_wide_deploy_and_max_tiles(tmp_path):
+    """Stage 4 v4 deploy geometry & MAX_TILES=16 regression:
+      1. brt_hills_01 (open): 10 melee + 9 shooters Empire (CLOSE_TO_MIDRANGE & OBLIQUE_RIGHT):
+         n1 >= 8 on standard plan, G2 shooters >= -54 m behind local G0 front, G2 width >= 220 m, 0 blocked.
+      2. gen_mountains_01 (narrow mountains): 0 blocked centers for 10+9 Empire AND 13+6 Skaven
+         across ASSAULT, CLOSE_TO_MIDRANGE, and OBLIQUE_RIGHT.
+      3. G0 = 13 units (Skaven): zone.MAX_TILES >= 16 and zfit.zone_for / Tiles succeed without ParcelError.
+      4. Sim (s1_branch._deploy_plan_units) == Bridge (deploy.py) parity on brt_hills_01:
+         both yield n1 >= 8 and close G2 depth (>= -55 m), with 0 deploy errors.
+    """
+    from bridge.companion import deploy as DP
+    from net.common import formation as FM
+    from net.strategist import crest as CR
+    from net.strategist import s1_branch as S1B
+    from net.tactic import zfit as ZF
+    from net.tactic import zone as ZN
+    from sim.params import load as load_params
+
+    P = load_params()
+
+    emp_keys = (
+        ["wh_main_emp_cha_general_0"]
+        + [
+            "wh_main_emp_inf_halberdiers", "wh_main_emp_inf_spearmen_1", "wh_main_emp_inf_greatswords",
+            "wh_main_emp_inf_swordsmen", "wh_main_emp_inf_halberdiers", "wh_main_emp_inf_greatswords",
+            "wh_main_emp_inf_swordsmen", "wh_main_emp_inf_greatswords", "wh_main_emp_inf_spearmen_1",
+            "wh_main_emp_inf_halberdiers",
+        ]
+        + [
+            "wh2_dlc13_emp_inf_huntsmen_0", "wh_main_emp_inf_handgunners", "wh_main_emp_inf_crossbowmen",
+            "wh_main_emp_inf_crossbowmen", "wh_main_emp_inf_handgunners", "wh_main_emp_inf_crossbowmen",
+            "wh_main_emp_inf_crossbowmen", "wh_main_emp_inf_handgunners", "wh2_dlc13_emp_inf_huntsmen_0",
+        ]
+    )
+    skv_keys = (
+        ["wh2_main_skv_cha_warlord_0"]
+        + ["wh2_main_skv_inf_clanrats_1"] * 13
+        + ["wh2_main_skv_inf_skavenslave_slingers_0"] * 6
+    )
+
+    def _is_ranged(key: str) -> bool:
+        return bool(FM.unit_passport_attrs(key, P.units)["ranged"])
+
+    def _layout_metrics(placed, oz, G):
+        # Project onto the actual formation heading (median G0 bearing; handles bridge 2.8125-deg bearing rounding!)
+        g0_bs = [
+            float(u["b"]) for u in placed
+            if (not u.get("general")) and (not _is_ranged(u["key"]))
+        ]
+        if g0_bs:
+            mx_b = sum(math.sin(math.radians(b)) for b in g0_bs)
+            mz_b = sum(math.cos(math.radians(b)) for b in g0_bs)
+            heading = math.degrees(math.atan2(mx_b, mz_b)) % 360.0
+        else:
+            heading = float(oz["b"])
+        rad = math.radians(heading)
+        ca, sa = math.cos(rad), math.sin(rad)
+        zx, zz = float(oz["x"]), float(oz["z"])
+        g0, g2 = [], []
+        n_blk = 0
+        for u in placed:
+            ux, uz = float(u["x"]), float(u["z"])
+            if int(CR._node(G, "blk", ux, uz)) != 0:
+                n_blk += 1
+            if u.get("general"):
+                continue
+            s = (ux - zx) * ca - (uz - zz) * sa
+            f = (ux - zx) * sa + (uz - zz) * ca
+            w = float(u["width"])
+            if _is_ranged(u["key"]):
+                g2.append((s, f, w))
+            else:
+                g0.append((s, f, w))
+        max_f0 = max(t[1] for t in g0)
+        r1 = [t for t in g0 if t[1] >= max_f0 - 12.0]
+        # Front melee items for local front reference (handles stepped OBLIQUE refused/hinge/strike!)
+        # For any lateral s, local front is the forward-most G0 unit within +-40m laterally (else nearest G0).
+        def _loc_f(sq: float) -> float:
+            near = [t[1] for t in g0 if abs(t[0] - sq) <= 0.5 * t[2] + 18.0]
+            if near:
+                return max(near)
+            return min(g0, key=lambda t: abs(t[0] - sq))[1]
+
+        g2_min_rel_local = min(f - _loc_f(s) for s, f, _ in g2) if g2 else 0.0
+        g2_min_rel_global = min(f - max_f0 for _, f, _ in g2) if g2 else 0.0
+        g0_w = (max(s + 0.5 * w for s, _, w in g0) - min(s - 0.5 * w for s, _, w in g0)) if g0 else 0.0
+        g2_w = (max(s + 0.5 * w for s, _, w in g2) - min(s - 0.5 * w for s, _, w in g2)) if g2 else 0.0
+        return {
+            "n1": len(r1), "g0_w": g0_w, "g2_w": g2_w,
+            "g2_min_rel_local": g2_min_rel_local, "g2_min_rel_global": g2_min_rel_global,
+            "blocked": n_blk,
+        }
+
+    # --- 1. brt_hills_01 (open): 10 melee + 9 shooters Empire (CLOSE_TO_MIDRANGE & OBLIQUE_RIGHT) ---
+    oz_b, _ = S1B.map_zones("brt_hills_01")
+    G_b = CR.ground("brt_hills_01")
+    fd_b = CR.find(G_b, oz_b, 10)
+    anc_b = S1B._plan_anchor_info(fd_b, G_b, oz_b)
+
+    pl_close = S1B._deploy_plan_units(emp_keys, P.units, oz_b, fd_b["centre"], "CLOSE_TO_MIDRANGE", anchor_info=anc_b, G=G_b)
+    m_close = _layout_metrics(pl_close, oz_b, G_b)
+    assert m_close["n1"] >= 8, f"brt_hills_01 CLOSE_TO_MIDRANGE expected n1 >= 8, got {m_close}"
+    assert m_close["g2_min_rel_local"] >= -54.0, f"brt_hills_01 CLOSE_TO_MIDRANGE G2 too deep: {m_close}"
+    assert m_close["g2_w"] >= 220.0, f"brt_hills_01 CLOSE_TO_MIDRANGE G2 too narrow: {m_close}"
+    assert m_close["blocked"] == 0, f"brt_hills_01 CLOSE_TO_MIDRANGE blocked units: {m_close}"
+
+    pl_obl = S1B._deploy_plan_units(emp_keys, P.units, oz_b, fd_b["centre"], "OBLIQUE_RIGHT", anchor_info=anc_b, G=G_b)
+    m_obl = _layout_metrics(pl_obl, oz_b, G_b)
+    assert m_obl["g2_min_rel_local"] >= -54.0, f"brt_hills_01 OBLIQUE_RIGHT G2 too deep vs local front: {m_obl}"
+    assert m_obl["g2_w"] >= 220.0, f"brt_hills_01 OBLIQUE_RIGHT G2 too narrow: {m_obl}"
+    assert m_obl["blocked"] == 0, f"brt_hills_01 OBLIQUE_RIGHT blocked units: {m_obl}"
+
+    # --- 2. gen_mountains_01 (narrow mountains): 0 blocked centers for 10+9 & 13+6 ---
+    oz_m, _ = S1B.map_zones("gen_mountains_01")
+    G_m = CR.ground("gen_mountains_01")
+    fd_m = CR.find(G_m, oz_m, 10)
+    anc_m = S1B._plan_anchor_info(fd_m, G_m, oz_m)
+    for label, ks in (("emp10+9", emp_keys), ("skv13+6", skv_keys)):
+        for pname in ("ASSAULT", "CLOSE_TO_MIDRANGE", "OBLIQUE_RIGHT"):
+            pl_m = S1B._deploy_plan_units(ks, P.units, oz_m, fd_m["centre"], pname, anchor_info=anc_m, G=G_m)
+            mm = _layout_metrics(pl_m, oz_m, G_m)
+            assert mm["blocked"] == 0, f"gen_mountains_01 {label} {pname} had blocked={mm['blocked']}: {mm}"
+
+    # --- 3. G0 = 13 units (Skaven): MAX_TILES >= 16 and zfit.zone_for / Tiles without ParcelError ---
+    assert ZN.MAX_TILES >= 16, f"Expected zone.MAX_TILES >= 16, got {ZN.MAX_TILES}"
+    pl_skv_b = S1B._deploy_plan_units(skv_keys, P.units, oz_b, fd_b["centre"], "ASSAULT", anchor_info=anc_b, G=G_b)
+    g0_13_pts = [(float(u["x"]), float(u["z"])) for u in pl_skv_b if not u["general"] and not _is_ranged(u["key"])]
+    assert len(g0_13_pts) == 13
+    z13 = ZF.zone_for(g0_13_pts, float(oz_b["b"]))
+    assert z13 is not None and z13["rows"] * z13["cols"] >= 13 and z13["rows"] * z13["cols"] <= ZN.MAX_TILES, (
+        f"zfit.zone_for failed for G0=13: {z13}"
+    )
+    rows13, cols13 = ZN.grid(13, line=False)
+    tiles13 = ZN.Tiles(
+        torch.tensor([float(z13["cx"])]),
+        torch.tensor([float(z13["cz"])]),
+        torch.tensor([float(z13["heading"])]),
+        torch.tensor([rows13], dtype=torch.long),
+        torch.tensor([cols13], dtype=torch.long),
+    )
+    assert int(tiles13.mask.sum().item()) == rows13 * cols13 == 16
+
+    # --- 4. Sim == Bridge parity on brt_hills_01 (n1 >= 8 and close G2 >= -55 m, 0 errors) ---
+    net_c = S1B.StratBranchNet(in_dim=S1B.S1_FEAT_DIM, n_actions=S1B.N_ACTIONS).eval()
+    with torch.no_grad():
+        net_c.head.weight.zero_()
+        net_c.head.bias.zero_()
+        net_c.head.bias[S1B.ACTIONS.index("CLOSE_TO_MIDRANGE")] = 10.0
+    ck_c = tmp_path / "s2_v4_close.pt"
+    S1B.save_s1_branch(ck_c, net_c)
+    strat_c = DP.make(str(ck_c), task="hold", device="cpu")
+    # Build live doc on brt_hills_01 with slow Skaven enemy (no fast escort split -> full 10 G0 infantry!)
+    doc_b = _make_map_doc("brt_hills_01")
+    for u in doc_b["units"]:
+        if u["side"] == 2 and not u["n"].endswith("_lord"):
+            u["key"] = "wh2_main_skv_inf_clanrats_1"
+            u["ow"] = 32.0
+    _, rec_b = strat_c.decide(doc_b)
+    assert rec_b["plan_name"] == "CLOSE_TO_MIDRANGE" and rec_b["errors"] == 0, f"Bridge deploy failed: {rec_b}"
+    br_placed = [
+        {
+            "key": u["key"],
+            "x": rec_b["places"][u["n"]][0],
+            "z": rec_b["places"][u["n"]][1],
+            "b": rec_b["places"][u["n"]][2],
+            "width": rec_b["places"][u["n"]][3],
+            "general": u["n"].endswith("_lord"),
+        }
+        for u in doc_b["units"] if u["side"] == 1
+    ]
+    m_br = _layout_metrics(br_placed, oz_b, G_b)
+    assert m_br["n1"] >= 8 and m_close["n1"] >= 8, f"Parity n1 < 8: sim={m_close}, bridge={m_br}"
+    assert m_br["g2_min_rel_local"] >= -55.0 and m_close["g2_min_rel_local"] >= -55.0, (
+        f"Parity G2 too deep: sim={m_close}, bridge={m_br}"
+    )
+    assert m_br["g2_w"] >= 220.0 and m_br["blocked"] == 0, f"Bridge G2 width/blocked failed: {m_br}"
+
+
+
 
 
 

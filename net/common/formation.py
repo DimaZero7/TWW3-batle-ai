@@ -72,6 +72,202 @@ def unit_passport_attrs(key: str, passports: Mapping[str, Any]) -> Dict[str, Any
     }
 
 
+def passable_lateral_span(
+    cx: float,
+    cz: float,
+    heading_deg: float,
+    max_half_s: float,
+    f_samples: Sequence[float] = (0.0, 20.0, -25.0),
+    G: Optional[Mapping[str, Any]] = None,
+    nav: Any = None,
+    margin_m: float = 8.0,
+    own_zone: Optional[Mapping[str, Any]] = None,
+) -> Tuple[float, float]:
+    """Scan laterally along `[-max_half_s, +max_half_s]` (4 m step) across `f_samples` in `(cx, cz, heading_deg)`
+    axes and return the widest continuous passable interval `[sL, sR]` (preferring the interval containing `s = 0`
+    when its width is `>= 24 m`, else the widest interval breaking ties by proximity to `0`).
+
+    When `own_zone` is provided, samples outside the deployment zone polygon (with 4 m edge margin) are also
+    treated as unavailable (accounting for tilted ridges near zone corners).
+    Works identically with either `crest.ground` dict `G` or `NavMap` `nav` (`sim == bridge` parity).
+    When neither terrain grid nor `own_zone` is supplied (flat map), returns `(-max_half_s, +max_half_s)`.
+    """
+    mh = max(0.0, float(max_half_s))
+    has_g = (G is not None) and (G.get("blk") is not None)
+    has_nav = (nav is not None) and bool(getattr(nav, "has_terrain", False)) and (getattr(nav, "_b_arr", None) is not None)
+    if (not has_g and not has_nav and own_zone is None) or mh <= 0.0:
+        return (-mh, mh)
+
+    rad = math.radians(float(heading_deg))
+    ca, sa = math.cos(rad), math.sin(rad)
+    m_pad = max(0.0, float(margin_m))
+
+    oz_check = None
+    if own_zone is not None:
+        oz_x, oz_z = float(own_zone["x"]), float(own_zone["z"])
+        oz_rad = math.radians(float(own_zone["b"]))
+        oz_c, oz_s = math.cos(oz_rad), math.sin(oz_rad)
+        oz_hf = float(own_zone["front"]) / 2.0 - 4.0
+        oz_hd = float(own_zone["depth"]) / 2.0 - 4.0
+
+        def _outside_zone(wx: float, wz: float) -> bool:
+            dx, dz = wx - oz_x, wz - oz_z
+            sl = dx * oz_c - dz * oz_s
+            fl = dx * oz_s + dz * oz_c
+            return (abs(sl) > oz_hf) or (abs(fl) > oz_hd)
+
+        oz_check = _outside_zone
+
+    if has_g:
+        blk = G["blk"]
+        st = max(float(G.get("step", 1.0)), 1e-6)
+        x0, z0 = float(G["x0"]), float(G["z0"])
+        bh, bw = int(blk.shape[0]), int(blk.shape[1])
+        x_min, x_max = x0 + m_pad, x0 + (bw - 1) * st - m_pad
+        z_min, z_max = z0 + m_pad, z0 + (bh - 1) * st - m_pad
+        r_pix = int(math.ceil(m_pad / st))
+
+        def _is_blk(wx: float, wz: float, check_zone: bool) -> bool:
+            if check_zone and oz_check is not None and oz_check(wx, wz):
+                return True
+            if wx < x_min or wx > x_max or wz < z_min or wz > z_max:
+                return True
+            ix = int(round((wx - x0) / st))
+            iz = int(round((wz - z0) / st))
+            if not (0 <= ix < bw and 0 <= iz < bh):
+                return True
+            return bool(blk[max(iz - r_pix, 0):iz + r_pix + 1, max(ix - r_pix, 0):ix + r_pix + 1].max() > 0)
+    elif has_nav:
+        def _is_blk(wx: float, wz: float, check_zone: bool) -> bool:
+            if check_zone and oz_check is not None and oz_check(wx, wz):
+                return True
+            return bool(nav.is_blocked_pt(wx, wz, r_m=m_pad, margin=m_pad))
+    else:
+        def _is_blk(wx: float, wz: float, check_zone: bool) -> bool:
+            return oz_check(wx, wz) if (check_zone and oz_check is not None) else False
+
+    step_s = 4.0
+    s_vals: List[float] = []
+    cur = -mh
+    while cur < mh - 1e-6:
+        s_vals.append(cur)
+        cur += step_s
+    s_vals.append(mh)
+
+    ok_flags: List[bool] = []
+    for s in s_vals:
+        good = True
+        for df in f_samples:
+            df_f = float(df)
+            wx = float(cx) + s * ca + df_f * sa
+            wz = float(cz) - s * sa + df_f * ca
+            # Forward lookahead samples (df > 0) test terrain passability ahead of the deployment line,
+            # NOT the deployment zone front boundary (front-edge deployments sit right at the zone edge!).
+            if _is_blk(wx, wz, check_zone=(df_f <= 0.0)):
+                good = False
+                break
+        ok_flags.append(good)
+
+    runs: List[Tuple[float, float]] = []
+    i = 0
+    n_s = len(s_vals)
+    while i < n_s:
+        if ok_flags[i]:
+            j = i
+            while j + 1 < n_s and ok_flags[j + 1]:
+                j += 1
+            runs.append((s_vals[i], s_vals[j]))
+            i = j + 1
+        else:
+            i += 1
+
+    if not runs:
+        return (0.0, 0.0)
+
+    for lo, hi in runs:
+        if lo <= 0.0 <= hi and (hi - lo) >= 24.0:
+            return (float(lo), float(hi))
+
+    def _dist0(r: Tuple[float, float]) -> float:
+        if r[0] <= 0.0 <= r[1]:
+            return 0.0
+        return min(abs(r[0]), abs(r[1]))
+
+    best = max(runs, key=lambda r: (round(r[1] - r[0], 3), -_dist0(r)))
+    return (float(best[0]), float(best[1]))
+
+
+def choose_front_row_count(
+    melee_units: Sequence[Any],
+    span_width_m: float,
+    n_corridors: int = 0,
+    melee_gap_m: float = MELEE_GAP_M,
+    corridor_m: float = CORRIDOR_GAP_M,
+    min_front: int = 6,
+    max_front: int = 10,
+) -> int:
+    """Select the widest Row-1 melee count `n1` in `[min_front, max_front]` that genuinely fits inside
+    `span_width_m` with full `corridor_m` (18 m) direct-fire corridors, normal `melee_gap_m` (6 m) gaps,
+    and 12 m edge/turn clearance. Falls back cleanly to `min(n_m, min_front)` on narrow mountain passes."""
+    n_m = len(melee_units)
+    if n_m <= 0:
+        return 0
+    widths: List[float] = []
+    for u in melee_units:
+        if isinstance(u, (int, float)):
+            widths.append(float(u))
+        else:
+            widths.append(float(u.get("w") or u.get("ow") or 28.0))
+    lo = min(n_m, max(1, int(min_front)))
+    hi = min(n_m, max(lo, int(max_front)))
+    span = float(span_width_m)
+    for n1 in range(hi, lo - 1, -1):
+        n_corr_eff = min(max(0, int(n_corridors)), max(0, n1 - 1))
+        n_other = max(0, n1 - 1 - n_corr_eff)
+        need = sum(widths[:n1]) + n_corr_eff * float(corridor_m) + n_other * float(melee_gap_m) + 12.0
+        if need <= span + 1e-6:
+            return int(n1)
+    return int(lo)
+
+
+def choose_shooter_rows(
+    shooters: Sequence[Any],
+    front_span_m: float,
+    min_step_m: float = SHOOTER_MIN_STEP_M,
+    unit_w_m: float = 30.0,
+    max_row1: int = 9,
+) -> List[List[Any]]:
+    """Split remaining shooters into 1 wide row (when they fit inside `front_span_m` at `>= min_step_m`)
+    or 2 balanced rows otherwise, keeping shooters across the full G0 frontage."""
+    n = len(shooters)
+    if n <= 0:
+        return []
+    if n == 1:
+        return [list(shooters)]
+    usable = max(0.0, float(front_span_m) - float(unit_w_m))
+    cap1 = max(1, int(usable // max(float(min_step_m), 1.0)) + 1)
+    r1_max = min(n, max(1, int(max_row1)), cap1)
+    if r1_max >= n:
+        return [list(shooters)]
+    # When 2 rows are needed, avoid leaving a lone straggler when balanced split fits cleanly
+    r1_n = min(r1_max, max((n + 1) // 2, min(r1_max, 5)))
+    return [list(shooters[:r1_n]), list(shooters[r1_n:])]
+
+
+def wide_shooter_step(
+    k_r: int,
+    target_half_s: float,
+    unit_w_m: float = 30.0,
+    min_step_m: float = SHOOTER_MIN_STEP_M,
+    max_step_m: float = 56.0,
+) -> float:
+    """Compute centered step for a row of `k_r` shooters to spread cleanly across `[-target_half_s, +target_half_s]`."""
+    if k_r <= 1:
+        return float(min_step_m)
+    fit_step = (2.0 * float(target_half_s) - float(unit_w_m)) / float(k_r - 1)
+    return max(float(min_step_m), min(float(max_step_m), fit_step))
+
+
 def choose_corridor_gaps(n1: int, n_direct: int) -> List[int]:
     """Select `k = min(n_direct, max(1, (n1 - 1) // 2))` non-adjacent interior Row-1 gap indices (0..n1-2)
     so each corridor has dedicated left & right flanking melee units that can angle 9 deg inward."""
@@ -184,7 +380,18 @@ def _resolve_overlaps_local(
 ) -> None:
     """Fast pairwise local (s, f) overlap guard ensuring ZERO unit box overlaps (DP.errors == 0)
     and pairwise center separation >= `min_center_dist_m` (10 m)."""
-    for _ in range(12):
+    def _collides_other(idx_t: int, s_c: float, f_c: float, w_t: float) -> bool:
+        for k, c in enumerate(items):
+            if k == idx_t:
+                continue
+            df_c = abs(f_c - c["f"])
+            ds_c = abs(s_c - c["s"])
+            need_c = max(0.5 * (w_t + c["w"]) + lat_gap_m, min_center_dist_m)
+            if (df_c < depth_clear_m and ds_c < need_c) or (math.hypot(ds_c, df_c) < min_center_dist_m):
+                return True
+        return False
+
+    for _ in range(16):
         moved = False
         for i in range(len(items)):
             for j in range(i + 1, len(items)):
@@ -195,14 +402,16 @@ def _resolve_overlaps_local(
                 too_close = (df < depth_clear_m and ds < need_s) or (math.hypot(ds, df) < min_center_dist_m)
                 if too_close:
                     pa, pb = a.get("prio", 2), b.get("prio", 2)
-                    target = b if pb >= pa else a
-                    other = a if target is b else b
+                    t_idx = j if pb >= pa else i
+                    target = items[t_idx]
+                    other = items[i if t_idx == j else j]
                     sgn = 1.0 if target["s"] >= other["s"] else -1.0
-                    cand_s = other["s"] + sgn * need_s
-                    if abs(cand_s) + 0.5 * target["w"] <= max_half_s:
-                        target["s"] = cand_s
-                    elif abs(other["s"] - sgn * need_s) + 0.5 * target["w"] <= max_half_s:
-                        target["s"] = other["s"] - sgn * need_s
+                    c1 = other["s"] + sgn * need_s
+                    c2 = other["s"] - sgn * need_s
+                    if abs(c1) + 0.5 * target["w"] <= max_half_s and not _collides_other(t_idx, c1, target["f"], target["w"]):
+                        target["s"] = c1
+                    elif abs(c2) + 0.5 * target["w"] <= max_half_s and not _collides_other(t_idx, c2, target["f"], target["w"]):
+                        target["s"] = c2
                     else:
                         target["f"] = min(a["f"], b["f"]) - max(depth_clear_m, min_center_dist_m)
                     moved = True
@@ -220,6 +429,7 @@ def build_oblique_local(
     max_half_s: float,
     anchor_info: Optional[Mapping[str, Any]] = None,
     use_corridors: bool = True,
+    span_width_m: Optional[float] = None,
 ) -> Tuple[List[Dict[str, Any]], Dict[str, Any]]:
     """Build canonical local `(s, f, db, w)` placements for `OBLIQUE_LEFT` (`oblique_side=-1`)
     or `OBLIQUE_RIGHT` (`oblique_side=+1`, exact mirror `s -> -s, db -> -db`).
@@ -232,8 +442,26 @@ def build_oblique_local(
     if n_m == 0:
         return [], {"oblique_ratio": 1.0, "anchor_slid": False, "corridors": []}
 
+    direct_sh = [u for u in shooter_units if u["direct"]]
+    arch_sh = [u for u in shooter_units if not u["direct"]]
+
     # --- 1. Partition front melee into Refused Wing, Center Hinge, Strike Row 1, and Row 2 Reserve ---
-    n1 = min(6, (n_m + 2) // 2) if n_m > 6 else n_m
+    # Keep >= 2 units in strike reserve when n_m >= 8 (max_front = min(8, n_m - 2)), while adapting to real
+    # passable span_width_m so open maps expand cleanly to 8 front units and mountain passes stay compact (6).
+    eff_span = float(span_width_m) if span_width_m is not None else (2.0 * float(max_half_s))
+    min_f = min(6, (n_m + 2) // 2) if n_m > 6 else n_m
+    max_f = min(8, n_m - 2) if n_m >= 8 else n_m
+    n_corr_est = min(len(direct_sh), 2) if (use_corridors and direct_sh) else 0
+    # Reserve ~32 m lateral allowance for the half-step flank hammer outside the strike wing
+    n1 = choose_front_row_count(
+        melee_units,
+        max(0.0, eff_span - 32.0),
+        n_corridors=n_corr_est,
+        melee_gap_m=MELEE_GAP_M,
+        corridor_m=CORRIDOR_GAP_M,
+        min_front=min_f,
+        max_front=max_f,
+    )
     if n1 >= 5:
         n_ref = max(2, n1 // 3)
         n_hinge = 1
@@ -287,25 +515,27 @@ def build_oblique_local(
     row2_u.sort(key=lambda u: (-u["ap"], 0 if u["anti_large"] else 1, u["slot_no"]))
 
     # --- 2. Compute canonical OBLIQUE_LEFT coordinates (refused on -s, strike on +s) ---
-    direct_sh = [u for u in shooter_units if u["direct"]]
-    arch_sh = [u for u in shooter_units if not u["direct"]]
-
-    # Check if we also open an 18m corridor inside the strike wing (when >= 3 direct shooters & >= 2 strike units
-    # AND lateral span can comfortably hold a >= 16m corridor without compressing below CORRIDOR_MIN_GAP_M!)
-    est_front_w = (
-        sum(float(u["w"]) for u in ref_u)
-        + sum(float(u["w"]) for u in hinge_u)
-        + sum(float(u["w"]) for u in strike_r1)
-        + max(0, len(ref_u) + len(hinge_u) + len(strike_r1) - 2) * MELEE_GAP_M
-        + CORRIDOR_MIN_GAP_M
-    )
-    strike_corr_gap = (
-        use_corridors
-        and len(direct_sh) >= 3
-        and len(strike_r1) >= 2
-        and (est_front_w <= 2.0 * max_half_s - 8.0)
-    )
-    strike_step_gap = CORRIDOR_GAP_M if strike_corr_gap else MELEE_GAP_M
+    # Open up to k full 18 m corridors inside strike_r1 when width fits cleanly (NEVER compress below 18 m!).
+    strike_corr_gaps: List[int] = []
+    if use_corridors and direct_sh and len(strike_r1) >= 2:
+        max_k = len(choose_corridor_gaps(len(strike_r1), len(direct_sh))) if len(strike_r1) >= 3 else (1 if len(direct_sh) >= 2 else 0)
+        base_front_w = (
+            sum(float(u["w"]) for u in ref_u)
+            + sum(float(u["w"]) for u in hinge_u)
+            + sum(float(u["w"]) for u in strike_r1)
+            - (OBLIQUE_OVERLAP_M if (ref_u and hinge_u) else 0.0)
+            + (float(row2_u[-1]["w"]) + MELEE_GAP_M if row2_u else 0.0)
+        )
+        n_front_gaps = max(0, len(ref_u) + len(hinge_u) + len(strike_r1) - 1)
+        span_budget = min(eff_span, 2.0 * float(max_half_s)) - 8.0
+        for k_try in range(max_k, 0, -1):
+            cand_cg = choose_corridor_gaps(len(strike_r1), k_try) if len(strike_r1) >= 3 else [0]
+            nc = len(cand_cg)
+            est_w = base_front_w + nc * CORRIDOR_GAP_M + max(0, n_front_gaps - nc) * MELEE_GAP_M
+            if est_w <= span_budget + 1e-6:
+                strike_corr_gaps = cand_cg
+                break
+    strike_corr_set = set(strike_corr_gaps)
 
     # Place hinge at s_hinge = 0.0 temporarily (we re-center the full formation after!)
     items: List[Dict[str, Any]] = []
@@ -341,19 +571,19 @@ def build_oblique_local(
         s0 = (s_hinge + 0.5 * w_hinge) + first_gap + 0.5 * float(strike_r1[0]["w"])
         strike_xs = [s0]
         for i in range(len(strike_r1) - 1):
-            g_use = strike_step_gap if (strike_corr_gap and i == 0) else MELEE_GAP_M
-            step = max(38.0 if g_use < 12.0 else 0.0, 0.5 * (float(strike_r1[i]["w"]) + float(strike_r1[i + 1]["w"])) + g_use)
+            is_c = i in strike_corr_set
+            g_use = CORRIDOR_GAP_M if is_c else MELEE_GAP_M
+            step = max(38.0 if not is_c else 0.0, 0.5 * (float(strike_r1[i]["w"]) + float(strike_r1[i + 1]["w"])) + g_use)
             strike_xs.append(strike_xs[-1] + step)
-            if strike_corr_gap and i == 0:
-                right_edge_l = strike_xs[0] + 0.5 * float(strike_r1[0]["w"])
-                left_edge_r = strike_xs[1] - 0.5 * float(strike_r1[1]["w"])
+            if is_c:
+                right_edge_l = strike_xs[i] + 0.5 * float(strike_r1[i]["w"])
+                left_edge_r = strike_xs[i + 1] - 0.5 * float(strike_r1[i + 1]["w"])
                 corridor_s_list.append(0.5 * (right_edge_l + left_edge_r))
-        for i, (u, sx) in enumerate(zip(strike_r1, strike_xs)):
-            db_u = 0.0
-            if strike_corr_gap and i == 0:
-                db_u = CORRIDOR_ANGLE_DEG
-            elif strike_corr_gap and i == 1:
-                db_u = -CORRIDOR_ANGLE_DEG
+        strike_dbs = [0.0] * len(strike_r1)
+        for cg in strike_corr_gaps:
+            strike_dbs[cg] = CORRIDOR_ANGLE_DEG
+            strike_dbs[cg + 1] = -CORRIDOR_ANGLE_DEG
+        for u, sx, db_u in zip(strike_r1, strike_xs, strike_dbs):
             items.append({
                 "id": u["id"], "s": sx, "f": 0.0,
                 "db": db_u, "w": float(u["w"]), "role": "strike_r1", "prio": 0,
@@ -409,6 +639,8 @@ def build_oblique_local(
         it["s"] -= m_mid
     s_hinge -= m_mid
     corridor_s_list = [cs - m_mid for cs in corridor_s_list]
+    m_s_lo -= m_mid
+    m_s_hi -= m_mid
     W_melee = max(m_s_hi - m_s_lo, 40.0)
 
     # --- 3. Lord behind the hinge ---
@@ -418,51 +650,90 @@ def build_oblique_local(
             "f": -25.0, "db": 0.0, "w": float(u["w"]), "role": "lord", "prio": 2,
         })
 
-    # --- 4. Direct-fire handgunners in hinge pocket (angled -12 deg toward refused left wing!) ---
-    #    (+ 1 aligned to strike corridor if opened!)
-    pocket_sh = list(direct_sh)
-    corr_sh = None
-    if corridor_s_list and len(pocket_sh) >= 3:
-        corr_sh = pocket_sh.pop(-1)
-        w_c = min(float(corr_sh["w"]), 32.0)
+    # --- 4. Direct-fire shooters pinned to open 18 m strike corridors at f = -24 m ---
+    rem_direct = list(direct_sh)
+    for cs in corridor_s_list:
+        if not rem_direct:
+            break
+        u_c = rem_direct.pop(0)
+        w_c = min(float(u_c["w"]), 32.0)
         items.append({
-            "id": corr_sh["id"], "s": corridor_s_list[0], "f": -CORRIDOR_SHOOTER_BACK_M,
+            "id": u_c["id"], "s": cs, "f": -CORRIDOR_SHOOTER_BACK_M,
             "db": 0.0, "w": w_c, "role": "direct_corridor", "prio": 2,
         })
 
-    sh_f_pocket = -52.0
-    if pocket_sh:
-        n_pk = len(pocket_sh)
-        pk_step = max(SHOOTER_MIN_STEP_M, 38.0)
-        for idx_p, u in enumerate(pocket_sh):
-            w_p = min(float(u["w"]), 30.0)
-            s_p = s_hinge + 10.0 + (idx_p - (n_pk - 1) / 2.0) * pk_step
-            items.append({
-                "id": u["id"], "s": s_p, "f": sh_f_pocket,
-                "db": -OBLIQUE_POCKET_ANGLE_DEG, "w": w_p, "role": "hinge_pocket", "prio": 2,
-            })
+    # --- 5. All remaining shooters (rem_direct + arching) spread WIDELY from left wing to right wing of G0 ---
+    # Primary echelon: -30..-32 m behind LOCAL G0 front (-26 m behind refused wing);
+    # secondary shallow echelon (-44..-50 m from local front) ONLY where reserve/lord/corridor/width require it
+    # (NEVER -78..-108 m!).
+    rem_sh = rem_direct + arch_sh
+    if rem_sh:
+        front_melee_items = [it for it in items if it["role"] in ("refused", "hinge", "strike_r1")]
 
-    # --- 5. Arching shooters centered behind hinge + strike wing (+0.20 * W_melee) ---
-    sh_f_arch_vals: List[float] = []
-    if arch_sh:
-        arch_center_s = 0.20 * W_melee
-        # Split arching into 1 or 2 compact rows (max 4 per row so they fit cleanly behind strike wing)
-        if len(arch_sh) <= 4:
-            a_rows = [arch_sh]
+        def _local_front_f(sq: float) -> float:
+            if not front_melee_items:
+                return 0.0
+            cover = [
+                it["f"] for it in front_melee_items
+                if abs(it["s"] - sq) <= 0.5 * it["w"] + 12.0
+            ]
+            if cover:
+                return float(max(cover))
+            nearest = min(front_melee_items, key=lambda it: abs(it["s"] - sq))
+            return float(nearest["f"])
+
+        sh_lo = max(-float(max_half_s) + 16.0, m_s_lo + 14.0)
+        sh_hi = min(float(max_half_s) - 16.0, m_s_hi - 14.0)
+        if sh_hi < sh_lo:
+            lim = max(float(max_half_s) - 18.0, 10.0)
+            sh_lo, sh_hi = -lim, lim
+        avail_sh_w = max(0.0, sh_hi - sh_lo)
+        # Split into 1 wide echelon whenever shooters fit at >= SHOOTER_MIN_STEP_M (36 m), else 2 shallow echelons
+        max_r1 = max(1, int(avail_sh_w // SHOOTER_MIN_STEP_M) + 1)
+        if len(rem_sh) <= max_r1:
+            sh_echelons = [rem_sh]
         else:
-            r1n = (len(arch_sh) + 1) // 2
-            a_rows = [arch_sh[:r1n], arch_sh[r1n:]]
-        f_arch0 = -78.0 if pocket_sh else -56.0
-        for ri, a_row in enumerate(a_rows):
-            f_row = f_arch0 - ri * 30.0
-            sh_f_arch_vals.append(f_row)
-            ws_a = [min(float(u["w"]), 30.0) for u in a_row]
-            step_a = max(SHOOTER_MIN_STEP_M, 38.0)
-            xs_a, _ = _row_coords_with_corridors(ws_a, step_a, SHOOTER_GAP_M, [])
-            for u, sx, wa in zip(a_row, xs_a, ws_a):
+            r1n = min(max_r1, max((len(rem_sh) + 1) // 2, 4))
+            sh_echelons = [rem_sh[:r1n], rem_sh[r1n:]]
+
+        # Order Echelon 1 so any remaining direct shooters sit near the hinge/refused pocket (-s..0)
+        for ri, row_u in enumerate(sh_echelons):
+            k_r = len(row_u)
+            if k_r == 1:
+                row_ss = [0.5 * (sh_lo + sh_hi)]
+            else:
+                # Stagger Echelon 2 slightly inward so it doesn't stack directly behind Echelon 1
+                inset = 18.0 if (ri > 0 and avail_sh_w > 72.0) else 0.0
+                lo_r, hi_r = sh_lo + inset, sh_hi - inset
+                if hi_r <= lo_r:
+                    lo_r, hi_r = sh_lo, sh_hi
+                step_r = (hi_r - lo_r) / float(k_r - 1)
+                row_ss = [lo_r + idx_s * step_r for idx_s in range(k_r)]
+            for u, sq in zip(row_u, row_ss):
+                wu = min(float(u["w"]), 30.0)
+                f_loc = _local_front_f(sq)
+                if ri == 0:
+                    back0 = 26.0 if f_loc <= -20.0 else 32.0
+                    f_cand = f_loc - back0
+                else:
+                    f_cand = f_loc - 48.0
+                # Check clearance against already-placed melee/lord/corridor/echelon-1 items laterally overlapping sq
+                for _ in range(3):
+                    blockers = [
+                        it["f"] for it in items
+                        if abs(it["s"] - sq) < 0.5 * (it["w"] + wu) + 5.0
+                        and abs(it["f"] - f_cand) < 16.0
+                    ]
+                    if not blockers:
+                        break
+                    f_cand = min(f_cand, min(blockers) - 18.0)
+                is_dir = bool(u["direct"])
+                db_u = (-OBLIQUE_POCKET_ANGLE_DEG) if (is_dir and sq <= s_hinge + 30.0) else 0.0
                 items.append({
-                    "id": u["id"], "s": arch_center_s + sx, "f": f_row,
-                    "db": 0.0, "w": wa, "role": "arching", "prio": 2,
+                    "id": u["id"], "s": sq, "f": f_cand,
+                    "db": db_u, "w": wu,
+                    "role": "hinge_pocket" if is_dir else "arching",
+                    "prio": 2,
                 })
 
     # --- 6. Escort (G3): shift to open wing (+s) if refused flank has anchor >= 0.5 ---
@@ -480,7 +751,7 @@ def build_oblique_local(
         sh_items = [it for it in items if it["role"] in ("hinge_pocket", "arching", "direct_corridor")]
         s_sh_lo = min((it["s"] - 0.5 * it["w"] for it in sh_items), default=-60.0)
         s_sh_hi = max((it["s"] + 0.5 * it["w"] for it in sh_items), default=60.0)
-        f_esc_mid = (sum(it["f"] for it in sh_items) / len(sh_items)) if sh_items else -56.0
+        f_esc_mid = (sum(it["f"] for it in sh_items) / len(sh_items)) if sh_items else -42.0
         # ALWAYS assign 1 escort to LEFT flank (s_min - 12m) and 1 escort to RIGHT flank (s_max + 12m)
         # whenever len(escort_units) >= 2 (NEVER stack both escorts on one wing leaving the opposite flank naked!).
         for ei, u in enumerate(escort_units):
@@ -494,7 +765,12 @@ def build_oblique_local(
                 "db": sgn * 35.0, "w": we, "role": "escort", "prio": 3,
             })
 
-    # Fit lateral span inside [-max_half_s, +max_half_s] if extremely wide
+    # Fit lateral span inside [-max_half_s, +max_half_s] WITHOUT crushing 18 m strike corridors:
+    # clamp non-front outer items (escort/hammer/shooters) first; only uniform-scale if front melee itself overflows.
+    for it in items:
+        if it["role"] in ("escort", "hammer", "arching", "hinge_pocket"):
+            lim_i = max(0.0, float(max_half_s) - 0.5 * it["w"] - 2.0)
+            it["s"] = max(-lim_i, min(lim_i, it["s"]))
     s_lo_all = min(it["s"] - 0.5 * it["w"] for it in items)
     s_hi_all = max(it["s"] + 0.5 * it["w"] for it in items)
     if (s_hi_all - s_lo_all) > 2.0 * max_half_s:
@@ -502,6 +778,7 @@ def build_oblique_local(
         mid_all = 0.5 * (s_lo_all + s_hi_all)
         for it in items:
             it["s"] = (it["s"] - mid_all) * scale_s
+        corridor_s_list = [(cs - mid_all) * scale_s for cs in corridor_s_list]
 
     # Resolve any residual local overlaps cleanly
     _resolve_overlaps_local(items, max_half_s=max_half_s)
@@ -704,13 +981,43 @@ def apply_corridors_to_standard_rows(
             r2_xs = [open_slots[idx] for idx in idxs]
         else:
             r2_xs = sorted(open_slots[:len(row2)])
-        # Ensure non-overlap among Row 2 units AND keep >= 20m laterally clear of any corridor_s!
-        for i in range(1, len(r2_xs)):
-            need = 0.5 * (ws2[i - 1] + ws2[i]) + melee_gap_m
-            if r2_xs[i] - r2_xs[i - 1] < need:
-                r2_xs[i] = r2_xs[i - 1] + need
-        # Clamp within max_half_s
-        r2_xs = _fit_row_within_span(r2_xs, ws2, max_half_s, min_gap=4.0)
+        # Ensure non-overlap among Row 2 units AND keep laterally clear of every corridor_s (NEVER re-center onto corr_s!)
+        r2_xs.sort()
+        for _ in range(4):
+            # 1. Push any Row 2 unit overlapping a corridor shooter laterally clear of corr_s
+            for i in range(len(r2_xs)):
+                min_clear = 0.5 * (ws2[i] + 32.0) + 4.0
+                for cs in corr_s:
+                    if abs(r2_xs[i] - cs) < min_clear:
+                        left_c = cs - min_clear
+                        right_c = cs + min_clear
+                        lim_i = max_half_s - 0.5 * ws2[i]
+                        # Prefer side that stays inside [-lim_i, +lim_i] and closer to current position
+                        cands_lr = []
+                        if abs(left_c) <= lim_i + 1e-6:
+                            cands_lr.append((abs(left_c - r2_xs[i]), left_c))
+                        if abs(right_c) <= lim_i + 1e-6:
+                            cands_lr.append((abs(right_c - r2_xs[i]), right_c))
+                        if cands_lr:
+                            r2_xs[i] = min(cands_lr, key=lambda t: t[0])[1]
+                        else:
+                            r2_xs[i] = left_c if abs(left_c) < abs(right_c) else right_c
+            # 2. Enforce pairwise non-overlap in Row 2
+            r2_xs.sort()
+            for i in range(1, len(r2_xs)):
+                need = 0.5 * (ws2[i - 1] + ws2[i]) + melee_gap_m
+                if r2_xs[i] - r2_xs[i - 1] < need:
+                    r2_xs[i] = r2_xs[i - 1] + need
+            # 3. Clamp to [-max_half_s, +max_half_s] by shifting minimally (preserving corridor clearance!)
+            lo_ov = min(x - 0.5 * w for x, w in zip(r2_xs, ws2)) + max_half_s
+            hi_ov = max(x + 0.5 * w for x, w in zip(r2_xs, ws2)) - max_half_s
+            if lo_ov < 0.0 and hi_ov <= 0.0:
+                r2_xs = [x - lo_ov for x in r2_xs]
+            elif hi_ov > 0.0 and lo_ov >= 0.0:
+                r2_xs = [x - hi_ov for x in r2_xs]
+            elif lo_ov < 0.0 or hi_ov > 0.0:
+                r2_xs = _fit_row_within_span(r2_xs, ws2, max_half_s, min_gap=4.0)
+                break
 
     return {
         "r1_xs": r1_xs,
