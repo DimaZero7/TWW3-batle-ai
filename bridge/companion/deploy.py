@@ -1069,7 +1069,7 @@ class StrategistS3:
                                 places[nm] = (cov_pt[0], cov_pt[1], ub0, uw0)
                                 placed_ok = True
                         if not placed_ok:
-                            for min_d2 in (1296.0, 625.0, 144.0):
+                            for min_d2, chk_box in ((1444.0, True), (1296.0, True), (625.0, True), (196.0, True), (144.0, False)):
                                 for _, ds, df in nudge_steps:
                                     nx = ux0 + ds * cz_z + df * sz_z
                                     nz = uz0 - ds * sz_z + df * cz_z
@@ -1079,8 +1079,21 @@ class StrategistS3:
                                         continue
                                     if nav_map.is_blocked_pt(nx, nz, r_m=2.0, margin=8.0):
                                         continue
-                                    if any((nx - op[0]) ** 2 + (nz - op[1]) ** 2 < min_d2
-                                           for onm, op in places.items() if onm != nm):
+                                    bad_o = False
+                                    for onm, op in places.items():
+                                        if onm == nm:
+                                            continue
+                                        ddx, ddz = nx - op[0], nz - op[1]
+                                        if ddx * ddx + ddz * ddz < min_d2:
+                                            bad_o = True
+                                            break
+                                        if chk_box:
+                                            dso = abs(ddx * cz_z - ddz * sz_z)
+                                            dfo = abs(ddx * sz_z + ddz * cz_z)
+                                            if dfo < 14.0 and dso < 0.5 * (float(uw0) + float(op[3])) + 3.0:
+                                                bad_o = True
+                                                break
+                                    if bad_o:
                                         continue
                                     places[nm] = (nx, nz, ub0, uw0)
                                     placed_ok = True

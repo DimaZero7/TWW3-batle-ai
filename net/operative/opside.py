@@ -1039,12 +1039,11 @@ class OpScript:
                 cx2 = anc_x0 + s_rel * c1 + f_rel * s1
                 cz2 = anc_z0 - s_rel * s1 + f_rel * c1
                 # For forward LR/LM moves, NEVER drag Group 2 backwards away from the enemy as long as old G2
-                # remains strictly behind live G0 (<= -24 m) and within reasonable cohesion (<= 115 m); never allow
-                # G2 to stay ahead of live G0!
+                # remains strictly behind live G0 (<= -24 m); never allow G2 to stay ahead of live G0!
                 old_cx2, old_cz2 = float(g.cx[b, 2].item()), float(g.cz[b, 2].item())
                 old_behind_new = (old_cx2 - anc_x0) * s1 + (old_cz2 - anc_z0) * c1
                 if (not allow_ranged_retire) and frames is None and ((cx2 - old_cx2) * s1 + (cz2 - old_cz2) * c1) < -10.0:
-                    if -115.0 <= old_behind_new <= -24.0:
+                    if old_behind_new <= -24.0:
                         cx2, cz2 = old_cx2, old_cz2
                 # Clamp G2 inside playable map bounds; if rear border prevents G2 from sitting >= 35 m behind G0,
                 # push G0 forward just enough along +facing so G0 stays strictly ahead of G2 inside map bounds!

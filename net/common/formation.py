@@ -515,10 +515,11 @@ def build_oblique_local(
                 out.append(u)
         return out
 
-    # Strike wing Row 1: promote unshielded high-AP greatswords FIRST, then highest AP
+    # Strike wing Row 1: shielded line infantry first, then cheap/low-AP screens (ap < 10);
+    # keep unshielded high-AP shock infantry (e.g. Greatswords, Censer Bearers, Halberdiers) protected in Row 2!
     strike_pool = sorted(
         melee_units,
-        key=lambda u: (0 if (not u["shielded"] and u["ap"] >= 10.0) else (1 if not u["shielded"] else 2), -u["ap"], u["slot_no"]),
+        key=lambda u: (0 if u["shielded"] else (1 if u["ap"] < 10.0 else 2), 0 if not u["anti_large"] else 1, u["ap"], u["slot_no"]),
     )
     strike_r1 = _pick(strike_pool, n_strike)
 
