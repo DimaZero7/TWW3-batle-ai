@@ -1270,13 +1270,15 @@ def main():
     ap.add_argument("--n-lord", type=int, default=128)
     ap.add_argument("--n-t01", type=int, default=128)
     ap.add_argument("--chunk", type=int, default=64)
-    ap.add_argument("--lr", type=float, default=1.2e-4)
+    ap.add_argument("--lr", type=float, default=1.5e-5, help="Backbone LR (soft to protect TI-1/TI-2/TL-1/TS-1..4/T0-1)")
+    ap.add_argument("--chase-lr", type=float, default=8e-4, help="LR for new 0-init TP-1 chase parameters")
     ap.add_argument("--router-boost", type=float, default=1.6)
-    ap.add_argument("--ti-att-mul", type=float, default=3.5)
-    ap.add_argument("--ti-mass", type=float, default=0.35)
+    ap.add_argument("--ti-att-mul", type=float, default=2.5)
+    ap.add_argument("--ti-mass", type=float, default=0.28)
     ap.add_argument("--cal-passes", type=int, default=6)
     ap.add_argument("--cal-muls", default="1.0,0.70")
-    ap.add_argument("--cal-lr", type=float, default=4e-5)
+    ap.add_argument("--cal-lr", type=float, default=1e-5)
+    ap.add_argument("--cal-chase-lr", type=float, default=2e-4)
     ap.add_argument("--reuse-stores", default="",
                     help="Comma-separated paths to existing collected Store dirs (skips re-collection)")
     ap.add_argument("--device", default="cuda" if torch.cuda.is_available() else "cpu")
@@ -1326,7 +1328,23 @@ def main():
 
     net, _, _ = TK.restore(a.init, dev)
     assert isinstance(net, (HD.TacticNet2, HD.TacticNet3)), f"Unsupported net class: {type(net)}"
-    opt = torch.optim.Adam([q for q in net.parameters() if q.requires_grad], lr=a.lr)
+
+    def _make_tp1_opt(m_net, bb_lr: float, ch_lr: float):
+        chase_keys = ("chase_row_lin", "l1_chase", "chase_bias")
+        ch_p, bb_p = [], []
+        for nm, q in m_net.named_parameters():
+            if not q.requires_grad:
+                continue
+            if any(k in nm for k in chase_keys):
+                ch_p.append(q)
+            else:
+                bb_p.append(q)
+        return torch.optim.Adam([
+            {"params": bb_p, "lr": float(bb_lr)},
+            {"params": ch_p, "lr": float(ch_lr)},
+        ])
+
+    opt = _make_tp1_opt(net, a.lr, a.chase_lr)
     gen = torch.Generator().manual_seed(8501)
 
     v_tp1_specs = CHS.set_specs(64, 855_000_000, split="V_tp1")
@@ -1408,8 +1426,8 @@ def main():
                     router_boost=float(mul), legacy_att_mul=0.90,
                     ti_att_mul=max(float(a.ti_att_mul) * 0.85, 2.5), ti_mass=float(a.ti_mass),
                 )
-                opt_cal = torch.optim.Adam([q for q in net.parameters() if q.requires_grad], lr=a.cal_lr)
-                log({"cal_passes": a.cal_passes, "cal_router_boost": mul, "cal_lr": a.cal_lr, "weight_balance": wc_stats})
+                opt_cal = _make_tp1_opt(net, a.cal_lr, a.cal_chase_lr)
+                log({"cal_passes": a.cal_passes, "cal_router_boost": mul, "cal_lr": a.cal_lr, "cal_chase_lr": a.cal_chase_lr, "weight_balance": wc_stats})
                 with CH.chase_ctx(True):
                     net.train()
                     cal_hist, _ = FT.passes(

@@ -422,7 +422,10 @@ def chase_row_feats(rows: torch.Tensor, mask: torch.Tensor | None = None,
     out = torch.stack([r_only, s, sv_log, edge_n, near_en_prox, sh_threat_prox], dim=-1)
     if mask is not None:
         out = out * mask[..., None].to(out.dtype)
-    return out
+    # Gate row bypass strictly to scenes containing at least one routing non-shattered unit (`r & ~s`):
+    # guarantees literal 0.0 interference on all standing-only drills (TI-1, TI-2, TL-1, TS-1..4, T0-1)!
+    has_router = ((r_b & ~s_b & valid).any(dim=-1, keepdim=True))[..., None].to(out.dtype)
+    return out * has_router
 
 
 def chase_pair_feats(rows: torch.Tensor, g_row: torch.Tensor, pair: torch.Tensor,
@@ -450,7 +453,10 @@ def chase_pair_feats(rows: torch.Tensor, g_row: torch.Tensor, pair: torch.Tensor
     out = torch.stack([sv_ratio, speed_margin, chase_held_k], dim=-1)
     if mask is not None:
         out = out * mask[:, None, :, None].to(out.dtype)
-    return out
+    # Gate pair bypass strictly to routing non-shattered target slots `k` (`r & ~s`):
+    # guarantees literal 0.0 logit shift on all standing targets (TI-1, TI-2, TL-1, TS-1..4, T0-1)!
+    ir_k = router_mask(rows, mask=mask)[:, None, :, None].to(out.dtype)
+    return out * ir_k
 
 
 # ------------------------------------------------------------------ TP-1 observable-only teacher & record adapter
