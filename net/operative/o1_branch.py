@@ -582,6 +582,13 @@ def _build_o1_vector(
         en_main_close = 0.0
     own_ranged_ammo_sum = float(sum(float(u["ammo_frac"]) for u in o_st if float(u["rng"]) > 0.0))
     own_ranged_firing = bool(o_fire_sh > 0.0)
+    own_ranged_in_range_n = 0
+    if e_st:
+        for u in o_st:
+            ur = float(u["rng"])
+            if ur > 0.0 and float(u["ammo_frac"]) > 0.0:
+                if any(math.hypot(float(u["x"]) - float(e["x"]), float(u["z"]) - float(e["z"])) <= ur + 2.0 for e in e_st):
+                    own_ranged_in_range_n += 1
     crest_fwd_from_g0 = (
         (float(crest_xy[0]) - g0_cx) * ux + (float(crest_xy[1]) - g0_cz) * uz
     ) if crest_xy is not None else 0.0
@@ -600,6 +607,9 @@ def _build_o1_vector(
         "own_ranged_standing_n": o_sh_n,
         "own_ranged_ammo_sum": own_ranged_ammo_sum,
         "own_ranged_firing": own_ranged_firing,
+        "own_ranged_in_range_n": own_ranged_in_range_n,
+        "dmg_in_own_15": float(dmg_in_own_15),
+        "dmg_in_en_15": float(dmg_in_en_15),
         "own_eff_rng": o_erng,
         "enemy_max_rng": e_mrng,
         "outranged": outranged,
@@ -702,6 +712,20 @@ def ensure_o1_trackers(ctrl: BR.StackController) -> List[O1Tracker]:
     return trks
 
 
+def update_g0_arrived_idle(facts: Dict[str, Any], tac: Any, b: int, active_ptr: Optional[str]) -> bool:
+    """True when active order is a forward move (LM/LR) and G0 centroid has already reached <=22m of its zone."""
+    arrived = False
+    if active_ptr in ("LM", "LR") and tac is not None:
+        r0 = int(b) * int(tac.G)
+        zx = float(tac.cx[r0].item())
+        zz = float(tac.cz[r0].item())
+        gx = float(facts.get("g0_cx", facts.get("cx", zx)))
+        gz = float(facts.get("g0_cz", facts.get("cz", zz)))
+        arrived = math.hypot(gx - zx, gz - zz) <= 22.0
+    facts["g0_arrived_idle"] = arrived
+    return arrived
+
+
 def legal_o1_maneuvers(
     facts: Dict[str, Any],
     *,
@@ -761,10 +785,20 @@ def legal_o1_maneuvers(
     last_zm_t = float(tracker.last_zone_maneuver_t) if tracker is not None else float(facts.get("last_zone_maneuver_t", -1e9))
     last_ru_t = float(tracker.last_rollup_t) if tracker is not None else float(facts.get("last_rollup_t", -1e9))
     cur_sec = float(sec) if sec is not None else facts.get("sec", None)
+    # Unlock forward advance early (after >=15s) ONLY if G0 has already arrived at its intermediate waypoint
+    # and is sitting idle with 0 shooters in range and enemy >75m away (eliminates 10-15s stop-and-go pauses!).
+    arrived_idle = (
+        bool(facts.get("g0_arrived_idle", False))
+        and (not melee)
+        and (front_gap > 75.0)
+        and (int(facts.get("own_ranged_in_range_n", 1)) == 0)
+        and (not bool(facts.get("own_ranged_firing", False)))
+    )
+    eff_cd_s = 15.0 if arrived_idle else SAME_MANEUVER_COOLDOWN_S
     if (
         cur_sec is not None
         and last_zm in ZONE_MOVING_MANEUVERS
-        and 0.0 <= (float(cur_sec) - last_zm_t) < SAME_MANEUVER_COOLDOWN_S
+        and 0.0 <= (float(cur_sec) - last_zm_t) < eff_cd_s
     ):
         for pm in POSITIONAL_ZONE_MANEUVERS:
             if 0 <= pm < len(leg):
@@ -812,7 +846,15 @@ def should_break_attacker_lr_stall(
     had_c = bool(facts.get("had_contact", False)) or bool(facts.get("melee", False)) or bool(facts.get("g0_melee", False))
     comes_ms = float(OL.geo_conf()["comes_ms"])
     en_close = float(facts.get("en_main_close", facts.get("e_close", 0.0)))
-    any_firing = bool(facts.get("own_ranged_firing", False))
+    ranged_n = int(facts.get("own_ranged_standing_n", facts.get("own_ranged_n", 0)))
+    in_rng_n = int(facts.get("own_ranged_in_range_n", ranged_n))
+    outr = bool(facts.get("outranged", False))
+    dmg_own = float(facts.get("dmg_in_own_15", 0.0))
+    dmg_en = float(facts.get("dmg_in_en_15", 0.0))
+    # Do not let a lone sniper/long-range shooter keep an ATTACKING army frozen for minutes when we are
+    # outranged, >=half of our shooters are out of range, and we are not winning the fire trade!
+    lone_outranged_stall = outr and (ranged_n >= 2) and (in_rng_n < max(1, (ranged_n + 1) // 2)) and (dmg_own >= dmg_en - 1e-4)
+    any_firing = bool(facts.get("own_ranged_firing", False)) and (not lone_outranged_stall)
     if had_c or (en_close > comes_ms) or any_firing:
         tracker.reset_lr_stall()
         return False
@@ -822,7 +864,6 @@ def should_break_attacker_lr_stall(
     ux = float(facts.get("ux", 1.0))
     uz = float(facts.get("uz", 0.0))
     ammo_sum = float(facts.get("own_ranged_ammo_sum", 0.0))
-    ranged_n = int(facts.get("own_ranged_standing_n", facts.get("own_ranged_n", 0)))
 
     if tracker.lr_stall_since is None or tracker.lr_stall_anchor_pos is None:
         tracker.lr_stall_since = float(sec)
@@ -848,7 +889,7 @@ def should_break_attacker_lr_stall(
             prev_mean = float(tracker.lr_stall_anchor_ammo) / float(tracker.lr_stall_anchor_n)
             cur_mean = ammo_sum / float(ranged_n)
             ammo_spent = cur_mean < prev_mean - LR_STALL_AMMO_EPS
-    if ammo_spent:
+    if ammo_spent and (not lone_outranged_stall):
         tracker.lr_stall_since = float(sec)
         tracker.lr_stall_anchor_pos = (gx, gz)
         tracker.lr_stall_anchor_ammo = ammo_sum
@@ -1415,15 +1456,25 @@ def apply_roll_up_flank(
     return True
 
 
+def advance_midrange_gap_m(own_rng: float) -> float:
+    """Target G0 infantry front gap for ADVANCE_MIDRANGE (LR), accounting for ~55-65m G2 shooter standoff
+    behind G0 front so G2 actually arrives ~20-30m INSIDE own_rng instead of stalling 50m out of range."""
+    rng = float(own_rng) if float(own_rng) > 0.0 else 145.0
+    return max(45.0, rng - 85.0)
+
+
 def should_cancel_backwards(
     maneuver_name: str,
     z_target: Optional[Tuple[float, float, float]],
     fc: Dict[str, Any],
     facts: Dict[str, Any],
+    *,
+    cur_zone: Optional[Tuple[float, float]] = None,
 ) -> bool:
     """Shared sim + live physical safety check:
     - Cancel a forward maneuver (ADVANCE_MIDRANGE / ASSAULT_FRONT / PRESS_BATTERY) if its target zone would drag
-      our army >10 m backwards away from its target centroid.
+      our army >10 m backwards away from its target centroid, OR drag an active forward march target >12 m backwards
+      further from the enemy than the zone we are already marching toward.
     - Cancel HOLD_CREST and RETIRE_REVERSE whenever had_contact is True OR target crest/zone lies >35 m behind live G0
       with enemy main front within <180 m (matching legal_o1_maneuvers 1:1 so neither EVER turns the army 180 deg backwards!)."""
     if maneuver_name in ("HOLD_CREST", "RETIRE_REVERSE"):
@@ -1444,7 +1495,14 @@ def should_cancel_backwards(
     c0 = fc["C"]
     d_now = math.hypot(float(c0[0]) - float(ec[0]), float(c0[1]) - float(ec[1]))
     d_zt = math.hypot(float(z_target[0]) - float(ec[0]), float(z_target[1]) - float(ec[1]))
-    return d_zt > d_now + 10.0
+    if d_zt > d_now + 10.0:
+        return True
+    if cur_zone is not None:
+        d_cur = math.hypot(float(cur_zone[0]) - float(ec[0]), float(cur_zone[1]) - float(ec[1]))
+        # Current zone is actively pulling us forward (closer to ec than live G0) and new zone drags target back >12m!
+        if d_cur < d_now - 8.0 and d_zt > d_cur + 12.0:
+            return True
+    return False
 
 
 def apply_o1_maneuver(
@@ -1493,18 +1551,27 @@ def apply_o1_maneuver(
     g.nav = nav_b
     fc = f4["fc"]
 
+    cur_ord = ctrl.level.order[b] if b < len(ctrl.level.order) else None
+    cur_ptr_b = cur_ord.get("ptr") if isinstance(cur_ord, dict) else None
+    r0_b = b * ctrl.wrap.tac.G
+    cur_zone = (
+        (float(ctrl.wrap.tac.cx[r0_b].item()), float(ctrl.wrap.tac.cz[r0_b].item()))
+        if cur_ptr_b in ("LM", "LR")
+        else None
+    )
+
     if name == "ADVANCE_MIDRANGE":
         own_rng = float(facts.get("own_eff_rng", 145.0)) or 145.0
-        gap_m = max(45.0, own_rng - 40.0)
+        gap_m = advance_midrange_gap_m(own_rng)
         z_target = g._line(ctrl.wrap, fc, b, gap_m, mode="LR", own_rng=own_rng)
-        if should_cancel_backwards(name, z_target, fc, facts):
+        if should_cancel_backwards(name, z_target, fc, facts, cur_zone=cur_zone):
             return False
         f4["lr"] = z_target
         ctrl.level.apply(ctrl.wrap, raw, b, "LR", f4, ctrl.units, sec)
     elif name == "ASSAULT_FRONT":
         f4.pop("lm", None)
         z_target = g._line(ctrl.wrap, fc, b, 0.0, mode="LM")
-        if should_cancel_backwards(name, z_target, fc, facts):
+        if should_cancel_backwards(name, z_target, fc, facts, cur_zone=cur_zone):
             return False
         f4["lm"] = z_target
         ctrl.level.apply(ctrl.wrap, raw, b, "LM", f4, ctrl.units, sec, card=ctrl.setup.card)
@@ -1517,7 +1584,7 @@ def apply_o1_maneuver(
         fc_bat = _battery_fc(fc, bpos)
         own_rng = float(facts.get("own_eff_rng", 0.0))
         z_target = g._line(ctrl.wrap, fc_bat, b, 30.0, mode="LR", own_rng=own_rng)
-        if should_cancel_backwards(name, z_target, fc, facts):
+        if should_cancel_backwards(name, z_target, fc, facts, cur_zone=cur_zone):
             return False
         f4["lr"] = z_target
         ctrl.level.apply(ctrl.wrap, raw, b, "LR", f4, ctrl.units, sec, card=ctrl.setup.card)
@@ -2670,6 +2737,9 @@ def run_wagging_wolf_exam(
             had_contact[b] = had_contact[b] or bool(facts["melee"])
             if facts["has_battery"] and facts["outranged"] and first_threat_sec[b] is None:
                 first_threat_sec[b] = int(sec_cur)
+            cur_ord_ev = ctrl.level.order[b] if b < len(ctrl.level.order) else None
+            active_ptr_ev = cur_ord_ev.get("ptr") if isinstance(cur_ord_ev, dict) else None
+            update_g0_arrived_idle(facts, ctrl.wrap.tac, b, active_ptr_ev)
             leg = legal_o1_maneuvers(facts)[:int(net.n_actions)]
             xt = torch.tensor(vec[None], dtype=torch.float32, device=device)
             lt = torch.tensor([leg], dtype=torch.bool, device=device)
@@ -2862,6 +2932,9 @@ def run_o1_exam(
                 tracker=trackers[b],
             )
             had_c[b] = had_c[b] or bool(facts["melee"])
+            cur_ord_ev = ctrl.level.order[b] if b < len(ctrl.level.order) else None
+            active_ptr_ev = cur_ord_ev.get("ptr") if isinstance(cur_ord_ev, dict) else None
+            update_g0_arrived_idle(facts, ctrl.wrap.tac, b, active_ptr_ev)
             leg = legal_o1_maneuvers(facts)[:int(net.n_actions)]
             act = int(net(torch.tensor(vec[None], dtype=torch.float32, device=device),
                           torch.tensor([leg], dtype=torch.bool, device=device))[0].argmax().item())

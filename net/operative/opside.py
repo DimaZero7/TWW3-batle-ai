@@ -1038,12 +1038,13 @@ class OpScript:
                     anc_x0, anc_z0 = zx0, zz0
                 cx2 = anc_x0 + s_rel * c1 + f_rel * s1
                 cz2 = anc_z0 - s_rel * s1 + f_rel * c1
-                # For forward LR/LM moves, avoid dragging Group 2 backwards ONLY if old G2 remains strictly behind G0
-                # (by >= 28 m) AND still within cohesive 75 m follow distance; NEVER allow G2 to stay ahead of live G0!
+                # For forward LR/LM moves, NEVER drag Group 2 backwards away from the enemy as long as old G2
+                # remains strictly behind live G0 (<= -24 m) and within reasonable cohesion (<= 115 m); never allow
+                # G2 to stay ahead of live G0!
                 old_cx2, old_cz2 = float(g.cx[b, 2].item()), float(g.cz[b, 2].item())
                 old_behind_new = (old_cx2 - anc_x0) * s1 + (old_cz2 - anc_z0) * c1
                 if (not allow_ranged_retire) and frames is None and ((cx2 - old_cx2) * s1 + (cz2 - old_cz2) * c1) < -10.0:
-                    if -75.0 <= old_behind_new <= -28.0:
+                    if -115.0 <= old_behind_new <= -24.0:
                         cx2, cz2 = old_cx2, old_cz2
                 # Clamp G2 inside playable map bounds; if rear border prevents G2 from sitting >= 35 m behind G0,
                 # push G0 forward just enough along +facing so G0 stays strictly ahead of G2 inside map bounds!
@@ -1445,8 +1446,15 @@ class OpScript:
             if last_ft is not None and (float(sec) - float(last_ft)) < cd_s:
                 return False
 
-        # Trigger follow if G2 lags > 60m (median) or > 55m (front) behind live G0 rear, OR median shooters out of range!
-        lagging_behind_g0 = lagging_gt_70 or (front_lag > 55.0)
+        # Trigger follow if G2 lags behind live G0 rear, OR median shooters out of range!
+        # During pure approach march (0 shooters in range, not firing, enemy > 95m away), follow more responsively
+        # and close to -32 m behind live G0 rear so G2 marches WITH G0 instead of stalling 30-60s at spawn!
+        pure_march = (not any_firing) and (in_range_cnt == 0) and (min_en_sh > 95.0)
+        lagging_behind_g0 = (
+            lagging_gt_70
+            or (front_lag > (36.0 if pure_march else 55.0))
+            or (pure_march and lag_from_g0 > 46.0)
+        )
         out_of_comfort = (en_front - sh_med_cur) > comfort_m
         if any_firing and not lagging_behind_g0:
             return False
@@ -1467,9 +1475,10 @@ class OpScript:
             s_map, f_map, sh_sl, hz2=hz2_g2, dz2=dz2_g2, hw_map=hw_g2, hd_map=hd_g2,
         )
 
-        # Target front shooter row: 40-48m behind live G0 rear (center at -46m -> front edge at -42m behind G0 rear,
-        # clamped strictly >= 18m behind live G0 rear and >= 55m from main enemy front!)
-        target_front = min(inf_rear - 46.0, inf_rear - 22.0, en_front - 55.0)
+        # Target front shooter row: tighter (-32m) during pure approach march, -46m in close combat
+        # (clamped strictly >= 22m behind live G0 rear and >= 55m from main enemy front!)
+        standoff_behind_g0 = 32.0 if pure_march else 46.0
+        target_front = min(inf_rear - standoff_behind_g0, inf_rear - 22.0, en_front - 55.0)
         # Ensure G2 center never lags > 70m behind G0 rear when enemy is far enough ahead
         if sh_sl:
             ms2 = sum(s_map[i] for i in sh_sl) / len(sh_sl)

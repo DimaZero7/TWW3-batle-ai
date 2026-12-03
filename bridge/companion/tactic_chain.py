@@ -541,6 +541,9 @@ class TacticChain:
         facts["g0_standing_n"] = int(g0_stand_live.sum().item())
         facts["has_free_flanker"] = bool(facts.get("has_free_flanker", True)) and O1B.has_free_flankers_on_side(self.side, r, 0)
         n_act = int(getattr(self.op_net, "n_actions", O1B.N_MANEUVERS))
+        cur_ord_pre = self.op_level.order[0] if self.op_level.order else None
+        active_ptr_pre = cur_ord_pre.get("ptr") if isinstance(cur_ord_pre, dict) else None
+        O1B.update_g0_arrived_idle(facts, self.side.tac, 0, active_ptr_pre)
         leg = O1B.mask_o1_actions(facts, tracker=self.o1_tracker, sec=float(sec))[:n_act]
         xt = torch.tensor(vec[None], dtype=torch.float32, device=self.device)
         lt = torch.tensor([leg], dtype=torch.bool, device=self.device)
@@ -624,7 +627,7 @@ class TacticChain:
             z_target = None
             if exec_man == "ADVANCE_MIDRANGE":
                 own_rng = float(facts.get("own_eff_rng", 145.0)) or 145.0
-                gap_m = max(45.0, own_rng - 40.0)
+                gap_m = O1B.advance_midrange_gap_m(own_rng)
                 z_target = g._line(self.side, fc, 0, gap_m, mode="LR", own_rng=own_rng)
                 f4["lr"] = z_target
             elif exec_man == "ASSAULT_FRONT":
@@ -660,7 +663,12 @@ class TacticChain:
                     f4["ls"] = z_target
 
             # Physical safety: shared sim+live no-backwards-drag on forward maneuvers
-            if ptr is not None and O1B.should_cancel_backwards(exec_man, z_target, fc, facts):
+            cur_zone_o1 = (
+                (float(self.side.tac.cx[0].item()), float(self.side.tac.cz[0].item()))
+                if active_ptr_o1 in ("LM", "LR")
+                else None
+            )
+            if ptr is not None and O1B.should_cancel_backwards(exec_man, z_target, fc, facts, cur_zone=cur_zone_o1):
                 ptr = None
                 exec_man = "KEEP"
                 op_reason = "backwards_cancel"

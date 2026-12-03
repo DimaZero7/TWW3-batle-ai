@@ -339,9 +339,14 @@ class NavMap:
         # LR caps pit lateral search to +-90m and rejects candidates >35m further from enemy than nominal!
         nom_st = self.corridor_stats((sx, sz), (zx0, zz0), h0_deg, half_w=half_w, n_rays=7, step_m=10.0, r_m=4.0, margin=20.0)
         nom_blk = self.frames_blocked(zx0, zz0, h0_deg, s_off, f_off, r_m=r_m, margin=margin)
+        backed_off = (d_nom_ec > 110.0) and (nom_st["cliff_bisects"] or nom_blk or (d_nom_fwd < 70.0 and d_start_ec > 130.0))
         if mode == "LM":
-            df_grid = (0.0, -20.0, -40.0)
-            ds_grid = (0.0, -30.0, 30.0, -60.0, 60.0) if (nom_st["cliff_bisects"] or nom_blk) else (0.0, -30.0, 30.0)
+            df_grid = (0.0, -20.0, -40.0, 40.0, 80.0, 120.0) if backed_off else (0.0, -20.0, -40.0)
+            ds_grid = (
+                (0.0, -30.0, 30.0, -60.0, 60.0, -90.0, 90.0)
+                if (nom_st["cliff_bisects"] or nom_blk)
+                else (0.0, -30.0, 30.0)
+            )
         elif nom_in_pit:
             df_grid = (-60.0, -40.0, -20.0, 0.0, 20.0, 40.0)
             if mode == "LR":
@@ -349,7 +354,7 @@ class NavMap:
             else:
                 ds_grid = (-120.0, -90.0, -60.0, -40.0, 0.0, 40.0, 60.0, 90.0, 120.0)
         else:
-            df_grid = (-40.0, -20.0, 0.0, 20.0, 40.0)
+            df_grid = (-40.0, -20.0, 0.0, 20.0, 40.0, 70.0, 100.0) if (mode == "LR" and backed_off) else (-40.0, -20.0, 0.0, 20.0, 40.0)
             ds_grid = (
                 (-90.0, -60.0, -30.0, 0.0, 30.0, 60.0, 90.0)
                 if (nom_st["cliff_bisects"] or nom_blk)
@@ -359,7 +364,12 @@ class NavMap:
         best_score = -1e18
         best_res = None
         min_fwd_allowed = -8.0 if d_nom_fwd <= 12.0 else max(0.0, min(12.0, d_nom_fwd * 0.25))
-        max_ec_slack = 30.0 if (nom_in_pit and mode != "LM") else 10.0
+        # During an active forward march (d_nom_fwd > 20m) in LR/LM, never pick a candidate further from Ec
+        # than where we already stand (prevents mid-march backwards/sideways U-turns!).
+        if mode in ("LR", "LM") and d_nom_fwd > 20.0 and not (nom_in_pit and mode == "LR"):
+            max_ec_slack = 0.0
+        else:
+            max_ec_slack = 30.0 if (nom_in_pit and mode != "LM") else 10.0
 
         for df in df_grid:
             for ds in ds_grid:
@@ -374,6 +384,8 @@ class NavMap:
                     continue
                 d_cand_ec = math.hypot(ex - cx_c, ez - cz_c)
                 if d_cand_ec > d_start_ec + max_ec_slack:
+                    continue
+                if df > 0.0 and d_cand_ec < 45.0:
                     continue
                 if mode == "LR" and nom_in_pit and d_cand_ec > d_nom_ec + 35.0:
                     continue
@@ -408,13 +420,15 @@ class NavMap:
                         if pit_drop > 0.0:
                             elev_score -= 10.0 * pit_drop
 
-                # Range reach preference for LR: mildly prefer keeping shooters in range of target
+                # Range reach preference for LR: mildly prefer keeping shooters in range of target;
+                # when backed off behind an obstacle, reward clear forward progress past it instead of inchworming 40m/30s!
                 rng_pen = 0.0
                 if mode == "LR" and own_rng > 0.0 and df < 0.0:
                     rng_pen = -0.35 * abs(df)
+                fwd_bonus = (0.10 * df) if (backed_off and df > 0.0 and cst["bisect_frac"] < 0.15) else 0.0
 
-                reg_pen = -0.06 * abs(ds) - 0.08 * abs(df)
-                score = corridor_pen + elev_score + rng_pen + reg_pen
+                reg_pen = -0.06 * abs(ds) - (0.02 * df if (backed_off and df > 0.0) else 0.08 * abs(df))
+                score = corridor_pen + elev_score + rng_pen + fwd_bonus + reg_pen
                 if score > best_score:
                     best_score = score
                     best_res = (
