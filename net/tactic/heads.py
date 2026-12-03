@@ -228,14 +228,19 @@ class OrderPointer(nn.Module):
         self.l1 = nn.Linear(2 * width + own + pair, h)
         # Zero-init pairwise frontal-angle feature bypass (TS-6: cos angle from target front to shooter g)
         self.l1_front = nn.Linear(1, h, bias=False)
-        # Zero-init TP-1 pairwise chase bypass + routing logit bias (-8.0 -> ~0% false chases at init)
+        # Zero-init TP-1 pairwise chase bypass + residual chase MLP + routing logit bias (-8.0 -> ~0% false chases at init)
         self.l1_chase = nn.Linear(CH.CHASE_PAIR_DIM, h, bias=False)
+        self.chase_mlp1 = nn.Linear(CH.CHASE_PAIR_DIM, 64)
+        self.chase_mlp2 = nn.Linear(64, 32)
+        self.chase_mlp_out = nn.Linear(32, 1)
         self.chase_bias = nn.Parameter(torch.tensor(float(CH.chase_cfg().get("bias_init", -8.0))))
         self.l2 = nn.Linear(h, 1)
         self.null = nn.Linear(width + own, 1)
         with torch.no_grad():
             self.l1_front.weight.zero_()
             self.l1_chase.weight.zero_()
+            self.chase_mlp_out.weight.zero_()
+            self.chase_mlp_out.bias.zero_()
             self.l2.weight.zero_()
             self.l2.bias.zero_()
             self.null.weight.zero_()
@@ -259,7 +264,10 @@ class OrderPointer(nn.Module):
             hdn = hdn + self.l1_chase(pair_chase)
         s = self.l2(F.relu(hdn))[..., 0]                                               # [M, G, K]
         if is_router is not None:
-            s = s + self.chase_bias * is_router.to(s.dtype)
+            ch_delta = self.chase_bias
+            if pair_chase is not None:
+                ch_delta = ch_delta + self.chase_mlp_out(F.relu(self.chase_mlp2(F.relu(self.chase_mlp1(pair_chase)))))[..., 0]
+            s = s + ch_delta * is_router.to(s.dtype)
         s = s.masked_fill(~opn, NEG)
         n = self.null(torch.cat([cg, own], -1))                                         # [M, G, 1]
         return torch.cat([n, s], -1)
@@ -295,7 +303,8 @@ def choose_orders(enc, fx, pointer, given=None, greedy=True, extra_pair=None, si
         pf = cos_front_pair(enc["rows"], fx.g_row[:, g:g + 1]) if "rows" in enc else None
         pc, ir = None, None
         if use_chase:
-            pc = CH.chase_pair_feats(enc["rows"], fx.g_row[:, g:g + 1], pr[:, None], mask=enc.get("mask"), sv=sv_cached)
+            pc = CH.chase_pair_feats(enc["rows"], fx.g_row[:, g:g + 1], pr[:, None], mask=enc.get("mask"),
+                                     sv=sv_cached, edge_k=enc.get("edge_k"))
             ir = ir_cached
         lg = pointer.logits_all(enc["cards"], enc["own"][:, g:g + 1], fx.g_row[:, g:g + 1], pr[:, None],
                                 op[:, None], pair_front=pf, pair_chase=pc, is_router=ir)[:, 0]  # [R, 1 + K]
@@ -519,6 +528,13 @@ def pad_subtype_state(state_dict, module, prefix=""):
         pk = f"{prefix}ptr.l1_chase.weight" if hasattr(module, "ptr") else f"{prefix}l1_chase.weight"
         if pk not in sd:
             sd[pk] = torch.zeros_like(ptr.l1_chase.weight)
+    if ptr is not None and hasattr(ptr, "chase_mlp1"):
+        for sub_nm in ("chase_mlp1.weight", "chase_mlp1.bias", "chase_mlp2.weight", "chase_mlp2.bias",
+                       "chase_mlp_out.weight", "chase_mlp_out.bias"):
+            mk = f"{prefix}ptr.{sub_nm}" if hasattr(module, "ptr") else f"{prefix}{sub_nm}"
+            if mk not in sd:
+                lay_nm, p_nm = sub_nm.split(".")
+                sd[mk] = getattr(getattr(ptr, lay_nm), p_nm).detach().clone()
     if ptr is not None and hasattr(ptr, "chase_bias"):
         bk = f"{prefix}ptr.chase_bias" if hasattr(module, "ptr") else f"{prefix}chase_bias"
         if bk not in sd:
@@ -575,6 +591,8 @@ class EncoderV2(DC.Encoder):
         out = {"cards": cards, "summary": sm, "mask": o["mask"], "slot": o["slot"], "map": o["map_near"], "own": own, "rows": inp["rows"]}
         if sv is not None:
             out["sv"] = sv
+        if "edge_k" in inp:
+            out["edge_k"] = inp["edge_k"]
         return out
 
 
@@ -643,6 +661,8 @@ class EncoderV3(EncoderV2):
         out = {"cards": cards, "summary": sm, "mask": o["mask"], "slot": o["slot"], "map": o["map_near"], "own": own, "rows": inp["rows"]}
         if sv is not None:
             out["sv"] = sv
+        if "edge_k" in inp:
+            out["edge_k"] = inp["edge_k"]
         return out
 
 
@@ -673,7 +693,10 @@ class PointerV3(OrderPointer):
             hdn = hdn + self.l1_chase(pair_chase)
         s = self.l2(F.relu(hdn))[..., 0]
         if is_router is not None:
-            s = s + self.chase_bias * is_router.to(s.dtype)
+            ch_delta = self.chase_bias
+            if pair_chase is not None:
+                ch_delta = ch_delta + self.chase_mlp_out(F.relu(self.chase_mlp2(F.relu(self.chase_mlp1(pair_chase)))))[..., 0]
+            s = s + ch_delta * is_router.to(s.dtype)
         s = s.masked_fill(~opn, NEG)
         n = self.null(torch.cat([cg, o16], -1)) + self.null_ap(oa)
         return torch.cat([n, s], -1)
@@ -703,7 +726,8 @@ class TacticNet3(nn.Module):
         return list(self.enc.inp.analysis.parameters()) + list(self.enc.inp.squeeze.parameters())
 
     NEW = ("enc.own_ap.", "enc.side_rows.", "enc.subtype.", "enc.chase_row_lin.",
-           "ptr.l1_ap.", "ptr.null_ap.", "ptr.l1_chase.", "ptr.chase_bias", "side.")
+           "ptr.l1_ap.", "ptr.null_ap.", "ptr.l1_chase.", "ptr.chase_mlp1.", "ptr.chase_mlp2.",
+           "ptr.chase_mlp_out.", "ptr.chase_bias", "side.")
 
     def load_state_dict(self, state_dict, strict=True, assign=False):
         return super().load_state_dict(pad_subtype_state(state_dict, self), strict=strict, assign=assign)

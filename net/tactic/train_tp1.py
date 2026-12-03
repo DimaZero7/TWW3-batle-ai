@@ -85,6 +85,9 @@ def _inject_deterministic_chase_weights(net, seed: int = 12345, scale: float = 0
         w_pair = torch.randn(net_nz.ptr.l1_chase.weight.shape, generator=gen, dtype=torch.float32) * float(scale)
         net_nz.enc.chase_row_lin.weight.copy_(w_row.to(device=dev, dtype=net_nz.enc.chase_row_lin.weight.dtype))
         net_nz.ptr.l1_chase.weight.copy_(w_pair.to(device=dev, dtype=net_nz.ptr.l1_chase.weight.dtype))
+        if hasattr(net_nz.ptr, "chase_mlp_out"):
+            w_out = torch.randn(net_nz.ptr.chase_mlp_out.weight.shape, generator=gen, dtype=torch.float32) * float(scale)
+            net_nz.ptr.chase_mlp_out.weight.copy_(w_out.to(device=dev, dtype=net_nz.ptr.chase_mlp_out.weight.dtype))
         net_nz.ptr.chase_bias.fill_(float(bias_val))
     net_nz.eval()
     return net_nz
@@ -1026,18 +1029,39 @@ def eval_legacy_memory_exam(ck_path: Path, net, P, device: str, chunk: int, work
         _, v3_tbl = E3.read(v3_specs, E3.play(v3_specs, "N", net, P, device=device, chunk=chunk, scene=True))
         v3_ok = T3_TR.v3_passes(v3_tbl, len(v3_specs))
 
-    # 5. T0-1 quick re-exam with BAI_CHASE_ON=1 in subprocess
-    reexam_out = work / "reexam_t01_final"
-    env_on = dict(os.environ)
-    env_on["BAI_CHASE_ON"] = "1"
-    rc = subprocess.run(
-        [sys.executable, "-m", "net.drill.reexam", "--drills", "T0-1", "--n", "128",
-         "--lord-mode", "group", "--buttons", "off", "--ckpt", str(ck_path),
-         "--device", device, "--out", str(reexam_out)],
-        check=False,
-        env=env_on,
-    ).returncode
-    t01_ok = (rc == 0)
+    # 5. T0-1 honest re-exam inline with chase_on=True (exact reexam.py run_t01 logic + TOL against net/drills.json!)
+    from net.drill import reexam as RX
+    from net.tactic import exam_pin as EP
+    from net.tactic import imitate as IM
+    from net.tactic import learn as LN
+    t01_specs = RX.t1_specs(128)
+    t01_ch = min(chunk, len(t01_specs))
+    t01_seeds = LN._seeds(RX.SEEDS["T0-1"]["torch"], len(t01_specs), t01_ch)
+    with CH.chase_ctx(True):
+        t01_files, t01_mN, _ = IM.read(
+            net, t01_specs, True, t01_seeds, t01_ch,
+            SimpleNamespace(device=device, sim=""), P, "scene", paths="N", watch=EP.HoleWatch,
+        )
+    t01_t = IM.marks(t01_mN, None, "S")
+    t01_pb = t01_t["per_battle"]
+    t01_b1 = RX._ratio_by_battle(t01_pb["followed"], t01_pb["labels"])
+    t01_q = RX._of(t01_t["false_N"]["tick"])
+    t01_aim = RX._of(t01_t["M4"])
+    t01_ord = RX._mean(t01_files["N"]["per_battle"]["game_orders_min"])
+    drills_j = json.loads(Path("net/drills.json").read_text(encoding="utf-8"))
+    t01_row = next(r for r in drills_j if r.get("drill") == "T0-1")
+    t01_acc = t01_row["after"]
+    b1_lim = float(t01_acc["followed"]["own_path"]["S"]) - RX.TOL["B1"]
+    q_lim = float(t01_acc["false_attack_tick"]["S"]) + RX.TOL["quiet"]
+    aim_lim = float(t01_acc["target_is_teachers"]["S"]) - RX.TOL["aim"]
+    t01_ok = (
+        (t01_b1["p"] + t01_b1["two_errors"] >= b1_lim)
+        and (t01_q["p"] - t01_q["two_errors"] <= q_lim)
+        and (t01_aim["p"] + t01_aim["two_errors"] >= aim_lim)
+        and (t01_ord["mean"] <= RX.ORDERS_CAP)
+    )
+    t01_info = {"B1": t01_b1, "quiet": t01_q, "aim": t01_aim, "orders": t01_ord,
+                "limits": {"B1": round(b1_lim, 4), "quiet": round(q_lim, 4), "aim": round(aim_lim, 4), "orders": RX.ORDERS_CAP}}
 
     legacy_ok = bool(v4_ok and tl_ok and vs_ok and v3_ok and t01_ok)
     return legacy_ok, {
@@ -1046,7 +1070,7 @@ def eval_legacy_memory_exam(ck_path: Path, net, P, device: str, chunk: int, work
         "TL1_ok": tl_ok, "TL1": tl_tbl,
         "TS12_ok": vs_ok, "TS12": vs_tbl,
         "TS34_ok": v3_ok, "TS34": v3_tbl,
-        "T01_ok": t01_ok, "T01_rc": int(rc),
+        "T01_ok": t01_ok, "T01": t01_info,
     }
 
 
@@ -1330,7 +1354,7 @@ def main():
     assert isinstance(net, (HD.TacticNet2, HD.TacticNet3)), f"Unsupported net class: {type(net)}"
 
     def _make_tp1_opt(m_net, bb_lr: float, ch_lr: float):
-        chase_keys = ("chase_row_lin", "l1_chase", "chase_bias")
+        chase_keys = ("chase_row_lin", "l1_chase", "chase_bias", "chase_mlp")
         ch_p, bb_p = [], []
         for nm, q in m_net.named_parameters():
             is_ch = any(k in nm for k in chase_keys)

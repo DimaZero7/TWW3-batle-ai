@@ -18,8 +18,8 @@ from net.tactic import cfg as tcfg
 from net.tactic import raw as TR
 from net.tactic import rows as RW
 
-CHASE_ROW_DIM = 6       # [r*(1-s), s, log1p(sv)/log1p(5000), clamp(edge_k/100, 0, 4), near_en_prox, sh_threat_prox]
-CHASE_PAIR_DIM = 3      # [clamp(sv_g/sv_k, 0, 3)/3, clamp((run_g - 0.985*run_k)/5, -2, 2), chase_held_k]
+CHASE_ROW_DIM = 7       # [r*(1-s), s, log1p(sv)/log1p(5000), clamp(edge_k/100, 0, 4), near_en_prox, sh_threat_prox, local_sv_ratio]
+CHASE_PAIR_DIM = 14     # [sv_ratio, speed_margin, chase_held_k, dist_gk, edge_k, near_en_prox_g, sh_threat_prox, local_sv_ratio_g, men_k, cost_k, is_lord_k, is_missile_k, is_exp_k, cheaper_margin_g]
 LOG1P_5000 = math.log1p(5000.0)
 CK_INF_TP1 = 13         # cause kind code for TP-1 chase-off (alongside stage4 CK_INF_PIN=1, TI1=11, TI2=12)
 
@@ -368,15 +368,69 @@ def router_mask(rows: torch.Tensor, mask: torch.Tensor | None = None) -> torch.T
     return rm
 
 
+def _is_g0_group(rows: torch.Tensor, mask: torch.Tensor | None = None) -> torch.Tensor:
+    """`[M]` bool: True iff the active `own_group` is melee infantry `G0` (NOT lord `G1`, NOT missile `G2`).
+    Guarantees literal 0.0 TP-1 interference on `TL-1` (lord) and `TS-1..4` (shooters) even when enemies rout."""
+    RI = RW.RI
+    valid = mask if mask is not None else (rows[..., :69].abs().amax(-1) > 1e-6)
+    own_grp = valid & (rows[..., RI["own_group"]] > 0.5)
+    is_g0_u = own_grp & ~(rows[..., RI["p28"]] > 0.5) & ~(rows[..., RI["p36"]] > 0.5)
+    return is_g0_u.any(dim=-1)
+
+
+def _scene_geom_from_rows(rows: torch.Tensor, mask: torch.Tensor | None, sv: torch.Tensor):
+    """Shared observable geometry from `rows` (`live == replay == sim == bridge`):
+    returns `(dist_kk, near_en_prox, sh_threat_prox, local_sv_ratio, valid, own_grp, own_all, stand_own, stand_en)`."""
+    RI = RW.RI
+    r_b = rows[..., RI["r"]] > 0.5
+    s_b = rows[..., RI["s"]] > 0.5
+    valid = mask if mask is not None else (rows[..., :69].abs().amax(-1) > 1e-6)
+    own_grp = valid & (rows[..., RI["own_group"]] > 0.5)
+    own_all = valid & (own_grp | (rows[..., RI["own_other"]] > 0.5))
+    en_all = valid & ((rows[..., RI["enemy_target"]] > 0.5) | (rows[..., RI["enemy_other"]] > 0.5))
+    stand_own = own_all & ~r_b & ~s_b
+    stand_en = en_all & ~r_b & ~s_b
+    is_missile = rows[..., RI["p28"]] > 0.5
+    own_sh = stand_own & is_missile
+    own_mel = stand_own & ~is_missile
+
+    rx = rows[..., RI["right"]] * 100.0
+    rf = rows[..., RI["forward"]] * 100.0
+    dist_kk = torch.hypot(rx[..., :, None] - rx[..., None, :], rf[..., :, None] - rf[..., None, :])  # [..., K, K]
+    big = torch.full_like(dist_kk, 1e6)
+
+    d_en_i = torch.where(stand_en[..., None, :], dist_kk, big).amin(-1)
+    near_en_prox = torch.where(own_all, 1.0 - (d_en_i / 100.0).clamp(0.0, 1.0), torch.zeros_like(d_en_i))
+
+    d_mel_e = torch.where(own_mel[..., :, None], dist_kk, big).amin(-2)
+    screened = (d_mel_e[..., None, :] < dist_kk) | (d_mel_e[..., None, :] <= 25.0)
+    unscr_se = own_sh[..., :, None] & stand_en[..., None, :] & ~screened
+    d_unscr = torch.where(unscr_se, dist_kk, big).amin(dim=(-2, -1))
+    sh_prox = (1.0 - (d_unscr / 100.0).clamp(0.0, 1.0))[..., None].expand_as(d_en_i)
+    sh_threat_prox = torch.where(own_all, sh_prox, torch.zeros_like(d_en_i))
+
+    in_150 = dist_kk <= 150.0
+    own_sv_150 = (sv[..., None, :] * (in_150 & stand_own[..., None, :]).to(sv.dtype)).sum(-1)
+    en_sv_150 = (sv[..., None, :] * (in_150 & stand_en[..., None, :]).to(sv.dtype)).sum(-1)
+    ratio_150 = torch.where(
+        en_sv_150 > 1.0,
+        (own_sv_150 / en_sv_150.clamp(min=1.0)).clamp(0.0, 3.0) / 3.0,
+        torch.ones_like(own_sv_150),
+    )
+    local_sv_ratio = torch.where(own_all, ratio_150, torch.zeros_like(ratio_150))
+    return dist_kk, near_en_prox, sh_threat_prox, local_sv_ratio, valid, own_grp, own_all, stand_own, stand_en
+
+
 def chase_row_feats(rows: torch.Tensor, mask: torch.Tensor | None = None,
                     edge_k: torch.Tensor | None = None, sv: torch.Tensor | None = None) -> torch.Tensor:
-    """`[M, K, 6]` zero-init row bypass features (100% observable from `rows` -> live == replay == sim == bridge):
+    """`[M, K, 7]` zero-init row bypass features (strictly gated to `G0` infantry scenes with `r & ~s`):
       0: `r * (1 - s)` (routing, not shattered)
       1: `s` (shattered)
       2: `log1p(sv) / log1p(5000)` (exact strategic value log-scaled)
       3: `clamp(edge_k / 100.0, 0, 4)` (distance to nearest map edge / 100 m)
       4: `near_en_prox` (`1 - clamp(min_dist(own_i, stand_en)/100, 0, 1)` on own rows, 0 on enemy rows)
       5: `sh_threat_prox` (`1 - clamp(min_unscreened_dist(own_sh, stand_en)/100, 0, 1)` on own rows, 0 on enemy rows)
+      6: `local_sv_ratio` (`clamp(own_sv_150 / max(en_sv_150, 1), 0, 3) / 3` on own rows, 0 on enemy rows)
     """
     RI = RW.RI
     r_b = rows[..., RI["r"]] > 0.5
@@ -392,71 +446,106 @@ def chase_row_feats(rows: torch.Tensor, mask: torch.Tensor | None = None,
     else:
         edge_n = (edge_k.to(rows.dtype) / 100.0).clamp(0.0, 4.0)
 
-    # Pairwise Euclidean distances in meters from zone-local (right, forward) * 100.0
-    valid = mask if mask is not None else (rows[..., :69].abs().amax(-1) > 1e-6)
-    own_all = valid & ((rows[..., RI["own_group"]] > 0.5) | (rows[..., RI["own_other"]] > 0.5))
-    en_all = valid & ((rows[..., RI["enemy_target"]] > 0.5) | (rows[..., RI["enemy_other"]] > 0.5))
-    stand_own = own_all & ~r_b & ~s_b
-    stand_en = en_all & ~r_b & ~s_b
-    is_missile = rows[..., RI["p28"]] > 0.5
-    own_sh = stand_own & is_missile
-    own_mel = stand_own & ~is_missile
-
-    rx = rows[..., RI["right"]] * 100.0
-    rf = rows[..., RI["forward"]] * 100.0
-    dist_kk = torch.hypot(rx[..., :, None] - rx[..., None, :], rf[..., :, None] - rf[..., None, :])  # [..., K, K]
-    big = torch.full_like(dist_kk, 1e6)
-
-    # Col 4: continuous proximity of each own unit to nearest standing enemy (crisis_near)
-    d_en_i = torch.where(stand_en[..., None, :], dist_kk, big).amin(-1)
-    near_en_prox = torch.where(own_all, 1.0 - (d_en_i / 100.0).clamp(0.0, 1.0), torch.zeros_like(d_en_i))
-
-    # Col 5: continuous unscreened standing-enemy proximity to any own shooter (crisis_shoot)
-    d_mel_e = torch.where(own_mel[..., :, None], dist_kk, big).amin(-2)  # [..., K]
-    screened = (d_mel_e[..., None, :] < dist_kk) | (d_mel_e[..., None, :] <= 25.0)
-    unscr_se = own_sh[..., :, None] & stand_en[..., None, :] & ~screened
-    d_unscr = torch.where(unscr_se, dist_kk, big).amin(dim=(-2, -1))  # [...]
-    sh_prox = (1.0 - (d_unscr / 100.0).clamp(0.0, 1.0))[..., None].expand_as(d_en_i)
-    sh_threat_prox = torch.where(own_all, sh_prox, torch.zeros_like(d_en_i))
-
-    out = torch.stack([r_only, s, sv_log, edge_n, near_en_prox, sh_threat_prox], dim=-1)
+    _, near_en_prox, sh_threat_prox, local_sv_ratio, valid, _, _, _, _ = _scene_geom_from_rows(rows, mask, sv)
+    out = torch.stack([r_only, s, sv_log, edge_n, near_en_prox, sh_threat_prox, local_sv_ratio], dim=-1)
     if mask is not None:
         out = out * mask[..., None].to(out.dtype)
-    # Gate row bypass strictly to scenes containing at least one routing non-shattered unit (`r & ~s`):
-    # guarantees literal 0.0 interference on all standing-only drills (TI-1, TI-2, TL-1, TS-1..4, T0-1)!
-    has_router = ((r_b & ~s_b & valid).any(dim=-1, keepdim=True))[..., None].to(out.dtype)
-    return out * has_router
+    # Gate strictly to G0 infantry scenes with at least one routing non-shattered unit (`r & ~s`)!
+    has_router = (r_b & ~s_b & valid).any(dim=-1)
+    gate = (has_router & _is_g0_group(rows, mask=mask))[:, None, None].to(out.dtype)
+    return out * gate
 
 
 def chase_pair_feats(rows: torch.Tensor, g_row: torch.Tensor, pair: torch.Tensor,
-                     mask: torch.Tensor | None = None, sv: torch.Tensor | None = None) -> torch.Tensor:
-    """`[M, G, K, 3]` zero-init pair bypass features (identical in live walk AND replay batch!):
-      0: `clamp(sv_g / sv_k, 0, 3) / 3.0` (0 when `sv_k <= 0`)
-      1: `clamp((run_g - 0.985 * run_k) / 5.0, -2, 2)` (chase catchability speed margin)
-      2: `chase_held_k` (`1.0` iff enemy `k` already has an active striker/chaser: `pair[..., 5] >= 0.25`)
+                     mask: torch.Tensor | None = None, sv: torch.Tensor | None = None,
+                     edge_k: torch.Tensor | None = None) -> torch.Tensor:
+    """`[M, G, K, 14]` zero-init pair bypass features (identical in live walk AND replay batch; strictly gated
+    to `G0` infantry groups and routing non-shattered target slots `k`):
+      0: `sv_ratio = clamp(sv_g / sv_k, 0, 3) / 3.0`
+      1: `speed_margin = clamp((run_g - 0.985 * run_k) / 5.0, -2, 2)`
+      2: `chase_held_k = (pair[..., 5] >= 0.25)`
+      3: `dist_gk = clamp(dist(g, k) / 100.0, 0, 2)`
+      4: `edge_k_norm = clamp(edge_k / 100.0, 0, 4)`
+      5: `near_en_prox_g` (own unit `g` proximity to nearest standing enemy)
+      6: `sh_threat_prox` (unscreened standing-enemy proximity to any own shooter)
+      7: `local_sv_ratio_g` (local standing SV ratio within 150 m of `g`)
+      8: `men_k` (remaining men fraction of target `k`)
+      9: `cost_k_norm = clamp(cost_k / 1500.0, 0, 2)`
+     10: `is_lord_or_hero_k`
+     11: `is_missile_k`
+     12: `is_exp_k`
+     13: `cheaper_margin_g = clamp(sv_g / max(min_elig_own_g0_sv, 1) - 1, 0, 3) / 3` (`0` iff `g` is cheapest eligible G0 escort)
     """
     RI = RW.RI
+    M, K = rows.shape[0], rows.shape[1]
+    G = g_row.shape[1]
     if sv is None:
         sv = strategic_value_from_rows(rows, mask=mask)                    # [M, K]
+    cost = cost_from_rows(rows, mask=mask)                                 # [M, K]
+    dist_kk, near_en_prox, sh_threat_prox, local_sv_ratio, _, own_grp, _, stand_own, _ = _scene_geom_from_rows(rows, mask, sv)
+
     sv_g = sv.gather(1, g_row)                                             # [M, G]
     sv_k = sv[:, None, :]                                                  # [M, 1, K]
     sv_ratio = torch.where(
         sv_k > 1e-3,
         (sv_g[:, :, None] / sv_k.clamp(min=1e-3)).clamp(0.0, 3.0) / 3.0,
-        torch.zeros_like(sv_g[:, :, None].expand(-1, -1, sv.shape[1])),
+        torch.zeros((M, G, K), dtype=rows.dtype, device=rows.device),
     )
     run = rows[..., RI["p5"]] * 10.0                                       # [M, K] m/s
     run_g = run.gather(1, g_row)                                           # [M, G]
     speed_margin = ((run_g[:, :, None] - 0.985 * run[:, None, :]) / 5.0).clamp(-2.0, 2.0)
-    # `orders.Facts.pair` col 5 is `count / 2.0`, updated live in Walk AND stored identically in replay batch!
     chase_held_k = (pair[..., 5] >= 0.25).to(rows.dtype)                   # [M, G, K]
-    out = torch.stack([sv_ratio, speed_margin, chase_held_k], dim=-1)
+
+    d_gk = dist_kk.gather(1, g_row[..., None].expand(-1, -1, K))           # [M, G, K]
+    dist_gk_n = (d_gk / 100.0).clamp(0.0, 2.0)
+    if edge_k is None:
+        edge_n = torch.full((M, 1, K), min(default_map_half() / 100.0, 4.0), dtype=rows.dtype, device=rows.device).expand(M, G, K)
+    else:
+        edge_n = (edge_k.to(rows.dtype)[:, None, :] / 100.0).clamp(0.0, 4.0).expand(M, G, K)
+
+    near_g = near_en_prox.gather(1, g_row)[:, :, None].expand(M, G, K)
+    sh_g = sh_threat_prox.gather(1, g_row)[:, :, None].expand(M, G, K)
+    loc_g = local_sv_ratio.gather(1, g_row)[:, :, None].expand(M, G, K)
+
+    men_k = rows[..., RI["men"]][:, None, :].clamp(0.0, 1.0).expand(M, G, K)
+    cost_k_n = (cost[:, None, :] / 1500.0).clamp(0.0, 2.0).expand(M, G, K)
+    is_lh_k = ((rows[..., RI["p36"]] > 0.5) | (rows[..., RI["p37"]] > 0.5)).to(rows.dtype)[:, None, :].expand(M, G, K)
+    is_mis_k = (rows[..., RI["p28"]] > 0.5).to(rows.dtype)[:, None, :].expand(M, G, K)
+    is_exp_k = (rows[..., RI["p55"]] > 0.5).to(rows.dtype)[:, None, :].expand(M, G, K)
+
+    # Cheaper-eligible-escort margin in G0 (strictly observable from rows: standing, not in melee, sv_o >= 0.45*sv_k, catchable)
+    c = chase_cfg()
+    min_sv_ratio = float(c.get("min_sv_ratio", 0.45))
+    leash_m = float(c.get("leash_m", 95.0))
+    catch_s = float(c.get("catch_s", 45.0))
+    not_melee = ~(rows[..., RI["m"]] > 0.5)
+    cand_o = own_grp & stand_own & not_melee & ~(rows[..., RI["p28"]] > 0.5)  # [M, K]
+    # Eligible (o, k): cand_o & (sv_o >= min_sv_ratio * sv_k) & catchable & (near_en_prox_o < 0.40 -> d_en > 60m)
+    d_catch_ok = dist_kk + catch_s * (0.985 * run[:, None, :] - run[:, :, None]).clamp(min=0.0)
+    elig_ok = (
+        cand_o[:, :, None]
+        & (sv[:, :, None] >= min_sv_ratio * sv[:, None, :])
+        & (d_catch_ok <= leash_m + 5.0)
+        & (near_en_prox[:, :, None] <= 0.42)
+    )  # [M, K_o, K_k]
+    big_sv = torch.full((M, K, K), 1e9, dtype=rows.dtype, device=rows.device)
+    min_elig_sv_k = torch.where(elig_ok, sv[:, :, None].expand(M, K, K), big_sv).amin(1)  # [M, K]
+    has_elig = min_elig_sv_k < 1e8
+    cheaper_margin_g = torch.where(
+        has_elig[:, None, :],
+        ((sv_g[:, :, None] / min_elig_sv_k[:, None, :].clamp(min=1.0)) - 1.0).clamp(0.0, 3.0) / 3.0,
+        torch.zeros((M, G, K), dtype=rows.dtype, device=rows.device),
+    )
+
+    out = torch.stack([
+        sv_ratio, speed_margin, chase_held_k, dist_gk_n, edge_n,
+        near_g, sh_g, loc_g, men_k, cost_k_n, is_lh_k, is_mis_k, is_exp_k, cheaper_margin_g,
+    ], dim=-1)
     if mask is not None:
         out = out * mask[:, None, :, None].to(out.dtype)
-    # Gate pair bypass strictly to routing non-shattered target slots `k` (`r & ~s`):
-    # guarantees literal 0.0 logit shift on all standing targets (TI-1, TI-2, TL-1, TS-1..4, T0-1)!
-    ir_k = router_mask(rows, mask=mask)[:, None, :, None].to(out.dtype)
-    return out * ir_k
+    ir_k = router_mask(rows, mask=mask)[:, None, :, None]
+    g0_m = _is_g0_group(rows, mask=mask)[:, None, None, None]
+    return out * (ir_k & g0_m).to(out.dtype)
 
 
 # ------------------------------------------------------------------ TP-1 observable-only teacher & record adapter
