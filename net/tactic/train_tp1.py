@@ -1049,7 +1049,7 @@ def eval_legacy_memory_exam(ck_path: Path, net, P, device: str, chunk: int, work
     t01_aim = RX._of(t01_t["M4"])
     t01_ord = RX._mean(t01_files["N"]["per_battle"]["game_orders_min"])
     drills_j = json.loads(Path("net/drills.json").read_text(encoding="utf-8"))
-    t01_row = next(r for r in drills_j if r.get("drill") == "T0-1")
+    t01_row = next(r for r in drills_j["drills"] if r.get("id") == "T0-1")
     t01_acc = t01_row["after"]
     b1_lim = float(t01_acc["followed"]["own_path"]["S"]) - RX.TOL["B1"]
     q_lim = float(t01_acc["false_attack_tick"]["S"]) + RX.TOL["quiet"]
@@ -1305,6 +1305,8 @@ def main():
     ap.add_argument("--cal-chase-lr", type=float, default=2e-4)
     ap.add_argument("--reuse-stores", default="",
                     help="Comma-separated paths to existing collected Store dirs (skips re-collection)")
+    ap.add_argument("--eval-only", default="",
+                    help="Skip training and run the full honest acceptance exam + publish gate on this checkpoint")
     ap.add_argument("--device", default="cuda" if torch.cuda.is_available() else "cpu")
     a = ap.parse_args()
     cal_muls = [float(x) for x in a.cal_muls.split(",") if x.strip()]
@@ -1412,7 +1414,11 @@ def main():
             best_round = cand_tag
         return v4_ok, sc
 
-    n_loops = 1 if reuse_dirs else a.rounds
+    n_loops = 0 if a.eval_only else (1 if reuse_dirs else a.rounds)
+    if a.eval_only:
+        best_ck = Path(a.eval_only)
+        best_round = best_ck.stem
+        assert best_ck.is_file(), f"--eval-only checkpoint not found: {best_ck}"
     for r in range(n_loops):
         t0 = time.time()
         if reuse_dirs:
