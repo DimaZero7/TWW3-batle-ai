@@ -126,7 +126,10 @@ def logits(net, batch, inp=None):
         pc = CH.chase_pair_feats(inp["rows"], g_row, o["pair"], mask=inp.get("mask"),
                                  sv=enc.get("sv"), edge_k=inp.get("edge_k"))
         ir = CH.router_mask(inp["rows"], mask=inp.get("mask"))[:, None, :].expand(-1, g_row.shape[1], -1)
-    pcb, irg = HD.cb_pair_feats(inp["rows"], g_row, o["pair"], mask=inp.get("mask")) if "rows" in inp else (None, None)
+    pcb, irg = (
+        HD.cb_pair_feats(inp["rows"], g_row, o["pair"], mask=inp.get("mask"), opn=batch.legal[..., 1:])
+        if "rows" in inp else (None, None)
+    )
     lg = net.ptr.logits_all(enc["cards"], o["own"], g_row, o["pair"], batch.legal[..., 1:],
                             pair_front=pf, pair_chase=pc, is_router=ir, pair_cb=pcb, is_ranged_g=irg)
     out = {"pointer": lg, "enc": enc}

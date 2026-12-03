@@ -110,10 +110,13 @@ CK_SH_SHIELD = 9
 CK_CB_SNIP = 10
 CK_CB_WPN_BLAST = 11
 CK_CB_WPN_DIR = 12
+CK_SNIPER_INF = 13
 
 # Counter-sniper & weapon-team passport thresholds (enable_cb_prio=True)
 CB_SNIPER_RANGE_MIN = 0.40      # p29 = range_m / 500 >= 200/500 = 0.40 (Long Rifles 0.52, Jezzails 0.55)
 CB_GUNNER_RANGE_MIN = 0.25      # p29 >= 125/500 = 0.25 (Ratling Guns / Handgunners / Ironsides = 0.29)
+SNIPER_INF_DELTA_M = 110.0      # Long-range sniper depth window for high-value infantry focus (enable_sn_inf=True)
+SNIPER_INF_DPS_RATIO = 1.35     # Sniper tiebreak inside equal armor/shield tier: prefer >=1.35x melee DPS infantry
 
 
 # ------------------------------------------------------------------ torch-free passport & rule verifier
@@ -537,7 +540,7 @@ if torch is not None:
 
     # -------------------------------------------------------------- grp 2: SR4 (Packs 3 & 4)
 
-    def pick_walk_s4(v, enable_pack4=True, enable_cb_prio=False):
+    def pick_walk_s4(v, enable_pack4=True, enable_cb_prio=False, enable_sn_inf=False):
         """Unified stateless Stage 4 grp 2 shooter teacher:
           Default (`enable_cb_prio=False`, bit-exact Stage 4 Pack 3/4 parity):
             1. TS-1 Focus -> 2. TS-2 Wavering -> 3. TS-4 Fast -> 3b. TS-7 Lord ->
@@ -752,56 +755,112 @@ if torch is not None:
             has_near, k_near, _ = _pick_min(op_act, dist + slot_eps, inf)
             d_min_act = torch.where(op_act, dist, inf).amin(1)
 
-            # 6a. TS-8 Ignore Expendable Chaff (pack4)
-            if enable_pack4:
-                near_is_exp = has_near & is_exp.gather(1, k_near[:, None])[:, 0]
-                ne_in_delta = op_act & ~is_exp & (dist <= (d_min_act[:, None] + TS8_DELTA_M))
-                ts8_m = ne_in_delta & near_is_exp[:, None]
-                has_ts8, kts8, ts8_tie = _pick_min(ts8_m, dist + slot_eps, inf)
-            else:
-                has_ts8 = torch.zeros_like(has_f)
-                kts8 = torch.zeros_like(kf)
-                ts8_tie = torch.zeros_like(f_tie)
+            has_sn_inf = torch.zeros_like(has_f)
+            ksn_inf = torch.zeros_like(kf)
+            sn_inf_tie = torch.zeros_like(f_tie)
 
-            # 6b. TS-5 Shooter AP / Anti-Large (Huntsmen m_bvl >= 0.30 -> large!) Match
-            op_act_5 = op_act & ~has_ts8[:, None]
-            has_near5, k_near5, _ = _pick_min(op_act_5, dist + slot_eps, inf)
-            near5_lg = has_near5 & is_large.gather(1, k_near5[:, None])[:, 0]
-            near5_hi = has_near5 & is_hi_tgt.gather(1, k_near5[:, None])[:, 0]
-            near5_lo = has_near5 & is_lo_tgt.gather(1, k_near5[:, None])[:, 0]
-
-            is_bvl_sh = my_m_bvl[:, g] >= (TS5_BVL_MIN - 1e-6)
-            contrast_lg = (op_act_5 & is_large).any(1) & (op_act_5 & is_small).any(1)
-            contrast_ap = (op_act_5 & is_hi_tgt).any(1) & (op_act_5 & is_lo_tgt).any(1)
-
-            want_bvl_lg = is_bvl_sh & contrast_lg & ~near5_lg
-            want_hi = (~is_bvl_sh) & (my_m_ap[:, g] >= TS5_HI_AP) & contrast_ap & ~near5_hi
-            want_lo = (~is_bvl_sh) & (my_m_ap[:, g] <= TS5_LO_AP) & contrast_ap & ~near5_lo
-            ap_m = torch.where(
-                want_bvl_lg[:, None], op_act_5 & is_large,
-                torch.where(
-                    want_hi[:, None], op_act_5 & is_hi_tgt,
-                    torch.where(want_lo[:, None], op_act_5 & is_lo_tgt, torch.zeros_like(op_act_5)),
-                ),
-            )
-            has_ap, kap, ap_tie = _pick_min(ap_m, dist + slot_eps, inf)
-
-            # 6c. TS-6 Avoid Frontal Shields (pack4: low-AP non-bvl non-blast small-arms)
-            if enable_pack4:
-                op_act_6 = op_act_5 & ~has_ap[:, None] & ~is_exp & is_lo_tgt
-                has_near6, k_near6, _ = _pick_min(op_act_6, dist + slot_eps, inf)
-                d_min6 = torch.where(op_act_6, dist, inf).amin(1)
-                cf_g = cos_front[:, g]                                     # [R, K]
+            if enable_cb_prio and enable_sn_inf and enable_pack4:
+                # Unified composable active-infantry priority (TS-8 -> TS-5 -> TS-6 incl. high-AP -> TS-3i sniper DPS):
+                # Filters expendable chaff FIRST without stopping AP/shield/DPS selection; widens depth window to 110m
+                # for snipers; returns KEEP whenever the best target is already the nearest active enemy (0.0% conflict!).
+                is_bvl_sh = my_m_bvl[:, g] >= (TS5_BVL_MIN - 1e-6)
+                is_sn_g = (my_p39[:, g] > 0.5) & (my_p29[:, g] >= (CB_SNIPER_RANGE_MIN - 1e-6))
+                delta_g = torch.where(
+                    is_sn_g,
+                    torch.full((R,), SNIPER_INF_DELTA_M, dtype=dist.dtype, device=dev),
+                    torch.full((R,), TS8_DELTA_M, dtype=dist.dtype, device=dev),
+                )
+                pool = op_act & (dist <= (d_min_act[:, None] + delta_g[:, None]))
+                # Step 1: drop expendable chaff whenever non-expendable exists in window
+                has_ne_p = (pool & ~is_exp).any(1)
+                pool = torch.where(has_ne_p[:, None], pool & ~is_exp, pool)
+                # Step 2: AP / Anti-Large armor-tier refinement
+                want_lg_p = is_bvl_sh & (pool & is_large).any(1)
+                want_hi_p = (~is_bvl_sh) & (my_m_ap[:, g] >= TS5_HI_AP) & (pool & is_hi_tgt).any(1)
+                want_lo_p = (~is_bvl_sh) & (my_m_ap[:, g] <= TS5_LO_AP) & (pool & is_lo_tgt).any(1)
+                pool = torch.where(
+                    want_lg_p[:, None], pool & is_large,
+                    torch.where(
+                        want_hi_p[:, None], pool & is_hi_tgt,
+                        torch.where(want_lo_p[:, None], pool & is_lo_tgt, pool),
+                    ),
+                )
+                # Step 3: avoid active frontal shields within the narrowed armor tier (ALL non-bvl non-blast shooters!)
+                cf_g = cos_front[:, g]
                 front_sh_g = is_sh_shielded & (cf_g >= (TS6_COS_FRONT - 1e-6))
-                open_unsh_g = op_act_6 & (is_sh_unshield | ~front_sh_g) & (dist <= (d_min6[:, None] + TS6_DELTA_M))
-                near6_front_sh = has_near6 & front_sh_g.gather(1, k_near6[:, None])[:, 0]
-                sh_elig = (~is_bvl_sh) & (~my_is_blast[:, g]) & (my_m_ap[:, g] <= TS5_LO_AP) & near6_front_sh
-                ts6_m = open_unsh_g & sh_elig[:, None]
-                has_ts6, kts6, ts6_tie = _pick_min(ts6_m, dist + slot_eps, inf)
+                can_sh_g = (~is_bvl_sh) & (~my_is_blast[:, g]) & (pool & ~front_sh_g).any(1)
+                pool = torch.where(can_sh_g[:, None], pool & ~front_sh_g, pool)
+                # Step 4: sniper melee-DPS tiebreak inside equal armor & shield tier (e.g. Plague Monks vs Spearmen_0)
+                has_p, kp_near, p_tie = _pick_min(pool, dist + slot_eps, inf)
+                mel_dps = (
+                    torch.expm1(x[..., RI["p10"]].double() * LOG1P_500).clamp(min=0.0)
+                    + 1.5 * torch.expm1(x[..., RI["p11"]].double() * LOG1P_500).clamp(min=0.0)
+                    + 0.8 * (x[..., RI["p13"]].double() * 50.0).clamp(min=0.0)
+                )
+                near_p_dps = mel_dps.gather(1, kp_near[:, None])[:, 0]
+                hi_dps_m = pool & (mel_dps >= (near_p_dps[:, None] * SNIPER_INF_DPS_RATIO))
+                use_dps = is_sn_g & has_p & hi_dps_m.any(1)
+                _, kp_dps, dps_tie = _pick_min(hi_dps_m, -mel_dps * 1e3 + dist + slot_eps, inf)
+                k_best = torch.where(use_dps, kp_dps, kp_near)
+                t_best = torch.where(use_dps, dps_tie, p_tie)
+                # Zero-conflict KEEP guard: only emit an attack order when k_best strictly differs from k_near!
+                has_sn_inf = has_p & has_near & (k_best != k_near)
+                ksn_inf = k_best
+                sn_inf_tie = t_best
+                has_ts8 = has_ap = has_ts6 = torch.zeros_like(has_f)
+                kts8 = kap = kts6 = torch.zeros_like(kf)
+                ts8_tie = ap_tie = ts6_tie = torch.zeros_like(f_tie)
             else:
-                has_ts6 = torch.zeros_like(has_f)
-                kts6 = torch.zeros_like(kf)
-                ts6_tie = torch.zeros_like(f_tie)
+                # 6a. TS-8 Ignore Expendable Chaff (pack4)
+                if enable_pack4:
+                    near_is_exp = has_near & is_exp.gather(1, k_near[:, None])[:, 0]
+                    ne_in_delta = op_act & ~is_exp & (dist <= (d_min_act[:, None] + TS8_DELTA_M))
+                    ts8_m = ne_in_delta & near_is_exp[:, None]
+                    has_ts8, kts8, ts8_tie = _pick_min(ts8_m, dist + slot_eps, inf)
+                else:
+                    has_ts8 = torch.zeros_like(has_f)
+                    kts8 = torch.zeros_like(kf)
+                    ts8_tie = torch.zeros_like(f_tie)
+
+                # 6b. TS-5 Shooter AP / Anti-Large (Huntsmen m_bvl >= 0.30 -> large!) Match
+                op_act_5 = op_act & ~has_ts8[:, None]
+                has_near5, k_near5, _ = _pick_min(op_act_5, dist + slot_eps, inf)
+                near5_lg = has_near5 & is_large.gather(1, k_near5[:, None])[:, 0]
+                near5_hi = has_near5 & is_hi_tgt.gather(1, k_near5[:, None])[:, 0]
+                near5_lo = has_near5 & is_lo_tgt.gather(1, k_near5[:, None])[:, 0]
+
+                is_bvl_sh = my_m_bvl[:, g] >= (TS5_BVL_MIN - 1e-6)
+                contrast_lg = (op_act_5 & is_large).any(1) & (op_act_5 & is_small).any(1)
+                contrast_ap = (op_act_5 & is_hi_tgt).any(1) & (op_act_5 & is_lo_tgt).any(1)
+
+                want_bvl_lg = is_bvl_sh & contrast_lg & ~near5_lg
+                want_hi = (~is_bvl_sh) & (my_m_ap[:, g] >= TS5_HI_AP) & contrast_ap & ~near5_hi
+                want_lo = (~is_bvl_sh) & (my_m_ap[:, g] <= TS5_LO_AP) & contrast_ap & ~near5_lo
+                ap_m = torch.where(
+                    want_bvl_lg[:, None], op_act_5 & is_large,
+                    torch.where(
+                        want_hi[:, None], op_act_5 & is_hi_tgt,
+                        torch.where(want_lo[:, None], op_act_5 & is_lo_tgt, torch.zeros_like(op_act_5)),
+                    ),
+                )
+                has_ap, kap, ap_tie = _pick_min(ap_m, dist + slot_eps, inf)
+
+                # 6c. TS-6 Avoid Frontal Shields (pack4: low-AP non-bvl non-blast small-arms)
+                if enable_pack4:
+                    op_act_6 = op_act_5 & ~has_ap[:, None] & ~is_exp & is_lo_tgt
+                    has_near6, k_near6, _ = _pick_min(op_act_6, dist + slot_eps, inf)
+                    d_min6 = torch.where(op_act_6, dist, inf).amin(1)
+                    cf_g = cos_front[:, g]                                     # [R, K]
+                    front_sh_g = is_sh_shielded & (cf_g >= (TS6_COS_FRONT - 1e-6))
+                    open_unsh_g = op_act_6 & (is_sh_unshield | ~front_sh_g) & (dist <= (d_min6[:, None] + TS6_DELTA_M))
+                    near6_front_sh = has_near6 & front_sh_g.gather(1, k_near6[:, None])[:, 0]
+                    sh_elig = (~is_bvl_sh) & (~my_is_blast[:, g]) & (my_m_ap[:, g] <= TS5_LO_AP) & near6_front_sh
+                    ts6_m = open_unsh_g & sh_elig[:, None]
+                    has_ts6, kts6, ts6_tie = _pick_min(ts6_m, dist + slot_eps, inf)
+                else:
+                    has_ts6 = torch.zeros_like(has_f)
+                    kts6 = torch.zeros_like(kf)
+                    ts6_tie = torch.zeros_like(f_tie)
 
             none_k = torch.full_like(kf, -1)
             none_c = torch.zeros_like(kf)
@@ -813,6 +872,7 @@ if torch is not None:
 
             prio_chain = (
                 (
+                    (has_sn_inf, ksn_inf, CK_SNIPER_INF, sn_inf_tie),
                     (has_ts6, kts6, CK_SH_SHIELD, ts6_tie),
                     (has_ap, kap, CK_SH_AP, ap_tie),
                     (has_ts8, kts8, CK_SH_NO_CHAFF, ts8_tie),
@@ -862,17 +922,18 @@ if torch is not None:
         name = "SR4"
         needs_input = False
 
-        def __init__(self, enable_pack4=True, enable_cb_prio=False):
+        def __init__(self, enable_pack4=True, enable_cb_prio=False, enable_sn_inf=False):
             self.allow = (SC.HOLD, SC.ATTACK)
             self.enable_pack4 = bool(enable_pack4)
             self.enable_cb_prio = bool(enable_cb_prio)
+            self.enable_sn_inf = bool(enable_sn_inf)
             self.last_tags = None
 
         def __call__(self, v):
             fx = v.fx
             fr = v.frames()
             kk, ckind, tie, head = pick_walk_s4(
-                v, enable_pack4=self.enable_pack4, enable_cb_prio=self.enable_cb_prio
+                v, enable_pack4=self.enable_pack4, enable_cb_prio=self.enable_cb_prio, enable_sn_inf=self.enable_sn_inf
             )
             att = kk >= 0
             skill = torch.where(att, torch.full_like(v.order["skill"], SC.ATTACK), v.order["skill"])
@@ -955,10 +1016,12 @@ if torch is not None:
             "tags": {"near2": z}, "dc_keys": torch.zeros((R, G, K), dtype=torch.bool, device=fx.s.device),
         }
 
-    def labels_shoot_s4(v, lab, enable_pack4=True, enable_cb_prio=False):
+    def labels_shoot_s4(v, lab, enable_pack4=True, enable_cb_prio=False, enable_sn_inf=False):
         from net.tactic import tags as TG
         fx = v.fx
-        kk, _, tie, head = pick_walk_s4(v, enable_pack4=enable_pack4, enable_cb_prio=enable_cb_prio)
+        kk, _, tie, head = pick_walk_s4(
+            v, enable_pack4=enable_pack4, enable_cb_prio=enable_cb_prio, enable_sn_inf=enable_sn_inf
+        )
         att = head & (kk >= 0)
         k = torch.where(att, kk, torch.full_like(kk, -1))
         z = torch.zeros_like(head)
@@ -990,17 +1053,23 @@ if torch is not None:
 
         return L4Record()
 
-    def make_record_shoot_s4(player, hook=None, enable_pack4=True, enable_cb_prio=False):
+    def make_record_shoot_s4(player, hook=None, enable_pack4=True, enable_cb_prio=False, enable_sn_inf=False):
         from net.tactic import tags as TGS
 
         class S4Record(TGS.Record):
             def __init__(self):
-                super().__init__(player, SR4(enable_pack4=enable_pack4, enable_cb_prio=enable_cb_prio), hook=hook)
+                super().__init__(
+                    player,
+                    SR4(enable_pack4=enable_pack4, enable_cb_prio=enable_cb_prio, enable_sn_inf=enable_sn_inf),
+                    hook=hook,
+                )
 
             def __call__(self, v):
                 out = self.main(v)
                 lab = out if self.main is self.lab else self.lab(v)
-                T = labels_shoot_s4(v, lab, enable_pack4=enable_pack4, enable_cb_prio=enable_cb_prio)
+                T = labels_shoot_s4(
+                    v, lab, enable_pack4=enable_pack4, enable_cb_prio=enable_cb_prio, enable_sn_inf=enable_sn_inf
+                )
                 if self.hook is not None:
                     v.driver_out = out
                     self.hook(v, lab, T)

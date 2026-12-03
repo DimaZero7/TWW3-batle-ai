@@ -421,7 +421,10 @@ def legal_ranged(raw, card, shooters, own_all, cap_expendable=False):
 
 
 def _calm_target_scores(raw_b, card_b, shooter_i):
-    """Per-enemy target priority score for calm shooter hysteresis (100% passport/state-driven)."""
+    """Per-enemy target priority score for calm shooter hysteresis (100% passport/state-driven).
+    Mirrors Point 2/3/4 priority hierarchy so `calm` unlocks after 12s when a strictly higher-tier
+    threat enters range (Snipers > Arching Blast > Direct Blast/Gunners > Armored/High-DPS inf > Shielded inf > Expendable),
+    while preserving legacy calm ratios (wt > ogre * 1.20, small_lord < clan * 0.60)."""
     I = TR.I
     N = raw_b.shape[0]
     hp = high_priority_threats(card_b)
@@ -430,6 +433,20 @@ def _calm_target_scores(raw_b, card_b, shooter_i):
     exp = card_b[:, EXPENDABLE_COL] > 0.5
     shld = card_b[:, SHIELD_COL] > 0.05
     wav = (raw_b[:, I["w"]] > 0.5) & ~(raw_b[:, I["r"]] > 0)
+    is_sn_tgt = (card_b[:, CAST_MISSILE_COL] > 0.5) & (card_b[:, RANGE_COL] >= SNIPER_RANGE_NORM - 1e-4) & ~exp
+    bl_r = blast_allies_radius(card_b)
+    is_arch_bl = (bl_r > 0.0) & ~(card_b[:, DIRECT_COL] > 0.5) & ~exp
+    # Shooter AP share for armored-infantry unlock (e.g. Long Rifles switching from shielded Spearmen to Greatswords)
+    log500 = math.log1p(500.0)
+    sh_md = max(math.expm1(float(card_b[shooter_i, 31].item()) * log500), 0.0)
+    sh_ma = max(math.expm1(float(card_b[shooter_i, 32].item()) * log500), 0.0)
+    sh_hi_ap = (sh_ma / max(sh_md + sh_ma, 1e-6)) >= 0.65
+    hi_arm_inf = (card_b[:, 16] >= 0.35 - 1e-4) & ~hp & ~exp & ~sm_lord
+    mel_d = torch.expm1(card_b[:, 10].float() * log500).clamp(min=0.0)
+    mel_ap = torch.expm1(card_b[:, 11].float() * log500).clamp(min=0.0)
+    mel_bvi = (card_b[:, 13].float() * 50.0).clamp(min=0.0)
+    hi_dps_unsh = (~shld) & (~exp) & (~hp) & (~sm_lord) & ((mel_d + 1.5 * mel_ap + 0.8 * mel_bvi) >= 36.0)
+
     sx, sz = float(raw_b[shooter_i, I["x"]].item()), float(raw_b[shooter_i, I["z"]].item())
     rng = max(float(raw_b[shooter_i, I["range"]].item()), 50.0)
     dx = raw_b[:, I["x"]].float() - sx
@@ -440,8 +457,13 @@ def _calm_target_scores(raw_b, card_b, shooter_i):
     sc = torch.where(exp, sc * 0.55, sc)
     sc = torch.where(sm_lord, sc * 0.45, sc)
     sc = torch.where(shld & ~hp, sc * 0.80, sc)
+    if sh_hi_ap:
+        sc = torch.where(hi_arm_inf, sc * 1.30, sc)
+    sc = torch.where(hi_dps_unsh, sc * 1.15, sc)
     sc = torch.where(hp & ~exp, sc * 2.10, sc)
     sc = torch.where(wt, sc * 1.25, sc)
+    sc = torch.where(is_arch_bl, sc * 1.08, sc)
+    sc = torch.where(is_sn_tgt, sc * 1.18, sc)
     sc = torch.where(wav, sc * 1.45, sc)
     return sc
 

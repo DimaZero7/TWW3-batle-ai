@@ -68,7 +68,8 @@ from net.unit.net import NEG, Block
 OWN = 16
 OWN2 = OWN + len(OR.APPROACHES)          # own() with the approach one-hot (orders.own(approach=True))
 PAIR = 7
-CB_PAIR_DIM = 14                         # Zero-init ranged counter-battery / weapon-team residual features
+CB_PAIR_V1_DIM = 14                      # s4_cb1 ranged counter-battery residual input width
+CB_PAIR_DIM = 28                         # s4_cb2 ranged counter-battery + long-range infantry priority features
 SIDE_X = len(CL.SIDE_PAIR) + len(CL.SIDE_ROW) + 2      # side_feats + held
 # Stage 4 zero-init subtype bypass columns (13 cols; omitted by frozen card8):
 # 0..9:  (dmg, ap, bvl, bvi, shield, range, m_dmg, m_ap, cdl, direct)  [10-col Wave 1 layout]
@@ -186,12 +187,18 @@ def subtype_feats(rows, mask=None):
     return sub
 
 
-def cb_pair_feats(rows, g_row, pair, mask=None):
-    """Build (pair_cb [M, G, K, 14], is_ranged_g [M, G, 1] bool) from raw passport + geometry columns
+def cb_pair_feats(rows, g_row, pair, mask=None, opn=None):
+    """Build (pair_cb [M, G, K, 28], is_ranged_g [M, G, 1] bool) from raw passport + geometry + open-pool context
     (100% shared between live `choose_orders` and training replay `net/drill/levels/tactic.py`):
-      my_p29, d_norm, d_frac, k_p47, k_p39, k_p29, k_blast, k_p66, k_p55,
-      k_ammo_ok, k_free_stand, k_wav, k_cnt, k_fast.
+      Cols 0..13 (exact s4_cb1 layout, preserved bit-exact):
+        my_p29, d_norm, d_frac, k_p47, k_p39, k_p29, k_blast, k_p66, k_p55,
+        k_ammo_ok, k_free_stand, k_wav, k_cnt, k_fast.
+      Cols 14..27 (zero-padded when loading s4_cb1 -> literal 0.0 zero_diff):
+        my_m_ap, k_p16 (armor), k_p17 (shield), k_front_sh, k_is_large, k_mel_dps,
+        k_act (m | closing>=0.8m/s & ~lord), k_lord, d_above_min, near_is_exp,
+        near_p16, near_front_sh, near_mel_dps, has_hi_prio_open.
     `is_ranged_g` is True ONLY for missile infantry shooters (p39 > 0.5), guaranteeing exact 0.0 diff on G0 & G1."""
+    import math as _math
     RI = RW.RI
     M, K, _ = rows.shape
     G = g_row.shape[1]
@@ -206,19 +213,69 @@ def cb_pair_feats(rows, g_row, pair, mask=None):
     d_frac = (d_norm * 150.0 / my_rng_m).clamp(0.0, 2.0)              # [M, G, K]
     k_cnt = pair[..., 5].to(dt)                                       # [M, G, K]
 
-    k_p47 = (rows[..., RI["p47"]] > 0.5).to(dt)
-    k_p39 = (rows[..., RI["p39"]] > 0.5).to(dt)
+    k_p47_b = rows[..., RI["p47"]] > 0.5
+    k_p39_b = rows[..., RI["p39"]] > 0.5
     k_p29 = rows[..., RI["p29"]].to(dt)
     k_blast = missile_blast_norm(rows).to(dt)
-    k_p66 = (rows[..., RI["p66"]] > 0.5).to(dt)
-    k_p55 = (rows[..., RI["p55"]] > 0.5).to(dt)
-    k_ammo_ok = (rows[..., RI["ammo"]] > 1e-6).to(dt)
+    k_p66_b = rows[..., RI["p66"]] > 0.5
+    k_p55_b = rows[..., RI["p55"]] > 0.5
+    k_ammo_ok_b = rows[..., RI["ammo"]] > 1e-6
     k_m = rows[..., RI["m"]] > 0.5
     k_r = rows[..., RI["r"]] > 0.5
     k_s = rows[..., RI["s"]] > 0.5
-    k_free = (~k_m & ~k_r & ~k_s).to(dt)
-    k_wav = (rows[..., RI["w"]] > 0.5).to(dt)
-    k_fast = (((rows[..., RI["p45"]] > 0.5) | (rows[..., RI["p40"]] > 0.5) | (rows[..., RI["p41"]] > 0.5)) & ~k_m).to(dt)
+    k_free_b = ~k_m & ~k_r & ~k_s
+    k_wav_b = rows[..., RI["w"]] > 0.5
+    k_fast_b = ((rows[..., RI["p45"]] > 0.5) | (rows[..., RI["p40"]] > 0.5) | (rows[..., RI["p41"]] > 0.5)) & ~k_m
+
+    k_p47 = k_p47_b.to(dt)
+    k_p39 = k_p39_b.to(dt)
+    k_p66 = k_p66_b.to(dt)
+    k_p55 = k_p55_b.to(dt)
+    k_ammo_ok = k_ammo_ok_b.to(dt)
+    k_free = k_free_b.to(dt)
+    k_wav = k_wav_b.to(dt)
+    k_fast = k_fast_b.to(dt)
+
+    # --- Cols 14..27: sniper / ranged infantry priority & nearest-active-enemy context ---
+    log500 = _math.log1p(500.0)
+    m_dmg_g = torch.expm1(rows[..., RI["p31"]].gather(1, gr).float() * log500).clamp(min=0.0)
+    m_ap_g = torch.expm1(rows[..., RI["p32"]].gather(1, gr).float() * log500).clamp(min=0.0)
+    my_m_ap = (m_ap_g / (m_dmg_g + m_ap_g).clamp(min=1e-6)).to(dt)    # [M, G]
+
+    k_p16 = rows[..., RI["p16"]].to(dt)                               # [M, K] armour / 200
+    k_p17 = rows[..., RI["p17"]].to(dt)                               # [M, K] shield / 100
+    k_is_large = ((rows[..., RI["p50"]] > 0.5) | (rows[..., RI["p51"]] > 0.5) | (rows[..., RI["p52"]] > 0.5)).to(dt)
+    k_lord_b = rows[..., RI["p36"]] > 0.5
+    k_lord = k_lord_b.to(dt)
+    mel_d = torch.expm1(rows[..., RI["p10"]].float() * log500).clamp(min=0.0)
+    mel_ap = torch.expm1(rows[..., RI["p11"]].float() * log500).clamp(min=0.0)
+    mel_bvi = (rows[..., RI["p13"]].float() * 50.0).clamp(min=0.0)
+    k_mel_dps = ((mel_d + 1.5 * mel_ap + 0.8 * mel_bvi) / 80.0).clamp(0.0, 2.0).to(dt)
+
+    # Pairwise geometry from rows (unclamped right/forward * 100m, v_right/v_forward * 5m/s -> exact stage4 parity)
+    c_t = cfg()
+    pos_m = float(c_t["pos_m"])
+    spd_ms = float(c_t["speed_ms"])
+    s_m = rows[..., RI["right"]].float() * pos_m                      # [M, K]
+    f_m = rows[..., RI["forward"]].float() * pos_m                    # [M, K]
+    vs_ms = rows[..., RI["v_right"]].float() * spd_ms                 # [M, K]
+    vf_ms = rows[..., RI["v_forward"]].float() * spd_ms               # [M, K]
+    gs = s_m.gather(1, gr)[:, :, None]                                # [M, G, 1]
+    gf = f_m.gather(1, gr)[:, :, None]                                # [M, G, 1]
+    ws = gs - s_m[:, None, :]                                         # [M, G, K]
+    wf = gf - f_m[:, None, :]                                         # [M, G, K]
+    d_gk = torch.sqrt(ws * ws + wf * wf).clamp(min=1e-6)              # [M, G, K]
+    closing = (vs_ms[:, None, :] * ws + vf_ms[:, None, :] * wf) / d_gk
+    k_act_b = (~k_lord_b[:, None, :]) & (k_m[:, None, :] | (closing >= 0.8))  # [M, G, K]
+
+    k_hi_rng = k_p39_b & k_ammo_ok_b & k_free_b & (
+        (k_p29 >= (0.40 - 1e-6))
+        | ((~k_p55_b) & ((k_blast > 1e-6) | (k_p66_b & (k_p29 >= (0.25 - 1e-6)))))
+    )
+    cf_gk = cos_front_pair(rows, gr)[..., 0].to(dt)                   # [M, G, K]
+    # Mask high-priority ranged threats (e.g. shielded Jezzails) out of infantry frontal-shield penalty!
+    k_front_sh_b = (k_p17[:, None, :] >= (0.25 - 1e-6)) & (cf_gk >= (0.50 - 1e-6)) & (~k_hi_rng[:, None, :])
+    k_front_sh = k_front_sh_b.to(dt)
 
     if mask is not None:
         mk = mask.to(dt)
@@ -226,9 +283,49 @@ def cb_pair_feats(rows, g_row, pair, mask=None):
         k_p66, k_p55, k_ammo_ok, k_free, k_wav, k_fast = (
             k_p66 * mk, k_p55 * mk, k_ammo_ok * mk, k_free * mk, k_wav * mk, k_fast * mk
         )
+        k_p16, k_p17, k_is_large, k_mel_dps, k_lord = (
+            k_p16 * mk, k_p17 * mk, k_is_large * mk, k_mel_dps * mk, k_lord * mk
+        )
+        mk3 = mask[:, None, :]
+        k_act_b = k_act_b & mk3
+        k_front_sh = k_front_sh * mk3.to(dt)
+
+    if opn is not None:
+        opn_eff = opn.bool()
+    elif mask is not None:
+        opn_eff = mask.bool()[:, None, :].expand(M, G, K)
+    else:
+        opn_eff = torch.ones((M, G, K), dtype=torch.bool, device=rows.device)
+
+    opn_act = opn_eff & k_act_b                                       # [M, G, K]
+    has_act = opn_act.any(dim=-1, keepdim=True)                       # [M, G, 1]
+    inf_d = torch.full_like(d_gk, 1e9)
+    d_act = torch.where(opn_act, d_gk, inf_d)
+    d_min_act, near_idx = d_act.min(dim=-1, keepdim=True)             # [M, G, 1]
+    d_above_min = torch.where(
+        has_act,
+        ((d_gk - d_min_act) / 100.0).clamp(-0.5, 2.0),
+        torch.zeros_like(d_gk),
+    ).to(dt)
+
+    # Nearest active NON-EXPENDABLE enemy (so chaff screen never hides shielded/weak core inf behind it!)
+    opn_act_ne = opn_act & (~k_p55_b[:, None, :])
+    has_act_ne = opn_act_ne.any(dim=-1, keepdim=True)
+    d_act_ne = torch.where(opn_act_ne, d_gk, inf_d)
+    _, near_ne_idx = d_act_ne.min(dim=-1, keepdim=True)
+    ref_idx = torch.where(has_act_ne, near_ne_idx, near_idx)
 
     def _ex(t):
         return t[:, None, :].expand(M, G, K)
+
+    has_act_f = has_act.to(dt)
+    near_is_exp = (_ex(k_p55).gather(2, near_idx) * has_act_f).expand(M, G, K)
+    near_p16 = (_ex(k_p16).gather(2, ref_idx) * has_act_f).expand(M, G, K)
+    near_front_sh = (k_front_sh.gather(2, ref_idx) * has_act_f).expand(M, G, K)
+    near_mel_dps = (_ex(k_mel_dps).gather(2, ref_idx) * has_act_f).expand(M, G, K)
+
+    k_hi_any = _ex(k_p47_b | k_fast_b | k_wav_b | k_hi_rng) | (k_cnt > 0.5)
+    has_hi_prio_open = (opn_eff & k_hi_any).any(dim=-1, keepdim=True).to(dt).expand(M, G, K)
 
     feats = torch.stack([
         my_p29[:, :, None].expand(M, G, K),
@@ -245,6 +342,20 @@ def cb_pair_feats(rows, g_row, pair, mask=None):
         _ex(k_wav),
         k_cnt,
         _ex(k_fast),
+        my_m_ap[:, :, None].expand(M, G, K),
+        _ex(k_p16),
+        _ex(k_p17),
+        k_front_sh,
+        _ex(k_is_large),
+        _ex(k_mel_dps),
+        k_act_b.to(dt),
+        _ex(k_lord),
+        d_above_min,
+        near_is_exp,
+        near_p16,
+        near_front_sh,
+        near_mel_dps,
+        has_hi_prio_open,
     ], dim=-1)
     return feats, is_ranged_g
 
@@ -389,7 +500,7 @@ class OrderPointer(nn.Module):
                 ch_delta = ch_delta + self.chase_mlp_out(F.relu(self.chase_mlp2(F.relu(self.chase_mlp1(pair_chase)))))[..., 0]
             s = s + ch_delta * is_router.to(s.dtype)
         if pair_cb is not None and is_ranged_g is not None:
-            cb_delta = self.cb_mlp_out(F.relu(self.cb_mlp2(F.relu(self.cb_mlp1(pair_cb)))))[..., 0]
+            cb_delta = self.cb_mlp_out(F.relu(self.cb_mlp2(F.relu(_apply_cb_mlp1(self.cb_mlp1, pair_cb)))))[..., 0]
             s = s + cb_delta * is_ranged_g.to(s.dtype)
         s = s.masked_fill(~opn, NEG)
         n = self.null(torch.cat([cg, own], -1))                                         # [M, G, 1]
@@ -429,7 +540,10 @@ def choose_orders(enc, fx, pointer, given=None, greedy=True, extra_pair=None, si
             pc = CH.chase_pair_feats(enc["rows"], fx.g_row[:, g:g + 1], pr[:, None], mask=enc.get("mask"),
                                      sv=sv_cached, edge_k=enc.get("edge_k"))
             ir = ir_cached
-        pcb, irg = cb_pair_feats(enc["rows"], fx.g_row[:, g:g + 1], pr[:, None], mask=enc.get("mask")) if "rows" in enc else (None, None)
+        pcb, irg = (
+            cb_pair_feats(enc["rows"], fx.g_row[:, g:g + 1], pr[:, None], mask=enc.get("mask"), opn=op[:, None])
+            if "rows" in enc else (None, None)
+        )
         lg = pointer.logits_all(enc["cards"], enc["own"][:, g:g + 1], fx.g_row[:, g:g + 1], pr[:, None],
                                 op[:, None], pair_front=pf, pair_chase=pc, is_router=ir,
                                 pair_cb=pcb, is_ranged_g=irg)[:, 0]  # [R, 1 + K]
@@ -671,7 +785,21 @@ def pad_subtype_state(state_dict, module, prefix=""):
             if mk not in sd:
                 lay_nm, p_nm = sub_nm.split(".")
                 sd[mk] = getattr(getattr(ptr, lay_nm), p_nm).detach().clone()
+            elif sub_nm == "cb_mlp1.weight" and sd[mk].shape[1] < ptr.cb_mlp1.weight.shape[1]:
+                want_in = ptr.cb_mlp1.weight.shape[1]
+                pad_w = torch.zeros((ptr.cb_mlp1.weight.shape[0], want_in - sd[mk].shape[1]),
+                                    dtype=sd[mk].dtype, device=sd[mk].device)
+                sd[mk] = torch.cat([sd[mk], pad_w], dim=1)
     return sd
+
+
+def _apply_cb_mlp1(layer, x):
+    """Contiguous split linear over [0:14] + [14:28] so loading 14-col s4_cb1 into 28-col
+    OrderPointer / PointerV3 gives literal 0.0 bit-for-bit diff even on CPU AVX2 GEMM."""
+    return (
+        F.linear(x[..., :CB_PAIR_V1_DIM], layer.weight[:, :CB_PAIR_V1_DIM], layer.bias)
+        + F.linear(x[..., CB_PAIR_V1_DIM:], layer.weight[:, CB_PAIR_V1_DIM:], None)
+    )
 
 
 def _apply_subtype(layer, sub):
@@ -832,7 +960,7 @@ class PointerV3(OrderPointer):
                 ch_delta = ch_delta + self.chase_mlp_out(F.relu(self.chase_mlp2(F.relu(self.chase_mlp1(pair_chase)))))[..., 0]
             s = s + ch_delta * is_router.to(s.dtype)
         if pair_cb is not None and is_ranged_g is not None:
-            cb_delta = self.cb_mlp_out(F.relu(self.cb_mlp2(F.relu(self.cb_mlp1(pair_cb)))))[..., 0]
+            cb_delta = self.cb_mlp_out(F.relu(self.cb_mlp2(F.relu(_apply_cb_mlp1(self.cb_mlp1, pair_cb)))))[..., 0]
             s = s + cb_delta * is_ranged_g.to(s.dtype)
         s = s.masked_fill(~opn, NEG)
         n = self.null(torch.cat([cg, o16], -1)) + self.null_ap(oa)
