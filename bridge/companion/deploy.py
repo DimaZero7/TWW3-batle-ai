@@ -451,9 +451,28 @@ class StrategistS3:
             bvl = float(m.get("bonus_v_large") or 0.0)
             return direct, rng, bvl, _slot_no(u["n"])
 
+        def _is_sniper(u):
+            d, r, _, _ = _s_attrs(u)
+            return d and r >= 200.0
+
+        def _order_row1(r1):
+            # Place long-range direct snipers on the outer open wings of Row 1 (recovering +25..30m reach,
+            # clean direct-fire lanes outside dense center melee, and oblique angles past enemy frontal shields),
+            # with mid/short-range direct gunners in center firing lanes and arching shooters in between.
+            sn_u = [u for u in r1 if _is_sniper(u)]
+            direct_u = [u for u in r1 if _s_attrs(u)[0] and not _is_sniper(u)]
+            other_u = [u for u in r1 if not _s_attrs(u)[0]]
+            o_l, o_r = [], []
+            for idx, u in enumerate(other_u):
+                (o_l if idx % 2 == 0 else o_r).append(u)
+            sn_l, sn_r = [], []
+            for idx, u in enumerate(sn_u):
+                (sn_r if idx % 2 == 0 else sn_l).append(u)
+            return sn_l + o_l + direct_u + list(reversed(o_r)) + list(reversed(sn_r))
+
         ordered = sorted(shooters, key=lambda u: (
-            0 if _s_attrs(u)[0] else (1 if _s_attrs(u)[1] <= 150.0 else (2 if _s_attrs(u)[2] > 0.0 else 3)),
-            _s_attrs(u)[1],
+            0 if _is_sniper(u) else (1 if _s_attrs(u)[0] else (2 if _s_attrs(u)[1] <= 150.0 else (3 if _s_attrs(u)[2] > 0.0 else 4))),
+            -_s_attrs(u)[1] if _is_sniper(u) else _s_attrs(u)[1],
             _s_attrs(u)[3],
         ))
         if front_span_m is not None:
@@ -462,32 +481,16 @@ class StrategistS3:
             )
             r1_raw = raw_rows[0]
             r2_raw = raw_rows[1] if len(raw_rows) > 1 else []
-            direct_u = [u for u in r1_raw if _s_attrs(u)[0]]
-            other_u = [u for u in r1_raw if not _s_attrs(u)[0]]
-            o_l, o_r = [], []
-            for idx, u in enumerate(other_u):
-                (o_l if idx % 2 == 0 else o_r).append(u)
-            row1 = o_l + direct_u + list(reversed(o_r))
+            row1 = _order_row1(r1_raw)
             return [row1, r2_raw] if r2_raw else [row1]
 
         if n <= 5:
-            # Place direct-fire shooters in center, wider/arching shooters on outer slots
-            direct_u = [u for u in ordered if _s_attrs(u)[0]]
-            arch_u = [u for u in ordered if not _s_attrs(u)[0]]
-            al_l, al_r = [], []
-            for idx, u in enumerate(arch_u):
-                (al_l if idx % 2 == 0 else al_r).append(u)
-            return [al_l + direct_u + list(reversed(al_r))]
+            return [_order_row1(ordered)]
 
         r1_n = min(5, (n + 1) // 2)  # 9->5+4, 8->4+4, 7->4+3, 6->3+3
         r1_raw = ordered[:r1_n]
         r2_raw = ordered[r1_n:]
-        direct_u = [u for u in r1_raw if _s_attrs(u)[0]]
-        other_u = [u for u in r1_raw if not _s_attrs(u)[0]]
-        o_l, o_r = [], []
-        for idx, u in enumerate(other_u):
-            (o_l if idx % 2 == 0 else o_r).append(u)
-        row1 = o_l + direct_u + list(reversed(o_r))
+        row1 = _order_row1(r1_raw)
         return [row1, r2_raw]
 
     @staticmethod

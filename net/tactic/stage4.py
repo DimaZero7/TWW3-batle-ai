@@ -107,6 +107,13 @@ CK_SNIPER_LORD = 6
 CK_SH_AP = 7
 CK_SH_NO_CHAFF = 8
 CK_SH_SHIELD = 9
+CK_CB_SNIP = 10
+CK_CB_WPN_BLAST = 11
+CK_CB_WPN_DIR = 12
+
+# Counter-sniper & weapon-team passport thresholds (enable_cb_prio=True)
+CB_SNIPER_RANGE_MIN = 0.40      # p29 = range_m / 500 >= 200/500 = 0.40 (Long Rifles 0.52, Jezzails 0.55)
+CB_GUNNER_RANGE_MIN = 0.25      # p29 >= 125/500 = 0.25 (Ratling Guns / Handgunners / Ironsides = 0.29)
 
 
 # ------------------------------------------------------------------ torch-free passport & rule verifier
@@ -530,18 +537,22 @@ if torch is not None:
 
     # -------------------------------------------------------------- grp 2: SR4 (Packs 3 & 4)
 
-    def pick_walk_s4(v, enable_pack4=True):
+    def pick_walk_s4(v, enable_pack4=True, enable_cb_prio=False):
         """Unified stateless Stage 4 grp 2 shooter teacher:
-          1.  TS-1  Focus (with TS-8 non-expendable guard when pack4 enabled)
-          2.  TS-2  Wavering (with TS-8 non-expendable preference when pack4 enabled)
-          3.  TS-4  Approaching Fast Threat
-          3b. TS-7  Sniper Lord-Hunt Out-of-Melee ONLY & d_gk <= 235.0 m!
-          4.  TS-3a Counter-Battery Artillery
-          5.  TS-3b Counter-Battery Missile Infantry
-          6a. TS-8  Ignore Expendable Chaff (pack4: nearest active is p55=1, non-exp active open within +60 m)
-          6b. TS-5  Shooter AP / Anti-Large (Huntsmen m_bvl >= 0.30 -> large!) Match
-          6c. TS-6  Avoid Frontal Shields (pack4: low-AP non-bvl non-blast, cos_front >= 0.50 & p17 >= 0.30)
-          7.  KEEP.
+          Default (`enable_cb_prio=False`, bit-exact Stage 4 Pack 3/4 parity):
+            1. TS-1 Focus -> 2. TS-2 Wavering -> 3. TS-4 Fast -> 3b. TS-7 Lord ->
+            4. TS-3a Art -> 5. TS-3b Rng -> 6a. TS-8 -> 6b. TS-5 -> 6c. TS-6 -> 7. KEEP.
+          Counter-Sniper & Weapon-Team Priority (`enable_cb_prio=True`, 0.0% conflict on all legacy drills):
+            1.  TS-4   Approaching Fast Threat (<= 140m charging straight at shooters)
+            2a. TS-3a  Active Artillery (p47 & ammo_ok)
+            2b. TS-3s  Active Snipers (p39 & p29 >= 0.40 & ammo_ok, range >= 200m, up to full range!)
+            3a. TS-3wb Active Arching Blast Weapon Teams (p39 & ~exp & blast_r > 0 & ~direct & ammo_ok: Globadiers/Bombardiers)
+            3b. TS-3wf Active Direct Blast Weapon Teams (p39 & ~exp & blast_r > 0 & direct & ammo_ok: Flamethrowers)
+            3c. TS-3wd Active Direct Mid/Long Weapon Teams (p39 & ~exp & direct & blast_r == 0 & p29 >= 0.25 & ammo_ok: Ratling/Gunners)
+            4.  TS-1   Focus (non-exp guard) & TS-2 Wavering (non-exp preference)
+            5a. TS-7   Sniper Lord-Hunt Out-of-Melee ONLY & d_gk <= 235.0 m
+            5b. TS-3b  Regular Active Shooters (non-exp before exp)
+            6a. TS-8   Ignore Expendable Chaff -> 6b. TS-5 AP/BVL -> 6c. TS-6 Avoid Frontal Shields -> 7. KEEP.
         """
         fx = v.fx
         R, G, K = fx.R, fx.G, fx.K
@@ -565,6 +576,17 @@ if torch is not None:
         is_lord_unengaged = free_stand & (x[..., RI["p36"]] > 0.5)
         is_art = free_stand & (x[..., RI["p47"]] > 0.5) & ammo_ok
         is_rng = free_stand & (x[..., RI["p39"]] > 0.5) & ammo_ok
+        if enable_cb_prio:
+            row_p29 = x[..., RI["p29"]]
+            row_dir = x[..., RI["p66"]] > 0.5
+            row_blast = HD.missile_blast_norm(x)
+            is_cb_snip = is_rng & (row_p29 >= (CB_SNIPER_RANGE_MIN - 1e-6))
+            is_cb_wpn_arch_blast = is_rng & ~is_exp & ~is_cb_snip & (row_blast > 1e-6) & ~row_dir
+            is_cb_wpn_dir_blast = is_rng & ~is_exp & ~is_cb_snip & (row_blast > 1e-6) & row_dir
+            is_cb_wpn_dir_gun = (
+                is_rng & ~is_exp & ~is_cb_snip & (row_blast <= 1e-6) & row_dir
+                & (row_p29 >= (CB_GUNNER_RANGE_MIN - 1e-6))
+            )
 
         is_hi_tgt = (x[..., RI["p16"]] >= (TI2_HI_ARM - 1e-6)) | is_large
         is_lo_tgt = (x[..., RI["p16"]] <= (TI2_LO_ARM + 1e-6)) & is_small
@@ -611,52 +633,121 @@ if torch is not None:
             op_act_raw = op & ~fx.lord & (fx.m | (closing >= TS5_ACTIVE_CLOSE_MS))
             d_min_act_raw = torch.where(op_act_raw, dist, inf).amin(1)
 
-            # 1. TS-1 Focus: when pack4 enabled, suppress focusing an expendable target ONLY if an ACTIVE
-            #    non-expendable enemy is open within +TS8_DELTA_M (60m) of the nearest active target.
-            #    On standing V_shoot TS-1 scenes (op_act_raw is False), TS-1 works 100% identically to SR3!
-            if enable_pack4:
-                has_active_non_exp = (op_act_raw & ~is_exp & (dist <= (d_min_act_raw[:, None] + TS8_DELTA_M))).any(1)
-                foc = op & (cnt > 0.5) & (~is_exp | ~has_active_non_exp[:, None])
+            if enable_cb_prio:
+                # --- Counter-Sniper & Weapon-Team Priority hierarchy (0.0% conflict on all legacy drills) ---
+                # Within each high-priority tier, focus existing shooters (cnt>0.5), then wavering, then nearest.
+                hi_score = -cnt * 1e6 - wav.double() * 1e4 + dist + slot_eps
+                # 1. TS-4 Approaching Fast Threat (self-preservation first)
+                fast_m = op & is_fast & (d_gk <= FAST_DIST_M) & (closing >= FAST_CLOSE_MS) & (cosv >= FAST_COS_MIN)
+                has_fa, kfa, fa_tie = _pick_min(fast_m, dist + slot_eps, inf)
+                p_prev = has_fa
+
+                # 2a. TS-3a Active Artillery
+                art_m = op & is_art & ~p_prev[:, None]
+                has_a, ka, a_tie = _pick_min(art_m, hi_score, inf)
+                p_prev = p_prev | has_a
+
+                # 2b. TS-3s Active Snipers (p29 >= 0.40, range >= 200m, up to full range!)
+                cbs_m = op & is_cb_snip & ~p_prev[:, None]
+                has_cbs, kcbs, cbs_tie = _pick_min(cbs_m, hi_score, inf)
+                p_prev = p_prev | has_cbs
+
+                # 3a. TS-3wb Active Arching Blast Weapon Teams (Globadiers / Bombardiers)
+                cbwb_m = op & is_cb_wpn_arch_blast & ~p_prev[:, None]
+                has_cbwb, kcbwb, cbwb_tie = _pick_min(cbwb_m, hi_score, inf)
+                p_prev = p_prev | has_cbwb
+
+                # 3b. TS-3wf Active Direct Blast Weapon Teams (Flamethrowers)
+                cbwf_m = op & is_cb_wpn_dir_blast & ~p_prev[:, None]
+                has_cbwf, kcbwf, cbwf_tie = _pick_min(cbwf_m, hi_score, inf)
+                p_prev = p_prev | has_cbwf
+
+                # 3c. TS-3wd Active Direct Mid/Long Weapon Teams (Ratlings / Ironsides / Handgunners)
+                cbwd_m = op & is_cb_wpn_dir_gun & ~p_prev[:, None]
+                has_cbwd, kcbwd, cbwd_tie = _pick_min(cbwd_m, hi_score, inf)
+                p_prev = p_prev | has_cbwd
+
+                # 4a. TS-1 Focus (non-exp guard)
+                if enable_pack4:
+                    has_active_non_exp = (op_act_raw & ~is_exp & (dist <= (d_min_act_raw[:, None] + TS8_DELTA_M))).any(1)
+                    foc = op & (cnt > 0.5) & (~is_exp | ~has_active_non_exp[:, None]) & ~p_prev[:, None]
+                else:
+                    foc = op & (cnt > 0.5) & ~p_prev[:, None]
+                has_f, kf, f_tie = _pick_min(foc, -cnt * 1e6 + dist + slot_eps, inf)
+                p_prev = p_prev | has_f
+
+                # 4b. TS-2 Wavering (non-exp preference)
+                wv_all = op & wav & ~p_prev[:, None]
+                if enable_pack4:
+                    has_wv_ne = (wv_all & ~is_exp).any(1)
+                    wv = torch.where(has_wv_ne[:, None], wv_all & ~is_exp, wv_all)
+                else:
+                    wv = wv_all
+                has_w, kw, w_tie = _pick_min(wv, dist + slot_eps, inf)
+                p_prev = p_prev | has_w
+
+                # 5a. TS-7 Sniper Lord-Hunt Out-of-Melee ONLY & d_gk <= 235.0 m
+                sn_m = op & is_lord_unengaged & (d_gk <= TS7_MAX_DIST_M) & my_is_sniper[:, g:g + 1] & ~p_prev[:, None]
+                has_sn, ksn, sn_tie = _pick_min(sn_m, dist + slot_eps, inf)
+                p_prev = p_prev | has_sn
+
+                # 5b. TS-3b Remaining Regular Active Shooters (non-expendable before expendable slingers)
+                rng_all = op & is_rng & ~p_prev[:, None]
+                has_rng_ne = (rng_all & ~is_exp).any(1)
+                rng_m = torch.where(has_rng_ne[:, None], rng_all & ~is_exp, rng_all)
+                has_r, kr, r_tie = _pick_min(rng_m, dist + slot_eps, inf)
+                p6_prev = p_prev | has_r
             else:
-                foc = op & (cnt > 0.5)
-            has_f, kf, f_tie = _pick_min(foc, -cnt * 1e6 + dist + slot_eps, inf)
+                has_cbs = has_cbwb = has_cbwf = has_cbwd = torch.zeros((R,), dtype=torch.bool, device=dev)
+                kcbs = kcbwb = kcbwf = kcbwd = torch.zeros((R,), dtype=torch.long, device=dev)
+                cbs_tie = cbwb_tie = cbwf_tie = cbwd_tie = torch.zeros((R,), dtype=torch.bool, device=dev)
 
-            # 2. TS-2 Wavering: when pack4 enabled, prefer non-expendable wavering over expendable wavering!
-            wv_all = op & wav & ~has_f[:, None]
-            if enable_pack4:
-                has_wv_ne = (wv_all & ~is_exp).any(1)
-                wv = torch.where(has_wv_ne[:, None], wv_all & ~is_exp, wv_all)
-            else:
-                wv = wv_all
-            has_w, kw, w_tie = _pick_min(wv, dist + slot_eps, inf)
+                # 1. TS-1 Focus: when pack4 enabled, suppress focusing an expendable target ONLY if an ACTIVE
+                #    non-expendable enemy is open within +TS8_DELTA_M (60m) of the nearest active target.
+                #    On standing V_shoot TS-1 scenes (op_act_raw is False), TS-1 works 100% identically to SR3!
+                if enable_pack4:
+                    has_active_non_exp = (op_act_raw & ~is_exp & (dist <= (d_min_act_raw[:, None] + TS8_DELTA_M))).any(1)
+                    foc = op & (cnt > 0.5) & (~is_exp | ~has_active_non_exp[:, None])
+                else:
+                    foc = op & (cnt > 0.5)
+                has_f, kf, f_tie = _pick_min(foc, -cnt * 1e6 + dist + slot_eps, inf)
 
-            # 3. TS-4 Approaching Fast Threat
-            fast_m = (
-                op & is_fast & (d_gk <= FAST_DIST_M) & (closing >= FAST_CLOSE_MS) & (cosv >= FAST_COS_MIN)
-                & ~has_f[:, None] & ~has_w[:, None]
-            )
-            has_fa, kfa, fa_tie = _pick_min(fast_m, dist + slot_eps, inf)
+                # 2. TS-2 Wavering: when pack4 enabled, prefer non-expendable wavering over expendable wavering!
+                wv_all = op & wav & ~has_f[:, None]
+                if enable_pack4:
+                    has_wv_ne = (wv_all & ~is_exp).any(1)
+                    wv = torch.where(has_wv_ne[:, None], wv_all & ~is_exp, wv_all)
+                else:
+                    wv = wv_all
+                has_w, kw, w_tie = _pick_min(wv, dist + slot_eps, inf)
 
-            # 3b. TS-7 Sniper Lord-Hunt Out-of-Melee ONLY & d_gk <= 235.0 m!
-            p3b_prev = has_f | has_w | has_fa
-            sn_m = (
-                op & is_lord_unengaged & (d_gk <= TS7_MAX_DIST_M)
-                & my_is_sniper[:, g:g + 1] & ~p3b_prev[:, None]
-            )
-            has_sn, ksn, sn_tie = _pick_min(sn_m, dist + slot_eps, inf)
+                # 3. TS-4 Approaching Fast Threat
+                fast_m = (
+                    op & is_fast & (d_gk <= FAST_DIST_M) & (closing >= FAST_CLOSE_MS) & (cosv >= FAST_COS_MIN)
+                    & ~has_f[:, None] & ~has_w[:, None]
+                )
+                has_fa, kfa, fa_tie = _pick_min(fast_m, dist + slot_eps, inf)
 
-            # 4. TS-3a Counter-Battery Artillery
-            p4_prev = p3b_prev | has_sn
-            art_m = op & is_art & ~p4_prev[:, None]
-            has_a, ka, a_tie = _pick_min(art_m, dist + slot_eps, inf)
+                # 3b. TS-7 Sniper Lord-Hunt Out-of-Melee ONLY & d_gk <= 235.0 m!
+                p3b_prev = has_f | has_w | has_fa
+                sn_m = (
+                    op & is_lord_unengaged & (d_gk <= TS7_MAX_DIST_M)
+                    & my_is_sniper[:, g:g + 1] & ~p3b_prev[:, None]
+                )
+                has_sn, ksn, sn_tie = _pick_min(sn_m, dist + slot_eps, inf)
 
-            # 5. TS-3b Counter-Battery Missile Infantry
-            p5_prev = p4_prev | has_a
-            rng_m = op & is_rng & ~p5_prev[:, None]
-            has_r, kr, r_tie = _pick_min(rng_m, dist + slot_eps, inf)
+                # 4. TS-3a Counter-Battery Artillery
+                p4_prev = p3b_prev | has_sn
+                art_m = op & is_art & ~p4_prev[:, None]
+                has_a, ka, a_tie = _pick_min(art_m, dist + slot_eps, inf)
 
-            # Active-combat pool for TS-8 / TS-5 / TS-6 (0.0% conflict on halted TS-1..4 quiet twins!)
-            p6_prev = p5_prev | has_r
+                # 5. TS-3b Counter-Battery Missile Infantry
+                p5_prev = p4_prev | has_a
+                rng_m = op & is_rng & ~p5_prev[:, None]
+                has_r, kr, r_tie = _pick_min(rng_m, dist + slot_eps, inf)
+
+                # Active-combat pool for TS-8 / TS-5 / TS-6 (0.0% conflict on halted TS-1..4 quiet twins!)
+                p6_prev = p5_prev | has_r
             op_act = op_act_raw & ~p6_prev[:, None]
             has_near, k_near, _ = _pick_min(op_act, dist + slot_eps, inf)
             d_min_act = torch.where(op_act, dist, inf).amin(1)
@@ -720,17 +811,36 @@ if torch is not None:
             ck = none_c
             tg = none_t
 
-            for cond, kk, code, tt in (
-                (has_ts6, kts6, CK_SH_SHIELD, ts6_tie),
-                (has_ap, kap, CK_SH_AP, ap_tie),
-                (has_ts8, kts8, CK_SH_NO_CHAFF, ts8_tie),
-                (has_r, kr, CK_CB_RNG, r_tie),
-                (has_a, ka, CK_CB_ART, a_tie),
-                (has_sn, ksn, CK_SNIPER_LORD, sn_tie),
-                (has_fa, kfa, CK_FAST, fa_tie),
-                (has_w, kw, CK_WAVER, w_tie),
-                (has_f, kf, CK_FOCUS, f_tie),
-            ):
+            prio_chain = (
+                (
+                    (has_ts6, kts6, CK_SH_SHIELD, ts6_tie),
+                    (has_ap, kap, CK_SH_AP, ap_tie),
+                    (has_ts8, kts8, CK_SH_NO_CHAFF, ts8_tie),
+                    (has_r, kr, CK_CB_RNG, r_tie),
+                    (has_sn, ksn, CK_SNIPER_LORD, sn_tie),
+                    (has_w, kw, CK_WAVER, w_tie),
+                    (has_f, kf, CK_FOCUS, f_tie),
+                    (has_cbwd, kcbwd, CK_CB_WPN_DIR, cbwd_tie),
+                    (has_cbwf, kcbwf, CK_CB_WPN_DIR, cbwf_tie),
+                    (has_cbwb, kcbwb, CK_CB_WPN_BLAST, cbwb_tie),
+                    (has_cbs, kcbs, CK_CB_SNIP, cbs_tie),
+                    (has_a, ka, CK_CB_ART, a_tie),
+                    (has_fa, kfa, CK_FAST, fa_tie),
+                )
+                if enable_cb_prio else
+                (
+                    (has_ts6, kts6, CK_SH_SHIELD, ts6_tie),
+                    (has_ap, kap, CK_SH_AP, ap_tie),
+                    (has_ts8, kts8, CK_SH_NO_CHAFF, ts8_tie),
+                    (has_r, kr, CK_CB_RNG, r_tie),
+                    (has_a, ka, CK_CB_ART, a_tie),
+                    (has_sn, ksn, CK_SNIPER_LORD, sn_tie),
+                    (has_fa, kfa, CK_FAST, fa_tie),
+                    (has_w, kw, CK_WAVER, w_tie),
+                    (has_f, kf, CK_FOCUS, f_tie),
+                )
+            )
+            for cond, kk, code, tt in prio_chain:
                 kg = torch.where(cond, kk, kg)
                 ck = torch.where(cond, torch.full_like(kf, code), ck)
                 tg = torch.where(cond, tt, tg)
@@ -752,15 +862,18 @@ if torch is not None:
         name = "SR4"
         needs_input = False
 
-        def __init__(self, enable_pack4=True):
+        def __init__(self, enable_pack4=True, enable_cb_prio=False):
             self.allow = (SC.HOLD, SC.ATTACK)
             self.enable_pack4 = bool(enable_pack4)
+            self.enable_cb_prio = bool(enable_cb_prio)
             self.last_tags = None
 
         def __call__(self, v):
             fx = v.fx
             fr = v.frames()
-            kk, ckind, tie, head = pick_walk_s4(v, enable_pack4=self.enable_pack4)
+            kk, ckind, tie, head = pick_walk_s4(
+                v, enable_pack4=self.enable_pack4, enable_cb_prio=self.enable_cb_prio
+            )
             att = kk >= 0
             skill = torch.where(att, torch.full_like(v.order["skill"], SC.ATTACK), v.order["skill"])
             tgt = torch.where(att, fx.slot_of_row(kk), v.order["tgt"])
@@ -842,10 +955,10 @@ if torch is not None:
             "tags": {"near2": z}, "dc_keys": torch.zeros((R, G, K), dtype=torch.bool, device=fx.s.device),
         }
 
-    def labels_shoot_s4(v, lab, enable_pack4=True):
+    def labels_shoot_s4(v, lab, enable_pack4=True, enable_cb_prio=False):
         from net.tactic import tags as TG
         fx = v.fx
-        kk, _, tie, head = pick_walk_s4(v, enable_pack4=enable_pack4)
+        kk, _, tie, head = pick_walk_s4(v, enable_pack4=enable_pack4, enable_cb_prio=enable_cb_prio)
         att = head & (kk >= 0)
         k = torch.where(att, kk, torch.full_like(kk, -1))
         z = torch.zeros_like(head)
@@ -877,17 +990,17 @@ if torch is not None:
 
         return L4Record()
 
-    def make_record_shoot_s4(player, hook=None, enable_pack4=True):
+    def make_record_shoot_s4(player, hook=None, enable_pack4=True, enable_cb_prio=False):
         from net.tactic import tags as TGS
 
         class S4Record(TGS.Record):
             def __init__(self):
-                super().__init__(player, SR4(enable_pack4=enable_pack4), hook=hook)
+                super().__init__(player, SR4(enable_pack4=enable_pack4, enable_cb_prio=enable_cb_prio), hook=hook)
 
             def __call__(self, v):
                 out = self.main(v)
                 lab = out if self.main is self.lab else self.lab(v)
-                T = labels_shoot_s4(v, lab, enable_pack4=enable_pack4)
+                T = labels_shoot_s4(v, lab, enable_pack4=enable_pack4, enable_cb_prio=enable_cb_prio)
                 if self.hook is not None:
                     v.driver_out = out
                     self.hook(v, lab, T)

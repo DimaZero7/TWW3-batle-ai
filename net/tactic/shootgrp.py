@@ -22,6 +22,7 @@ LORD_COL = 36             # net/cards/passport.py: CASTES.index('lord') = 0 -> 3
 CAST_MISSILE_COL = 39     # net/cards/passport.py: CASTES.index('missile_infantry') = 3 -> 36 + 3 = 39
 EXPENDABLE_COL = 55       # net/cards/passport.py: ATTRIBUTES.index('expendable') = 1 -> 54 + 1 = 55
 DIRECT_COL = 66           # net/cards/passport.py: FLIGHT[0] ('direct') = 66
+MUZZLE_VEL_COL = 68       # net/cards/passport.py: FLIGHT[2] ('muzzle_velocity' / 100 m/s) = 68
 LINE_MARGIN_M = 10.0      # net/operative/lower.py:782 line_closed corridor margin
 BLAST_FF_MARGIN_M = 4.0   # shockwave ex_allies FF exclusion: blast_r + 4.0 m edge gap
 DIRECT_MELEE_FF_GAP_M = 14.0  # direct-fire melee-FF hygiene: small melee enemy <= 14m edge gap to non-exp ally
@@ -99,9 +100,12 @@ def is_direct_fire(card):
     return card[..., DIRECT_COL] > 0.5
 
 
-def line_closed_raw(raw, own_mask):
+def line_closed_raw(raw, own_mask, card=None):
     """[B, i, j] bool: a standing own unit (other than i) lies in the direct-fire corridor from slot i to slot j.
-    Same geometry as net/operative/lower.py:782-803 (Units.line_closed), on raw [B, N, RAW]."""
+    When `card is None` (default): exact 2D flat check (legacy bit-exact parity with lower.py:782-803).
+    When `card is not None`: real WH3 ballistic arc + ground-height (`gh`) clearance matching `sim/missile.py:72,850`
+    game probes (a flat v=100 m/s shot to 95-110m past friends at 40-50m is blocked; long-range 160-260m arcs or
+    elevated shooters clear mid-field friendly heads cleanly!)."""
     I = TR.I
     x = raw[..., I["x"]].float()
     z = raw[..., I["z"]].float()
@@ -129,6 +133,27 @@ def line_closed_raw(raw, own_mask):
         & (along < (L[:, :, :, None] - LINE_MARGIN_M))
         & (across < hw)
     )
+    if card is not None and bool(blk.any()):
+        # Real WH3 parabolic arc + terrain elevation clearance (sim/missile.py:72,850 game probes):
+        # muzzle 1.5m, aim 1.1m, friend effective head+spread clearance 2.8m above friend ground gh_f.
+        gh = raw[..., I["gh"]].float()                                   # [B, N]
+        depth = raw[..., I["depth"]].float().clamp(min=2.0)              # [B, N]
+        v_raw = card[..., MUZZLE_VEL_COL].float() * 100.0
+        v = torch.where(v_raw > 1.0, v_raw, torch.full_like(v_raw, 100.0)).clamp(min=30.0)
+        L4 = L[:, :, :, None]                                            # [B, i, j, 1]
+        hd4 = (depth * 0.5)[:, None, None, :]                            # [B, 1, 1, f]
+        gh_i = gh[:, :, None, None] + 1.5
+        gh_j = gh[:, None, :, None] + 1.1
+        gh_f_top = gh[:, None, None, :] + 2.8
+        v2_2 = (2.0 * v * v)[:, :, None, None]                           # [B, i, 1, 1]
+        arc_low = torch.zeros_like(blk)
+        for sgn in (-1.0, 1.0):
+            ax = (along + sgn * hd4).clamp(min=0.0)
+            ax = torch.minimum(ax, L4)
+            y_line = gh_i + (ax / L4) * (gh_j - gh_i)
+            y_arc = y_line + (9.81 * ax * (L4 - ax).clamp(min=0.0)) / v2_2
+            arc_low = arc_low | (y_arc <= gh_f_top)
+        blk = blk & arc_low
     return blk.any(3)                                                    # [B, i, j]
 
 
@@ -226,13 +251,14 @@ def is_large_unit(card):
 
 
 def is_weapon_team(card):
-    """[..., N] bool: 100% passport-driven direct-fire non-expendable missile infantry
-    (weapon teams / elite gunners: Warpfire Throwers, Ratling Guns, Jezzails, Handgunners, Ironsides, Long Rifles;
-    excludes expendable / arching slingers)."""
+    """[..., N] bool: 100% passport-driven high-threat non-expendable missile infantry weapon teams:
+    direct-fire elite gunners/snipers (Warpfire Throwers, Ratling Guns, Jezzails, Handgunners, Ironsides,
+    Long Rifles) OR shockwave blast weapon teams (Poison Wind Globadiers, Death Globe Bombardiers);
+    excludes expendable / ordinary arching shooters."""
     return (
         (card[..., CAST_MISSILE_COL] > 0.5)
-        & (card[..., DIRECT_COL] > 0.5)
         & (card[..., EXPENDABLE_COL] < 0.5)
+        & ((card[..., DIRECT_COL] > 0.5) | (blast_allies_radius(card) > 0.0))
     )
 
 
@@ -314,7 +340,7 @@ def legal_ranged(raw, card, shooters, own_all, cap_expendable=False):
     foe = (side != own_side[:, None]) & (side > 0) & stand & vis         # [B, j]
     dist = torch.sqrt((x[:, :, None] - x[:, None, :]) ** 2 + (z[:, :, None] - z[:, None, :]) ** 2)
     direct = is_direct_fire(card)                                        # [B, i]
-    closed = line_closed_raw(raw, own_all)                               # [B, i, j]
+    closed = line_closed_raw(raw, own_all, card=card if cap_expendable else None)  # [B, i, j]
     if cap_expendable:
         # WH3 physics: direct-fire gunners shoot cleanly OVER friendly human infantry onto large/very_large monsters.
         large_tgt = is_large_unit(card)                                  # [B, j]
@@ -452,7 +478,7 @@ def apply_los_hysteresis(
     ammo_ok = raw[..., I["ammo"]].float() > 0
     melee = raw[..., I["m"]] > 0
     _, unsafe = blast_unsafe_targets(raw, card, shooters, own_all)
-    closed = line_closed_raw(raw, own_all)
+    closed = line_closed_raw(raw, own_all, card=card if cap_expendable else None)
     if cap_expendable:
         large_tgt = is_large_unit(card)
         eff_closed = closed & ~large_tgt[:, None, :]

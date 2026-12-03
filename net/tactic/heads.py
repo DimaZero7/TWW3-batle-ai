@@ -68,20 +68,25 @@ from net.unit.net import NEG, Block
 OWN = 16
 OWN2 = OWN + len(OR.APPROACHES)          # own() with the approach one-hot (orders.own(approach=True))
 PAIR = 7
+CB_PAIR_DIM = 14                         # Zero-init ranged counter-battery / weapon-team residual features
 SIDE_X = len(CL.SIDE_PAIR) + len(CL.SIDE_ROW) + 2      # side_feats + held
-# Stage 4 zero-init subtype bypass columns (12 cols; omitted by frozen card8):
+# Stage 4 zero-init subtype bypass columns (13 cols; omitted by frozen card8):
 # 0..9:  (dmg, ap, bvl, bvi, shield, range, m_dmg, m_ap, cdl, direct)  [10-col Wave 1 layout]
 # 10:    p55 (expendable, already in rows.py passport col 55)
 # 11:    m_bvl (missile.bonus_v_large / 20.0, e.g. Huntsmen 8/20 = 0.40, extracted cleanly from passport lookup)
+# 12:    blast_r (missile.blast.radius_m / 5.0 when shockwave allies=True, e.g. Globadiers 0.40, Warpfire 0.60,
+#        Bombardiers 0.80; zero-padded on 12-col checkpoints -> literal 0.0 zero_diff!)
 SUBTYPE_ROW_COLS = ("p10", "p11", "p12", "p13", "p17", "p29", "p31", "p32", "p56", "p66", "p55")
 SUBTYPE_ROW_IDX = tuple(RW.RI[c] for c in SUBTYPE_ROW_COLS)
-SUBTYPE_COLS = SUBTYPE_ROW_COLS + ("m_bvl",)
+SUBTYPE_COLS = SUBTYPE_ROW_COLS + ("m_bvl", "blast_r")
 SUBTYPE_IDX = SUBTYPE_ROW_IDX  # backward-compatible alias for direct row indices (11 cols)
 SUBTYPE_W1_DIM = 10
+SUBTYPE_W2_DIM = 12
 SUBTYPE_DIM = len(SUBTYPE_COLS)
-assert SUBTYPE_DIM == 12
+assert SUBTYPE_DIM == 13
 
 _MBVL_CACHE = {}
+_BLAST_CACHE = {}
 
 
 def _mbvl_table(device):
@@ -107,6 +112,30 @@ def _mbvl_table(device):
     return _MBVL_CACHE[key]
 
 
+def _blast_table(device):
+    """Config-driven (vecs [M, 69], vals [M]) of all units in units.json with shockwave blast (blast.allies=True,
+    radius_m > 0), normalized by / 5.0 (e.g. Poison Wind Globadiers 2/5=0.40, Warpfire 3/5=0.60, Bombardiers 4/5=0.80)."""
+    key = str(device)
+    if key not in _BLAST_CACHE:
+        from net.cards import passport as PP
+        ps = PP.load()
+        vecs, vals = [], []
+        for _, p in sorted(ps.items()):
+            bl = (p.get("missile") or {}).get("blast") or {}
+            rad = float(bl.get("radius_m") or 0.0)
+            if bl.get("allies") and rad > 0.0:
+                vecs.append(PP.features(p))
+                vals.append(rad / 5.0)
+        if vecs:
+            _BLAST_CACHE[key] = (
+                torch.tensor(vecs, dtype=torch.float32, device=device),
+                torch.tensor(vals, dtype=torch.float32, device=device),
+            )
+        else:
+            _BLAST_CACHE[key] = (None, None)
+    return _BLAST_CACHE[key]
+
+
 def missile_bvl_norm(rows):
     """[..., K] float: missile.bonus_v_large / 20.0 extracted cleanly from passport cols rows[..., :69]
     without altering card8's 185-col input tensor."""
@@ -127,14 +156,97 @@ def missile_bvl_norm(rows):
     return out
 
 
+def missile_blast_norm(rows):
+    """[..., K] float: shockwave missile.blast.radius_m / 5.0 (allies=True) extracted cleanly from passport cols
+    rows[..., :69] without altering card8's 185-col input tensor."""
+    out = torch.zeros(rows.shape[:-1], dtype=rows.dtype, device=rows.device)
+    vecs, vals = _blast_table(rows.device)
+    if vecs is None:
+        return out
+    p69 = rows[..., :vecs.shape[-1]]
+    has_m = p69[..., 28] > 0.5
+    if not bool(has_m.any()):
+        return out
+    diff = (p69[..., None, :] - vecs.to(rows.dtype)).abs().amax(-1)
+    best_d, best_m = diff.min(-1)
+    hit = has_m & (best_d < 1e-3)
+    if bool(hit.any()):
+        out = torch.where(hit, vals.to(rows.dtype)[best_m], out)
+    return out
+
+
 def subtype_feats(rows, mask=None):
-    """[..., 12] float: 11 direct subtype passport cols from rows + m_bvl (missile.bonus_v_large / 20.0)."""
+    """[..., 13] float: 11 direct subtype passport cols from rows + m_bvl + blast_r."""
     base = rows[..., SUBTYPE_ROW_IDX]
     mbvl = missile_bvl_norm(rows)[..., None]
-    sub = torch.cat([base, mbvl], -1)
+    blst = missile_blast_norm(rows)[..., None]
+    sub = torch.cat([base, mbvl, blst], -1)
     if mask is not None:
         sub = sub * mask[..., None].to(sub.dtype)
     return sub
+
+
+def cb_pair_feats(rows, g_row, pair, mask=None):
+    """Build (pair_cb [M, G, K, 14], is_ranged_g [M, G, 1] bool) from raw passport + geometry columns
+    (100% shared between live `choose_orders` and training replay `net/drill/levels/tactic.py`):
+      my_p29, d_norm, d_frac, k_p47, k_p39, k_p29, k_blast, k_p66, k_p55,
+      k_ammo_ok, k_free_stand, k_wav, k_cnt, k_fast.
+    `is_ranged_g` is True ONLY for missile infantry shooters (p39 > 0.5), guaranteeing exact 0.0 diff on G0 & G1."""
+    RI = RW.RI
+    M, K, _ = rows.shape
+    G = g_row.shape[1]
+    dt = pair.dtype
+    gr = g_row.clamp(min=0)
+    my_p39 = rows[..., RI["p39"]].gather(1, gr)                       # [M, G]
+    my_p29 = rows[..., RI["p29"]].gather(1, gr).to(dt)                # [M, G]
+    is_ranged_g = (my_p39 > 0.5)[..., None]                           # [M, G, 1]
+
+    d_norm = pair[..., 0].to(dt)                                      # [M, G, K] = d_gk / 150
+    my_rng_m = (my_p29 * 500.0).clamp(min=50.0)[..., None]            # [M, G, 1]
+    d_frac = (d_norm * 150.0 / my_rng_m).clamp(0.0, 2.0)              # [M, G, K]
+    k_cnt = pair[..., 5].to(dt)                                       # [M, G, K]
+
+    k_p47 = (rows[..., RI["p47"]] > 0.5).to(dt)
+    k_p39 = (rows[..., RI["p39"]] > 0.5).to(dt)
+    k_p29 = rows[..., RI["p29"]].to(dt)
+    k_blast = missile_blast_norm(rows).to(dt)
+    k_p66 = (rows[..., RI["p66"]] > 0.5).to(dt)
+    k_p55 = (rows[..., RI["p55"]] > 0.5).to(dt)
+    k_ammo_ok = (rows[..., RI["ammo"]] > 1e-6).to(dt)
+    k_m = rows[..., RI["m"]] > 0.5
+    k_r = rows[..., RI["r"]] > 0.5
+    k_s = rows[..., RI["s"]] > 0.5
+    k_free = (~k_m & ~k_r & ~k_s).to(dt)
+    k_wav = (rows[..., RI["w"]] > 0.5).to(dt)
+    k_fast = (((rows[..., RI["p45"]] > 0.5) | (rows[..., RI["p40"]] > 0.5) | (rows[..., RI["p41"]] > 0.5)) & ~k_m).to(dt)
+
+    if mask is not None:
+        mk = mask.to(dt)
+        k_p47, k_p39, k_p29, k_blast = k_p47 * mk, k_p39 * mk, k_p29 * mk, k_blast * mk
+        k_p66, k_p55, k_ammo_ok, k_free, k_wav, k_fast = (
+            k_p66 * mk, k_p55 * mk, k_ammo_ok * mk, k_free * mk, k_wav * mk, k_fast * mk
+        )
+
+    def _ex(t):
+        return t[:, None, :].expand(M, G, K)
+
+    feats = torch.stack([
+        my_p29[:, :, None].expand(M, G, K),
+        d_norm,
+        d_frac,
+        _ex(k_p47),
+        _ex(k_p39),
+        _ex(k_p29),
+        _ex(k_blast),
+        _ex(k_p66),
+        _ex(k_p55),
+        _ex(k_ammo_ok),
+        _ex(k_free),
+        _ex(k_wav),
+        k_cnt,
+        _ex(k_fast),
+    ], dim=-1)
+    return feats, is_ranged_g
 
 
 def c_net():
@@ -234,6 +346,10 @@ class OrderPointer(nn.Module):
         self.chase_mlp2 = nn.Linear(64, 32)
         self.chase_mlp_out = nn.Linear(32, 1)
         self.chase_bias = nn.Parameter(torch.tensor(float(CH.chase_cfg().get("bias_init", -8.0))))
+        # Zero-init CB-1 ranged counter-sniper & weapon-team priority residual (gated strictly on is_ranged_g -> 0.0 diff on G0/G1!)
+        self.cb_mlp1 = nn.Linear(CB_PAIR_DIM, 64)
+        self.cb_mlp2 = nn.Linear(64, 32)
+        self.cb_mlp_out = nn.Linear(32, 1)
         self.l2 = nn.Linear(h, 1)
         self.null = nn.Linear(width + own, 1)
         with torch.no_grad():
@@ -241,17 +357,21 @@ class OrderPointer(nn.Module):
             self.l1_chase.weight.zero_()
             self.chase_mlp_out.weight.zero_()
             self.chase_mlp_out.bias.zero_()
+            self.cb_mlp_out.weight.zero_()
+            self.cb_mlp_out.bias.zero_()
             self.l2.weight.zero_()
             self.l2.bias.zero_()
             self.null.weight.zero_()
             self.null.bias.fill_(float(c_net()["null_bias"] if null_bias is None else null_bias))
 
-    def logits_all(self, cards, own, g_row, pair, opn, pair_front=None, pair_chase=None, is_router=None):
+    def logits_all(self, cards, own, g_row, pair, opn, pair_front=None, pair_chase=None, is_router=None,
+                   pair_cb=None, is_ranged_g=None):
         """[M, G, 1 + K]: cards [M, K, W] (after the council), own [M, G, OWN], g_row [M, G] my units' rows, pair
         [M, G, K, P], opn [M, G, K] the open keys (closed ones NEG); column 0 the null key.
         pair_front [M, G, K, 1] optional zero-init pairwise frontal cosine feature.
         pair_chase [M, G, K, 3] optional zero-init TP-1 pairwise chase features (active only when chase.on=True).
-        is_router  [M, G, K] bool optional routing-target mask adding learnable `chase_bias`."""
+        is_router  [M, G, K] bool optional routing-target mask adding learnable `chase_bias`.
+        pair_cb    [M, G, K, 14] optional zero-init CB-1 counter-sniper/weapon-team residual (gated on is_ranged_g)."""
         M, K, W = cards.shape
         G = g_row.shape[1]
         cg = cards.gather(1, g_row[..., None].expand(-1, -1, W))                       # [M, G, W]
@@ -268,6 +388,9 @@ class OrderPointer(nn.Module):
             if pair_chase is not None:
                 ch_delta = ch_delta + self.chase_mlp_out(F.relu(self.chase_mlp2(F.relu(self.chase_mlp1(pair_chase)))))[..., 0]
             s = s + ch_delta * is_router.to(s.dtype)
+        if pair_cb is not None and is_ranged_g is not None:
+            cb_delta = self.cb_mlp_out(F.relu(self.cb_mlp2(F.relu(self.cb_mlp1(pair_cb)))))[..., 0]
+            s = s + cb_delta * is_ranged_g.to(s.dtype)
         s = s.masked_fill(~opn, NEG)
         n = self.null(torch.cat([cg, own], -1))                                         # [M, G, 1]
         return torch.cat([n, s], -1)
@@ -306,8 +429,10 @@ def choose_orders(enc, fx, pointer, given=None, greedy=True, extra_pair=None, si
             pc = CH.chase_pair_feats(enc["rows"], fx.g_row[:, g:g + 1], pr[:, None], mask=enc.get("mask"),
                                      sv=sv_cached, edge_k=enc.get("edge_k"))
             ir = ir_cached
+        pcb, irg = cb_pair_feats(enc["rows"], fx.g_row[:, g:g + 1], pr[:, None], mask=enc.get("mask")) if "rows" in enc else (None, None)
         lg = pointer.logits_all(enc["cards"], enc["own"][:, g:g + 1], fx.g_row[:, g:g + 1], pr[:, None],
-                                op[:, None], pair_front=pf, pair_chase=pc, is_router=ir)[:, 0]  # [R, 1 + K]
+                                op[:, None], pair_front=pf, pair_chase=pc, is_router=ir,
+                                pair_cb=pcb, is_ranged_g=irg)[:, 0]  # [R, 1 + K]
         lg = torch.where(head[:, g:g + 1], lg, torch.full_like(lg, NEG))
         lg[:, 0] = torch.where(head[:, g], lg[:, 0], torch.zeros_like(lg[:, 0]))       # (not head-free: null only)
         lg_out[:, g] = lg
@@ -539,15 +664,23 @@ def pad_subtype_state(state_dict, module, prefix=""):
         bk = f"{prefix}ptr.chase_bias" if hasattr(module, "ptr") else f"{prefix}chase_bias"
         if bk not in sd:
             sd[bk] = torch.full_like(ptr.chase_bias, float(CH.chase_cfg().get("bias_init", -8.0)))
+    if ptr is not None and hasattr(ptr, "cb_mlp1"):
+        for sub_nm in ("cb_mlp1.weight", "cb_mlp1.bias", "cb_mlp2.weight", "cb_mlp2.bias",
+                       "cb_mlp_out.weight", "cb_mlp_out.bias"):
+            mk = f"{prefix}ptr.{sub_nm}" if hasattr(module, "ptr") else f"{prefix}{sub_nm}"
+            if mk not in sd:
+                lay_nm, p_nm = sub_nm.split(".")
+                sd[mk] = getattr(getattr(ptr, lay_nm), p_nm).detach().clone()
     return sd
 
 
 def _apply_subtype(layer, sub):
-    """Contiguous split linear over [0:10] + [10:12] so loading a 10-col checkpoint into 12-col EncoderV2
-    gives literal 0.0 bit-for-bit diff even on CPU AVX2 GEMM."""
+    """Contiguous split linear over [0:10] + [10:12] + [12:13] so loading a 10-col or 12-col checkpoint
+    into 13-col EncoderV2/V3 gives literal 0.0 bit-for-bit diff even on CPU AVX2 GEMM."""
     return (
         F.linear(sub[..., :SUBTYPE_W1_DIM].contiguous(), layer.weight[:, :SUBTYPE_W1_DIM].contiguous(), layer.bias)
-        + F.linear(sub[..., SUBTYPE_W1_DIM:].contiguous(), layer.weight[:, SUBTYPE_W1_DIM:].contiguous())
+        + F.linear(sub[..., SUBTYPE_W1_DIM:SUBTYPE_W2_DIM].contiguous(), layer.weight[:, SUBTYPE_W1_DIM:SUBTYPE_W2_DIM].contiguous())
+        + F.linear(sub[..., SUBTYPE_W2_DIM:].contiguous(), layer.weight[:, SUBTYPE_W2_DIM:].contiguous())
     )
 
 
@@ -679,7 +812,8 @@ class PointerV3(OrderPointer):
                 layer.weight.zero_()
                 layer.bias.zero_()
 
-    def logits_all(self, cards, own, g_row, pair, opn, pair_front=None, pair_chase=None, is_router=None):
+    def logits_all(self, cards, own, g_row, pair, opn, pair_front=None, pair_chase=None, is_router=None,
+                   pair_cb=None, is_ranged_g=None):
         M, K, W = cards.shape
         G = g_row.shape[1]
         o16, oa = own[..., :OWN], own[..., OWN:]
@@ -697,6 +831,9 @@ class PointerV3(OrderPointer):
             if pair_chase is not None:
                 ch_delta = ch_delta + self.chase_mlp_out(F.relu(self.chase_mlp2(F.relu(self.chase_mlp1(pair_chase)))))[..., 0]
             s = s + ch_delta * is_router.to(s.dtype)
+        if pair_cb is not None and is_ranged_g is not None:
+            cb_delta = self.cb_mlp_out(F.relu(self.cb_mlp2(F.relu(self.cb_mlp1(pair_cb)))))[..., 0]
+            s = s + cb_delta * is_ranged_g.to(s.dtype)
         s = s.masked_fill(~opn, NEG)
         n = self.null(torch.cat([cg, o16], -1)) + self.null_ap(oa)
         return torch.cat([n, s], -1)

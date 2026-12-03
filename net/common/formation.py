@@ -249,9 +249,20 @@ def choose_shooter_rows(
     r1_max = min(n, max(1, int(max_row1)), cap1)
     if r1_max >= n:
         return [list(shooters)]
+    # Promote long-range direct-fire snipers (range_m >= 200m) into Row 1 so they are never buried in Row 2
+    # behind shorter-range gunners (recovering +25-40m reach and unobstructed direct-fire lanes).
+    ordered = list(shooters)
+    if ordered and all(isinstance(u, Mapping) and ("range_m" in u) for u in ordered):
+        ordered.sort(
+            key=lambda u: (
+                0 if (bool(u.get("direct")) and float(u.get("range_m", 0.0)) >= 200.0) else (1 if bool(u.get("direct")) else 2),
+                -float(u.get("range_m", 0.0)),
+                int(u.get("slot_no", 0)),
+            )
+        )
     # When 2 rows are needed, avoid leaving a lone straggler when balanced split fits cleanly
     r1_n = min(r1_max, max((n + 1) // 2, min(r1_max, 5)))
-    return [list(shooters[:r1_n]), list(shooters[r1_n:])]
+    return [ordered[:r1_n], ordered[r1_n:]]
 
 
 def wide_shooter_step(
@@ -455,7 +466,11 @@ def build_oblique_local(
     if n_m == 0:
         return [], {"oblique_ratio": 1.0, "anchor_slid": False, "corridors": []}
 
-    direct_sh = [u for u in shooter_units if u["direct"]]
+    # Promote long-range direct snipers (range_m >= 200m) first for open corridors / Echelon 1
+    direct_sh = sorted(
+        [u for u in shooter_units if u["direct"]],
+        key=lambda u: (-float(u.get("range_m", 0.0)), int(u.get("slot_no", 0))),
+    )
     arch_sh = [u for u in shooter_units if not u["direct"]]
 
     # --- 1. Partition front melee into Refused Wing, Center Hinge, Strike Row 1, and Row 2 Reserve ---
@@ -974,7 +989,11 @@ def apply_corridors_to_standard_rows(
 
     row1 = m_rows[0]
     n1 = len(row1)
-    direct_sh = [u for u in shooters if u["direct"]]
+    # Promote long-range direct snipers (range_m >= 200m) first for corridors / flank bastions / Row 1
+    direct_sh = sorted(
+        [u for u in shooters if u["direct"]],
+        key=lambda u: (-float(u.get("range_m", 0.0)), int(u.get("slot_no", 0))),
+    )
     arch_sh = [u for u in shooters if not u["direct"]]
     if not direct_sh:
         return {
