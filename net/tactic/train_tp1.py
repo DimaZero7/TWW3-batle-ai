@@ -1333,16 +1333,19 @@ def main():
         chase_keys = ("chase_row_lin", "l1_chase", "chase_bias")
         ch_p, bb_p = [], []
         for nm, q in m_net.named_parameters():
-            if not q.requires_grad:
-                continue
-            if any(k in nm for k in chase_keys):
+            is_ch = any(k in nm for k in chase_keys)
+            if is_ch:
+                q.requires_grad_(True)
                 ch_p.append(q)
-            else:
+            elif float(bb_lr) > 0.0:
+                q.requires_grad_(True)
                 bb_p.append(q)
-        return torch.optim.Adam([
-            {"params": bb_p, "lr": float(bb_lr)},
-            {"params": ch_p, "lr": float(ch_lr)},
-        ])
+            else:
+                q.requires_grad_(False)
+        groups = [{"params": ch_p, "lr": float(ch_lr)}]
+        if bb_p:
+            groups.append({"params": bb_p, "lr": float(bb_lr)})
+        return torch.optim.Adam(groups)
 
     opt = _make_tp1_opt(net, a.lr, a.chase_lr)
     gen = torch.Generator().manual_seed(8501)
