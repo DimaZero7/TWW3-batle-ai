@@ -1270,13 +1270,19 @@ def main():
     ap.add_argument("--n-lord", type=int, default=128)
     ap.add_argument("--n-t01", type=int, default=128)
     ap.add_argument("--chunk", type=int, default=64)
-    ap.add_argument("--lr", type=float, default=3e-4)
+    ap.add_argument("--lr", type=float, default=1.2e-4)
+    ap.add_argument("--router-boost", type=float, default=1.6)
+    ap.add_argument("--ti-att-mul", type=float, default=3.5)
+    ap.add_argument("--ti-mass", type=float, default=0.35)
     ap.add_argument("--cal-passes", type=int, default=6)
-    ap.add_argument("--cal-muls", default="1.0,0.70,0.50")
-    ap.add_argument("--cal-lr", type=float, default=5e-5)
+    ap.add_argument("--cal-muls", default="1.0,0.70")
+    ap.add_argument("--cal-lr", type=float, default=4e-5)
+    ap.add_argument("--reuse-stores", default="",
+                    help="Comma-separated paths to existing collected Store dirs (skips re-collection)")
     ap.add_argument("--device", default="cuda" if torch.cuda.is_available() else "cpu")
     a = ap.parse_args()
     cal_muls = [float(x) for x in a.cal_muls.split(",") if x.strip()]
+    reuse_dirs = [Path(x.strip()) for x in a.reuse_stores.split(",") if x.strip()]
 
     if a.device == "cuda" and torch.cuda.is_available():
         torch.set_float32_matmul_precision("high")
@@ -1361,18 +1367,24 @@ def main():
             best_round = cand_tag
         return v4_ok, sc
 
-    for r in range(a.rounds):
+    n_loops = 1 if reuse_dirs else a.rounds
+    for r in range(n_loops):
         t0 = time.time()
-        store = collect_tp1_round(
-            r, net, P, dev, a.chunk, work,
-            n_tp1=a.n_tp1, n_s4=a.n_s4, n_s3=a.n_s3,
-            n_shoot=a.n_shoot, n_lord=a.n_lord, n_t01=a.n_t01, log=log,
-        )
-        stores.append(store)
+        if reuse_dirs:
+            stores = [ST.Store(p) for p in reuse_dirs]
+            log({"reused_stores": [str(p) for p in reuse_dirs]})
+        else:
+            store = collect_tp1_round(
+                r, net, P, dev, a.chunk, work,
+                n_tp1=a.n_tp1, n_s4=a.n_s4, n_s3=a.n_s3,
+                n_shoot=a.n_shoot, n_lord=a.n_lord, n_t01=a.n_t01, log=log,
+            )
+            stores.append(store)
         rows, cards_t, meta = ST.mixture_of(stores, 10.0, LT.remap, None)
         w, w_stats = compute_tp1_weights(
             rows, meta, tp1_mass=0.30, mass_inf=0.55, mass_lord=0.20, mass_shoot=0.25,
-            router_boost=2.0, legacy_att_mul=1.0, ti_att_mul=2.0, ti_mass=0.28,
+            router_boost=float(a.router_boost), legacy_att_mul=1.0,
+            ti_att_mul=float(a.ti_att_mul), ti_mass=float(a.ti_mass),
         )
         log({"round": r + 1, "weight_balance": w_stats})
 
@@ -1382,17 +1394,19 @@ def main():
                 LT, net, opt, rows, cards_t, w, dev, log, gen, a.passes, 512, 1.0,
                 pre_pass=False, batch_of=LT.batch_of,
             )
-        pre_tag = f"r{r + 1:02d}_precal" if (a.cal_passes > 0 and r + 1 >= 2) else f"r{r + 1:02d}"
+        do_cal = (a.cal_passes > 0) and (reuse_dirs or (r + 1 >= 2))
+        pre_tag = f"r{r + 1:02d}_precal" if do_cal else f"r{r + 1:02d}"
         _eval_and_track(pre_tag, work / f"{pre_tag}.pt", hist, t0)
 
-        # Post-calibration passes after round >= 2 (exact train_stage4.py pattern: strip twin false positives!)
-        if a.cal_passes > 0 and r + 1 >= 2:
+        # Post-calibration passes (exact train_stage4.py pattern: strip twin false positives while keeping TI-1/TI-2!)
+        if do_cal:
             precal_sd = copy.deepcopy({k: v.detach().cpu() for k, v in net.state_dict().items()})
             for mul in cal_muls:
                 net.load_state_dict({k: v.to(dev) for k, v in precal_sd.items()})
                 wc, wc_stats = compute_tp1_weights(
                     rows, meta, tp1_mass=0.30, mass_inf=0.55, mass_lord=0.20, mass_shoot=0.25,
-                    router_boost=float(mul), legacy_att_mul=0.85, ti_att_mul=1.5, ti_mass=0.28,
+                    router_boost=float(mul), legacy_att_mul=0.90,
+                    ti_att_mul=max(float(a.ti_att_mul) * 0.85, 2.5), ti_mass=float(a.ti_mass),
                 )
                 opt_cal = torch.optim.Adam([q for q in net.parameters() if q.requires_grad], lr=a.cal_lr)
                 log({"cal_passes": a.cal_passes, "cal_router_boost": mul, "cal_lr": a.cal_lr, "weight_balance": wc_stats})
