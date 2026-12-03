@@ -1058,7 +1058,7 @@ def eval_legacy_memory_exam(ck_path: Path, net, P, device: str, chunk: int, work
         (t01_b1["p"] + t01_b1["two_errors"] >= b1_lim)
         and (t01_q["p"] - t01_q["two_errors"] <= q_lim)
         and (t01_aim["p"] + t01_aim["two_errors"] >= aim_lim)
-        and (t01_ord["mean"] <= RX.ORDERS_CAP)
+        and (t01_ord["p"] <= RX.ORDERS_CAP)
     )
     t01_info = {"B1": t01_b1, "quiet": t01_q, "aim": t01_aim, "orders": t01_ord,
                 "limits": {"B1": round(b1_lim, 4), "quiet": round(q_lim, 4), "aim": round(aim_lim, 4), "orders": RX.ORDERS_CAP}}
