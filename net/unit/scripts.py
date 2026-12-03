@@ -274,6 +274,13 @@ class Unit:
         # to the enemy at its side (sim.json contact.push_keep_facing, turn.face_melee_why), the default does not
         off = (torch.remainder(_c(raw, "b") - course + 180.0, 360.0) - 180.0).abs()
         arrived = (dist <= reissue.MOVE_M) & (off <= reissue.FACE_DEG)
+        if self.shooter_calm:
+            # Avoid 100+ tick move-loop churn when a shooter is already inside its frame within 12m (e.g. mountain slope)
+            sh_settled = (
+                (_c(raw, "range") > 0) & (_c(raw, "ammo") > 0) & ~f.melee
+                & (dist <= 12.0) & ((off <= FRONT_DEG) | (_c(raw, "fire") > 0))
+            )
+            arrived = arrived | sh_settled
         reface_hold = None
         if last is not None:
             firing_rng = (_c(raw, "range") > 0) & (_c(raw, "fire") > 0)

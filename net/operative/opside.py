@@ -1427,9 +1427,13 @@ class OpScript:
         lag_from_g0 = inf_rear - sh_med_cur
         front_lag = inf_rear - sh_front_cur
         # Plant-feet-and-shoot guard: when enemy main body is already inside effective firing range
-        # (<= eff_rng + 10m), >=3 shooters are in range (or actively firing), and G2 hasn't fallen >125m
-        # behind live G0 rear, stand still and pour volleys cleanly without ASSAULT G2 churn!
-        if (in_range_cnt >= 3 or any_firing) and en_main_dist_se <= eff_rng + 10.0 and lag_from_g0 <= 125.0:
+        # (<= eff_rng + 10m), >=3 shooters are in range (or actively firing), and G2 hasn't fallen behind
+        # live G0 rear (>125m normally, or >70m when short-range shooters like 120m archers are stranded >15m
+        # beyond their own max range!), stand still and pour volleys cleanly without ASSAULT G2 churn!
+        sh_n_tot = int(sh_ok.sum().item())
+        short_sh_stranded = (in_range_cnt < sh_n_tot) and (en_main_dist_se > min_sh_rng + 15.0)
+        lag_lim_m = 70.0 if short_sh_stranded else 125.0
+        if (in_range_cnt >= 3 or any_firing) and en_main_dist_se <= eff_rng + 10.0 and lag_from_g0 <= lag_lim_m:
             return False
         # Lagging > 60m behind live G0 rear: use responsive 15s cooldown (still 30s when within <= 60m and firing!)
         lagging_gt_70 = (front_lag > 60.0) or (lag_from_g0 > 60.0)
