@@ -246,7 +246,7 @@ class Facts:
     row). order {skill, tgt, side} [R, G] the orders in force (tgt: the battle's slot)."""
 
     def __init__(self, rr, ctx, order, bind=None, lord_ok=None, ranged=None, unit_legal=None, inf_leash_ok=None,
-                 chase_leash_ok=None, chase_slot_valid=None, chase_on=None):
+                 chase_leash_ok=None, chase_slot_valid=None, chase_on=None, g0_lord_ok_k=None):
         from sim import geometry
         from net.tactic import chase as CH
         c = cfg()
@@ -278,6 +278,9 @@ class Facts:
         self.mine = (who == RW.OWN_GROUP) & self.mask
         self.enemy = ((who == RW.ENEMY_TARGET) | (who == RW.ENEMY_OTHER)) & self.mask
         self.valid = self.enemy & ~self.r & ~self.lord                          # [R, K] valid(e): strictly standing!
+        if g0_lord_ok_k is not None:
+            # Wave 2 (Lord Rescue): open standing enemy Lord BEFORE derived masks (t_valid, striking, free)!
+            self.valid = self.valid | (self.enemy & ~self.r & self.lord & g0_lord_ok_k)
         # TP-1 chase-eligible targets: enemy & routing & NOT shattered (enemy Lord IS allowed!).
         # Never open on ranged rows or anchored (bind) rows.
         if self.chase_on:

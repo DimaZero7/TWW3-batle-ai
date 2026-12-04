@@ -186,6 +186,9 @@ class StackController:
         shooter_calm: bool = True,
         contextual_open: bool = False,
         ctx_reeval_s: float = 10.0,
+        lord_group: bool = False,
+        lord_rescue_open: bool = False,
+        lord_buttons: bool = True,
         visible: bool = True,
         cad: Optional[cadence.Cadence] = None,
         tactic_every: Optional[int] = None,
@@ -200,6 +203,8 @@ class StackController:
         self.map_names = list(map_names) if map_names is not None else [None] * B
         self.seer = TR.Seer(P)
         self.setup = DU._SideSetup(st, P, dev, 1, card)
+        self.lord_group = bool(lord_group)
+        self.lord_rescue_open = bool(lord_rescue_open)
 
         u = st.u
         mine_all = (u["side"] == 1) & ~u["lord"] & (u["men"] > 0)
@@ -221,17 +226,19 @@ class StackController:
             )
             eg = bool(escort_mask.any())
 
+        lg = bool(lord_group and hide.any())
         self.wrap = TS.Side(
             tac_player,
             hygiene=True,
             device=dev,
-            group=False,
+            group=lg,
             ranged_group=rg,
             escort_group=eg,
             shooter_reeval=shooter_reeval,
             shooter_calm=shooter_calm,
             contextual_open=contextual_open,
             ctx_reeval_s=ctx_reeval_s,
+            lord_rescue_open=lord_rescue_open,
         ).start(
             u["x"], u["z"], u["b"], mine_all, hide,
             ranged=ranged if rg else None,
@@ -240,6 +247,24 @@ class StackController:
         )
         self.tac = self.wrap.tac
         self.hide = hide
+        self.has_lord = hide.any(1)
+        self.lexe = None
+        self.l_int = None
+        self.l_force = None
+        self.l_ab = None
+        if lg:
+            from net.unit import lord as LD
+            li = hide.float().argmax(1)
+            keys = [st.keys[b][int(li[b])] if bool(self.has_lord[b]) else None for b in range(B)]
+            some = next((k for k in keys if k is not None), None)
+            if some is not None:
+                keys = [some if k is None else k for k in keys]
+                rank = torch.arange(N, dtype=torch.float64, device=dev)[None, :].expand(B, N)
+                self.lexe = LD.T2(li, keys, rank, dev, buttons=lord_buttons, mode="group")
+                self.l_int = O.hold(B, N, dev)
+                self.l_int.kind[:] = O.KEEP
+                self.l_force = self.l_int.clone()
+                self.l_ab = torch.full((B,), -1, dtype=torch.long, device=dev)
         self._blast_shooters = None
         self._blast_seer = None
         if rg and ranged is not None and bool(ranged.any()):
@@ -281,20 +306,68 @@ class StackController:
         if self.wrap.applied:
             for b in range(self.level.B):
                 self.level.sync_lm_verb(self.wrap, raw, self.setup.card, b, sec=float(self.sec))
+        if self.lexe is not None:
+            from net.unit import lord as LD
+            from net.unit import view as V
+            P = self.setup.P
+            ru = V.raw(st, self.units.spacing, leash=self.units.leash.on, missile=P.sim["missile"])
+            r_, tg_, on_, cd_ = LD.lord_inputs_sim(st, P, ru)
+            px, pz, h, ok = self.lexe.peek_post(
+                r_, tg_, on_, cd_, st.t.float(), ~st.done & self.has_lord,
+                cmd=self.wrap.lord_cmd(), members=self.wrap.mine,
+            )
+            self.wrap.posts(px, pz, h, ok)
         self.wrap.tick(raw, self.setup.card, self.bounds, now=float(self.sec), sim=st)
         self.units.write(self.tac)
         if getattr(self.wrap, "escort_group", False) and getattr(self.wrap, "escort", None) is not None:
             ESC.apply_escort_facing(self.wrap, self.units)
 
+    def _lord_second(self, st: S.State) -> None:
+        from net.unit import lord as LD
+        raw_u, tgt, a_on, a_cd = LD.lord_inputs_sim(st, self.setup.P, self.units.ubuf[-1])
+        self.wrap.second(raw_u, self.setup.card)
+        cmd = self.wrap.lord_cmd()
+        live = ~st.done & self.has_lord
+        d = self.lexe.decide(
+            raw_u, tgt, a_on, a_cd, self.units.intended.kind, st.t.float(), live,
+            cmd=cmd, members=self.wrap.mine,
+        )
+        for code in (LD.DROP_GONE, LD.DROP_STEP):
+            self.wrap.lord_drop(self.lexe.drop == code, LD.DROP_NAMES[code])
+        self.wrap.busy = self.lexe.busy.clone()
+        self.wrap.posts(self.lexe.lpx, self.lexe.lpz, self.lexe.h, self.lexe.has_lpost & self.lexe.has_h)
+        lm, f = self.hide, self.l_force
+        new = lm & (d["kind"] != O.KEEP)[:, None]
+        col = lambda v: v[:, None].expand_as(lm)
+        self.l_int = O.Orders(
+            kind=torch.where(new, col(d["kind"]), f.kind),
+            x=torch.where(new, col(d["x"]).to(f.x.dtype), f.x),
+            z=torch.where(new, col(d["z"]).to(f.z.dtype), f.z),
+            target=torch.where(new, col(d["target"]), f.target),
+            run=torch.where(new, col(d["run"]), f.run),
+            face=torch.where(new, col(d["face"]).to(f.face.dtype), f.face),
+        )
+        self.l_ab = d["press"]
+
     def second(self, st: S.State) -> None:
         self.units.second(st)
         self.lands = hashed_cadence_delays(self.cad, self.P.dt, st.u[S.BATTLE_ID][:, 0], self.decision_idx)
         self.decision_idx += 1
+        if self.lexe is not None:
+            self._lord_second(st)
 
     def orders(self, st: S.State, j: int) -> O.Orders:
         o = self.units.orders(st, j, self.lands, lambda _s: O.hold(st.B, st.N, st.device))
-        # Hidden lord: hold until moved_t, then execute lord_new orders on step j==0
-        if not bool(self.moved_t.any()):
+        if self.lexe is not None:
+            land = (self.lands <= j)[:, None]
+            mine = O.Orders(*(torch.where(land, getattr(self.l_int, k), getattr(self.l_force, k)) for k in O.FIELDS))
+            mine.ability = torch.where(
+                (self.lands == j)[:, None] & self.hide,
+                self.l_ab[:, None].expand_as(self.hide),
+                torch.full_like(mine.ability, -1),
+            )
+            o = O.merge(o, mine, self.hide)
+        elif not bool(self.moved_t.any()):
             o = O.merge(o, O.hold(st.B, st.N, st.device), self.hide)
         else:
             hide_m = self.hide & self.moved_t[:, None]
@@ -331,6 +404,8 @@ class StackController:
 
     def end_second(self) -> None:
         self.units.end_second()
+        if self.lexe is not None:
+            self.l_force = self.l_int.clone()
         self.sec += 1
 
 
@@ -377,6 +452,8 @@ class BranchSnapshot:
         dst.seer = TR.Seer(src.P)
         dst.seer.prev = None if src.seer.prev is None else src.seer.prev[idx].clone()
         dst.setup = DU._SideSetup(st_new, src.P, dev, 1, src.setup.card[idx].clone())
+        dst.lord_group = bool(getattr(src, "lord_group", False))
+        dst.lord_rescue_open = bool(getattr(src, "lord_rescue_open", False))
 
         # --- TS.Side ---
         w_src = src.wrap
@@ -391,6 +468,7 @@ class BranchSnapshot:
         w.shooter_calm = getattr(w_src, "shooter_calm", False)
         w.contextual_open = getattr(w_src, "contextual_open", False)
         w.ctx_reeval_s = float(getattr(w_src, "ctx_reeval_s", 10.0))
+        w.lord_rescue_open = bool(getattr(w_src, "lord_rescue_open", False))
         src_los = getattr(w_src, "_sh_los_blk", None)
         if isinstance(src_los, dict):
             w._sh_los_blk = {
@@ -473,10 +551,39 @@ class BranchSnapshot:
         t._ctx_prev_tgt = None
         t._ctx_prev_age = None
         t._ctx_open = False
+        t._lord_rescue_open = bool(getattr(t_src, "_lord_rescue_open", False))
+        t._own_lord_raw = None
         w.tac = t
         dst.wrap = w
         dst.tac = t
         dst.hide = src.hide[idx].clone()
+        dst.has_lord = getattr(src, "has_lord", src.hide.any(1))[idx].clone()
+        if getattr(src, "lexe", None) is not None:
+            lx_src = src.lexe
+            lx = lx_src.__class__.__new__(lx_src.__class__)
+            for k, v in lx_src.__dict__.items():
+                if k == "B":
+                    setattr(lx, k, B_dst)
+                elif k == "dev":
+                    setattr(lx, k, dev)
+                elif k == "ai":
+                    setattr(lx, k, v.clone())
+                elif torch.is_tensor(v):
+                    if v.dim() >= 1 and v.shape[0] == B_src:
+                        setattr(lx, k, v[idx.to(v.device)].clone())
+                    else:
+                        setattr(lx, k, v.clone())
+                else:
+                    setattr(lx, k, copy.deepcopy(v))
+            dst.lexe = lx
+            dst.l_int = _slice_orders(src.l_int, idx)
+            dst.l_force = _slice_orders(src.l_force, idx)
+            dst.l_ab = src.l_ab[idx].clone()
+        else:
+            dst.lexe = None
+            dst.l_int = None
+            dst.l_force = None
+            dst.l_ab = None
         src_bs = getattr(src, "_blast_shooters", None)
         if src_bs is not None:
             dst._blast_shooters = src_bs[idx].clone()

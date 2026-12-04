@@ -184,7 +184,7 @@ class Side:
 
     def __init__(self, player, hygiene=True, device="cpu", group=False, group_player=None, ranged_group=False,
                  escort_group=False, shooter_reeval=False, shooter_calm=False, contextual_open=False,
-                 ctx_reeval_s=10.0):
+                 ctx_reeval_s=10.0, lord_rescue_open=False):
         self.player, self.hygiene, self.device = player, hygiene, device
         self.group = bool(group)
         self.ranged_group = bool(ranged_group)
@@ -193,6 +193,7 @@ class Side:
         self.shooter_calm = bool(shooter_calm)
         self.contextual_open = bool(contextual_open)
         self.ctx_reeval_s = float(ctx_reeval_s)
+        self.lord_rescue_open = bool(lord_rescue_open)
         self._sh_los_blk = {}
         self.escort = None
         self.escort_order = None
@@ -499,6 +500,7 @@ class Side:
     def tick(self, raw, card, bounds=None, now=None, sim=None):
         if self.group or self.ranged_group:
             return self._tick_group(raw, card, bounds, now, sim)
+        raw_full = raw
         raw = self.hidden(raw)
         if not self.applied:
             self.applied = True
@@ -506,15 +508,26 @@ class Side:
             self.tac.apply(self.groups0, on, torch.zeros_like(on), raw)
             self.tac.shape(*self.shape0)
             self._seed_deploy_frames(raw)
-        self.tac.step_hist(raw, self.tac.clock if now is None else float(now))
-        self.tac.tick(raw, card, bounds, now=now, sim=sim)
+        lr_open = bool(getattr(self, "lord_rescue_open", False))
+        self.tac.step_hist(raw_full if lr_open else raw, self.tac.clock if now is None else float(now))
+        self.tac._lord_rescue_open = lr_open
+        self.tac._own_lord_raw = raw_full if lr_open else None
+        try:
+            self.tac.tick(raw, card, bounds, now=now, sim=sim)
+        finally:
+            self.tac._lord_rescue_open = False
+            self.tac._own_lord_raw = None
         return self.tac
 
     def _tick_group(self, raw, card, bounds, now, sim):
         """Group mode's tick (module doc): infantry (grp 0) on hidden raw, lord (grp 1) on full raw, shooters (grp 2)
         with per-shooter legality mask under self.rplayer."""
         hid = self.hidden(raw)
+        lr_open = bool(getattr(self, "lord_rescue_open", False))
+        # Preserve exact legacy G2 visibility (`full_raw` reveals own lord ONLY when `self.group=True`!);
+        # `step_hist` & `_own_lord_raw` read unhidden `raw` separately when `lr_open=True`.
         full_raw = raw if self.group else hid
+        hist_raw = raw if (self.group or lr_open) else hid
         if not self.applied:
             self.applied = True
             on = self.groups0.on
@@ -532,8 +545,14 @@ class Side:
             task[:, 1] = True
             self.tac.apply(g, task, task.clone(), raw)                            # (moved: his tiles and order stay)
         now = self.tac.clock if now is None else float(now)                  # (one second for all passes)
-        self.tac.step_hist(full_raw, now)
-        self.tac.tick(hid, card, bounds, now=now, sim=sim, rows=self._rows(0))
+        self.tac.step_hist(hist_raw, now)
+        self.tac._lord_rescue_open = lr_open
+        self.tac._own_lord_raw = raw if lr_open else None
+        try:
+            self.tac.tick(hid, card, bounds, now=now, sim=sim, rows=self._rows(0))
+        finally:
+            self.tac._lord_rescue_open = False
+            self.tac._own_lord_raw = None
         if self.group:
             # his row: his group's own player (self.gplayer: its own driver state and recorder, the same network) - the
             # infantry's player, its records, labels, memories and random stream never see his row

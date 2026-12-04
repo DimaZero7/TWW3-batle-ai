@@ -115,6 +115,8 @@ class Tacticians:
         self._ctx_prev_tgt = None
         self._ctx_prev_age = None
         self._ctx_open = False
+        self._lord_rescue_open = False
+        self._own_lord_raw = None
 
     def step_hist(self, raw, now):
         """Update 10s (2 tactic ticks) observable (hp, mp) delta ONCE per unique tactic tick `now`.
@@ -646,10 +648,75 @@ class Tacticians:
                 & (S[..., TR.I["r"]].gather(1, tc_p) > 0)
                 & ~(S[..., TR.I["s"]].gather(1, tc_p) > 0)
             )
+        # Wave 2 (Lord Rescue): compute observable own-Lord state & distances BEFORE `OR.Facts(...)` so
+        # `valid`, `t_valid`, `striking`, and `free` stay 100% consistent across multi-tick closed-loop & WH3!
+        bi_idx = self.bi[idx]
+        sl_c = rr["slot"].clamp(min=0)
+        lr_open_f = bool(getattr(self, "_lord_rescue_open", False))
+        own_lord_obs = None
+        own_lord_gap_k = None
+        own_lord_dist_k = None
+        g0_lord_ok_k = None
+        own_lord_raw = getattr(self, "_own_lord_raw", None)
+        if lr_open_f and own_lord_raw is not None and card is not None:
+            from sim import geometry as _sim_geom
+            I_r = TR.I
+            S_full = own_lord_raw[bi_idx]                                            # [r, N, RAW]
+            cd_r = card[bi_idx]                                                      # [r, N, 69]
+            side_f = S_full[..., I_r["side"]].round().long()
+            own_side_r = torch.where(self.mine[idx], side_f, torch.zeros_like(side_f)).amax(1, keepdim=True)
+            is_own_lord_n = (
+                (side_f == own_side_r) & (own_side_r > 0)
+                & (cd_r[..., OR.LORD_COL - RW.RI["p0"]] > 0.5)
+                & (S_full[..., I_r["alive"]] > 0)
+                & ~(S_full[..., I_r["r"]] > 0)
+                & ~(S_full[..., I_r["s"]] > 0)
+            )
+            has_l = is_own_lord_n.any(1)                                             # [r]
+            ls_r = is_own_lord_n.float().argmax(1).long()                            # [r]
+            ri_v = torch.arange(r, device=self.dev)
+            lx = S_full[ri_v, ls_r, I_r["x"]].float()
+            lz = S_full[ri_v, ls_r, I_r["z"]].float()
+            lhp = S_full[ri_v, ls_r, I_r["hp"]].float().clamp(0.0, 1.0)
+            lmp = S_full[ri_v, ls_r, I_r["mp"]].float().clamp(0.0, 1.0)
+            lm = (S_full[ri_v, ls_r, I_r["m"]] > 0).float()
+            ldhp = self._cur_dhp[bi_idx][ri_v, ls_r].clamp(-1.0, 1.0)
+            ldmp = self._cur_dmp[bi_idx][ri_v, ls_r].clamp(-1.0, 1.0)
+            gap_full = _sim_geom.rect_gap(
+                S_full[..., I_r["x"]].float(), S_full[..., I_r["z"]].float(), S_full[..., I_r["b"]].float(),
+                S_full[..., I_r["front"]].float(), S_full[..., I_r["depth"]].float(),
+            )                                                                        # [r, N, N]
+            gap_l_n = gap_full[ri_v, ls_r]                                           # [r, N]
+            dist_l_n = torch.sqrt(
+                (S_full[..., I_r["x"]].float() - lx[:, None]) ** 2
+                + (S_full[..., I_r["z"]].float() - lz[:, None]) ** 2
+            )                                                                        # [r, N]
+            foe_stand_f = (
+                (side_f != own_side_r) & (side_f > 0)
+                & (S_full[..., I_r["alive"]] > 0) & (S_full[..., I_r["vis"]] > 0)
+                & ~(S_full[..., I_r["r"]] > 0) & ~(S_full[..., I_r["s"]] > 0)
+            )
+            eng_l = (foe_stand_f & (gap_l_n <= 4.0)).any(1).float()
+            hl_f = has_l.float()
+            own_lord_obs = torch.stack([
+                hl_f,
+                lhp * hl_f,
+                lmp * hl_f,
+                (ldhp * 2.0).clamp(-1.0, 1.0) * hl_f,
+                (ldmp * 2.0).clamp(-1.0, 1.0) * hl_f,
+                torch.maximum(lm, eng_l) * hl_f,
+                lm * hl_f,
+                eng_l * hl_f,
+            ], dim=-1)                                                               # [r, 8]
+            big_g = torch.full((r, rr["slot"].shape[1]), 1e6, dtype=torch.float32, device=self.dev)
+            own_lord_gap_k = torch.where(rr["mask"] & has_l[:, None], gap_l_n.gather(1, sl_c), big_g)
+            own_lord_dist_k = torch.where(rr["mask"] & has_l[:, None], dist_l_n.gather(1, sl_c), big_g)
+            is_unb = torch.ones(r, dtype=torch.bool, device=self.dev) if bind is None else ~bind
+            g0_lord_ok_k = (is_unb & ~ranged & has_l)[:, None] & (own_lord_gap_k <= 45.0)
         fx = OR.Facts(rr, ctx, order, bind=bind, lord_ok=lord_ok,
                       ranged=ranged if has_ranged else None, unit_legal=ul_rgk,
                       inf_leash_ok=inf_leash_ok, chase_leash_ok=chase_leash_ok,
-                      chase_slot_valid=chase_slot_valid)
+                      chase_slot_valid=chase_slot_valid, g0_lord_ok_k=g0_lord_ok_k)
         # ticks in melee (self.mt): this tick counts; the rows read it as fx.mt [r, K]
         seen_m = torch.zeros((r, self.N + 1), dtype=torch.bool, device=self.dev)     # (column N: the empty rows)
         on_m = rr["mask"] & (rr["rows"][..., RW.RI["m"]] > 0.5)
@@ -658,11 +725,13 @@ class Tacticians:
         mt = torch.where(seen_m, self.mt[idx] + 1, torch.zeros_like(self.mt[idx]))
         self.mt[idx] = mt
         fx.mt = torch.where(rr["mask"], mt.gather(1, rr["slot"].clamp(min=0)), torch.zeros_like(rr["slot"]))
-        # Attach 10s observable HP/MP trends + unlocked previous target context for G2 contextual RL
-        bi_idx = self.bi[idx]
-        sl_c = rr["slot"].clamp(min=0)
+        # Attach 10s observable HP/MP trends + own-Lord rescue features
         fx.ctx_dhp = torch.where(rr["mask"], self._cur_dhp[bi_idx].gather(1, sl_c), torch.zeros_like(fx.s))
         fx.ctx_dmp = torch.where(rr["mask"], self._cur_dmp[bi_idx].gather(1, sl_c), torch.zeros_like(fx.s))
+        fx.lord_rescue_open = lr_open_f
+        fx.own_lord_obs = own_lord_obs
+        fx.own_lord_gap_k = own_lord_gap_k
+        fx.own_lord_dist_k = own_lord_dist_k
         if self._ctx_prev_tgt is not None:
             fx.ctx_prev_tgt = torch.where(on_my, self._ctx_prev_tgt[idx][k, s0], torch.full_like(s0, -1))
             fx.ctx_prev_age = torch.where(on_my, self._ctx_prev_age[idx][k, s0], torch.zeros_like(s0, dtype=torch.float32))

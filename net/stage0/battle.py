@@ -648,8 +648,23 @@ class TacticSide(UnitSide):
             from net.tactic import shootgrp as SG
             ranged = self.mine & SG.is_missile_infantry(card)
         # the level through the one side wrapper (tactic/side.py), shared with the bridge's companion
+        _p_cur = self.player
+        _p_net = None
+        for _ in range(8):
+            if _p_cur is None:
+                break
+            if hasattr(_p_cur, "net") and getattr(_p_cur, "net") is not None:
+                _p_net = getattr(_p_cur, "net")
+                break
+            _p_cur = (
+                getattr(_p_cur, "main", None)
+                or getattr(_p_cur, "inner", None)
+                or getattr(_p_cur, "player", None)
+            )
+        lr_open = bool(getattr(_p_net, "lord_rescue_open", False))
         self.wrap = TS.Side(self.player, self.hygiene, device, group=self.lord_mode == "group",
-                            group_player=self.group_player, ranged_group=self.ranged_group).start(
+                            group_player=self.group_player, ranged_group=self.ranged_group,
+                            lord_rescue_open=lr_open).start(
                                 u["x"], u["z"], u["b"], self.mine, self.hide, self.zones, ranged=ranged)
         if self.ranged_group and ranged is not None:
             self.mine = self.mine & ~ranged

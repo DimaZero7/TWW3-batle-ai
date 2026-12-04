@@ -71,6 +71,7 @@ PAIR = 7
 CB_PAIR_V1_DIM = 14                      # s4_cb1 ranged counter-battery residual input width
 CB_PAIR_DIM = 28                         # s4_cb2 ranged counter-battery + long-range infantry priority features
 CTX_PAIR_DIM = 18                        # Pilot 1 contextual G2 breakthrough/switch residual features
+LORD_PAIR_DIM = 18                       # Wave 2 contextual G0 Lord Rescue residual features
 SIDE_X = len(CL.SIDE_PAIR) + len(CL.SIDE_ROW) + 2      # side_feats + held
 # Stage 4 zero-init subtype bypass columns (13 cols; omitted by frozen card8):
 # 0..9:  (dmg, ap, bvl, bvi, shield, range, m_dmg, m_ap, cdl, direct)  [10-col Wave 1 layout]
@@ -542,6 +543,133 @@ def ctx_pair_feats(
     return feats, is_ranged_g
 
 
+def lord_rescue_pair_feats(
+    rows,
+    g_row,
+    pair,
+    own_lord_obs,
+    own_lord_gap_k,
+    own_lord_dist_k,
+    mask=None,
+    opn=None,
+):
+    """([M, G, K, LORD_PAIR_DIM=18] float, [M, G, 1] bool is_melee_g):
+    Generic observable contextual Lord-Rescue features for G0 melee infantry (`~is_ranged_g & ~is_lord_g`).
+    Separates observation (from `full_raw`) from command authority (G0 NEVER commands G1!).
+    100% world-rotation invariant & sim == TacticChain parity; returns None-equivalent zero mask on G1/G2."""
+    RI = RW.RI
+    M, K, _ = rows.shape
+    G = g_row.shape[1]
+    dt = rows.dtype
+    dev = rows.device
+    gr = g_row.clamp(min=0)
+
+    my_p39 = rows[..., RI["p39"]].gather(1, gr) > 0.5
+    my_p29 = rows[..., RI["p29"]].gather(1, gr)
+    my_p36 = rows[..., RI["p36"]].gather(1, gr) > 0.5
+    is_melee_g = (~my_p39 & ~(my_p29 > 1e-4) & ~my_p36)[..., None]     # [M, G, 1]
+    if own_lord_obs is None or not bool(is_melee_g.any()):
+        return torch.zeros((M, G, K, LORD_PAIR_DIM), dtype=dt, device=dev), torch.zeros_like(is_melee_g)
+
+    mk = mask.bool() if mask is not None else torch.ones((M, K), dtype=torch.bool, device=dev)
+    mk_f = mk.to(dt)
+    hp = rows[..., RI["hp"]].to(dt).clamp(0.0, 1.0)
+    in_m = rows[..., RI["m"]] > 0.5
+    is_r = rows[..., RI["r"]] > 0.5
+    is_s = rows[..., RI["s"]] > 0.5
+    stand = mk & ~is_r & ~is_s
+    own_u = stand & ((rows[..., RI["own_group"]] > 0.5) | (rows[..., RI["own_other"]] > 0.5))
+    own_sh = own_u & ((rows[..., RI["p39"]] > 0.5) | (rows[..., RI["p29"]] > 1e-4))
+    own_mel = own_u & ~own_sh & ~(rows[..., RI["p36"]] > 0.5)
+    en_u = stand & ((rows[..., RI["enemy_target"]] > 0.5) | (rows[..., RI["enemy_other"]] > 0.5))
+    en_mel_free = en_u & ~in_m & ~(rows[..., RI["p39"]] > 0.5) & ~(rows[..., RI["p47"]] > 0.5)
+
+    obs = own_lord_obs.to(dt)                                          # [M, 8]
+    has_l = obs[:, 0]                                                  # [M]
+    l_hp = obs[:, 1]
+    l_mp = obs[:, 2]
+    l_dhp = obs[:, 3]
+    l_dmp = obs[:, 4]
+    l_eng = obs[:, 5]
+
+    gap_l = own_lord_gap_k.to(dt)                                      # [M, K]
+    dist_l = own_lord_dist_k.to(dt)                                    # [M, K]
+    k_eng_lord = (1.0 - gap_l / 18.0).clamp(0.0, 1.0) * mk_f           # [M, K]: 1.0 if k is fighting own lord!
+    k_near_lord = (1.0 - gap_l / 55.0).clamp(0.0, 1.0) * mk_f          # [M, K]
+    k_is_lord = ((rows[..., RI["p36"]] > 0.5) & en_u).to(dt)           # [M, K]
+    hp_disadv = (hp - l_hp[:, None]).clamp(-1.0, 1.0) * k_eng_lord     # [M, K]: >0 when enemy k healthier than our lord
+
+    # Own-lord local melee balance within 35m edge gap EXCLUDING unit g itself (positive = lord outnumbered / unassisted!)
+    w35 = (1.0 - gap_l / 35.0).clamp(0.0, 1.0)                         # [M, K]
+    en_l35 = (hp * en_u.to(dt) * w35).sum(dim=1)[:, None]              # [M, 1]
+    k_idx = torch.arange(K, device=dev)[None, None, :]
+    other_mel_l = own_mel[:, None, :] & (k_idx != gr[:, :, None])      # [M, G, K]
+    own_l35 = (hp[:, None, :] * other_mel_l.to(dt) * w35[:, None, :]).sum(dim=-1)  # [M, G]
+    lord_outnum_g = ((en_l35 - own_l35) / (en_l35 + own_l35 + 1e-6)).clamp(-1.0, 1.0) * has_l[:, None]
+
+    # Unit g's distance to own lord & to enemy k (exact meters)
+    g_dist_l = dist_l.gather(1, gr)                                    # [M, G]
+    g_near_lord = ((1.0 - g_dist_l / 110.0).clamp(0.0, 1.0) * has_l[:, None])[:, :, None].expand(M, G, K)
+    pos_m = float(cfg()["pos_m"])
+    s_m = rows[..., RI["right"]].float() * pos_m
+    f_m = rows[..., RI["forward"]].float() * pos_m
+    dist_kk = torch.sqrt((s_m[:, :, None] - s_m[:, None, :]) ** 2 + (f_m[:, :, None] - f_m[:, None, :]) ** 2)
+    dist_gk_all = dist_kk.gather(1, gr[:, :, None].expand(M, G, K))    # [M, G, K]
+    g_near_k = (1.0 - dist_gk_all.to(dt) / 110.0).clamp(0.0, 1.0)
+    k_cnt = pair[..., 5].to(dt)                                        # [M, G, K] existing strikers on k
+
+    # Crucial Twin B feature: does unit g currently screen an UNSCREENED free enemy approaching g's own line
+    # (NOT the enemy fighting our lord!)? If high, pulling g off the line to help the lord collapses our front!
+    # Free enemies within 65m of g that are NOT already on our lord (gap_l > 18m)
+    en_front_mask = en_mel_free[:, None, :] & (gap_l[:, None, :] > 18.0) & (dist_gk_all <= 65.0)
+    front_w = (1.0 - dist_gk_all.to(dt) / 65.0).clamp(0.0, 1.0)
+    g_front_threat = (hp[:, None, :] * en_front_mask.to(dt) * front_w).sum(dim=-1).clamp(0.0, 2.0) / 2.0  # [M, G]
+    # Other standing own melee within 45m of g (excluding g itself) who can hold the line if g leaves
+    other_mel = other_mel_l & (dist_gk_all <= 45.0)
+    g_ally_cover = (hp[:, None, :] * other_mel.to(dt)).sum(dim=-1).clamp(0.0, 2.0) / 2.0  # [M, G]
+
+    # Global crisis signal on open targets: is an open enemy actively killing our low-HP / outnumbered lord?
+    opn_eff = opn.bool() if opn is not None else mk[:, None, :].expand(M, G, K)
+    crisis_gk = (
+        k_eng_lord[:, None, :]
+        * (1.0 - l_hp[:, None, None]).clamp(0.0, 1.0)
+        * (0.5 + 0.5 * lord_outnum_g[:, :, None].clamp(0.0, 1.0))
+    )
+    any_lord_crisis = torch.where(opn_eff, crisis_gk, torch.zeros((M, G, K), dtype=dt, device=dev)).amax(dim=-1, keepdim=True).expand(M, G, K)
+
+    def _ex_m(t):
+        return t[:, None, None].expand(M, G, K)
+
+    def _ex_k(t):
+        return t[:, None, :].expand(M, G, K)
+
+    def _ex_g(t):
+        return t[:, :, None].expand(M, G, K)
+
+    feats = torch.stack([
+        _ex_m(has_l),
+        _ex_m(l_hp),
+        _ex_m(l_mp),
+        _ex_m(l_dhp),
+        _ex_m(l_dmp),
+        _ex_m(l_eng),
+        _ex_k(k_eng_lord),
+        _ex_k(k_near_lord),
+        _ex_k(k_is_lord),
+        _ex_k(hp * mk_f),
+        _ex_k(hp_disadv),
+        g_near_lord,
+        g_near_k,
+        _ex_g(lord_outnum_g),
+        _ex_g(g_front_threat),
+        _ex_g(g_ally_cover),
+        k_cnt,
+        any_lord_crisis,
+    ], dim=-1)
+    active_g = is_melee_g & (has_l[:, None, None] > 0.5)
+    return feats, active_g
+
+
 def c_net():
     return cfg()["orders"]["net"]
 
@@ -648,6 +776,12 @@ class OrderPointer(nn.Module):
         self.ctx_mlp1 = nn.Linear(CTX_PAIR_DIM, 48)
         self.ctx_mlp2 = nn.Linear(48, 24)
         self.ctx_mlp_out = nn.Linear(24, 2)
+        # Zero-init Wave 2 contextual G0 Lord Rescue residual (strictly gated on ~is_ranged_g & ~is_lord_g & k_eng_lord -> 0.0 diff!)
+        # Outputs 2 channels: [0] additive logit delta, [1] null-calibration gate alpha=tanh(x).clamp(min=0) canceling
+        # arbitrary untrained base logits (-2..-8) on enemy lords across unseen unit types (exact 0.0 at 0-init!).
+        self.lord_mlp1 = nn.Linear(LORD_PAIR_DIM, 48)
+        self.lord_mlp2 = nn.Linear(48, 24)
+        self.lord_mlp_out = nn.Linear(24, 2)
         self.l2 = nn.Linear(h, 1)
         self.null = nn.Linear(width + own, 1)
         with torch.no_grad():
@@ -659,13 +793,15 @@ class OrderPointer(nn.Module):
             self.cb_mlp_out.bias.zero_()
             self.ctx_mlp_out.weight.zero_()
             self.ctx_mlp_out.bias.zero_()
+            self.lord_mlp_out.weight.zero_()
+            self.lord_mlp_out.bias.zero_()
             self.l2.weight.zero_()
             self.l2.bias.zero_()
             self.null.weight.zero_()
             self.null.bias.fill_(float(c_net()["null_bias"] if null_bias is None else null_bias))
 
     def logits_all(self, cards, own, g_row, pair, opn, pair_front=None, pair_chase=None, is_router=None,
-                   pair_cb=None, is_ranged_g=None, pair_ctx=None):
+                   pair_cb=None, is_ranged_g=None, pair_ctx=None, pair_lord=None, is_melee_g=None):
         """[M, G, 1 + K]: cards [M, K, W] (after the council), own [M, G, OWN], g_row [M, G] my units' rows, pair
         [M, G, K, P], opn [M, G, K] the open keys (closed ones NEG); column 0 the null key.
         pair_front [M, G, K, 1] optional zero-init pairwise frontal cosine feature.
@@ -700,8 +836,13 @@ class OrderPointer(nn.Module):
         elif pair_ctx is not None and is_ranged_g is not None:
             ctx_delta = self.ctx_mlp_out(F.relu(self.ctx_mlp2(F.relu(self.ctx_mlp1(pair_ctx)))))[..., 0]
             s = s + ctx_delta * is_ranged_g.to(s.dtype)
-        s = s.masked_fill(~opn, NEG)
         n = self.null(torch.cat([cg, own], -1))                                         # [M, G, 1]
+        if pair_lord is not None and is_melee_g is not None:
+            lo = self.lord_mlp_out(F.relu(self.lord_mlp2(F.relu(self.lord_mlp1(pair_lord)))))
+            alpha = torch.tanh(lo[..., 1]).clamp(min=0.0)
+            k_eng_l = (pair_lord[..., 0] > 0.5) & (pair_lord[..., 6] > 0.0)
+            s = s + ((n.detach() - s.detach()) * alpha + lo[..., 0]) * (is_melee_g & k_eng_l).to(s.dtype)
+        s = s.masked_fill(~opn, NEG)
         return torch.cat([n, s], -1)
 
 
@@ -735,6 +876,9 @@ def choose_orders(enc, fx, pointer, given=None, greedy=True, extra_pair=None, si
     ctx_prev_age = getattr(fx, "ctx_prev_age", None)
     ctx_prev_row = fx.row_of_slot(ctx_prev_tgt) if ctx_prev_tgt is not None else None
     ctx_open_mode = bool(getattr(fx, "ctx_open", False))
+    own_lord_obs = getattr(fx, "own_lord_obs", None)
+    own_lord_gap_k = getattr(fx, "own_lord_gap_k", None)
+    own_lord_dist_k = getattr(fx, "own_lord_dist_k", None)
 
     def one(g, op, pr):
         if extra_pair is not None:
@@ -757,9 +901,17 @@ def choose_orders(enc, fx, pointer, given=None, greedy=True, extra_pair=None, si
                 enc["rows"], fx.g_row[:, g:g + 1], pr[:, None], mask=enc.get("mask"), opn=op[:, None],
                 ctx_dhp=ctx_dhp, ctx_dmp=ctx_dmp, prev_row=p_row_g, prev_age=p_age_g,
             )
+        plord, img = None, None
+        if "rows" in enc and own_lord_obs is not None:
+            plord, img = lord_rescue_pair_feats(
+                enc["rows"], fx.g_row[:, g:g + 1], pr[:, None],
+                own_lord_obs, own_lord_gap_k, own_lord_dist_k,
+                mask=enc.get("mask"), opn=op[:, None],
+            )
         lg = pointer.logits_all(enc["cards"], enc["own"][:, g:g + 1], fx.g_row[:, g:g + 1], pr[:, None],
                                 op[:, None], pair_front=pf, pair_chase=pc, is_router=ir,
-                                pair_cb=pcb, is_ranged_g=irg, pair_ctx=pctx)[:, 0]  # [R, 1 + K]
+                                pair_cb=pcb, is_ranged_g=irg, pair_ctx=pctx,
+                                pair_lord=plord, is_melee_g=img)[:, 0]  # [R, 1 + K]
         # In contextual_open re-evaluation when shooter already has a legal previous target in `op`,
         # mask out duplicate `null` action 0 so action space is 1-to-1 with open targets (prev_row = KEEP, k' = SWITCH).
         if ctx_open_mode and ctx_prev_row is not None and irg is not None:
@@ -1021,6 +1173,13 @@ def pad_subtype_state(state_dict, module, prefix=""):
             if mk not in sd:
                 lay_nm, p_nm = sub_nm.split(".")
                 sd[mk] = getattr(getattr(ptr, lay_nm), p_nm).detach().clone()
+    if ptr is not None and hasattr(ptr, "lord_mlp1"):
+        for sub_nm in ("lord_mlp1.weight", "lord_mlp1.bias", "lord_mlp2.weight", "lord_mlp2.bias",
+                       "lord_mlp_out.weight", "lord_mlp_out.bias"):
+            mk = f"{prefix}ptr.{sub_nm}" if hasattr(module, "ptr") else f"{prefix}{sub_nm}"
+            if mk not in sd:
+                lay_nm, p_nm = sub_nm.split(".")
+                sd[mk] = getattr(getattr(ptr, lay_nm), p_nm).detach().clone()
     return sd
 
 
@@ -1172,7 +1331,7 @@ class PointerV3(OrderPointer):
                 layer.bias.zero_()
 
     def logits_all(self, cards, own, g_row, pair, opn, pair_front=None, pair_chase=None, is_router=None,
-                   pair_cb=None, is_ranged_g=None, pair_ctx=None):
+                   pair_cb=None, is_ranged_g=None, pair_ctx=None, pair_lord=None, is_melee_g=None):
         M, K, W = cards.shape
         G = g_row.shape[1]
         o16, oa = own[..., :OWN], own[..., OWN:]
@@ -1202,8 +1361,13 @@ class PointerV3(OrderPointer):
         elif pair_ctx is not None and is_ranged_g is not None:
             ctx_delta = self.ctx_mlp_out(F.relu(self.ctx_mlp2(F.relu(self.ctx_mlp1(pair_ctx)))))[..., 0]
             s = s + ctx_delta * is_ranged_g.to(s.dtype)
-        s = s.masked_fill(~opn, NEG)
         n = self.null(torch.cat([cg, o16], -1)) + self.null_ap(oa)
+        if pair_lord is not None and is_melee_g is not None:
+            lo = self.lord_mlp_out(F.relu(self.lord_mlp2(F.relu(self.lord_mlp1(pair_lord)))))
+            alpha = torch.tanh(lo[..., 1]).clamp(min=0.0)
+            k_eng_l = (pair_lord[..., 0] > 0.5) & (pair_lord[..., 6] > 0.0)
+            s = s + ((n.detach() - s.detach()) * alpha + lo[..., 0]) * (is_melee_g & k_eng_l).to(s.dtype)
+        s = s.masked_fill(~opn, NEG)
         return torch.cat([n, s], -1)
 
 
@@ -1232,7 +1396,8 @@ class TacticNet3(nn.Module):
 
     NEW = ("enc.own_ap.", "enc.side_rows.", "enc.subtype.", "enc.chase_row_lin.",
            "ptr.l1_ap.", "ptr.null_ap.", "ptr.l1_chase.", "ptr.chase_mlp1.", "ptr.chase_mlp2.",
-           "ptr.chase_mlp_out.", "ptr.chase_bias", "ptr.ctx_mlp1.", "ptr.ctx_mlp2.", "ptr.ctx_mlp_out.", "side.")
+           "ptr.chase_mlp_out.", "ptr.chase_bias", "ptr.ctx_mlp1.", "ptr.ctx_mlp2.", "ptr.ctx_mlp_out.",
+           "ptr.lord_mlp1.", "ptr.lord_mlp2.", "ptr.lord_mlp_out.", "side.")
 
     def load_state_dict(self, state_dict, strict=True, assign=False):
         return super().load_state_dict(pad_subtype_state(state_dict, self), strict=strict, assign=assign)
