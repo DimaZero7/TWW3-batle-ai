@@ -451,6 +451,7 @@ class BranchSnapshot:
             "skill", "tgt", "side", "approach", "born", "pace", "mt", "active", "mine", "target",
             "seed", "cx", "cz", "heading", "line", "rows", "cols", "tmask", "order",
             "fr_on", "out", "last", "tile", "anchor", "lord_ok", "ranged_row", "lm_breakout",
+            "chase", "chase_cd_until", "hunt_lock", "hunt_tgt",
         ):
             setattr(t, name, _slice_rg_tensor(getattr(t_src, name), B_src, G, idx))
         t.fr = {k: _slice_rg_tensor(v, B_src, G, idx) for k, v in t_src.fr.items()}
@@ -488,7 +489,7 @@ class BranchSnapshot:
         u.intended = _slice_orders(u_src.intended, idx)
         u.area = {k: v[idx].clone() for k, v in u_src.area.items()}
         for name in (
-            "prio", "arrived", "pace", "skill", "approach", "born",
+            "prio", "arrived", "pace", "skill", "approach", "chase", "born",
             "walk_s", "walk_d", "face0", "move_t", "fresh",
         ):
             setattr(u, name, getattr(u_src, name)[idx].clone())

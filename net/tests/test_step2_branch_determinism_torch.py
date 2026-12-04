@@ -423,7 +423,7 @@ def test_audit_fixes_1_to_9():
     assert not bool(ctrl_k.moved_t[0].item())
 
     # Fix 7: +15s hysteresis KEEP clamps ALL maneuvers >= s_keep so 2nd-place cannot hijack argmax(q)
-    sc_hyst = np.array([0.0, 0.01, 0.12, 0.10, -0.05, 0.08, -0.02, 0.09][:O1B.N_MANEUVERS], dtype=np.float32)
+    sc_hyst = np.array([0.0, 0.01, 0.12, 0.10, -0.05, 0.08, -0.02, 0.09, 0.07][:O1B.N_MANEUVERS], dtype=np.float32)
     leg_hyst = np.ones(O1B.N_MANEUVERS, dtype=bool)
     q_hyst = O1B._clamp_q_for_chosen(sc_hyst, leg_hyst, chosen=0, s_keep=0.0, thr=0.03)
     assert int(np.argmax(q_hyst)) == 0, f"Second-place hijacked argmax(q): {q_hyst}"

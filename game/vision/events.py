@@ -275,7 +275,7 @@ class Facts:
                 continue
             ep = op.get("exec_ptr")
             z = op.get("zone")
-            if ep == "ROLL_UP_FLANK":
+            if ep in ("ROLL_UP_FLANK", "HUNT_RANGED"):
                 rollups += 1
             elif ep in ptrs and isinstance(z, (list, tuple)) and len(z) >= 2:
                 if prev_z is None or math.hypot(z[0] - prev_z[0], z[1] - prev_z[1]) > ORDER_M:

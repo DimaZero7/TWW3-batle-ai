@@ -540,12 +540,21 @@ class TacticChain:
         g0_stand_live = f["fc"]["mem"]
         facts["g0_standing_n"] = int(g0_stand_live.sum().item())
         facts["has_free_flanker"] = bool(facts.get("has_free_flanker", True)) and O1B.has_free_flankers_on_side(self.side, r, 0)
+        tac_lv = getattr(self.side, "tac", None)
+        hl_lv = getattr(tac_lv, "hunt_lock", None) if tac_lv is not None else None
+        if hl_lv is not None:
+            I_lv = TR.I
+            g0_free_lv = g0_stand_live & ~(r[0, :, I_lv["m"]] > 0)
+            facts["hunt_active_n"] = int((hl_lv[0] & g0_free_lv & (tac_lv.skill[0] == 2) & (tac_lv.tgt[0] >= 0)).sum().item())
+        else:
+            facts["hunt_active_n"] = 0
         n_act = int(getattr(self.op_net, "n_actions", O1B.N_MANEUVERS))
+        in_dim = int(getattr(self.op_net, "in_dim", O1B.O1_DIM))
         cur_ord_pre = self.op_level.order[0] if self.op_level.order else None
         active_ptr_pre = cur_ord_pre.get("ptr") if isinstance(cur_ord_pre, dict) else None
         O1B.update_g0_arrived_idle(facts, self.side.tac, 0, active_ptr_pre)
         leg = O1B.mask_o1_actions(facts, tracker=self.o1_tracker, sec=float(sec))[:n_act]
-        xt = torch.tensor(vec[None], dtype=torch.float32, device=self.device)
+        xt = torch.tensor(vec[:in_dim][None], dtype=torch.float32, device=self.device)
         lt = torch.tensor([leg], dtype=torch.bool, device=self.device)
         act = int(self.op_net(xt, lt)[0].argmax().item())
         net_man = O1B.MANEUVERS[act]
@@ -559,6 +568,7 @@ class TacticChain:
             "PRESS_BATTERY": "LR",
             "RETIRE_REVERSE": "LS",
             "ROLL_UP_FLANK": "ROLL_UP_FLANK",
+            "HUNT_RANGED": "HUNT_RANGED",
         }
         net_ptr = _man_to_ptr[net_man]
         exec_man = net_man
@@ -604,8 +614,8 @@ class TacticChain:
                 ptr = "LM"
                 op_reason = f"battle_plan:{plan_doctrine}"
 
-        # Pure physical safety hygiene ONLY: melee lock for army zone shifts (ROLL_UP_FLANK uses ONLY unengaged G3 + outer G0!)
-        masked = (ptr is not None) and (exec_man != "ROLL_UP_FLANK") and bool(f["melee"])
+        # Pure physical safety hygiene ONLY: melee lock for army zone shifts (ROLL_UP_FLANK & HUNT_RANGED use ONLY unengaged flankers!)
+        masked = (ptr is not None) and (exec_man not in ("ROLL_UP_FLANK", "HUNT_RANGED")) and bool(f["melee"])
         if masked:
             ptr = None
             exec_man = "KEEP"
@@ -622,6 +632,17 @@ class TacticChain:
                 ptr = None
                 exec_man = "KEEP"
                 op_reason = "no_free_flankers"
+        elif exec_man == "HUNT_RANGED" and ptr is not None:
+            ok_hr = O1B.apply_hunt_ranged(self.side, r, self.card, 0, facts, self.units, sec, nav_map=nav_map)
+            if ok_hr:
+                self.o1_last_m = O1B.MANEUVERS.index("HUNT_RANGED")
+                self.o1_last_m_t = float(sec)
+                if self.o1_tracker is not None:
+                    self.o1_tracker.note_maneuver(8, float(sec))
+            else:
+                ptr = None
+                exec_man = "KEEP"
+                op_reason = "no_hunt_pair"
         elif ptr is not None:
             # Compute target zone matching o1_branch.apply_o1_maneuver bit-for-bit
             z_target = None

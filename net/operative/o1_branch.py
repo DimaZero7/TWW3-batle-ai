@@ -71,11 +71,13 @@ MANEUVERS = (
     "PRESS_BATTERY",
     "RETIRE_REVERSE",
     "ROLL_UP_FLANK",
+    "HUNT_RANGED",
 )
-N_MANEUVERS = len(MANEUVERS)  # 8 (O2 positional operative: +ROLL_UP_FLANK)
+N_MANEUVERS = len(MANEUVERS)  # 9 (O2 v4 positional operative: +HUNT_RANGED)
 ZONE_MOVING_MANEUVERS = (1, 2, 3, 5, 6)  # HOLD_CREST, ADVANCE_MIDRANGE, ASSAULT_FRONT, PRESS_BATTERY, RETIRE_REVERSE
-POSITIONAL_ZONE_MANEUVERS = (1, 2, 3, 5, 6)  # Positional maneuvers blocked during 30s cooldown (emergency 4, 7 stay reactive)
+POSITIONAL_ZONE_MANEUVERS = (1, 2, 3, 5, 6)  # Positional maneuvers blocked during 30s cooldown (emergency 4, 7, 8 stay reactive)
 SAME_MANEUVER_COOLDOWN_S = 30.0
+HUNT_COOLDOWN_S = 40.0
 LR_STALL_TIMEOUT_S = 45.0
 LR_STALL_PROGRESS_M = 12.0
 LR_STALL_AMMO_EPS = 1e-3
@@ -83,12 +85,16 @@ STALL_HOLD_MANEUVERS = (1, 2, 6)  # HOLD_CREST (LS), ADVANCE_MIDRANGE (LR), RETI
 MACRO_DIM = 50
 UNIT_COLS = 8
 DEEPSETS_DIM = 4 * UNIT_COLS  # 32 (own mean+max + enemy mean+max)
-O1_DIM = MACRO_DIM + DEEPSETS_DIM  # 82
+O1_V3_DIM = MACRO_DIM + DEEPSETS_DIM  # 82 (frozen o2_positional_v3 backbone dim)
+HUNT_EXTRA_DIM = 8
+O1_DIM = O1_V3_DIM + HUNT_EXTRA_DIM  # 90
 
-# Indices of left/right flank wrap in macro vector (swapped on reflection)
+# Indices of left/right flank wrap in macro vector & hunt features (swapped on reflection)
 IDX_FLANK_L = 30
 IDX_FLANK_R = 31
-O1_BINARY_COLS = (1, 2, 3, 4, 6, 45, 46, 47, 48, 49)
+IDX_HUNT_FLANK_L = 85
+IDX_HUNT_FLANK_R = 86
+O1_BINARY_COLS = (1, 2, 3, 4, 6, 45, 46, 47, 48, 49, 89)
 O1_DECISION_COLS = (23, 27, 28, 46, 48, 49)
 # Matchup/composition/scenario indicators constant across a single-matchup live set (still muted if dead_sim!)
 O1_MATCHUP_EXEMPT_COLS = (1, 2, 3, 4, 9, 10, 46, 47, 48, 52, 53, 60, 61)
@@ -118,6 +124,10 @@ O1_COL_NAMES = (
     *(f"own_ds_max_{c}" for c in ("inf", "rng", "art", "fast", "mon", "hp", "al", "dh")),
     *(f"en_ds_mean_{c}" for c in ("inf", "rng", "art", "fast", "mon", "hp", "al", "dh")),
     *(f"en_ds_max_{c}" for c in ("inf", "rng", "art", "fast", "mon", "hp", "al", "dh")),
+    # Generic HUNT_RANGED features (8): 82..89 (1:1 sim == live_doc)
+    "hunt_inf_surplus", "hunt_en_rng_unguarded_sh", "hunt_en_rng_free_cnt",
+    "hunt_free_flank_l", "hunt_free_flank_r", "hunt_open_guard_d",
+    "hunt_best_dist", "hunt_front_committed",
 )
 assert len(O1_COL_NAMES) == O1_DIM
 
@@ -201,6 +211,7 @@ class O1Tracker:
         self.last_zone_maneuver: int = 0
         self.last_zone_maneuver_t: float = -1e9
         self.last_rollup_t: float = -1e9
+        self.last_hunt_t: float = -1e9
         self.lr_stall_since: Optional[float] = None
         self.lr_stall_anchor_pos: Optional[Tuple[float, float]] = None
         self.lr_stall_anchor_ammo: Optional[float] = None
@@ -216,6 +227,7 @@ class O1Tracker:
         t.last_zone_maneuver = int(self.last_zone_maneuver)
         t.last_zone_maneuver_t = float(self.last_zone_maneuver_t)
         t.last_rollup_t = float(self.last_rollup_t)
+        t.last_hunt_t = float(self.last_hunt_t)
         t.lr_stall_since = self.lr_stall_since
         t.lr_stall_anchor_pos = tuple(self.lr_stall_anchor_pos) if self.lr_stall_anchor_pos is not None else None
         t.lr_stall_anchor_ammo = self.lr_stall_anchor_ammo
@@ -252,6 +264,8 @@ class O1Tracker:
             self.reset_lr_stall()
         elif m == 7:
             self.last_rollup_t = float(sec)
+        elif m == 8:
+            self.last_hunt_t = float(sec)
 
     def note_contact(self, sec: float, any_melee: bool) -> float:
         """Record first melee contact second and return `t_since_contact` (0.0 before first contact)."""
@@ -548,7 +562,68 @@ def _build_o1_vector(
         return out
 
     ds = np.concatenate([_deepsets_pool_8(_unit_rows(own_units)), _deepsets_pool_8(_unit_rows(en_units))], axis=0)
-    feat = np.concatenate([macro, ds], axis=0).astype(np.float32)
+
+    # Generic HUNT_RANGED features (8): 82..89 — 100% shared sim == live_doc
+    own_inf_h = [u for u in o_st if (not bool(u.get("is_lord", False))) and (float(u["rng"]) <= 0.0) and (float(u["run"]) < 6.5 - 1e-4)]
+    own_inf_free_h = [u for u in own_inf_h if not bool(u["melee"])]
+    own_inf_eng_h = [u for u in own_inf_h if bool(u["melee"])]
+    en_mel_h = [u for u in e_st if (not bool(u.get("is_lord", False))) and (float(u["rng"]) <= 0.0)]
+    en_mel_free_h = [u for u in en_mel_h if not bool(u["melee"])]
+    en_rng_free_h = [
+        u for u in e_st
+        if (not bool(u.get("is_lord", False))) and (float(u["rng"]) > 0.0) and (float(u["ammo_frac"]) > 0.0) and (not bool(u["melee"]))
+    ]
+    hunt_surplus_i = len(own_inf_h) - len(en_mel_h)
+    hunt_inf_surplus = max(-1.0, min(1.0, float(hunt_surplus_i) / 6.0))
+    unguarded_rng_h = []
+    guard_ds_h = []
+    for er in en_rng_free_h:
+        if en_mel_free_h:
+            dg = min(math.hypot(float(em["x"]) - float(er["x"]), float(em["z"]) - float(er["z"])) for em in en_mel_free_h)
+        else:
+            dg = 200.0
+        guard_ds_h.append(dg)
+        if dg > 50.0:
+            unguarded_rng_h.append(er)
+    hunt_unguarded_sh = float(len(unguarded_rng_h)) / float(max(len(en_rng_free_h), 1)) if en_rng_free_h else 0.0
+    hunt_en_rng_cnt = min(1.0, float(len(en_rng_free_h)) / 6.0)
+    hunt_flank_l = min(1.0, sum(1 for u in own_inf_free_h if ((u["x"] - cx) * rx + (u["z"] - cz) * rz) <= -10.0) / 4.0)
+    hunt_flank_r = min(1.0, sum(1 for u in own_inf_free_h if ((u["x"] - cx) * rx + (u["z"] - cz) * rz) >= 10.0) / 4.0)
+    hunt_open_guard_d = min(1.0, max(guard_ds_h) / 120.0) if guard_ds_h else 0.0
+    tgt_pool_h = unguarded_rng_h or en_rng_free_h
+    k_want_h = min(2, max(1, hunt_surplus_i), len(tgt_pool_h), max(1, len(own_inf_free_h) - 1)) if len(own_inf_free_h) >= 2 else 0
+    best_pair_d = 300.0
+    if k_want_h >= 1 and tgt_pool_h:
+        for sgn_h in (-1.0, 1.0):
+            wing_s = [u for u in own_inf_free_h if sgn_h * ((u["x"] - cx) * rx + (u["z"] - cz) * rz) >= 10.0]
+            if not wing_s:
+                continue
+            wing_s.sort(key=lambda u: sgn_h * ((u["x"] - cx) * rx + (u["z"] - cz) * rz), reverse=True)
+            for ui in wing_s[:k_want_h]:
+                u_run = max(float(ui["run"]), 0.1)
+                for er in tgt_pool_h:
+                    if float(er["run"]) > 1.45 * u_run:
+                        continue
+                    d_ue = math.hypot(float(er["x"]) - float(ui["x"]), float(er["z"]) - float(ui["z"]))
+                    if d_ue < best_pair_d:
+                        best_pair_d = d_ue
+    hunt_best_dist = min(1.0, best_pair_d / 300.0)
+    # Require ACTUAL infantry melee engagement (enemy line pinned!) so HUNT_RANGED NEVER steals
+    # pre-contact ASSAULT_FRONT / ADVANCE_MIDRANGE army maneuvers from frozen o2_positional_v3!
+    hunt_front_committed = len(own_inf_eng_h) >= 1
+    hunt_vec = np.asarray([
+        hunt_inf_surplus,
+        hunt_unguarded_sh,
+        hunt_en_rng_cnt,
+        hunt_flank_l,
+        hunt_flank_r,
+        hunt_open_guard_d,
+        hunt_best_dist,
+        1.0 if hunt_front_committed else 0.0,
+    ], dtype=np.float32)
+    assert hunt_vec.shape == (HUNT_EXTRA_DIM,)
+
+    feat = np.concatenate([macro, ds, hunt_vec], axis=0).astype(np.float32)
     assert feat.shape == (O1_DIM,), f"Expected {O1_DIM}, got {feat.shape}"
 
     bat_centroid = None
@@ -624,6 +699,12 @@ def _build_o1_vector(
         "crest_xy": crest_xy,
         "cx": cx, "cz": cz, "ex": ex, "ez": ez, "ux": ux, "uz": uz,
         "battery_pos": bat_centroid,
+        "hunt_front_committed": bool(hunt_front_committed),
+        "hunt_own_free_inf_n": len(own_inf_free_h),
+        "hunt_en_rng_free_n": len(en_rng_free_h),
+        "hunt_inf_surplus": int(hunt_surplus_i),
+        "hunt_unguarded_rng_n": len(unguarded_rng_h),
+        "hunt_best_pair_d": float(best_pair_d),
     }
     return feat, facts
 
@@ -771,6 +852,10 @@ def legal_o1_maneuvers(
     line_intact_open = (front_gap >= 35.0) and (g0_stand_n >= 2)
     comes_ms = float(OL.geo_conf()["comes_ms"])
     en_closing = float(facts.get("e_close", 999.0)) > comes_ms
+    hunt_committed = bool(facts.get("hunt_front_committed", False))
+    hunt_free_inf_n = int(facts.get("hunt_own_free_inf_n", 0))
+    hunt_en_rng_n = int(facts.get("hunt_en_rng_free_n", 0))
+    hunt_active_n = int(facts.get("hunt_active_n", 0))
     leg = [
         True,                                                 # 0: KEEP
         hold_crest_ok,                                        # 1: HOLD_CREST
@@ -780,10 +865,12 @@ def legal_o1_maneuvers(
         has_bat and (not melee) and line_intact_open,         # 5: PRESS_BATTERY
         retire_ok,                                            # 6: RETIRE_REVERSE
         had_c and has_flanker and (t_since_c >= 25.0 or en_rout),  # 7: ROLL_UP_FLANK (requires >=1 free flanker!)
+        hunt_committed and (hunt_free_inf_n >= 2) and (hunt_en_rng_n >= 1) and (hunt_active_n < 2),  # 8: HUNT_RANGED (max 2 concurrent hunters!)
     ]
     last_zm = int(tracker.last_zone_maneuver) if tracker is not None else int(facts.get("last_zone_maneuver", 0))
     last_zm_t = float(tracker.last_zone_maneuver_t) if tracker is not None else float(facts.get("last_zone_maneuver_t", -1e9))
     last_ru_t = float(tracker.last_rollup_t) if tracker is not None else float(facts.get("last_rollup_t", -1e9))
+    last_hr_t = float(tracker.last_hunt_t) if tracker is not None else float(facts.get("last_hunt_t", -1e9))
     cur_sec = float(sec) if sec is not None else facts.get("sec", None)
     # Unlock forward advance early (after >=15s) ONLY if G0 has already arrived at its intermediate waypoint
     # and is sitting idle with 0 shooters in range and enemy >75m away (eliminates 10-15s stop-and-go pauses!).
@@ -807,6 +894,8 @@ def legal_o1_maneuvers(
             leg[6] = False
     if cur_sec is not None and 0.0 <= (float(cur_sec) - last_ru_t) < SAME_MANEUVER_COOLDOWN_S and 7 < len(leg):
         leg[7] = False
+    if cur_sec is not None and 0.0 <= (float(cur_sec) - last_hr_t) < HUNT_COOLDOWN_S and 8 < len(leg):
+        leg[8] = False
     return leg
 
 
@@ -910,9 +999,14 @@ def should_break_attacker_lr_stall(
 
 
 def reflect_o1_features(x: np.ndarray) -> np.ndarray:
-    """Left-right reflection of 82-dim O1 features: swaps left/right flank wrap."""
+    """Left-right reflection of O1/O2 features: swaps left/right flank wrap & hunt flank counts."""
     xr = np.asarray(x, dtype=np.float32).copy()
     xr[..., IDX_FLANK_L], xr[..., IDX_FLANK_R] = x[..., IDX_FLANK_R].copy(), x[..., IDX_FLANK_L].copy()
+    if xr.shape[-1] > IDX_HUNT_FLANK_R:
+        xr[..., IDX_HUNT_FLANK_L], xr[..., IDX_HUNT_FLANK_R] = (
+            x[..., IDX_HUNT_FLANK_R].copy(),
+            x[..., IDX_HUNT_FLANK_L].copy(),
+        )
     return xr
 
 
@@ -973,7 +1067,7 @@ def extract_o1_from_sim(
             "vx": float(u["vx"][b, i].item()), "vz": float(u["vz"][b, i].item()),
             "hp": hp_i, "mp": mp_i,
             "alive": (men_i > 0.0) and (hp_i > 0.0) and (not bool(u["gone"][b, i].item())),
-            "routing": bool(u["r"][b, i].item()),
+            "routing": bool(u["r"][b, i].item()) or bool(u["s"][b, i].item()),
             "melee": bool(u["m"][b, i].item()),
             "firing": bool(u["fire"][b, i].item()),
             "ammo_frac": min(1.0, max(0.0, float(u["a"][b, i].item()) / ammo0)) if ammo0 > 0.0 else 0.0,
@@ -1020,14 +1114,20 @@ def extract_o1_from_sim(
     facts["last_zone_maneuver"] = int(tracker.last_zone_maneuver) if tracker is not None else 0
     facts["last_zone_maneuver_t"] = float(tracker.last_zone_maneuver_t) if tracker is not None else -1e9
     facts["last_rollup_t"] = float(tracker.last_rollup_t) if tracker is not None else -1e9
+    facts["last_hunt_t"] = float(tracker.last_hunt_t) if tracker is not None else -1e9
     # Sync exact ROLL_UP_FLANK free-flanker availability & G0-only melee lock with side.tac (side-effect-free!)
     if getattr(ctrl, "wrap", None) is not None and getattr(ctrl.wrap, "tac", None) is not None:
         facts["has_free_flanker"] = bool(facts["has_free_flanker"]) and has_free_flankers_on_state(ctrl.wrap, st, b)
         tac_s = ctrl.wrap.tac
         r0_s = b * tac_s.G
-        g0_ok_s = tac_s.mine[r0_s] & (u["men"][b] > 0) & (u["hp"][b] > 0) & ~u["gone"][b] & ~u["r"][b]
+        g0_ok_s = tac_s.mine[r0_s] & (u["men"][b] > 0) & (u["hp"][b] > 0) & ~u["gone"][b] & ~u["r"][b] & ~u["s"][b]
         facts["g0_melee"] = bool((g0_ok_s & u["m"][b]).any().item())
         facts["g0_standing_n"] = int(g0_ok_s.sum().item())
+        hl_s = getattr(tac_s, "hunt_lock", None)
+        if hl_s is not None:
+            facts["hunt_active_n"] = int((hl_s[r0_s] & g0_ok_s & ~u["m"][b] & (tac_s.skill[r0_s] == 2) & (tac_s.tgt[r0_s] >= 0)).sum().item())
+        else:
+            facts["hunt_active_n"] = 0
     return feat, facts
 
 
@@ -1126,6 +1226,7 @@ def extract_o1_from_live_doc(
     facts["last_zone_maneuver"] = int(tracker.last_zone_maneuver) if tracker is not None else 0
     facts["last_zone_maneuver_t"] = float(tracker.last_zone_maneuver_t) if tracker is not None else -1e9
     facts["last_rollup_t"] = float(tracker.last_rollup_t) if tracker is not None else -1e9
+    facts["last_hunt_t"] = float(tracker.last_hunt_t) if tracker is not None else -1e9
     return feat, facts
 
 
@@ -1380,9 +1481,15 @@ def apply_roll_up_flank(
     has_g2_stand = bool((tac.mine[r0 + 2] & stand).any().item()) if tac.G >= 3 else False
     use_g3 = _g3_released_for_rollup(side, b, en_fast_active=en_fast_active, has_standing_g2=has_g2_stand)
 
+    hunt_mask_ru = getattr(tac, "hunt_lock", None)
+    cur_hunting_ru = (
+        hunt_mask_ru[r0] & own_g0 & ~melee & (tac.skill[r0] == SC.ATTACK) & (tac.tgt[r0] >= 0)
+        if hunt_mask_ru is not None else torch.zeros_like(own_g0)
+    )
+
     def _pick_on_side(sgn_use: float) -> List[Tuple[int, int]]:
         picked: List[Tuple[int, int]] = []
-        g0_free = [i for i in (own_g0 & ~melee).nonzero()[:, 0].tolist() if sgn_use * _s_of(i) >= -5.0]
+        g0_free = [i for i in (own_g0 & ~melee & ~cur_hunting_ru).nonzero()[:, 0].tolist() if sgn_use * _s_of(i) >= -5.0]
         g0_free.sort(key=lambda i: sgn_use * _s_of(i), reverse=True)
         for i in g0_free[:2]:
             picked.append((r0, i))
@@ -1398,7 +1505,7 @@ def apply_roll_up_flank(
         win_sgn = -win_sgn
         sel_units = _pick_on_side(win_sgn)
     if not sel_units:
-        g0_any = [i for i in (own_g0 & ~melee).nonzero()[:, 0].tolist()]
+        g0_any = [i for i in (own_g0 & ~melee & ~cur_hunting_ru).nonzero()[:, 0].tolist()]
         g0_any.sort(key=lambda i: abs(_s_of(i)), reverse=True)
         for i in g0_any[:2]:
             sel_units.append((r0, i))
@@ -1446,6 +1553,12 @@ def apply_roll_up_flank(
         tac.side[r_grp, ui] = OR.AXIS
         tac.approach[r_grp, ui] = int(approach_code)
         tac.born[r_grp, ui] = float(sec)
+        if getattr(tac, "chase", None) is not None:
+            tac.chase[r_grp, ui] = False
+        if getattr(tac, "hunt_lock", None) is not None:
+            tac.hunt_lock[r_grp, ui] = False
+        if getattr(tac, "hunt_tgt", None) is not None:
+            tac.hunt_tgt[r_grp, ui] = -1
         changed_slots.append(ui)
 
     if units is not None:
@@ -1454,6 +1567,192 @@ def apply_roll_up_flank(
         for ui in changed_slots:
             units.intended.kind[b, ui] = O.KEEP
     return True
+
+
+def apply_hunt_ranged(
+    side: Any,
+    raw: torch.Tensor,
+    card: torch.Tensor,
+    b: int,
+    facts: Dict[str, Any],
+    units: Any,
+    sec: float,
+    nav_map: Optional[NAV.NavMap] = None,
+    max_hunters: int = 2,
+    guard_r_m: float = 50.0,
+) -> bool:
+    """Shared O2 `HUNT_RANGED` geometry executor (100% identical in simulator AND `bridge/companion/tactic_chain.py`!):
+    Dispatches 1-2 outermost unengaged `G0` flankers around the enemy melee line tip onto free ammo-bearing
+    enemy shooters (preferring unguarded shooters >50m from free enemy melee, skipping already-hunted targets
+    and targets faster than 1.45x own run speed) and sets `tac.hunt_lock[r0, ui] = True` so `lower.py`
+    keeps their 320m shooter-tie-up leash alive until melee contact or target rout/death.
+    Pure geometry executor — tactical judgment (surplus, guard safety) lives in the neural net!"""
+    from net.tactic import orders as OR
+    from net.unit import scripts as SC
+    tac = side.tac
+    if tac is None:
+        return False
+    I = TR.I
+    S_b = raw[b]
+    alive = S_b[:, I["alive"]] > 0
+    routing = (S_b[:, I["r"]] > 0) | (S_b[:, I["s"]] > 0)
+    stand = alive & ~routing
+    melee = S_b[:, I["m"]] > 0
+    vis = S_b[:, I["vis"]] > 0
+    x = S_b[:, I["x"]].float()
+    z = S_b[:, I["z"]].float()
+    run_t = S_b[:, I["run"]].float()
+    unit_side = S_b[:, I["side"]].round().long()
+
+    r0 = b * tac.G
+    own_g0 = tac.mine[r0] & stand
+    if not bool(own_g0.any()):
+        return False
+    own_sd = int(unit_side[own_g0.nonzero()[0, 0]].item())
+    en_all = (unit_side != own_sd) & (unit_side > 0) & stand & vis
+
+    is_lord = card[b, :, 36] > 0.5
+    en_nonlord = en_all & ~is_lord
+    en_rng = en_nonlord & (S_b[:, I["range"]] > 0.0) & (S_b[:, I["ammo"]] > 0.0)
+    en_melee_all = en_nonlord & ~(S_b[:, I["range"]] > 0.0)
+
+    free_rng_all = (en_rng & ~melee).nonzero()[:, 0].tolist()
+    if not free_rng_all:
+        return False
+
+    hunt_mask = getattr(tac, "hunt_lock", None)
+    if hunt_mask is not None:
+        cur_hunting = hunt_mask[r0] & own_g0 & ~melee & (tac.skill[r0] == SC.ATTACK) & (tac.tgt[r0] >= 0)
+        n_cur_hunting = int(cur_hunting.sum().item())
+        if n_cur_hunting >= int(max_hunters):
+            return False
+        already_hunted = {int(tac.tgt[r0, i].item()) for i in cur_hunting.nonzero()[:, 0].tolist()}
+        g0_free = (own_g0 & ~melee & ~cur_hunting).nonzero()[:, 0].tolist()
+    else:
+        n_cur_hunting = 0
+        already_hunted = set()
+        g0_free = (own_g0 & ~melee).nonzero()[:, 0].tolist()
+
+    # Keep at least 1 unengaged G0 unit with the main line
+    if len(g0_free) < 2:
+        return False
+
+    free_rng_slots = [j for j in free_rng_all if j not in already_hunted] or free_rng_all
+    en_melee_free = (en_melee_all & ~melee).nonzero()[:, 0].tolist()
+    unguarded_rng: List[int] = []
+    for j in free_rng_slots:
+        jx, jz = float(x[j].item()), float(z[j].item())
+        guarded = any(
+            math.hypot(float(x[m].item()) - jx, float(z[m].item()) - jz) <= guard_r_m
+            for m in en_melee_free
+        )
+        if not guarded:
+            unguarded_rng.append(j)
+    tgt_pool = unguarded_rng or free_rng_slots
+
+    cx, cz = float(facts["cx"]), float(facts["cz"])
+    ux, uz = float(facts["ux"]), float(facts["uz"])
+    rx_v, rz_v = uz, -ux
+
+    def _s_of(slot: int) -> float:
+        return (float(x[slot].item()) - cx) * rx_v + (float(z[slot].item()) - cz) * rz_v
+
+    def _f_of(slot: int) -> float:
+        return (float(x[slot].item()) - cx) * ux + (float(z[slot].item()) - cz) * uz
+
+    en_m_slots = en_melee_all.nonzero()[:, 0].tolist()
+    if en_m_slots:
+        e_s_lo = min(_s_of(j) for j in en_m_slots)
+        e_s_hi = max(_s_of(j) for j in en_m_slots)
+    else:
+        e_s_lo, e_s_hi = -60.0, 60.0
+
+    surplus = int(own_g0.sum().item()) - int(en_melee_all.sum().item())
+    slots_left = max(0, int(max_hunters) - n_cur_hunting)
+    if slots_left <= 0:
+        return False
+    k_want = min(slots_left, max(1, surplus), len(tgt_pool), max(1, len(g0_free) - 1))
+
+    best_plan = None
+    for sgn in (-1.0, 1.0):
+        wing_u = [i for i in g0_free if sgn * _s_of(i) >= 10.0]
+        if not wing_u:
+            continue
+        wing_u.sort(key=lambda i: sgn * _s_of(i), reverse=True)
+        chosen_u = wing_u[:k_want]
+        rem_t = list(tgt_pool)
+        pairs: List[Tuple[int, int, float]] = []
+        for ui in chosen_u:
+            if not rem_t:
+                break
+            ux_i, uz_i = float(x[ui].item()), float(z[ui].item())
+            u_run = max(float(run_t[ui].item()), 0.1)
+            feas_t = [
+                j for j in rem_t
+                if (float(run_t[j].item()) <= 1.45 * u_run)
+                and (math.hypot(float(x[j].item()) - ux_i, float(z[j].item()) - uz_i) <= 290.0)
+            ]
+            if not feas_t:
+                continue
+
+            def _t_score(j: int) -> float:
+                d = math.hypot(float(x[j].item()) - ux_i, float(z[j].item()) - uz_i)
+                rng_j = float(S_b[j, I["range"]].item())
+                men_j = float(S_b[j, I["men"]].item())
+                w_hi = 1.6 if rng_j >= 200.0 else 1.0
+                return w_hi * max(men_j, 15.0) / max(d, 45.0)
+
+            tg = max(feas_t, key=_t_score)
+            rem_t.remove(tg)
+            d_tg = math.hypot(float(x[tg].item()) - ux_i, float(z[tg].item()) - uz_i)
+            pairs.append((ui, tg, d_tg))
+        if not pairs:
+            continue
+        mean_d = sum(p[2] for p in pairs) / len(pairs)
+        sc_w = len(pairs) * 500.0 - mean_d
+        if best_plan is None or sc_w > best_plan[0]:
+            best_plan = (sc_w, sgn, pairs)
+
+    if best_plan is None:
+        return False
+
+    _, win_sgn, pairs = best_plan
+    approach_code = 1 if win_sgn < 0.0 else 2
+    tip_s = (e_s_lo - 28.0) if win_sgn < 0.0 else (e_s_hi + 28.0)
+    changed_slots = []
+    for ui, tgt_i, _ in pairs:
+        f_mid = 0.5 * (_f_of(ui) + _f_of(tgt_i))
+        s_wp = win_sgn * max(abs(tip_s), abs(_s_of(ui)))
+        wx = cx + s_wp * rx_v + f_mid * ux
+        wz = cz + s_wp * rz_v + f_mid * uz
+        if nav_map is not None:
+            wx, wz = nav_map.clamp_xy(wx, wz, margin=45.0)
+        gh = math.radians(float(tac.heading[r0].item()))
+        gc, gs = math.cos(gh), math.sin(gh)
+        gdx, gdz = wx - float(tac.cx[r0].item()), wz - float(tac.cz[r0].item())
+        ls = gdx * gc - gdz * gs
+        lf = gdx * gs + gdz * gc
+        tac.fr["s"][r0, ui] = ls
+        tac.fr["f"][r0, ui] = lf
+        tac.fr_on[r0, ui] = True
+        tac.skill[r0, ui] = SC.ATTACK
+        tac.tgt[r0, ui] = int(tgt_i)
+        tac.side[r0, ui] = OR.AXIS
+        tac.approach[r0, ui] = int(approach_code)
+        tac.born[r0, ui] = float(sec)
+        if getattr(tac, "chase", None) is not None:
+            tac.chase[r0, ui] = False
+        if hunt_mask is not None:
+            hunt_mask[r0, ui] = True
+        if getattr(tac, "hunt_tgt", None) is not None:
+            tac.hunt_tgt[r0, ui] = int(tgt_i)
+        changed_slots.append(ui)
+
+    if units is not None and changed_slots:
+        units.write(tac)
+        for ui in changed_slots:
+            units.intended.kind[b, ui] = O.KEEP
+    return len(changed_slots) > 0
 
 
 def advance_midrange_gap_m(own_rng: float) -> float:
@@ -1542,6 +1841,14 @@ def apply_o1_maneuver(
             if trks_c is not None and b < len(trks_c) and trks_c[b] is not None:
                 trks_c[b].note_maneuver(7, float(sec))
         return ok_ru
+    if name == "HUNT_RANGED":
+        ok_hr = apply_hunt_ranged(ctrl.wrap, raw, ctrl.setup.card, b, facts, ctrl.units, sec, nav_map=nav_b)
+        if ok_hr:
+            ctrl.moved_t[b] = True
+            trks_c = getattr(ctrl, "o1_trackers", None)
+            if trks_c is not None and b < len(trks_c) and trks_c[b] is not None:
+                trks_c[b].note_maneuver(8, float(sec))
+        return ok_hr
 
     if f["melee"]:
         return False
@@ -1716,29 +2023,109 @@ def _branch_ranged_follow_tick(
 
 # ------------------------------------------------------------------ O1 Network (~28k params)
 
-class OpBranchNet(nn.Module):
-    """Compact 82 -> 128 -> 128 -> 7 MLP (~28k params) with frozen B1 FeatureMask buffers."""
+# 8 exact domain-invariant HUNT_RANGED features (82..89):
+# 100% sufficient for surplus/guard/reachability judgment and 100% immune to synthetic-vs-real
+# distribution shift in macro cols 0..81 (morale, front_gap, sec, dmg_in_15, DeepSets)!
+HUNT_IN_IDX = (82, 83, 84, 85, 86, 87, 88, 89)
 
-    def __init__(self, in_dim: int = O1_DIM, hidden: int = 128, n_actions: int = N_MANEUVERS):
+
+class OpBranchNet(nn.Module):
+    """Compact Operative branching MLP (~28k–31k params) with frozen B1 FeatureMask buffers.
+    - v3 (`in_dim=82, n_actions=8`): 82 -> 128 -> 128 -> 8 (~28k params).
+    - v4 (`in_dim=90, n_actions=9, use_hunt_head=True`): frozen v3 backbone on `x[..., :82]`
+      producing logits `0..7` + 0-init `hunt_mlp` (`20 -> 48 -> 24 -> 1` on `HUNT_IN_IDX`, outputting
+      `delta` so `logit_8 = max_legal(logits_07) + delta`). Guarantees literal `0.0` zero_diff on `0..7`!"""
+
+    def __init__(
+        self,
+        in_dim: int = O1_DIM,
+        hidden: int = 128,
+        n_actions: int = N_MANEUVERS,
+        use_hunt_head: Optional[bool] = None,
+    ):
         super().__init__()
         self.in_dim = int(in_dim)
         self.n_actions = int(n_actions)
-        self.b1 = B1.FeatureMask(in_dim)
-        self.fc1 = nn.Linear(in_dim, hidden)
-        self.fc2 = nn.Linear(hidden, hidden)
-        self.head = nn.Linear(hidden, n_actions)
+        if use_hunt_head is None:
+            use_hunt_head = (self.in_dim == O1_DIM and self.n_actions == 9)
+        self.use_hunt_head = bool(use_hunt_head)
+        self.b1 = B1.FeatureMask(self.in_dim)
+        self.register_buffer("hunt_idx", torch.tensor(HUNT_IN_IDX, dtype=torch.long), persistent=False)
+        if self.use_hunt_head:
+            self.fc1 = nn.Linear(O1_V3_DIM, hidden)
+            self.fc2 = nn.Linear(hidden, hidden)
+            self.head = nn.Linear(hidden, 8)
+            self.hunt_mlp = nn.Sequential(
+                nn.Linear(len(HUNT_IN_IDX), 48),
+                nn.ReLU(),
+                nn.Linear(48, 24),
+                nn.ReLU(),
+                nn.Linear(24, 1),
+            )
+            # 0-init final layer with negative bias so initial logit_8 = base_ref - 6.0 (literal 0.0 zero_diff!)
+            nn.init.zeros_(self.hunt_mlp[-1].weight)
+            nn.init.constant_(self.hunt_mlp[-1].bias, -6.0)
+        else:
+            self.fc1 = nn.Linear(self.in_dim, hidden)
+            self.fc2 = nn.Linear(hidden, hidden)
+            self.head = nn.Linear(hidden, self.n_actions)
+            self.hunt_mlp = None
+
+    def hunt_delta(self, x: torch.Tensor) -> torch.Tensor:
+        """Return raw `[B]` margin `delta` of `hunt_mlp` (`delta > 0` iff `HUNT_RANGED` beats best legacy 0..7)."""
+        if not self.use_hunt_head or self.hunt_mlp is None:
+            raise RuntimeError("hunt_delta requires use_hunt_head=True")
+        x_in = x[..., :self.in_dim] if x.shape[-1] > self.in_dim else x
+        xm = self.b1(x_in)
+        xh = xm.index_select(-1, self.hunt_idx)
+        return self.hunt_mlp(xh).squeeze(-1)
 
     def forward(self, x: torch.Tensor, legal: Optional[torch.Tensor] = None) -> torch.Tensor:
-        xm = self.b1(x)
-        h = F.relu(self.fc1(xm))
-        h = F.relu(self.fc2(h))
-        logits = self.head(h)
+        x_in = x[..., :self.in_dim] if x.shape[-1] > self.in_dim else x
+        xm = self.b1(x_in)
+        if self.use_hunt_head and self.hunt_mlp is not None:
+            h = F.relu(self.fc1(xm[..., :O1_V3_DIM]))
+            h = F.relu(self.fc2(h))
+            base_logits = self.head(h)
+            if legal is not None:
+                base_masked = torch.where(legal[..., :8], base_logits, torch.full_like(base_logits, -1e9))
+                base_ref = base_masked.max(dim=-1, keepdim=True).values
+            else:
+                base_ref = base_logits.max(dim=-1, keepdim=True).values
+            xh = xm.index_select(-1, self.hunt_idx)
+            delta = self.hunt_mlp(xh)
+            logits = torch.cat([base_logits, base_ref + delta], dim=-1)
+        else:
+            h = F.relu(self.fc1(xm))
+            h = F.relu(self.fc2(h))
+            logits = self.head(h)
         if legal is not None:
-            logits = torch.where(legal, logits, torch.full_like(logits, -1e9))
+            logits = torch.where(legal[..., :self.n_actions], logits, torch.full_like(logits, -1e9))
         return logits
 
     def param_count(self) -> int:
         return sum(p.numel() for p in self.parameters())
+
+
+def init_o2_hunt_from_v3(v3_path: str | Path, device: str = "cpu") -> Tuple[OpBranchNet, Dict[str, Any]]:
+    """Build a fresh 90->9 `OpBranchNet(use_hunt_head=True)` initialized BIT-EXACT from an accepted
+    82->8 `o2_positional_v3` checkpoint, with frozen `fc1/fc2/head` backbone and 0-init `hunt_mlp`."""
+    v3_net, ck = restore_o1_branch(v3_path, device=device)
+    if v3_net.in_dim != O1_V3_DIM or v3_net.n_actions != 8:
+        raise ValueError(f"Expected 82->8 v3 parent, got {v3_net.in_dim}->{v3_net.n_actions}")
+    v4 = OpBranchNet(in_dim=O1_DIM, hidden=v3_net.fc1.out_features, n_actions=9, use_hunt_head=True).to(device)
+    with torch.no_grad():
+        v4.fc1.load_state_dict(v3_net.fc1.state_dict())
+        v4.fc2.load_state_dict(v3_net.fc2.state_dict())
+        v4.head.load_state_dict(v3_net.head.state_dict())
+        mask90 = torch.ones(O1_DIM, dtype=v3_net.b1.mask.dtype, device=device)
+        mu90 = torch.zeros(O1_DIM, dtype=v3_net.b1.mu.dtype, device=device)
+        mask90[:O1_V3_DIM].copy_(v3_net.b1.mask)
+        mu90[:O1_V3_DIM].copy_(v3_net.b1.mu)
+        v4.b1.set_mask(mask90.cpu().numpy(), mu90.cpu().numpy())
+    for p in (*v4.fc1.parameters(), *v4.fc2.parameters(), *v4.head.parameters()):
+        p.requires_grad_(False)
+    return v4, ck
 
 
 def save_o1_branch(path: str | Path, net: OpBranchNet, extra: Optional[Dict[str, Any]] = None) -> None:
@@ -1746,9 +2133,15 @@ def save_o1_branch(path: str | Path, net: OpBranchNet, extra: Optional[Dict[str,
     p.parent.mkdir(parents=True, exist_ok=True)
     tmp = str(p) + ".part"
     with open(tmp, "wb") as fh:
-        torch.save({"kind": KIND_O1_BRANCH, "in_dim": net.in_dim, "n_actions": net.n_actions,
-                    "maneuvers": list(MANEUVERS[:net.n_actions]),
-                    "net": net.state_dict(), **(extra or {})}, fh)
+        torch.save({
+            "kind": KIND_O1_BRANCH,
+            "in_dim": net.in_dim,
+            "n_actions": net.n_actions,
+            "use_hunt_head": bool(getattr(net, "use_hunt_head", False)),
+            "maneuvers": list(MANEUVERS[:net.n_actions]),
+            "net": net.state_dict(),
+            **(extra or {}),
+        }, fh)
         fh.flush()
         os.fsync(fh.fileno())
     os.replace(tmp, str(p))
@@ -1758,7 +2151,10 @@ def restore_o1_branch(path: str | Path, device: str = "cpu") -> Tuple[OpBranchNe
     ck = torch.load(str(path), map_location=device, weights_only=False)
     if ck.get("kind") != KIND_O1_BRANCH:
         raise ValueError(f"Expected {KIND_O1_BRANCH}, got {ck.get('kind')!r}")
-    net = OpBranchNet(in_dim=int(ck["in_dim"]), n_actions=int(ck["n_actions"])).to(device)
+    in_dim = int(ck["in_dim"])
+    n_actions = int(ck["n_actions"])
+    use_hunt = bool(ck.get("use_hunt_head", (in_dim == O1_DIM and n_actions == 9 and "hunt_mlp.0.weight" in ck["net"])))
+    net = OpBranchNet(in_dim=in_dim, n_actions=n_actions, use_hunt_head=use_hunt).to(device)
     net.load_state_dict(ck["net"])
     return net, ck
 
@@ -1856,7 +2252,7 @@ def _clamp_q_for_chosen(scores: np.ndarray, leg_arr: np.ndarray, chosen: int, s_
     t_eff = max(float(thr), 1e-4)
     if int(chosen) == 0:
         cap = float(s_keep) - 0.1 * t_eff
-        for m_i in range(1, N_MANEUVERS):
+        for m_i in range(1, min(len(sc_eff), len(leg_arr))):
             if leg_arr[m_i] and sc_eff[m_i] >= float(s_keep) - 1e-9:
                 sc_eff[m_i] = cap
     rel = np.where(leg_arr, (sc_eff - float(s_keep)) / t_eff, -1e9)
