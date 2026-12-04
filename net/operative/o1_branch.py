@@ -1675,7 +1675,17 @@ def apply_hunt_ranged(
 
     best_plan = None
     for sgn in (-1.0, 1.0):
-        wing_u = [i for i in g0_free if sgn * _s_of(i) >= 10.0]
+        # Prefer wing flankers NOT directly blocked within 50m by an unengaged enemy melee screen
+        wing_all = [i for i in g0_free if sgn * _s_of(i) >= 10.0]
+        if not wing_all:
+            continue
+        wing_u = [
+            i for i in wing_all
+            if not any(
+                math.hypot(float(x[m].item()) - float(x[i].item()), float(z[m].item()) - float(z[i].item())) <= 50.0
+                for m in en_melee_free
+            )
+        ]
         if not wing_u:
             continue
         wing_u.sort(key=lambda i: sgn * _s_of(i), reverse=True)

@@ -1431,8 +1431,9 @@ class OpScript:
         # live G0 rear (>125m normally, or >70m when short-range shooters like 120m archers are stranded >15m
         # beyond their own max range!), stand still and pour volleys cleanly without ASSAULT G2 churn!
         sh_n_tot = int(sh_ok.sum().item())
-        short_sh_stranded = (in_range_cnt < sh_n_tot) and (en_main_dist_se > min_sh_rng + 15.0)
-        lag_lim_m = 70.0 if short_sh_stranded else 125.0
+        sh_min_d = dist_se_main.min(dim=1).values  # [n_sh] each shooter's OWN distance to nearest enemy
+        short_sh_stranded = bool((sh_min_d > sh_rng_t + 10.0).any().item())
+        lag_lim_m = 45.0 if short_sh_stranded else 125.0
         if (in_range_cnt >= 3 or any_firing) and en_main_dist_se <= eff_rng + 10.0 and lag_from_g0 <= lag_lim_m:
             return False
         # Lagging > 60m behind live G0 rear: use responsive 15s cooldown (still 30s when within <= 60m and firing!)
@@ -1455,9 +1456,10 @@ class OpScript:
             or (pure_march and lag_from_g0 > 46.0)
         )
         out_of_comfort = (en_front - sh_med_cur) > comfort_m
-        if any_firing and not lagging_behind_g0:
+        stranded_follow = short_sh_stranded and (lag_from_g0 > 45.0)
+        if any_firing and (not lagging_behind_g0) and (not stranded_follow):
             return False
-        if (not lagging_behind_g0) and (not out_of_comfort):
+        if (not lagging_behind_g0) and (not out_of_comfort) and (not stranded_follow):
             return False
 
         # Preserve full G2 lateral spread (>= 26m) & cohesive 2-row staggered depth (~26m) BEFORE computing zone target!

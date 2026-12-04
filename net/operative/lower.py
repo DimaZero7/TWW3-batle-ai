@@ -344,7 +344,9 @@ class Tacticians:
                 order["tgt"] = torch.where(end, torch.full_like(order["tgt"], -1), order["tgt"])
                 order["hunt"] = order["hunt"] & ~end
                 self._count("ended_on_rout", idx, end)
-        # Clear HUNT_RANGED lock once hunter enters melee, routs, stops attacking, or target is no longer standing ranged
+        # Clear HUNT_RANGED lock once hunter enters melee, routs, stops attacking, or target is no longer standing ranged.
+        # If hunter was intercepted in melee BEFORE reaching its hunted shooter (>35m away), also drop the stale
+        # distant ATTACK(shooter) order so it fights its interceptor cleanly instead of disengage-suiciding!
         if bool(order["hunt"].any()):
             me_h = S.gather(1, s0[..., None].expand(-1, -1, S.shape[-1]))
             tc_h = order["tgt"].clamp(min=0)
@@ -355,10 +357,21 @@ class Tacticians:
                 & ~(S[..., TR.I["s"]].gather(1, tc_h) > 0)
                 & (S[..., TR.I["vis"]].gather(1, tc_h) > 0)
             )
+            me_in_m_h = me_h[..., TR.I["m"]] > 0
+            dx_h = me_h[..., TR.I["x"]] - S[..., TR.I["x"]].gather(1, tc_h)
+            dz_h = me_h[..., TR.I["z"]] - S[..., TR.I["z"]].gather(1, tc_h)
+            d_ht_h = torch.sqrt(dx_h * dx_h + dz_h * dz_h)
+            intercepted_h = (
+                on_my & order["hunt"] & (order["skill"] == 2) & (order["tgt"] >= 0)
+                & (order["tgt"] == order["hunt_tgt"]) & me_in_m_h & (d_ht_h > 35.0)
+            )
+            if bool(intercepted_h.any()):
+                order["skill"] = torch.where(intercepted_h, torch.zeros_like(order["skill"]), order["skill"])
+                order["tgt"] = torch.where(intercepted_h, torch.full_like(order["tgt"], -1), order["tgt"])
             me_free_h = (
                 (me_h[..., TR.I["alive"]] > 0)
                 & ~(me_h[..., TR.I["r"]] > 0)
-                & ~(me_h[..., TR.I["m"]] > 0)
+                & ~me_in_m_h
             )
             order["hunt"] = (
                 on_my & order["hunt"] & (order["skill"] == 2) & (order["tgt"] >= 0)
