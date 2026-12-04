@@ -307,7 +307,7 @@ def high_priority_threats(card):
     return hp
 
 
-def legal_ranged(raw, card, shooters, own_all, cap_expendable=False):
+def legal_ranged(raw, card, shooters, own_all, cap_expendable=False, contextual_open=False):
     """([B, N, N] per-shooter legal [i, j], [B, N] group mask any_i) for ranged group 2.
     For each shooter slot i in `shooters`:
       - shooter is alive, standing (not routing/shattered), not in melee, ammo > 0
@@ -320,10 +320,13 @@ def legal_ranged(raw, card, shooters, own_all, cap_expendable=False):
         (a) Small foot enemy Lord mask: mask small (non-large) foot lords whenever any non-small-lord enemy is legal.
         (b) Direct-fire friendly-fire melee hygiene: for direct-fire shooters, mask small melee-locked enemies
             within <= 14m edge gap of a standing non-expendable ally whenever any clear/large target is legal.
+        When contextual_open=False (legacy scripted priority masks):
         (c) High-priority vs shielded infantry hygiene: mask shielded non-HP infantry whenever a high-priority
             non-small-lord threat (weapon teams, monsters, fast flankers, snipers/artillery) is legal.
         (d) Expendable cap: cap expendable targets (p55 > 0.5) at <= EXPENDABLE_FOCUS_CAP (2) shooters and
             mask expendables completely for shooters with legal high-priority threats.
+        When contextual_open=True (Pilot 1 contextual RL): physical/FF safety (a, b) stays active while scripted
+        priority masks (c, d) are lifted so the neural net decides target priority from battlefield context.
     """
     I = TR.I
     x = raw[..., I["x"]].float()
@@ -385,10 +388,11 @@ def legal_ranged(raw, card, shooters, own_all, cap_expendable=False):
                 if has_melee_ff and bool(direct[b, i].item()) and bool((ok[b, i] & melee_ff_b).any().item()):
                     if bool((ok[b, i] & ~melee_ff_b).any().item()):
                         ok[b, i, melee_ff_b] = False
-                # (c) High-priority vs shielded infantry hygiene: delete weapon teams / monsters /
-                #     fast flankers / snipers instead of dumping arrows into shielded infantry
-                if has_shld_non_hp and bool((ok[b, i] & hp_unexp).any().item()):
+                # (c) High-priority vs shielded infantry hygiene (lifted when contextual_open=True so RL can stop breakthroughs!)
+                if (not contextual_open) and has_shld_non_hp and bool((ok[b, i] & hp_unexp).any().item()):
                     ok[b, i, shld_non_hp] = False
+            if contextual_open:
+                continue
             exp_enemies = (foe[b] & is_exp[b]).nonzero()[:, 0].tolist()
             if not exp_enemies:
                 continue
@@ -479,6 +483,7 @@ def apply_los_hysteresis(
     los_blk_state,
     block_s=CALM_LOS_BLOCK_S,
     cap_expendable=True,
+    contextual_open=False,
 ):
     """Calm mode LOS flicker tolerance: if a shooter's current live target is still alive, standing, visible,
     in range, ammo > 0, and blast-safe, and ONLY blocked by direct-fire `line_closed_raw` for < `block_s` (8s)
@@ -547,13 +552,14 @@ def apply_los_hysteresis(
                     los_blk_state.pop(key, None)
                     continue
                 if (
-                    bool(shld[b, t_cur].item())
+                    (not contextual_open)
+                    and bool(shld[b, t_cur].item())
                     and (not bool(is_hp[b, t_cur].item()))
                     and bool((unit_legal[b, i] & hp_unexp).any().item())
                 ):
                     los_blk_state.pop(key, None)
                     continue
-                if bool(is_exp[b, t_cur].item()) and bool((unit_legal[b, i] & ~is_exp[b]).any().item()):
+                if (not contextual_open) and bool(is_exp[b, t_cur].item()) and bool((unit_legal[b, i] & ~is_exp[b]).any().item()):
                     los_blk_state.pop(key, None)
                     continue
             # Restore when:
@@ -604,6 +610,8 @@ def unlock_shooter_reeval(
     min_age_s=REEVAL_AGE_S,
     calm=False,
     out_saved=None,
+    contextual_open=False,
+    ctx_reeval_s=10.0,
 ):
     """Controlled Group 2 shooter target re-evaluation (breaking the permanent ~fx.striking lock on trash):
     Clears stale/low-priority shooter targets in `tac` BEFORE TacticNet ticks so `head_free(fx)` unlocks
@@ -679,6 +687,9 @@ def unlock_shooter_reeval(
                     best_other_sc = float(scores[other_leg].max().item())
                     if best_other_sc >= CALM_SCORE_RATIO * cur_sc:
                         should_unlock = True
+                # Independent contextual_open age gate (never swallowed by hp_other branch!)
+                if (not should_unlock) and contextual_open and age >= float(ctx_reeval_s):
+                    should_unlock = True
             else:
                 # Legacy behavior (exact V_shoot parity when calm=False)
                 if (not cur_is_hp) and has_hp:

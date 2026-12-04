@@ -183,13 +183,16 @@ class Side:
     """(module doc)"""
 
     def __init__(self, player, hygiene=True, device="cpu", group=False, group_player=None, ranged_group=False,
-                 escort_group=False, shooter_reeval=False, shooter_calm=False):
+                 escort_group=False, shooter_reeval=False, shooter_calm=False, contextual_open=False,
+                 ctx_reeval_s=10.0):
         self.player, self.hygiene, self.device = player, hygiene, device
         self.group = bool(group)
         self.ranged_group = bool(ranged_group)
         self.escort_group = bool(escort_group)
         self.shooter_reeval = bool(shooter_reeval)
         self.shooter_calm = bool(shooter_calm)
+        self.contextual_open = bool(contextual_open)
+        self.ctx_reeval_s = float(ctx_reeval_s)
         self._sh_los_blk = {}
         self.escort = None
         self.escort_order = None
@@ -503,6 +506,7 @@ class Side:
             self.tac.apply(self.groups0, on, torch.zeros_like(on), raw)
             self.tac.shape(*self.shape0)
             self._seed_deploy_frames(raw)
+        self.tac.step_hist(raw, self.tac.clock if now is None else float(now))
         self.tac.tick(raw, card, bounds, now=now, sim=sim)
         return self.tac
 
@@ -528,6 +532,7 @@ class Side:
             task[:, 1] = True
             self.tac.apply(g, task, task.clone(), raw)                            # (moved: his tiles and order stay)
         now = self.tac.clock if now is None else float(now)                  # (one second for all passes)
+        self.tac.step_hist(full_raw, now)
         self.tac.tick(hid, card, bounds, now=now, sim=sim, rows=self._rows(0))
         if self.group:
             # his row: his group's own player (self.gplayer: its own driver state and recorder, the same network) - the
@@ -545,13 +550,19 @@ class Side:
             own_all = self.mine | self.ranged | self.hide
             if self.escort is not None:
                 own_all = own_all | self.escort
-            u_leg, g_mask = SG.legal_ranged(full_raw, card, self.ranged, own_all, cap_expendable=self.shooter_reeval)
+            ctx_open = bool(getattr(self, "contextual_open", False))
+            # Decouple physical safety masks (a)/(b) + large-unit LOS from shooter_reeval toggle!
+            cap_safety = self.shooter_reeval or ctx_open
+            u_leg, g_mask = SG.legal_ranged(
+                full_raw, card, self.ranged, own_all,
+                cap_expendable=cap_safety, contextual_open=ctx_open,
+            )
             if self.shooter_calm:
                 if not hasattr(self, "_sh_los_blk") or self._sh_los_blk is None:
                     self._sh_los_blk = {}
                 u_leg = SG.apply_los_hysteresis(
                     u_leg, full_raw, card, self.tac, self.ranged, own_all, now, self._sh_los_blk,
-                    cap_expendable=self.shooter_reeval,
+                    cap_expendable=cap_safety, contextual_open=ctx_open,
                 )
                 g_mask = u_leg.any(1)
             g2 = g.clone() if g is not None else self.groups0.clone()
@@ -565,12 +576,26 @@ class Side:
             task2 = torch.zeros_like(g2.on)
             task2[:, 2] = True
             self.tac.apply(g2, task2, task2.clone(), full_raw)
-            saved_prev = {} if self.shooter_calm else None
+            saved_prev = {} if (self.shooter_calm or ctx_open) else None
             if self.shooter_reeval:
                 SG.unlock_shooter_reeval(
                     self.tac, full_raw, card, self.ranged, u_leg, now,
                     calm=self.shooter_calm, out_saved=saved_prev,
+                    contextual_open=ctx_open, ctx_reeval_s=float(getattr(self, "ctx_reeval_s", 10.0)),
                 )
+            if saved_prev:
+                ptgt = torch.full_like(self.tac.tgt, -1)
+                page = torch.zeros_like(self.tac.born)
+                for (bi, si), (_, tg, _, bn) in saved_prev.items():
+                    r2 = bi * G + 2
+                    ptgt[r2, si] = int(tg)
+                    page[r2, si] = max(0.0, now - float(bn))
+                self.tac._ctx_prev_tgt = ptgt
+                self.tac._ctx_prev_age = page
+            else:
+                self.tac._ctx_prev_tgt = None
+                self.tac._ctx_prev_age = None
+            self.tac._ctx_open = ctx_open
             self.tac.view_ranged = None
             self.tac.player = self.rplayer
             try:
@@ -578,15 +603,23 @@ class Side:
                     self.tac.tick(full_raw, card, bounds, now=now, sim=sim, rows=self._rows(2), unit_legal=u_leg)
             finally:
                 self.tac.player = self.player
-            if self.shooter_calm and saved_prev:
+                self.tac._ctx_prev_tgt = None
+                self.tac._ctx_prev_age = None
+                self.tac._ctx_open = False
+            if (self.shooter_calm or ctx_open) and saved_prev:
                 # Never drop to HOLD for 1 tick during re-evaluation when previous target is still legal!
+                # Reset `born = now` when shooter confirms KEEP so re-evaluation runs cleanly every `ctx_reeval_s`
+                # (10-15s) instead of thrashing every 5s tick!
                 for (bi, si), (sk, tg, sd, bn) in saved_prev.items():
                     r2 = bi * G + 2
-                    if int(self.tac.tgt[r2, si].item()) < 0 and tg >= 0 and bool(u_leg[bi, si, tg].item()):
+                    cur_tg = int(self.tac.tgt[r2, si].item())
+                    if cur_tg < 0 and tg >= 0 and bool(u_leg[bi, si, tg].item()):
                         self.tac.skill[r2, si] = sk
                         self.tac.tgt[r2, si] = tg
                         self.tac.side[r2, si] = sd
-                        self.tac.born[r2, si] = bn
+                        self.tac.born[r2, si] = now
+                    elif cur_tg == tg and int(self.tac.skill[r2, si].item()) == sk:
+                        self.tac.born[r2, si] = now
         if self.escort_group and self.escort is not None and bool(self.escort.any()):
             from net.tactic import escort as ESC
             ESC.tick_escort(self, full_raw, card, now=now)

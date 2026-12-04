@@ -203,8 +203,11 @@ class TacticChain:
                 mine, ranged, en_side, self.card, names=self.names, plan_escort=plan_esc, x=x, z=z, heading=h0
             )
             eg = bool(escort_mask.any())
+        env_ctx = os.environ.get("BAI_CONTEXTUAL_OPEN")
+        ctx_open = bool(getattr(self.net, "contextual_open", False)) if env_ctx in (None, "") else (env_ctx != "0")
         self.side = TS.Side(PN.NetPlayer(self.net, greedy=self.greedy), self.hygiene, dev,
-                            group=grp, ranged_group=rg, escort_group=eg, shooter_reeval=True, shooter_calm=True).start(
+                            group=grp, ranged_group=rg, escort_group=eg, shooter_reeval=True, shooter_calm=True,
+                            contextual_open=ctx_open).start(
                                 x, z, b, mine, hide, ranged=ranged if rg else None,
                                 escort=escort_mask if eg else None, escort_order=esc_order if eg else None)
         inf_m = (mine & ~ranged & ~escort_mask) if (rg and eg) else ((mine & ~ranged) if rg else mine)

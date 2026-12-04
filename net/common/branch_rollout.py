@@ -184,6 +184,8 @@ class StackController:
         escort_group: bool = True,
         shooter_reeval: bool = True,
         shooter_calm: bool = True,
+        contextual_open: bool = False,
+        ctx_reeval_s: float = 10.0,
         visible: bool = True,
         cad: Optional[cadence.Cadence] = None,
         tactic_every: Optional[int] = None,
@@ -228,6 +230,8 @@ class StackController:
             escort_group=eg,
             shooter_reeval=shooter_reeval,
             shooter_calm=shooter_calm,
+            contextual_open=contextual_open,
+            ctx_reeval_s=ctx_reeval_s,
         ).start(
             u["x"], u["z"], u["b"], mine_all, hide,
             ranged=ranged if rg else None,
@@ -385,6 +389,8 @@ class BranchSnapshot:
         w.escort_group = w_src.escort_group
         w.shooter_reeval = w_src.shooter_reeval
         w.shooter_calm = getattr(w_src, "shooter_calm", False)
+        w.contextual_open = getattr(w_src, "contextual_open", False)
+        w.ctx_reeval_s = float(getattr(w_src, "ctx_reeval_s", 10.0))
         src_los = getattr(w_src, "_sh_los_blk", None)
         if isinstance(src_los, dict):
             w._sh_los_blk = {
@@ -457,6 +463,16 @@ class BranchSnapshot:
         t.fr = {k: _slice_rg_tensor(v, B_src, G, idx) for k, v in t_src.fr.items()}
         t.cnt = {k: _slice_rg_tensor(v, B_src, G, idx) for k, v in t_src.cnt.items()}
         t.lcnt = {k: v[idx].clone() for k, v in t_src.lcnt.items()}
+        t.hist_t = getattr(t_src, "hist_t", None)
+        t.hist_hp = t_src.hist_hp[idx].clone()
+        t.hist_mp = t_src.hist_mp[idx].clone()
+        t.hist_ok = t_src.hist_ok[idx].clone()
+        t._cur_hist_t = getattr(t_src, "_cur_hist_t", None)
+        t._cur_dhp = t_src._cur_dhp[idx].clone()
+        t._cur_dmp = t_src._cur_dmp[idx].clone()
+        t._ctx_prev_tgt = None
+        t._ctx_prev_age = None
+        t._ctx_open = False
         w.tac = t
         dst.wrap = w
         dst.tac = t

@@ -104,6 +104,54 @@ class Tacticians:
         self.ranged_row = torch.zeros(R, dtype=torch.bool, device=device)
         self.lm_breakout = torch.zeros(R, dtype=torch.bool, device=device)  # (Fix A: stalled-LM destroy breakout >110m)
         self.by_battle = False                 # (View.idx by battle: tactic/side.Side group mode sets it)
+        # 10s (2-tick) observable (hp, mp) history ring buffer per battle [B, 2, N] (100% sim == bridge parity!)
+        self.hist_t = None
+        self.hist_hp = torch.zeros((B, 2, N), device=device)
+        self.hist_mp = torch.zeros((B, 2, N), device=device)
+        self.hist_ok = torch.zeros((B, 2, N), dtype=torch.bool, device=device)
+        self._cur_hist_t = None
+        self._cur_dhp = torch.zeros((B, N), device=device)
+        self._cur_dmp = torch.zeros((B, N), device=device)
+        self._ctx_prev_tgt = None
+        self._ctx_prev_age = None
+        self._ctx_open = False
+
+    def step_hist(self, raw, now):
+        """Update 10s (2 tactic ticks) observable (hp, mp) delta ONCE per unique tactic tick `now`.
+        Uses ONLY observable fields (`alive`, `vis`, `side`, `hp`, `mp`) — 100% sim == bridge parity."""
+        now_f = float(now)
+        if self._cur_hist_t is not None and abs(now_f - self._cur_hist_t) <= 1e-3:
+            return
+        I = TR.I
+        hp_now = raw[..., I["hp"]].float()
+        mp_now = raw[..., I["mp"]].float()
+        alive = raw[..., I["alive"]] > 0
+        side = raw[..., I["side"]].round().long()
+        vis = raw[..., I["vis"]] > 0
+        own_m = self.mine.view(self.B, self.G, self.N).any(1)
+        own_side = torch.where(own_m, side, torch.zeros_like(side)).amax(1, keepdim=True)
+        ok_now = alive & (((side == own_side) & (own_side > 0)) | vis)
+        use1 = self.hist_ok[:, 1] & ok_now
+        use0 = (~use1) & self.hist_ok[:, 0] & ok_now
+        dhp = torch.where(
+            use1, hp_now - self.hist_hp[:, 1],
+            torch.where(use0, hp_now - self.hist_hp[:, 0], torch.zeros_like(hp_now)),
+        )
+        dmp = torch.where(
+            use1, mp_now - self.hist_mp[:, 1],
+            torch.where(use0, mp_now - self.hist_mp[:, 0], torch.zeros_like(mp_now)),
+        )
+        self._cur_dhp = dhp.clamp(-1.0, 1.0)
+        self._cur_dmp = dmp.clamp(-1.0, 1.0)
+        self._cur_hist_t = now_f
+        if self.hist_t is None or now_f > self.hist_t + 1e-3:
+            self.hist_hp[:, 1] = self.hist_hp[:, 0]
+            self.hist_mp[:, 1] = self.hist_mp[:, 0]
+            self.hist_ok[:, 1] = self.hist_ok[:, 0]
+            self.hist_hp[:, 0] = torch.where(ok_now, hp_now, torch.zeros_like(hp_now))
+            self.hist_mp[:, 0] = torch.where(ok_now, mp_now, torch.zeros_like(mp_now))
+            self.hist_ok[:, 0] = ok_now
+            self.hist_t = now_f
 
     def _lcount(self, name, bi, v):
         if name not in self.lcnt:
@@ -610,19 +658,33 @@ class Tacticians:
         mt = torch.where(seen_m, self.mt[idx] + 1, torch.zeros_like(self.mt[idx]))
         self.mt[idx] = mt
         fx.mt = torch.where(rr["mask"], mt.gather(1, rr["slot"].clamp(min=0)), torch.zeros_like(rr["slot"]))
+        # Attach 10s observable HP/MP trends + unlocked previous target context for G2 contextual RL
+        bi_idx = self.bi[idx]
+        sl_c = rr["slot"].clamp(min=0)
+        fx.ctx_dhp = torch.where(rr["mask"], self._cur_dhp[bi_idx].gather(1, sl_c), torch.zeros_like(fx.s))
+        fx.ctx_dmp = torch.where(rr["mask"], self._cur_dmp[bi_idx].gather(1, sl_c), torch.zeros_like(fx.s))
+        if self._ctx_prev_tgt is not None:
+            fx.ctx_prev_tgt = torch.where(on_my, self._ctx_prev_tgt[idx][k, s0], torch.full_like(s0, -1))
+            fx.ctx_prev_age = torch.where(on_my, self._ctx_prev_age[idx][k, s0], torch.zeros_like(s0, dtype=torch.float32))
+        else:
+            fx.ctx_prev_tgt = torch.full_like(s0, -1)
+            fx.ctx_prev_age = torch.zeros_like(s0, dtype=torch.float32)
+        fx.ctx_open = bool(self._ctx_open)
         cause = U.Seq(tiles, my.shape[1]).causes(ctx.prev, ctx.able)
         hole = not bool(tcfg()["orders"]["hole_fits"])
         must = cause["first"] | cause["zone"] | (cause["hole"] if hole else torch.zeros_like(cause["hole"]))
         melee = fx.g_m
         if bind is not None:
-            # (an anchored row: 'in melee' is the executor's engaged - its m, or a standing enemy within
+            # (an anchored LORD row: 'in melee' is the executor's engaged - its m, or a standing enemy within
             # scripts.TOUCH_M of it edge to edge (net/unit/lord.engaged_of): the level never stores an attack the
-            # executor would defer)
-            from net.unit import scripts as SC
-            shat = rr["rows"][..., RW.RI["s"]] > 0.5
-            foe = fx.enemy & ~fx.r & ~shat                                         # [r, K]
-            eng = ((fx.g_gap <= SC.TOUCH_M) & foe[:, None, :]).any(2) & fx.able     # [r, G]
-            melee = torch.where(bind[:, None], melee | eng, melee)
+            # executor would defer. Exclude ranged rows: shooters check ~fx.g_m / legal_ranged, never lord.engaged_of!)
+            bind_lord = bind & ~self.ranged_row[idx]
+            if bool(bind_lord.any()):
+                from net.unit import scripts as SC
+                shat = rr["rows"][..., RW.RI["s"]] > 0.5
+                foe = fx.enemy & ~fx.r & ~shat                                     # [r, K]
+                eng = ((fx.g_gap <= SC.TOUCH_M) & foe[:, None, :]).any(2) & fx.able # [r, G]
+                melee = torch.where(bind_lord[:, None], melee | eng, melee)
         exempt = fx.striking | (melee if self.hygiene else torch.zeros_like(melee))
         must = must & ~exempt
         # (View.idx: the level's rows; by_battle (tactic/side.Side group mode, each group ticked apart) - the rows'
