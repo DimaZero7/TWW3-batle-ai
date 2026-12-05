@@ -207,9 +207,11 @@ class TacticChain:
         ctx_open = bool(getattr(self.net, "contextual_open", False)) if env_ctx in (None, "") else (env_ctx != "0")
         env_lr = os.environ.get("BAI_LORD_RESCUE_OPEN")
         lr_open = bool(getattr(self.net, "lord_rescue_open", False)) if env_lr in (None, "") else (env_lr != "0")
+        env_pos = os.environ.get("BAI_POS_REPOSITION_OPEN")
+        pos_open = bool(getattr(self.net, "pos_reposition_open", False)) if env_pos in (None, "") else (env_pos != "0")
         self.side = TS.Side(PN.NetPlayer(self.net, greedy=self.greedy), self.hygiene, dev,
                             group=grp, ranged_group=rg, escort_group=eg, shooter_reeval=True, shooter_calm=True,
-                            contextual_open=ctx_open, lord_rescue_open=lr_open).start(
+                            contextual_open=ctx_open, lord_rescue_open=lr_open, pos_reposition_open=pos_open).start(
                                 x, z, b, mine, hide, ranged=ranged if rg else None,
                                 escort=escort_mask if eg else None, escort_order=esc_order if eg else None)
         inf_m = (mine & ~ranged & ~escort_mask) if (rg and eg) else ((mine & ~ranged) if rg else mine)
@@ -248,6 +250,7 @@ class TacticChain:
             att = 1 if self.op_task == "destroy" else 0
             nav_map = NAV.load_nav_map(doc.get("map"))
             self.op_level = LN.Level(1, [att], blocked=[OPS.blocked_of(doc.get("map"))], visible=True, nav=[nav_map])
+            self.side.tac._pos_nav = self.op_level.nav
             init_ptr = (self.battle_plan or {}).get("initial_op_ptr", "KEEP")
             if self.op_kind == O1B.KIND_O1_BRANCH:
                 self.o1_tracker = O1B.O1Tracker()

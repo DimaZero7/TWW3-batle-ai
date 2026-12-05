@@ -188,6 +188,7 @@ class StackController:
         ctx_reeval_s: float = 10.0,
         lord_group: bool = False,
         lord_rescue_open: bool = False,
+        pos_reposition_open: bool = False,
         lord_buttons: bool = True,
         visible: bool = True,
         cad: Optional[cadence.Cadence] = None,
@@ -205,6 +206,7 @@ class StackController:
         self.setup = DU._SideSetup(st, P, dev, 1, card)
         self.lord_group = bool(lord_group)
         self.lord_rescue_open = bool(lord_rescue_open)
+        self.pos_reposition_open = bool(pos_reposition_open)
 
         u = st.u
         mine_all = (u["side"] == 1) & ~u["lord"] & (u["men"] > 0)
@@ -239,6 +241,7 @@ class StackController:
             contextual_open=contextual_open,
             ctx_reeval_s=ctx_reeval_s,
             lord_rescue_open=lord_rescue_open,
+            pos_reposition_open=pos_reposition_open,
         ).start(
             u["x"], u["z"], u["b"], mine_all, hide,
             ranged=ranged if rg else None,
@@ -290,6 +293,7 @@ class StackController:
         blocked = [OPS.blocked_of(m) if m and m != "flat" else None for m in self.map_names]
         navs = [NAV.load_nav_map(m) if m and m != "flat" else None for m in self.map_names]
         self.level = LN.Level(B, att_list, blocked=blocked, visible=visible, nav=navs)
+        self.tac._pos_nav = self.level.nav
 
         self.sec = 0
         self.decision_idx = 0
@@ -454,6 +458,7 @@ class BranchSnapshot:
         dst.setup = DU._SideSetup(st_new, src.P, dev, 1, src.setup.card[idx].clone())
         dst.lord_group = bool(getattr(src, "lord_group", False))
         dst.lord_rescue_open = bool(getattr(src, "lord_rescue_open", False))
+        dst.pos_reposition_open = bool(getattr(src, "pos_reposition_open", False))
 
         # --- TS.Side ---
         w_src = src.wrap
@@ -469,6 +474,7 @@ class BranchSnapshot:
         w.contextual_open = getattr(w_src, "contextual_open", False)
         w.ctx_reeval_s = float(getattr(w_src, "ctx_reeval_s", 10.0))
         w.lord_rescue_open = bool(getattr(w_src, "lord_rescue_open", False))
+        w.pos_reposition_open = bool(getattr(w_src, "pos_reposition_open", False))
         src_los = getattr(w_src, "_sh_los_blk", None)
         if isinstance(src_los, dict):
             w._sh_los_blk = {
@@ -536,6 +542,7 @@ class BranchSnapshot:
             "seed", "cx", "cz", "heading", "line", "rows", "cols", "tmask", "order",
             "fr_on", "out", "last", "tile", "anchor", "lord_ok", "ranged_row", "lm_breakout",
             "chase", "chase_cd_until", "hunt_lock", "hunt_tgt",
+            "reposition_on", "reposition_x", "reposition_z", "reposition_until", "reposition_cd_until",
         ):
             setattr(t, name, _slice_rg_tensor(getattr(t_src, name), B_src, G, idx))
         t.fr = {k: _slice_rg_tensor(v, B_src, G, idx) for k, v in t_src.fr.items()}
@@ -553,6 +560,10 @@ class BranchSnapshot:
         t._ctx_open = False
         t._lord_rescue_open = bool(getattr(t_src, "_lord_rescue_open", False))
         t._own_lord_raw = None
+        t._pos_reposition_open = bool(getattr(t_src, "_pos_reposition_open", False))
+        t._pos_full_raw = None
+        src_pnav = getattr(t_src, "_pos_nav", None)
+        t._pos_nav = None if src_pnav is None else [src_pnav[i] if i < len(src_pnav) else None for i in idx_list]
         w.tac = t
         dst.wrap = w
         dst.tac = t

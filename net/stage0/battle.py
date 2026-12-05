@@ -662,9 +662,10 @@ class TacticSide(UnitSide):
                 or getattr(_p_cur, "player", None)
             )
         lr_open = bool(getattr(_p_net, "lord_rescue_open", False))
+        pos_open = bool(getattr(_p_net, "pos_reposition_open", False))
         self.wrap = TS.Side(self.player, self.hygiene, device, group=self.lord_mode == "group",
                             group_player=self.group_player, ranged_group=self.ranged_group,
-                            lord_rescue_open=lr_open).start(
+                            lord_rescue_open=lr_open, pos_reposition_open=pos_open).start(
                                 u["x"], u["z"], u["b"], self.mine, self.hide, self.zones, ranged=ranged)
         if self.ranged_group and ranged is not None:
             self.mine = self.mine & ~ranged

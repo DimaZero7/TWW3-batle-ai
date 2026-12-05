@@ -117,6 +117,15 @@ class Tacticians:
         self._ctx_open = False
         self._lord_rescue_open = False
         self._own_lord_raw = None
+        # Wave 3 (MOVE_FRAME) world-anchored tactical repositioning state [R, N] (100% sim == bridge parity!)
+        self.reposition_on = torch.zeros((R, N), dtype=torch.bool, device=device)
+        self.reposition_x = torch.zeros((R, N), device=device)
+        self.reposition_z = torch.zeros((R, N), device=device)
+        self.reposition_until = torch.full((R, N), -1e9, device=device)
+        self.reposition_cd_until = torch.full((R, N), -1e9, device=device)
+        self._pos_reposition_open = False
+        self._pos_full_raw = None
+        self._pos_nav = None
 
     def step_hist(self, raw, now):
         """Update 10s (2 tactic ticks) observable (hp, mp) delta ONCE per unique tactic tick `now`.
@@ -187,8 +196,11 @@ class Tacticians:
         self.target = torch.where(t[:, None], groups.target.reshape(self.R, self.N), self.target)
         self.seed = torch.where(t, groups.seed.reshape(-1), self.seed)
         self.anchor = torch.where(t, groups.anchor.reshape(-1), self.anchor)
+        old_cx, old_cz = self.cx.clone(), self.cz.clone()
         for k in ("cx", "cz", "heading"):
             setattr(self, k, torch.where(t, getattr(groups, k).reshape(-1), getattr(self, k)))
+        zone_jumped = mv & (((self.cx - old_cx) ** 2 + (self.cz - old_cz) ** 2) > 25.0)
+        reset_rep = fresh | zone_jumped
         self.line = torch.where(t, groups.line.reshape(-1), self.line)
         rows, cols = grid(groups.n0.reshape(-1), groups.line.reshape(-1))
         self.rows = torch.where(fresh, rows, self.rows)
@@ -217,6 +229,14 @@ class Tacticians:
         self.hunt_lock = self.hunt_lock & ~fresh[:, None]
         self.hunt_tgt = torch.where(fresh[:, None], torch.full_like(self.hunt_tgt, -1), self.hunt_tgt)
         self.mt = torch.where(fresh[:, None], torch.zeros_like(self.mt), self.mt)
+        self.reposition_on = self.reposition_on & ~reset_rep[:, None]
+        self.reposition_until = torch.where(reset_rep[:, None], torch.full_like(self.reposition_until, -1e9), self.reposition_until)
+        self.reposition_cd_until = torch.where(reset_rep[:, None], torch.full_like(self.reposition_cd_until, -1e9), self.reposition_cd_until)
+        self.pace = torch.where(
+            reset_rep[:, None] & (self.pace == Nt.PACE_FAST),
+            torch.full_like(self.pace, Nt.PACE_ANY),
+            self.pace,
+        )
         idx = t.nonzero()[:, 0]
         return self.parcel(idx), idx
 
@@ -739,6 +759,52 @@ class Tacticians:
             fx.ctx_prev_tgt = torch.full_like(s0, -1)
             fx.ctx_prev_age = torch.zeros_like(s0, dtype=torch.float32)
         fx.ctx_open = bool(self._ctx_open)
+        # Wave 3 (MOVE_FRAME) tactical repositioning transit check + observable feature build
+        rep_on_g = on_my & self.reposition_on[idx][k, s0]
+        rep_until_g = torch.where(on_my, self.reposition_until[idx][k, s0], torch.full_like(s0, -1e9, dtype=torch.float32))
+        rep_cd_g = torch.where(on_my, self.reposition_cd_until[idx][k, s0], torch.full_like(s0, -1e9, dtype=torch.float32))
+        ux_g = S[k, s0, TR.I["x"]].float()
+        uz_g = S[k, s0, TR.I["z"]].float()
+        rx_g = self.reposition_x[idx][k, s0]
+        rz_g = self.reposition_z[idx][k, s0]
+        dist_rep_g = torch.sqrt((ux_g - rx_g) ** 2 + (uz_g - rz_g) ** 2)
+        # Early-expire transit lock as soon as unit arrives within <= 12m OR enters melee; clear anchor if unit routs/dies
+        # (prevents stale second shield anchor if a routed shield unit later rallies!).
+        rep_on_g = rep_on_g & fx.able
+        arrived_or_melee = rep_on_g & (now < rep_until_g) & ((dist_rep_g <= 12.0) | fx.g_m)
+        if bool(arrived_or_melee.any()):
+            rep_until_g = torch.where(arrived_or_melee, torch.full_like(rep_until_g, now - 1e-3), rep_until_g)
+        rep_until_g = torch.where(fx.able, rep_until_g, torch.full_like(rep_until_g, -1e9))
+        in_transit_g = rep_on_g & (now < rep_until_g) & (dist_rep_g > 12.0) & ~fx.g_m & fx.able
+        cd_active_g = on_my & (now < rep_cd_g)
+        pos_open_f = bool(getattr(self, "_pos_reposition_open", False))
+        fx.pos_reposition_open = pos_open_f
+        fx.pos_feats = None
+        fx.pos_legal = None
+        fx.pos_cand_xy = None
+        if pos_open_f and card is not None:
+            from net.tactic import heads as _HD
+            S_pos_src = getattr(self, "_pos_full_raw", None)
+            S_pos = S_pos_src[bi_idx] if S_pos_src is not None else S
+            # Check if battle b already has a standing G0 unit anchored on a tactical reposition (1-shield cap!)
+            g0_rows = bi_idx * self.G
+            stand_pos = (S_pos[..., TR.I["alive"]] > 0) & ~(S_pos[..., TR.I["r"]] > 0) & ~(S_pos[..., TR.I["s"]] > 0)
+            already_adv_b = (self.reposition_on[g0_rows] & self.mine[g0_rows] & stand_pos).any(dim=1)
+            w_pos = OR.Walk(fx)
+            has_open_tgt = torch.stack([w_pos.open(gg).any(dim=-1) for gg in range(fx.G)], dim=1)
+            nav_all = getattr(self, "_pos_nav", None)
+            nav_r = None
+            if nav_all is not None:
+                nav_r = [nav_all[int(b_i)] if int(b_i) < len(nav_all) else None for b_i in bi_idx.tolist()]
+            pf_pos, pl_pos, pxy_pos = _HD.pos_reposition_feats(
+                S_pos, card[bi_idx], rr["rows"], fx.g_row, my, fx.able, fx.g_m, fx.striking,
+                self.heading[idx], bounds, self._cur_dhp[bi_idx],
+                in_transit_g, cd_active_g, already_adv_b, has_open_tgt,
+                mask=rr["mask"], nav_list=nav_r,
+            )
+            fx.pos_feats = pf_pos
+            fx.pos_legal = pl_pos
+            fx.pos_cand_xy = pxy_pos
         cause = U.Seq(tiles, my.shape[1]).causes(ctx.prev, ctx.able)
         hole = not bool(tcfg()["orders"]["hole_fits"])
         must = cause["first"] | cause["zone"] | (cause["hole"] if hole else torch.zeros_like(cause["hole"]))
@@ -769,6 +835,39 @@ class Tacticians:
         out = self.player(view)
         skill, tgt, side, change, cnt, approach = OR.masks(view, out, getattr(self.player, "allow", (0, 2)),
                                                            with_approach=True)
+        # Wave 3 (MOVE_FRAME) application: new reposition action (1..4) or active transit sprint overrides skill -> HOLD,
+        # tgt -> -1, pace -> PACE_FAST, and pins world anchor `(reposition_x, reposition_z)` cleanly across 5s ticks!
+        pos_act = out.get("pos_action")
+        do_pos = torch.zeros_like(on_my)
+        if pos_act is not None and fx.pos_cand_xy is not None:
+            pa = pos_act.to(self.dev).long()
+            pa_leg = fx.pos_legal.gather(2, pa.clamp(0, fx.pos_legal.shape[2] - 1)[..., None])[..., 0]
+            # Never override an active melee ATTACK order (e.g. Wave 2 Lord Rescue!) with G0 shield advance (act 4);
+            # G2 shooters (actions 1..3) ARE allowed to interrupt shooting to retreat from a collapsing screen.
+            melee_atk_guard = (pa == 4) & (skill == 2) & (tgt >= 0)
+            do_pos = (pa > 0) & pa_leg & (~melee_atk_guard) & on_my & fx.able & ~fx.g_m & ~in_transit_g
+            if bool(do_pos.any()):
+                pa_c = pa.clamp(0, fx.pos_cand_xy.shape[2] - 1)
+                tx_sel = fx.pos_cand_xy[..., 0].gather(2, pa_c[..., None])[..., 0]
+                tz_sel = fx.pos_cand_xy[..., 1].gather(2, pa_c[..., None])[..., 0]
+                rep_on_g = rep_on_g | do_pos
+                rx_g = torch.where(do_pos, tx_sel, rx_g)
+                rz_g = torch.where(do_pos, tz_sel, rz_g)
+                rep_until_g = torch.where(do_pos, torch.full_like(rep_until_g, now + 15.0), rep_until_g)
+                rep_cd_g = torch.where(do_pos, torch.full_like(rep_cd_g, now + 25.0), rep_cd_g)
+        moving_pos = do_pos | in_transit_g
+        if bool(moving_pos.any()):
+            skill = torch.where(moving_pos, torch.zeros_like(skill), skill)
+            tgt = torch.where(moving_pos, torch.full_like(tgt, -1), tgt)
+            side = torch.where(moving_pos, torch.full_like(side, -1), side)
+            approach = torch.where(moving_pos, torch.zeros_like(approach), approach)
+            change = change | do_pos
+        pace_prev = torch.where(on_my, self.pace[idx][k, s0], torch.full_like(s0, Nt.PACE_ANY))
+        pace_new = torch.where(
+            moving_pos,
+            torch.full_like(pace_prev, Nt.PACE_FAST),
+            torch.where(rep_on_g & (pace_prev == Nt.PACE_FAST), torch.full_like(pace_prev, Nt.PACE_ANY), pace_prev),
+        )
         self.fell += float(out["fell"].sum())
         self.ticks += r
         bi = self.bi[idx]
@@ -810,12 +909,14 @@ class Tacticians:
         )
         hunt_tgt_new = torch.where(hunt_new, order["hunt_tgt"], torch.full_like(order["hunt_tgt"], -1))
         for name, v in (("skill", skill), ("tgt", tgt), ("side", side), ("born", born), ("approach", approach),
-                        ("chase", chase_new), ("hunt_lock", hunt_new), ("hunt_tgt", hunt_tgt_new)):
+                        ("pace", pace_new), ("chase", chase_new), ("hunt_lock", hunt_new), ("hunt_tgt", hunt_tgt_new),
+                        ("reposition_on", rep_on_g), ("reposition_x", rx_g), ("reposition_z", rz_g),
+                        ("reposition_until", rep_until_g), ("reposition_cd_until", rep_cd_g)):
             cur = getattr(self, name)[idx]
             cur[sel] = v[on_my]
             getattr(self, name)[idx] = cur
         rec = {"view": view, "skill": skill, "tgt": tgt, "side": side, "change": change, "new_attack": new_att, "bi": bi,
-               "my": my, "approach": approach, "chase": chase_new}
+               "my": my, "approach": approach, "chase": chase_new, "pos_action": pos_act}
         if bool(ranged.all()):
             self.view_ranged = rec            # (a tick of ranged rows only: infantry and lord views stay untouched)
         elif bind is not None and bool(bind.all()):
@@ -852,7 +953,13 @@ class Tacticians:
         """{x, z, b, front, depth, sb} [R, N] the frames in the world and on [R, N] (active rows, the members)."""
         tiles = ZN.Tiles(self.cx, self.cz, self.heading, self.rows, self.cols, self.tmask)
         w = U.world({**self.fr, "on": self.fr_on}, tiles)
-        w["on"] = self.fr_on & self.mine & self.active[:, None]
+        rep_m = self.reposition_on & self.mine & self.active[:, None]
+        if bool(rep_m.any()):
+            w["x"] = torch.where(rep_m, self.reposition_x, w["x"])
+            w["z"] = torch.where(rep_m, self.reposition_z, w["z"])
+            w["front"] = torch.where(rep_m, torch.full_like(w["front"], 32.0), w["front"])
+            w["depth"] = torch.where(rep_m, torch.full_like(w["depth"], 32.0), w["depth"])
+        w["on"] = (self.fr_on | self.reposition_on) & self.mine & self.active[:, None]
         w["sb"] = self.heading[:, None].expand_as(w["x"])
         return w
 

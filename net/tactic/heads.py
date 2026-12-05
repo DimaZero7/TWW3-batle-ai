@@ -72,6 +72,15 @@ CB_PAIR_V1_DIM = 14                      # s4_cb1 ranged counter-battery residua
 CB_PAIR_DIM = 28                         # s4_cb2 ranged counter-battery + long-range infantry priority features
 CTX_PAIR_DIM = 18                        # Pilot 1 contextual G2 breakthrough/switch residual features
 LORD_PAIR_DIM = 18                       # Wave 2 contextual G0 Lord Rescue residual features
+POS_FEAT_DIM = 24                        # Wave 3 MOVE_FRAME tactical repositioning features (G0 shield + G2 shooter)
+POS_ACTIONS = 5                          # 0:KEEP, 1:RETREAT_50m, 2:FLANK_LEFT_50m, 3:FLANK_RIGHT_50m, 4:ADVANCE_SHIELD_60m
+POS_SHIFTS = (
+    (0.0, 0.0),
+    (0.0, -50.0),
+    (-50.0, 10.0),
+    (50.0, 10.0),
+    (0.0, 60.0),
+)
 SIDE_X = len(CL.SIDE_PAIR) + len(CL.SIDE_ROW) + 2      # side_feats + held
 # Stage 4 zero-init subtype bypass columns (13 cols; omitted by frozen card8):
 # 0..9:  (dmg, ap, bvl, bvi, shield, range, m_dmg, m_ap, cdl, direct)  [10-col Wave 1 layout]
@@ -670,6 +679,357 @@ def lord_rescue_pair_feats(
     return feats, active_g
 
 
+def _direct_los_open_frac(px, pz, gh_g, v_g, rng_g, g_slot, S_full, own_stand, en_in_rng):
+    """[M, G] float in [0, 1]: fraction of `en_in_rng` ([M, G, N] bool) that are within `rng_g + 10.0` of candidate
+    world point `(px, pz)` AND NOT direct-fire LOS-blocked by any standing own unit `own_stand` ([M, N], excluding
+    `g_slot` itself). Uses exact `shootgrp.line_closed_raw` ballistic arc + ground-height clearance (100% sim==bridge)."""
+    from net.tactic import raw as TR
+    from net.tactic import shootgrp as SG
+    I = TR.I
+    M, G = px.shape
+    N = S_full.shape[1]
+    dev = px.device
+    dt = px.dtype
+
+    n_en = en_in_rng.float().sum(dim=-1)                                       # [M, G]
+    if not bool((n_en > 0).any()):
+        return torch.zeros((M, G), dtype=dt, device=dev)
+
+    x_n = S_full[..., I["x"]].float()                                          # [M, N]
+    z_n = S_full[..., I["z"]].float()
+    gh_n = S_full[..., I["gh"]].float()
+    fr_n = S_full[..., I["front"]].float()
+    dp_n = S_full[..., I["depth"]].float().clamp(min=2.0)
+
+    # Candidate point p [M, G, 1] -> enemy j [M, 1, N]
+    dx = x_n[:, None, :] - px[:, :, None]                                      # [M, G, N]
+    dz = z_n[:, None, :] - pz[:, :, None]
+    L = torch.sqrt(dx * dx + dz * dz).clamp(min=1e-6)
+    ux, uz = dx / L, dz / L
+    in_r = en_in_rng & (L <= (rng_g[:, :, None] + 20.0))
+
+    # Candidate point p [M, G, 1] -> friend f [M, 1, N]
+    fx_f = x_n[:, None, :] - px[:, :, None]                                    # [M, G, N]
+    fz_f = z_n[:, None, :] - pz[:, :, None]
+    # along/across [M, G, j, f]
+    along = fx_f[:, :, None, :] * ux[:, :, :, None] + fz_f[:, :, None, :] * uz[:, :, :, None]
+    across = (fx_f[:, :, None, :] * (-uz[:, :, :, None]) + fz_f[:, :, None, :] * ux[:, :, :, None]).abs()
+    hw = (fr_n * 0.5)[:, None, None, :]
+    n_idx = torch.arange(N, device=dev)[None, None, :]
+    not_self = (n_idx != g_slot[:, :, None])[:, :, None, :]                    # [M, G, 1, f]
+    blk = (
+        own_stand[:, None, None, :]
+        & not_self
+        & in_r[:, :, :, None]
+        & (along > SG.LINE_MARGIN_M)
+        & (along < (L[:, :, :, None] - SG.LINE_MARGIN_M))
+        & (across < hw)
+    )
+    if bool(blk.any()):
+        L4 = L[:, :, :, None]
+        hd4 = (dp_n * 0.5)[:, None, None, :]
+        gh_i = gh_g[:, :, None, None] + 1.5
+        gh_j = gh_n[:, None, :, None] + 1.1
+        gh_f_top = gh_n[:, None, None, :] + 2.8
+        v2_2 = (2.0 * v_g * v_g)[:, :, None, None]
+        arc_low = torch.zeros_like(blk)
+        for sgn in (-1.0, 1.0):
+            ax = (along + sgn * hd4).clamp(min=0.0)
+            ax = torch.minimum(ax, L4)
+            y_line = gh_i + (ax / L4) * (gh_j - gh_i)
+            y_arc = y_line + (9.81 * ax * (L4 - ax).clamp(min=0.0)) / v2_2
+            arc_low = arc_low | (y_arc <= gh_f_top)
+        blk = blk & arc_low
+    unblk = in_r & ~blk.any(dim=-1)                                            # [M, G, N]
+    return (unblk.float().sum(dim=-1) / n_en.clamp(min=1.0)).to(dt)
+
+
+def pos_reposition_feats(
+    S_full, card, rows, g_row, g_slot, g_able, g_melee, g_striking,
+    heading, bounds, dhp_full, in_transit_g, cd_active_g, already_adv_b,
+    has_open_tgt, mask=None, nav_list=None,
+):
+    """Wave 3 (MOVE_FRAME) world-rotation-invariant observable features, strict causal legality mask,
+    and candidate world coordinates `(tx, tz)` for the 5 discrete actions:
+      0: KEEP (0, 0)
+      1: RETREAT_50m (0, -50)          [G2 shooters only]
+      2: FLANK_LEFT_50m (-50, +10)     [G2 shooters only]
+      3: FLANK_RIGHT_50m (+50, +10)    [G2 shooters only]
+      4: ADVANCE_SHIELD_60m (0, +60)   [G0 shielded melee (shield >= 0.30) only]
+    100% observable (`sim == bridge` parity), zero side-channels, zero activation on legacy drills."""
+    import numpy as np
+    from net.tactic import raw as TR
+    from net.tactic import shootgrp as SG
+    from net.unit import zmap as Z
+
+    I = TR.I
+    M, N, _ = S_full.shape
+    G = g_slot.shape[1]
+    dev = S_full.device
+    dt = rows.dtype
+
+    sl_c = g_slot.clamp(min=0)
+    on_g = (g_slot >= 0) & g_able
+    # Unit g's own observable properties from S_full & card
+    x_n = S_full[..., I["x"]].float()
+    z_n = S_full[..., I["z"]].float()
+    vx_n = S_full[..., I["vx"]].float()
+    vz_n = S_full[..., I["vz"]].float()
+    hp_n = S_full[..., I["hp"]].float().clamp(0.0, 1.0)
+    gh_n = S_full[..., I["gh"]].float()
+    ammo_n = S_full[..., I["ammo"]].float()
+    alive_n = S_full[..., I["alive"]] > 0
+    vis_n = S_full[..., I["vis"]] > 0
+    m_n = S_full[..., I["m"]] > 0
+    r_n = S_full[..., I["r"]] > 0
+    s_n = S_full[..., I["s"]] > 0
+    side_n = S_full[..., I["side"]].round().long()
+    stand_n = alive_n & ~r_n & ~s_n
+
+    # Own side per row m (derived from g_slot members, fallback 1)
+    g_sides = side_n.gather(1, sl_c)
+    own_side = torch.where(g_slot >= 0, g_sides, torch.zeros_like(g_sides)).amax(dim=1, keepdim=True)
+    own_side = torch.where(own_side > 0, own_side, torch.ones_like(own_side))
+
+    own_stand = stand_n & (side_n == own_side)
+    en_stand = stand_n & (side_n != own_side) & (side_n > 0) & vis_n
+
+    p17_n = card[..., SG.SHIELD_COL].float()                                   # shield / 100
+    p29_n = card[..., SG.RANGE_COL].float()                                    # range / 500
+    p36_n = card[..., SG.LORD_COL].float() > 0.5                               # lord
+    p39_n = card[..., SG.CAST_MISSILE_COL].float() > 0.5                       # missile_infantry
+    p47_n = card[..., SG.WARMACHINE_COL].float() > 0.5                         # artillery
+    p66_n = card[..., SG.DIRECT_COL].float() > 0.5                             # direct fire
+    p68_n = card[..., SG.MUZZLE_VEL_COL].float() * 100.0
+    v_n = torch.where(p68_n > 1.0, p68_n, torch.full_like(p68_n, 100.0)).clamp(min=30.0)
+    rng_n = (p29_n * 500.0).clamp(min=0.0)
+
+    own_sh_n = own_stand & p39_n & (ammo_n > 0)
+    own_mel_n = own_stand & ~p39_n & ~p47_n & ~p36_n
+    en_rng_n = en_stand & (p39_n | p47_n) & (rng_n > 10.0)
+    en_mel_n = en_stand & ~p39_n & ~p47_n
+
+    # Per-unit g attributes [M, G]
+    ux = x_n.gather(1, sl_c)
+    uz = z_n.gather(1, sl_c)
+    ugh = gh_n.gather(1, sl_c)
+    uhp = hp_n.gather(1, sl_c)
+    ushield = p17_n.gather(1, sl_c)
+    urng_norm = p29_n.gather(1, sl_c)
+    urng_m = rng_n.gather(1, sl_c)
+    uv = v_n.gather(1, sl_c)
+    uammo_ok = (ammo_n.gather(1, sl_c) > 0)
+    is_ranged_g = p39_n.gather(1, sl_c)
+    is_direct_g = is_ranged_g & p66_n.gather(1, sl_c)
+    is_lord_g = p36_n.gather(1, sl_c)
+    is_melee_g = ~is_ranged_g & ~is_lord_g & ~(p47_n.gather(1, sl_c))
+
+    # Candidate world points (tx, tz) for all 5 actions [M, G, 5, 2]
+    shifts_t = torch.tensor(POS_SHIFTS, dtype=torch.float32, device=dev)       # [5, 2]
+    h_exp = heading[:, None, None].expand(M, G, POS_ACTIONS)
+    tx, tz = Z.world(
+        shifts_t[None, None, :, 0].expand(M, G, POS_ACTIONS),
+        shifts_t[None, None, :, 1].expand(M, G, POS_ACTIONS),
+        ux[:, :, None].expand(M, G, POS_ACTIONS),
+        uz[:, :, None].expand(M, G, POS_ACTIONS),
+        h_exp,
+    )
+    cand_xy = torch.stack([tx, tz], dim=-1)                                    # [M, G, 5, 2]
+
+    # Map bounds & NavMap passability for actions 1..4
+    in_bounds = torch.ones((M, G, POS_ACTIONS), dtype=torch.bool, device=dev)
+    if bounds is not None:
+        lim = max(50.0, float(bounds) - 28.0)
+        in_bounds[:, :, 1:] = (tx[:, :, 1:].abs() <= lim) & (tz[:, :, 1:].abs() <= lim)
+    if nav_list is not None:
+        for mi in range(M):
+            nv = nav_list[mi] if mi < len(nav_list) else None
+            if nv is None or not getattr(nv, "has_terrain", False):
+                continue
+            xs_c = tx[mi, :, 1:].detach().cpu().numpy().reshape(-1)
+            zs_c = tz[mi, :, 1:].detach().cpu().numpy().reshape(-1)
+            xm_c = (0.5 * (ux[mi, :, None] + tx[mi, :, 1:])).detach().cpu().numpy().reshape(-1)
+            zm_c = (0.5 * (uz[mi, :, None] + tz[mi, :, 1:])).detach().cpu().numpy().reshape(-1)
+            blk_c = nv.blocked_mask(xs_c, zs_c, r_m=6.0, margin=28.0) | nv.blocked_mask(xm_c, zm_c, r_m=6.0, margin=28.0)
+            blk_t = torch.from_numpy(blk_c.reshape(G, POS_ACTIONS - 1)).to(dev)
+            in_bounds[mi, :, 1:] = in_bounds[mi, :, 1:] & ~blk_t
+
+    # Relative local coordinates (ds, df) from unit g to EVERY unit n in zone axes [M, G, N]
+    ds_gn, df_gn = Z.local(
+        x_n[:, None, :].expand(M, G, N),
+        z_n[:, None, :].expand(M, G, N),
+        ux[:, :, None].expand(M, G, N),
+        uz[:, :, None].expand(M, G, N),
+        heading[:, None, None].expand(M, G, N),
+    )
+    d_gn = torch.sqrt(ds_gn * ds_gn + df_gn * df_gn).clamp(min=1e-6)           # [M, G, N]
+    n_idx = torch.arange(N, device=dev)[None, None, :]
+    not_self_gn = n_idx != sl_c[:, :, None]
+
+    # --- 1) Direct-fire LOS blockage & candidate LOS gain (W3A) ---
+    en_in_rng = en_stand[:, None, :] & (d_gn <= (urng_m[:, :, None] + 20.0)) & is_direct_g[:, :, None]
+    has_en_in_rng = en_in_rng.any(dim=-1)                                      # [M, G]
+    open_curr = _direct_los_open_frac(ux, uz, ugh, uv, urng_m, sl_c, S_full, own_stand, en_in_rng)
+    direct_los_blk_frac = torch.where(has_en_in_rng, (1.0 - open_curr).clamp(0.0, 1.0), torch.zeros_like(open_curr))
+    if bool(has_en_in_rng.any()):
+        open_ret = _direct_los_open_frac(tx[:, :, 1], tz[:, :, 1], ugh, uv, urng_m, sl_c, S_full, own_stand, en_in_rng)
+        open_fl = _direct_los_open_frac(tx[:, :, 2], tz[:, :, 2], ugh, uv, urng_m, sl_c, S_full, own_stand, en_in_rng)
+        open_fr = _direct_los_open_frac(tx[:, :, 3], tz[:, :, 3], ugh, uv, urng_m, sl_c, S_full, own_stand, en_in_rng)
+        retreat_los_gain = torch.where(has_en_in_rng, (open_ret - open_curr).clamp(0.0, 1.0), torch.zeros_like(open_curr))
+        flank_l_los_gain = torch.where(has_en_in_rng, (open_fl - open_curr).clamp(0.0, 1.0), torch.zeros_like(open_curr))
+        flank_r_los_gain = torch.where(has_en_in_rng, (open_fr - open_curr).clamp(0.0, 1.0), torch.zeros_like(open_curr))
+    else:
+        retreat_los_gain = torch.zeros_like(open_curr)
+        flank_l_los_gain = torch.zeros_like(open_curr)
+        flank_r_los_gain = torch.zeros_like(open_curr)
+
+    # --- 2) Front screen health, trend, outnumbering & reserve behind screen (W3B) ---
+    # Standing friendly melee in front cone of g: df in [-10, +90], |ds| <= 65
+    in_front_cone = own_mel_n[:, None, :] & not_self_gn & (df_gn >= -10.0) & (df_gn <= 90.0) & (ds_gn.abs() <= 65.0)
+    has_scr = in_front_cone.any(dim=-1)                                        # [M, G]
+    # Weakest front screen unit (or closest among low-HP): score = hp + 0.002 * d
+    scr_score = torch.where(in_front_cone, hp_n[:, None, :] + 0.002 * d_gn, torch.full_like(d_gn, 1e6))
+    scr_idx = scr_score.argmin(dim=-1)                                         # [M, G]
+    scr_hp = torch.where(has_scr, hp_n.gather(1, scr_idx), torch.ones((M, G), device=dev))
+    scr_dhp = torch.where(has_scr, (dhp_full.gather(1, scr_idx) * 2.0).clamp(-1.0, 1.0), torch.zeros((M, G), device=dev))
+    scr_x = x_n.gather(1, scr_idx)
+    scr_z = z_n.gather(1, scr_idx)
+    d_to_scr = torch.sqrt((x_n[:, None, :] - scr_x[:, :, None]) ** 2 + (z_n[:, None, :] - scr_z[:, :, None]) ** 2)
+    near_scr45 = d_to_scr <= 45.0
+    en_hp_scr = (hp_n[:, None, :] * (en_mel_n[:, None, :] & near_scr45).float()).sum(dim=-1)
+    own_hp_scr = (hp_n[:, None, :] * (own_mel_n[:, None, :] & near_scr45).float()).sum(dim=-1)
+    scr_outnum = torch.where(
+        has_scr,
+        ((en_hp_scr - own_hp_scr) / (en_hp_scr + own_hp_scr + 1e-6)).clamp(-1.0, 1.0),
+        torch.zeros((M, G), device=dev),
+    )
+    # Fresh / unengaged reserve own melee behind or beside the front screen (excluding the weakest screen unit itself!)
+    not_scr = n_idx != scr_idx[:, :, None]
+    res_mask = (
+        own_mel_n[:, None, :] & not_self_gn & not_scr & (~m_n[:, None, :])
+        & (d_to_scr <= 65.0) & (hp_n[:, None, :] >= 0.45)
+    )
+    scr_reserve = torch.where(
+        has_scr,
+        (hp_n[:, None, :] * res_mask.float()).sum(dim=-1).clamp(0.0, 1.5) / 1.5,
+        torch.zeros((M, G), device=dev),
+    )
+
+    # --- 3) Unscreened / close enemy melee threat to g & to own shooters ---
+    # Closing speed of enemy n toward unit g
+    dx_eg = ux[:, :, None] - x_n[:, None, :]
+    dz_eg = uz[:, :, None] - z_n[:, None, :]
+    closing_gn = (vx_n[:, None, :] * dx_eg + vz_n[:, None, :] * dz_eg) / d_gn
+    en_rush_g = en_mel_n[:, None, :] & ((~m_n[:, None, :]) | (d_gn <= 60.0))
+    d_en_rush = torch.where(en_rush_g, d_gn, torch.full_like(d_gn, 1e6))
+    d_min_rush, idx_rush = d_en_rush.min(dim=-1)
+    unscreened_en_close = (1.0 - d_min_rush / 100.0).clamp(0.0, 1.0)
+    en_flank_bias = torch.where(
+        d_min_rush < 140.0,
+        (ds_gn.gather(2, idx_rush[:, :, None])[:, :, 0] / 60.0).clamp(-1.0, 1.0),
+        torch.zeros((M, G), device=dev),
+    )
+    unscreened_gate_g = (en_mel_n[:, None, :] & (~m_n[:, None, :]) & (d_gn <= 95.0) & ((closing_gn >= 0.5) | (d_gn <= 65.0))).any(dim=-1)
+
+    # Distance from standing enemies to candidate shift targets (actions 1, 2, 3) -> safety clearance
+    def _cand_clear(cx_g, cz_g, rad_m):
+        dc = torch.sqrt((x_n[:, None, :] - cx_g[:, :, None]) ** 2 + (z_n[:, None, :] - cz_g[:, :, None]) ** 2)
+        dmin = torch.where(en_mel_n[:, None, :], dc, torch.full_like(dc, 1e6)).amin(dim=-1)
+        return (dmin / rad_m).clamp(0.0, 1.0)
+
+    retreat_clear = _cand_clear(tx[:, :, 1], tz[:, :, 1], 55.0) * in_bounds[:, :, 1].float()
+    adv_clear = _cand_clear(tx[:, :, 4], tz[:, :, 4], 100.0) * in_bounds[:, :, 4].float()
+    ret_or_adv_clear = torch.where(is_ranged_g, retreat_clear, adv_clear)
+    flank_l_clear = _cand_clear(tx[:, :, 2], tz[:, :, 2], 60.0) * in_bounds[:, :, 2].float()
+    flank_r_clear = _cand_clear(tx[:, :, 3], tz[:, :, 3], 60.0) * in_bounds[:, :, 3].float()
+
+    # --- 4) Sniper-duel meat-shield context (W3C, battle-level observable) ---
+    # Project all units into group's zone forward axis (relative to origin 0,0) for clean forward comparison
+    h_rad = heading * TR.DEG
+    sn_h, cs_h = torch.sin(h_rad)[:, None], torch.cos(h_rad)[:, None]
+    f_all = x_n * sn_h + z_n * cs_h                                            # [M, N]
+
+    has_own_sh = own_sh_n.any(dim=1)                                           # [M]
+    n_own_sh = own_sh_n.float().sum(dim=1).clamp(min=1.0)
+    mean_sh_x = (x_n * own_sh_n.float()).sum(dim=1) / n_own_sh                 # [M]
+    mean_sh_z = (z_n * own_sh_n.float()).sum(dim=1) / n_own_sh
+    mean_sh_f = (f_all * own_sh_n.float()).sum(dim=1) / n_own_sh
+    max_own_sh_rng = torch.where(own_sh_n, rng_n, torch.zeros_like(rng_n)).amax(dim=1)
+
+    d_en_to_sh = torch.sqrt((x_n - mean_sh_x[:, None]) ** 2 + (z_n - mean_sh_z[:, None]) ** 2)  # [M, N]
+    en_sniper_ok = en_rng_n & has_own_sh[:, None] & (d_en_to_sh <= 320.0) & (rng_n >= (max_own_sh_rng[:, None] + 25.0))
+    has_outranged_sniper = en_sniper_ok.any(dim=1)                             # [M]
+    max_en_sniper_rng = torch.where(en_sniper_ok, rng_n, torch.zeros_like(rng_n)).amax(dim=1)
+    outranged_gap_m = torch.where(
+        has_outranged_sniper,
+        ((max_en_sniper_rng - max_own_sh_rng) / 100.0).clamp(0.0, 1.0),
+        torch.zeros(M, device=dev),
+    )
+    d_min_sniper = torch.where(en_sniper_ok, d_en_to_sh, torch.full_like(d_en_to_sh, 1e6)).amin(dim=1)
+    en_sniper_near_m = torch.where(has_outranged_sniper, (1.0 - d_min_sniper / 320.0).clamp(0.0, 1.0), torch.zeros(M, device=dev))
+
+    # Nearest standing enemy melee to our own shooters (key Twin B1 signal for W3C!)
+    en_mel_near_sh_d = torch.where(en_mel_n & has_own_sh[:, None], d_en_to_sh, torch.full_like(d_en_to_sh, 1e6)).amin(dim=1)
+    en_mel_near_sh_m = torch.where(has_own_sh, (1.0 - en_mel_near_sh_d / 110.0).clamp(0.0, 1.0), torch.zeros(M, device=dev))
+
+    # Frontmost standing own melee forward offset relative to mean own shooter f
+    has_own_mel = own_mel_n.any(dim=1)
+    max_mel_f = torch.where(own_mel_n, f_all, torch.full_like(f_all, -1e6)).amax(dim=1)
+    mel_ahead_m = torch.where(has_own_sh & has_own_mel, max_mel_f - mean_sh_f, torch.zeros(M, device=dev))
+    meat_shield_gap_m = (mel_ahead_m / 60.0).clamp(-1.0, 1.0)
+    already_shielded_m = (mel_ahead_m >= 25.0) | already_adv_b
+
+    # --- 5) Strict Causal Legality Mask `pos_legal [M, G, 5]` ---
+    pos_legal = torch.zeros((M, G, POS_ACTIONS), dtype=torch.bool, device=dev)
+    pos_legal[:, :, 0] = True                                                  # KEEP always legal!
+    can_move = on_g & ~g_melee & ~in_transit_g & ~cd_active_g
+
+    # G2 shooters (action 1 = RETREAT_50m): breakthrough screen crisis OR unscreened close melee rush
+    # (Direct-fire W3A LOS branch & forward-flank actions 2/3 intentionally closed in Wave 3 after simulator truth
+    # showed negative payoff on hills and forward-flank (+10m) colliding with enemy `taken` 65m rule.)
+    scr_crisis_gate = has_scr & (scr_hp < 0.65)
+    sh_gate = can_move & is_ranged_g & uammo_ok & (scr_crisis_gate | unscreened_gate_g)
+    pos_legal[:, :, 1] = sh_gate & in_bounds[:, :, 1]
+    pos_legal[:, :, 2] = False
+    pos_legal[:, :, 3] = False
+
+    # G0 shielded melee (action 4): outranged sniper duel & no friendly melee already >=25m ahead of shooters
+    shield_gate = (
+        can_move & is_melee_g & ~g_striking & (ushield >= 0.30)
+        & has_outranged_sniper[:, None] & (~already_shielded_m[:, None])
+    )
+    pos_legal[:, :, 4] = shield_gate & in_bounds[:, :, 4]
+
+    feats = torch.stack([
+        is_ranged_g.float(),
+        is_direct_g.float(),
+        uhp,
+        ushield,
+        urng_norm,
+        uammo_ok.float(),
+        direct_los_blk_frac,
+        has_open_tgt.float(),
+        scr_hp,
+        scr_dhp,
+        scr_outnum,
+        scr_reserve,
+        unscreened_en_close,
+        en_mel_near_sh_m[:, None].expand(M, G),
+        ret_or_adv_clear,
+        flank_l_clear,
+        flank_r_clear,
+        flank_l_los_gain,
+        flank_r_los_gain,
+        retreat_los_gain,
+        outranged_gap_m[:, None].expand(M, G),
+        en_sniper_near_m[:, None].expand(M, G),
+        meat_shield_gap_m[:, None].expand(M, G),
+        en_flank_bias,
+    ], dim=-1).to(dt)
+    assert feats.shape[-1] == POS_FEAT_DIM
+    return feats, pos_legal, cand_xy
+
+
 def c_net():
     return cfg()["orders"]["net"]
 
@@ -782,6 +1142,11 @@ class OrderPointer(nn.Module):
         self.lord_mlp1 = nn.Linear(LORD_PAIR_DIM, 48)
         self.lord_mlp2 = nn.Linear(48, 24)
         self.lord_mlp_out = nn.Linear(24, 2)
+        # Zero-init Wave 3 MOVE_FRAME tactical repositioning head (strictly gated by pos_legal -> 0.0 diff at init!)
+        # Outputs 5 logits: 0:KEEP (+null_bias), 1:RETREAT_50m, 2:FLANK_LEFT_50m, 3:FLANK_RIGHT_50m, 4:ADVANCE_SHIELD_60m.
+        self.pos_mlp1 = nn.Linear(POS_FEAT_DIM, 48)
+        self.pos_mlp2 = nn.Linear(48, 24)
+        self.pos_mlp_out = nn.Linear(24, POS_ACTIONS)
         self.l2 = nn.Linear(h, 1)
         self.null = nn.Linear(width + own, 1)
         with torch.no_grad():
@@ -795,10 +1160,18 @@ class OrderPointer(nn.Module):
             self.ctx_mlp_out.bias.zero_()
             self.lord_mlp_out.weight.zero_()
             self.lord_mlp_out.bias.zero_()
+            self.pos_mlp_out.weight.zero_()
+            self.pos_mlp_out.bias.zero_()
+            self.pos_mlp_out.bias[0] = float(c_net()["null_bias"] if null_bias is None else null_bias)
             self.l2.weight.zero_()
             self.l2.bias.zero_()
             self.null.weight.zero_()
             self.null.bias.fill_(float(c_net()["null_bias"] if null_bias is None else null_bias))
+
+    def pos_logits(self, pos_feats, pos_legal):
+        """[M, G, 5] MOVE_FRAME logits masked by `pos_legal`. At 0-init, KEEP has +null_bias -> 0.0 diff."""
+        lg = self.pos_mlp_out(F.relu(self.pos_mlp2(F.relu(self.pos_mlp1(pos_feats)))))
+        return lg.masked_fill(~pos_legal, NEG)
 
     def logits_all(self, cards, own, g_row, pair, opn, pair_front=None, pair_chase=None, is_router=None,
                    pair_cb=None, is_ranged_g=None, pair_ctx=None, pair_lord=None, is_melee_g=None):
@@ -850,7 +1223,7 @@ def _pick(lg, greedy):
     return lg.argmax(-1) if greedy else torch.distributions.Categorical(logits=lg).sample()
 
 
-def choose_orders(enc, fx, pointer, given=None, greedy=True, extra_pair=None, side=None, given_ap=None):
+def choose_orders(enc, fx, pointer, given=None, greedy=True, extra_pair=None, side=None, given_ap=None, given_pos=None):
     """(module doc) enc {cards [R, K, W], own [R, G, OWN]}; extra_pair [R, G, K, e] more pair columns (the probe's X).
     side - a SideHead (drill T0-2): for each g the approach of the pair (g, its pick) - + approach [R, G] (0 where no
     pick), side_logits [R, G, 3]; the walk is fed with the approach too (given_ap [R, G] with given: the teacher's)."""
@@ -957,6 +1330,23 @@ def choose_orders(enc, fx, pointer, given=None, greedy=True, extra_pair=None, si
     out = {"k": k_out, "fed": fed, "logits": lg_out, "head": head}
     if side is not None:
         out.update(approach=ap_out, side_logits=sl_out)
+    if (
+        getattr(fx, "pos_reposition_open", False)
+        and getattr(fx, "pos_feats", None) is not None
+        and getattr(fx, "pos_legal", None) is not None
+    ):
+        pos_lg = pointer.pos_logits(fx.pos_feats, fx.pos_legal)
+        pos_act = given_pos.to(dev).long() if given_pos is not None else _pick(pos_lg, greedy)
+        # Enforce at most 1 shielded melee unit advancing per battle per tick in slot order (even under given_pos!)
+        is_adv = pos_act == 4
+        if bool(is_adv.any()):
+            adv_seen = torch.zeros(R, dtype=torch.bool, device=dev)
+            pos_act = pos_act.clone()
+            for g in range(G):
+                dup = is_adv[:, g] & adv_seen
+                pos_act[:, g] = torch.where(dup, torch.zeros_like(pos_act[:, g]), pos_act[:, g])
+                adv_seen = adv_seen | (pos_act[:, g] == 4)
+        out.update(pos_action=pos_act, pos_logits=pos_lg, pos_legal=fx.pos_legal)
     return out
 
 
@@ -1180,6 +1570,13 @@ def pad_subtype_state(state_dict, module, prefix=""):
             if mk not in sd:
                 lay_nm, p_nm = sub_nm.split(".")
                 sd[mk] = getattr(getattr(ptr, lay_nm), p_nm).detach().clone()
+    if ptr is not None and hasattr(ptr, "pos_mlp1"):
+        for sub_nm in ("pos_mlp1.weight", "pos_mlp1.bias", "pos_mlp2.weight", "pos_mlp2.bias",
+                       "pos_mlp_out.weight", "pos_mlp_out.bias"):
+            mk = f"{prefix}ptr.{sub_nm}" if hasattr(module, "ptr") else f"{prefix}{sub_nm}"
+            if mk not in sd:
+                lay_nm, p_nm = sub_nm.split(".")
+                sd[mk] = getattr(getattr(ptr, lay_nm), p_nm).detach().clone()
     return sd
 
 
@@ -1265,10 +1662,10 @@ class TacticNet2(nn.Module):
         x = x or net_inputs(v)
         return self.enc(v.inp, v.command, x["cols"], x["own"], x["g_row"], x["g_on"])
 
-    def act(self, v, greedy=True, given=None):
+    def act(self, v, greedy=True, given=None, given_pos=None):
         """choose_orders on a View: {k, fed, logits, head} (module doc); given [R, G] rows - the walk fed with them (the
         teacher's choices: the update and the teacher-path read)."""
-        return choose_orders(self.encode(v), v.fx, self.ptr, given=given, greedy=greedy)
+        return choose_orders(self.encode(v), v.fx, self.ptr, given=given, greedy=greedy, given_pos=given_pos)
 
     def frozen(self):
         return list(self.enc.inp.analysis.parameters()) + list(self.enc.inp.squeeze.parameters())
@@ -1387,9 +1784,9 @@ class TacticNet3(nn.Module):
         x = x or net_inputs3(v)
         return self.enc(v.inp, v.command, x["cols"], x["own"], x["g_row"], x["g_on"], x["s2"])
 
-    def act(self, v, greedy=True, given=None, given_ap=None):
+    def act(self, v, greedy=True, given=None, given_ap=None, given_pos=None):
         return choose_orders(self.encode(v), v.fx, self.ptr, given=given, greedy=greedy, side=self.side,
-                             given_ap=given_ap)
+                             given_ap=given_ap, given_pos=given_pos)
 
     def frozen(self):
         return list(self.enc.inp.analysis.parameters()) + list(self.enc.inp.squeeze.parameters())
@@ -1397,7 +1794,8 @@ class TacticNet3(nn.Module):
     NEW = ("enc.own_ap.", "enc.side_rows.", "enc.subtype.", "enc.chase_row_lin.",
            "ptr.l1_ap.", "ptr.null_ap.", "ptr.l1_chase.", "ptr.chase_mlp1.", "ptr.chase_mlp2.",
            "ptr.chase_mlp_out.", "ptr.chase_bias", "ptr.ctx_mlp1.", "ptr.ctx_mlp2.", "ptr.ctx_mlp_out.",
-           "ptr.lord_mlp1.", "ptr.lord_mlp2.", "ptr.lord_mlp_out.", "side.")
+           "ptr.lord_mlp1.", "ptr.lord_mlp2.", "ptr.lord_mlp_out.",
+           "ptr.pos_mlp1.", "ptr.pos_mlp2.", "ptr.pos_mlp_out.", "side.")
 
     def load_state_dict(self, state_dict, strict=True, assign=False):
         return super().load_state_dict(pad_subtype_state(state_dict, self), strict=strict, assign=assign)

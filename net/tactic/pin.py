@@ -537,12 +537,18 @@ class NetPlayer:
         cause = torch.where(att, torch.where(cause.gather(1, kc), 1, 3), 0)
         self.last_tags = {"cause": cause, "u": torch.full_like(tgt, -1), "cell": cell(fx, tgt)}
         self.last = o
+        res = _out(v, fr, skill, tgt, side)
+        if "pos_action" in o:
+            res["pos_action"] = o["pos_action"]
+            res["pos_logits"] = o["pos_logits"]
         if "approach" not in o:
-            return _out(v, fr, skill, tgt, side)
+            return res
         ap = torch.where(att, o["approach"], torch.zeros_like(o["approach"]))
         side = torch.where(ap > OR.FRONT, ap, side)
         self.last_tags["approach"] = ap
-        return {**_out(v, fr, skill, tgt, side), "approach": ap}
+        res["side"] = side
+        res["approach"] = ap
+        return res
 
 
 PLAYERS = {"K": Keep, "T": Teacher, "D": lambda: Teacher(dumb="reach"), "D35": lambda: Teacher(dumb="d35"),

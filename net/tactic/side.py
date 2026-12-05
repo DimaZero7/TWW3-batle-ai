@@ -184,7 +184,7 @@ class Side:
 
     def __init__(self, player, hygiene=True, device="cpu", group=False, group_player=None, ranged_group=False,
                  escort_group=False, shooter_reeval=False, shooter_calm=False, contextual_open=False,
-                 ctx_reeval_s=10.0, lord_rescue_open=False):
+                 ctx_reeval_s=10.0, lord_rescue_open=False, pos_reposition_open=False):
         self.player, self.hygiene, self.device = player, hygiene, device
         self.group = bool(group)
         self.ranged_group = bool(ranged_group)
@@ -194,6 +194,7 @@ class Side:
         self.contextual_open = bool(contextual_open)
         self.ctx_reeval_s = float(ctx_reeval_s)
         self.lord_rescue_open = bool(lord_rescue_open)
+        self.pos_reposition_open = bool(pos_reposition_open)
         self._sh_los_blk = {}
         self.escort = None
         self.escort_order = None
@@ -509,14 +510,19 @@ class Side:
             self.tac.shape(*self.shape0)
             self._seed_deploy_frames(raw)
         lr_open = bool(getattr(self, "lord_rescue_open", False))
-        self.tac.step_hist(raw_full if lr_open else raw, self.tac.clock if now is None else float(now))
+        pos_open = bool(getattr(self, "pos_reposition_open", False))
+        self.tac.step_hist(raw_full if (lr_open or pos_open) else raw, self.tac.clock if now is None else float(now))
         self.tac._lord_rescue_open = lr_open
         self.tac._own_lord_raw = raw_full if lr_open else None
+        self.tac._pos_reposition_open = pos_open
+        self.tac._pos_full_raw = raw_full if pos_open else None
         try:
             self.tac.tick(raw, card, bounds, now=now, sim=sim)
         finally:
             self.tac._lord_rescue_open = False
             self.tac._own_lord_raw = None
+            self.tac._pos_reposition_open = False
+            self.tac._pos_full_raw = None
         return self.tac
 
     def _tick_group(self, raw, card, bounds, now, sim):
@@ -524,10 +530,11 @@ class Side:
         with per-shooter legality mask under self.rplayer."""
         hid = self.hidden(raw)
         lr_open = bool(getattr(self, "lord_rescue_open", False))
+        pos_open = bool(getattr(self, "pos_reposition_open", False))
         # Preserve exact legacy G2 visibility (`full_raw` reveals own lord ONLY when `self.group=True`!);
-        # `step_hist` & `_own_lord_raw` read unhidden `raw` separately when `lr_open=True`.
+        # `step_hist`, `_own_lord_raw` & `_pos_full_raw` read unhidden `raw` separately when active.
         full_raw = raw if self.group else hid
-        hist_raw = raw if (self.group or lr_open) else hid
+        hist_raw = raw if (self.group or lr_open or pos_open) else hid
         if not self.applied:
             self.applied = True
             on = self.groups0.on
@@ -548,11 +555,15 @@ class Side:
         self.tac.step_hist(hist_raw, now)
         self.tac._lord_rescue_open = lr_open
         self.tac._own_lord_raw = raw if lr_open else None
+        self.tac._pos_reposition_open = pos_open
+        self.tac._pos_full_raw = raw if pos_open else None
         try:
             self.tac.tick(hid, card, bounds, now=now, sim=sim, rows=self._rows(0))
         finally:
             self.tac._lord_rescue_open = False
             self.tac._own_lord_raw = None
+            self.tac._pos_reposition_open = False
+            self.tac._pos_full_raw = None
         if self.group:
             # his row: his group's own player (self.gplayer: its own driver state and recorder, the same network) - the
             # infantry's player, its records, labels, memories and random stream never see his row
@@ -615,6 +626,8 @@ class Side:
                 self.tac._ctx_prev_tgt = None
                 self.tac._ctx_prev_age = None
             self.tac._ctx_open = ctx_open
+            self.tac._pos_reposition_open = pos_open
+            self.tac._pos_full_raw = raw if pos_open else None
             self.tac.view_ranged = None
             self.tac.player = self.rplayer
             try:
@@ -625,12 +638,17 @@ class Side:
                 self.tac._ctx_prev_tgt = None
                 self.tac._ctx_prev_age = None
                 self.tac._ctx_open = False
+                self.tac._pos_reposition_open = False
+                self.tac._pos_full_raw = None
             if (self.shooter_calm or ctx_open) and saved_prev:
                 # Never drop to HOLD for 1 tick during re-evaluation when previous target is still legal!
                 # Reset `born = now` when shooter confirms KEEP so re-evaluation runs cleanly every `ctx_reeval_s`
                 # (10-15s) instead of thrashing every 5s tick!
+                # Skip restoring attack target if shooter just initiated or is in active MOVE_FRAME reposition transit!
                 for (bi, si), (sk, tg, sd, bn) in saved_prev.items():
                     r2 = bi * G + 2
+                    if float(self.tac.reposition_until[r2, si].item()) > now:
+                        continue
                     cur_tg = int(self.tac.tgt[r2, si].item())
                     if cur_tg < 0 and tg >= 0 and bool(u_leg[bi, si, tg].item()):
                         self.tac.skill[r2, si] = sk
