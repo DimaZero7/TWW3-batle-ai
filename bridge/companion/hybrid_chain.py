@@ -93,6 +93,8 @@ class HybridChain:
         self.axes = FR.Axes.of(r, self.side, self.bounds)
         # Always start from empty Groups so `OperativeNet` freely builds all live groups at t=0
         # (100% compatible with both `s2_positional_v2` BattlePlan and no-strategist starts!)
+        from net.common import battle_plan as BP
+        self.attacker = int(doc.get("attacker", 2))
         plan_b = self.plans.get(self.batch) if isinstance(self.plans, dict) else None
         verb_task = self.task
         if isinstance(plan_b, dict):
@@ -100,6 +102,10 @@ class HybridChain:
                 verb_task = str(plan_b["task"])
             elif plan_b.get("verb") in ("hold", "destroy"):
                 verb_task = str(plan_b["verb"])
+        if verb_task not in ("hold", "destroy"):
+            own_u = [u for u in doc["units"] if int(u.get("side", 0)) == self.own]
+            en_u = [u for u in doc["units"] if int(u.get("side", 0)) != self.own and int(u.get("side", 0)) > 0]
+            verb_task = BP.resolve_auto_task(self.attacker, own_u, en_u, self.P.units)
         self.verb = verb_task
         self.destroy = torch.tensor([verb_task == "destroy"], dtype=torch.bool, device=dev)
         self.order = HR.command_vec(self.destroy, dev)
@@ -165,6 +171,24 @@ class HybridChain:
         op_ms = 0.0
         if self.next_op is None or sec >= self.next_op:
             t0 = time.perf_counter()
+            # Live autonomy: if we are the battle attacker and started in `hold` (e.g. ranged poke),
+            # automatically switch to `destroy` if enemy refuses to advance and stays undamaged past 45s!
+            if self.verb == "hold" and getattr(self, "attacker", 2) == 1 and sec >= 45:
+                I = TR.I
+                s_n = r[0, :, I["side"]].round().long()
+                st_n = (r[0, :, I["alive"]] > 0) & ~(r[0, :, I["r"]] > 0)
+                own_st = st_n & (s_n == self.own)
+                en_st = st_n & (s_n != self.own) & (s_n > 0)
+                in_melee = bool((own_st & (r[0, :, I["m"]] > 0)).any().item())
+                if (not in_melee) and bool(own_st.any()) and bool(en_st.any()):
+                    en_hp = float(r[0, en_st, I["hp"]].mean().item())
+                    dx = r[0, own_st, I["x"]][:, None] - r[0, en_st, I["x"]][None, :]
+                    dz = r[0, own_st, I["z"]][:, None] - r[0, en_st, I["z"]][None, :]
+                    min_gap = float(torch.sqrt(dx * dx + dz * dz).min().item())
+                    if min_gap > 170.0 and en_hp > 0.96:
+                        self.verb = "destroy"
+                        self.destroy = torch.tensor([True], dtype=torch.bool, device=self.device)
+                        self.order = HR.command_vec(self.destroy, self.device)
             self.groups.drop_dead(r)
             inp = OIN.build(r, self.card, self.side, self.axes, self.groups, self.order, bounds=self.bounds, K=self.K)
             ctx = ONN.ctx_of(inp, r, self.axes, self.groups)
@@ -180,7 +204,10 @@ class HybridChain:
             new = o["new"]
             new.age = torch.where(new.on, new.age + self.every, new.age)
             task = o["task"] & live[:, None]
-            parcels, idx = self.engine.apply_operative(new, task, o["moved"], r)
+            parcels, idx = self.engine.apply_operative(
+                new, task, o["moved"], r,
+                card=self.card, prev_groups=self.groups, bounds=self.bounds, is_first=(self.op_step_idx == 1),
+            )
             if self.check and idx.numel():
                 errs = PC.check(r, parcels, OEN.field_dict(self.axes, None))
                 self.stats["parcels"] += len(errs)

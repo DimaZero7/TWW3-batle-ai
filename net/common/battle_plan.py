@@ -192,6 +192,52 @@ def _run_ms(p: Mapping[str, Any]) -> float:
     return float((p.get("speed") or {}).get("run") or 0.0)
 
 
+def _unit_cost(p: Mapping[str, Any]) -> float:
+    return float(p.get("cost") or p.get("multiplayer_cost") or 600.0)
+
+
+def resolve_auto_task(
+    attacker: int,
+    own_units: Sequence[Mapping[str, Any]],
+    enemy_units: Sequence[Mapping[str, Any]],
+    passports: Mapping[str, Any],
+) -> str:
+    """Autonomously choose 'hold' vs 'destroy' from battle role (`attacker`: 1=we attack, 2=we defend)
+    and player-visible ranged firepower potential (100% general, passport-only)."""
+    def _ranged_stats(units):
+        cnt, power, max_r, rngs = 0, 0.0, 0.0, []
+        for u in units:
+            p = _unit_passport(u, passports)
+            if _is_lord(u, p):
+                continue
+            rm = _range_m(p)
+            if str(p.get("caste") or "") == "missile_infantry" or rm > 0.0:
+                cnt += 1
+                power += _unit_cost(p)
+                if rm > max_r:
+                    max_r = rm
+                if rm > 0.0:
+                    rngs.append(rm)
+        eff_r = sorted(rngs)[len(rngs) // 2] if rngs else 0.0
+        return cnt, power, max_r, eff_r
+
+    o_cnt, o_pow, o_max, o_eff = _ranged_stats(own_units)
+    e_cnt, e_pow, e_max, _ = _ranged_stats(enemy_units)
+    we_attack = int(attacker) == 1
+
+    if not we_attack:
+        # We are DEFENDING: hold our position unless the enemy decisively outranges & outguns us from afar!
+        outranged = e_max >= max(LONG_RANGE_MIN_M, o_max + OUTRANGE_DIFF_M)
+        if outranged and (o_cnt < 2 or e_pow > 1.5 * max(o_pow, 1.0)):
+            return "destroy"
+        return "hold"
+
+    # We are ATTACKING: press the attack unless we have decisive long-range superiority (then poke/hold first)
+    if o_cnt >= 3 and o_max >= e_max + OUTRANGE_DIFF_M and o_pow >= 1.25 * max(e_pow, 1.0):
+        return "hold"
+    return "destroy"
+
+
 def assess_battle_plan(
     own_units: Sequence[Mapping[str, Any]],
     enemy_units: Sequence[Mapping[str, Any]],

@@ -38,7 +38,7 @@ param(
     [int]$LingerSeconds = 30,
     [ValidateSet('', 'ultra', 'ultrafull', 'low', 'lowfull')][string]$Graphics = '',
     [string]$Strategist = '',
-    [ValidateSet('hold', 'destroy')][string]$StrategistTask = 'hold',
+    [ValidateSet('auto', 'hold', 'destroy')][string]$StrategistTask = 'auto',
     [switch]$Chain,
     [string]$ChainOp = 'formula',
     [string]$ChainTactic = 'formula',

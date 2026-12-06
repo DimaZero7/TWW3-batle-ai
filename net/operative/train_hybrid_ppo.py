@@ -485,7 +485,10 @@ def play_hybrid_batch(
             stats["hold_groups"] += float((new.on & (new.verb == 1) & live[:, None]).sum())
 
             new.age = torch.where(new.on, new.age + every, new.age)
-            parcels, idx = engine.apply_operative(new, o["task"] & live[:, None], o["moved"], raw_t)
+            parcels, idx = engine.apply_operative(
+                new, o["task"] & live[:, None], o["moved"], raw_t,
+                card=card, prev_groups=groups, bounds=st.bounds, is_first=(op_step_idx == 1),
+            )
             if check_parcels and idx.numel():
                 errs = PC.check(raw_t, parcels, OEN.field_dict(axes, None))
                 stats["parcels"] += len(errs)
@@ -505,7 +508,10 @@ def play_hybrid_batch(
                 new_en = o_en["new"]
                 live_en = (~fin_now) & sp_mask_b & ctx_en.own.any(1)
                 new_en.age = torch.where(new_en.on, new_en.age + every, new_en.age)
-                engine_en.apply_operative(new_en, o_en["task"] & live_en[:, None], o_en["moved"], raw_t)
+                engine_en.apply_operative(
+                    new_en, o_en["task"] & live_en[:, None], o_en["moved"], raw_t,
+                    card=card, prev_groups=groups_en, bounds=st.bounds, is_first=(op_step_idx == 1),
+                )
                 groups_en = new_en
 
         if sec % t_every == 0:

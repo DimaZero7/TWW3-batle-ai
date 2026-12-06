@@ -321,8 +321,8 @@ def main(argv=None):
                              "'default' - net/config/strategist.json default, 'formula' or a strategist checkpoint, "
                              "greedy; answers the deployment document once a battle (bridge/companion/deploy.py); "
                              "a .json - the place switch: my infantry on the file's line (deploy.LinePlace)")
-    parser.add_argument("--strategist-task", choices=("hold", "destroy"), default="hold",
-                        help="the battle's task the strategist is given (no level above it yet)")
+    parser.add_argument("--strategist-task", choices=("auto", "hold", "destroy"), default="auto",
+                        help="battle task: 'auto' decides from attacker role & ranged potential, or force 'hold'/'destroy'")
     parser.add_argument("--chain", action="store_true",
                         help="our side under the chain operative -> tacticians -> unit network (bridge/companion/"
                              "chain.py): the operative every 15 s, the tacticians every 5 s, the unit network every "

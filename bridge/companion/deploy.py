@@ -28,7 +28,7 @@ from net.tactic import raw as TR
 DOC = "tww3_bai_nn_deploy.json"       # bridge/lua/apps/bridge/deploy_adapter.lua DOC_FILE, PLAN_FILE
 PLAN = "tww3_bai_nn_plan.txt"
 FORMAT = "tww3_bai_nn_plan 1"         # bridge/lua/apps/bridge/services.lua PLAN_FORMAT
-TASKS = ("hold", "destroy")
+TASKS = ("hold", "destroy", "auto")
 
 
 def plan_text(batch, places, think_ms=None):
@@ -1373,11 +1373,16 @@ class StrategistS1Branch(StrategistS3):
             plan_names = BP.S1_PLANS
         else:
             plan_names = BP.S2_PLANS
+        eff_task = (
+            BP.resolve_auto_task(doc.get("attacker", 2), own_all_units, enemy_all_units, self.P.units)
+            if self.task == "auto"
+            else self.task
+        )
         legal = S1B.legal_plans_for_names(
             plan_names, fd, G, mz,
-            own_keys=own_keys, en_keys=en_keys, passports=self.P.units, anchor_info=anc, task=self.task,
+            own_keys=own_keys, en_keys=en_keys, passports=self.P.units, anchor_info=anc, task=eff_task,
         )
-        feat_full = S1B.extract_s1_features(own_keys, en_keys, fd, G, mz, self.P.units, task=self.task, anchor_info=anc)
+        feat_full = S1B.extract_s1_features(own_keys, en_keys, fd, G, mz, self.P.units, task=eff_task, anchor_info=anc)
         feat = feat_full[:int(self.net.in_dim)]
 
         xt = torch.tensor(feat[None], dtype=torch.float32, device=self.device)
@@ -1387,7 +1392,7 @@ class StrategistS1Branch(StrategistS3):
         plan_name = plan_names[pick]
 
         cands = fd.get("cands") or []
-        pre_plan = BP.plan_from_s1_action(plan_name, own_all_units, enemy_all_units, self.P.units, task=self.task)
+        pre_plan = BP.plan_from_s1_action(plan_name, own_all_units, enemy_all_units, self.P.units, task=eff_task)
         if pre_plan.ridge_idx >= 0 and pre_plan.ridge_idx < len(cands) and bool(cands[pre_plan.ridge_idx].get("valid", False)):
             tok = cands[pre_plan.ridge_idx]
         else:
@@ -1412,7 +1417,7 @@ class StrategistS1Branch(StrategistS3):
         )
         escort_names = list(getattr(self, "_last_escort", []) or [])
         battle_plan = BP.plan_from_s1_action(
-            plan_name, own_all_units, enemy_all_units, self.P.units, task=self.task, escort_names=escort_names
+            plan_name, own_all_units, enemy_all_units, self.P.units, task=eff_task, escort_names=escort_names
         )
         if getattr(self, "_last_oblique_meta", None):
             battle_plan.oblique_ratio = float(self._last_oblique_meta.get("oblique_ratio", 0.0))
@@ -1449,7 +1454,7 @@ class StrategistS1Branch(StrategistS3):
         think_ms = (time.perf_counter() - t0) * 1000
         rows = [(nm, *sent[nm], p[2], p[3], p[0], p[1]) for nm, p in places.items()]
         record = {
-            "batch": doc["batch"], "who": f"{self.kind}:{self.who}", "task": self.task,
+            "batch": doc["batch"], "who": f"{self.kind}:{self.who}", "task": eff_task,
             "think_ms": round(think_ms, 1), "errors": errors,
             "pick": pick, "plan_name": plan_name, "candidate": battle_plan.doctrine,
             "logits": [round(float(v), 3) for v in logits.tolist()],
@@ -1462,7 +1467,7 @@ class StrategistS1Branch(StrategistS3):
                         "heading": round(float(tok["b"]), 2), "line": True}],
             "escort": escort_names,
             "battle_plan": self.chain_plan,
-            "verb": self.task, "pace": "any",
+            "verb": eff_task, "pace": "any",
             "places": {nm: [round(p[0], 2), round(p[1], 2), round(p[2], 4), round(p[3], 2)] for nm, p in places.items()},
             "sent": {nm: [round(v, 2) for v in xz] for nm, xz in sent.items()},
             "own": sum(1 for u in doc["units"] if int(u["side"]) == 1),

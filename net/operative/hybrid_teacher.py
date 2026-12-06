@@ -172,21 +172,30 @@ def _plan_battle(
         if r == "lord":
             lords_e = [e for e in foes if rl[e] == "lord"]
             d_el = float(np.hypot(*(pos[lords_e[0]] - c))) if lords_e else 1e9
-            if wavers or d_el <= 65.0:
-                seed = lords_e[0] if (lords_e and d_el <= 65.0) else _nearest(c, foes)
-                if seed is not None:
-                    v = pos[seed] - c
+            seed_l = lords_e[0] if lords_e else None
+            # Duel/intercept enemy lord when within 130m (or push when enemy army wavers), else stay safely 28m behind infantry!
+            if lords_e and d_el <= 130.0:
+                v = pos[seed_l] - c
+                vn = max(float(np.hypot(*v)), 1e-6)
+                goal = pos[seed_l] - v / vn * min(18.0, vn)
+                out.append((g, seed_l, goal, False, False, v_des))
+                continue
+            if wavers:
+                seed_w = seed_l or _nearest(c, foes)
+                if seed_w is not None:
+                    v = pos[seed_w] - c
                     vn = max(float(np.hypot(*v)), 1e-6)
-                    goal = pos[seed] - v / vn * min(20.0, vn)
-                    out.append((g, seed, goal, False, False, v_des))
+                    goal = pos[seed_w] - v / vn * min(22.0, vn)
+                    out.append((g, seed_w, goal, False, False, v_des))
                     continue
             lc = np.mean([pos[j] for j in mel_own], axis=0) if mel_own else me
-            goal = lc - f * 24.0
-            out.append((g, None, goal, False, False, v_hld))
+            goal = lc - f * 28.0
+            holds_l = float(np.hypot(*(goal - c))) < 28.0
+            out.append((g, seed_l, (None if holds_l else goal), holds_l, False, v_hld))
             continue
 
         if r in ("shooter", "sniper"):
-            # Target priority: close melee threat -> enemy snipers/shooters in reach+60m -> nearest non-lord
+            # Target priority: close melee threat -> enemy snipers/shooters in reach+70m -> nearest non-lord
             near_th = [e for _, e in sh_threats if float(np.hypot(*(pos[e] - c))) <= max(reach, 90.0)]
             r_cands = [e for e in en_ranged if float(np.hypot(*(pos[e] - c))) <= reach + 70.0]
             seed = (
@@ -195,22 +204,24 @@ def _plan_battle(
                 or _nearest(c, r_cands)
                 or _nearest(c, foes if wavers else en_no_lord)
             )
-            # Retreat behind own infantry if enemy melee closes <= 65m
-            close_me = [e for e in en_melee if float(np.hypot(*(pos[e] - c))) <= 65.0]
-            if close_me and float(c @ f) > back_f - 28.0:
-                goal = c + f * ((back_f - 32.0) - float(c @ f))
+            # Retreat straight back behind own infantry ONLY if enemy melee closes <= 70m
+            close_me = [e for e in en_melee if float(np.hypot(*(pos[e] - c))) <= 70.0]
+            if close_me and float(c @ f) > back_f - 30.0:
+                goal = c + f * ((back_f - 36.0) - float(c @ f))
                 out.append((g, seed, goal, False, True, v_hld))
                 continue
-            # Step forward into firing range if out of range, staying safely behind own front line
+            # Calm shooters: if ALREADY in firing range of any standing enemy, HOLD IN PLACE (zero aimless wandering!)
+            d_any_en = min((float(np.hypot(*(pos[e] - c))) for e in foes), default=1e9)
+            if reach > 0.0 and d_any_en <= reach - 12.0:
+                out.append((g, seed, None, True, True, v_hld))
+                continue
+            # Out of range: step straight forward in OWN lateral lane (never collapse sideways into another shooter group!)
             if seed is not None and reach > 0.0:
                 d_s = float(np.hypot(*(pos[seed] - c)))
                 if d_s > reach - 12.0:
-                    step_v = (pos[seed] - c) / max(d_s, 1e-6)
-                    gl = pos[seed] - step_v * (reach - 24.0)
-                    max_f = front_f - (12.0 if destroy else 22.0)
-                    if float(gl @ f) > max_f:
-                        gl = gl - f * (float(gl @ f) - max_f)
-                    if float(np.hypot(*(gl - c))) > 15.0:
+                    need_fwd = min(d_s - (reach - 24.0), max(0.0, (front_f - (14.0 if destroy else 24.0)) - float(c @ f)))
+                    if need_fwd > 24.0:
+                        gl = c + f * need_fwd
                         out.append((g, seed, gl, False, True, v_hld))
                         continue
             out.append((g, seed, None, True, True, v_hld))
