@@ -642,7 +642,7 @@ class Tacticians:
             self._count("ended_off_mask", idx, off)
         else:
             bind = None
-        lord_ok = None if bind is None else (bind & self.lord_ok[idx])
+        lord_ok = self.lord_ok[idx] if bool(self.lord_ok[idx].any()) else None
         ranged = self.ranged_row[idx]
         has_ranged = bool(ranged.any())
         ul_rgk = None

@@ -446,6 +446,7 @@ def play_hybrid_batch(
     check_parcels: bool = True,
     sp_op_net: Optional[ONN.OperativeNet] = None,
     sp_mask: Optional[torch.Tensor] = None,
+    win_bonus: float = 1.5,
 ) -> Tuple[Optional[Dict[str, Any]], Dict[str, Any]]:
     """Run one full multi-group hybrid battle batch in the simulator (1:1 with WH3 HybridChain!).
     Returns `(traj_batch, stats)` with proper `last_value` bootstrap on unfinished battles.
@@ -596,8 +597,9 @@ def play_hybrid_batch(
                 # Terminal bonus for battles that finished during this interval
                 just_fin = fin_now & ~term_paid
                 if bool(just_fin.any()):
-                    t_bon = torch.where(win_now, torch.ones(B, device=device),
-                                        torch.where(loss_now, -torch.ones(B, device=device), torch.zeros(B, device=device)))
+                    t_bon = torch.where(win_now, torch.full((B,), float(win_bonus), device=device),
+                                        torch.where(loss_now, torch.full((B,), -float(win_bonus), device=device),
+                                                    torch.zeros(B, device=device)))
                     pass_pen = (destroy & ~had_contact).float() * 0.20
                     r_acc = r_acc + just_fin.float() * (t_bon + 1.0 * cur_trade - pass_pen)
                     term_paid = term_paid | just_fin
@@ -738,6 +740,7 @@ def play_hybrid_batch(
             o_step = O.Orders(
                 torch.where(keep_mask, torch.full_like(o_step.kind, O.KEEP), o_step.kind),
                 o_step.x, o_step.z, o_step.target, o_step.run, o_step.ability, o_step.cast_target, o_step.face, o_step.width,
+                hold_fire=(None if o_step.hold_fire is None else o_step.hold_fire.clone()),
             )
 
     # Finalize last decision reward + PROPER bootstrap `last_value` on unfinished battles!
@@ -749,13 +752,15 @@ def play_hybrid_batch(
         r_acc = r_acc + live_last.float() * (2.0 * d_tr)
         just_fin = fin_end & ~term_paid
         if bool(just_fin.any()):
-            t_bon = torch.where(win_end, torch.ones(B, device=device),
-                                torch.where(loss_end, -torch.ones(B, device=device), torch.zeros(B, device=device)))
+            t_bon = torch.where(win_end, torch.full((B,), float(win_bonus), device=device),
+                                torch.where(loss_end, torch.full((B,), -float(win_bonus), device=device),
+                                            torch.zeros(B, device=device)))
             r_acc = r_acc + just_fin.float() * (t_bon + 1.0 * cur_trade)
             term_paid = term_paid | just_fin
-        # End-of-horizon trade shaping on unfinished battles + one-time passive penalty if `destroy` never made contact
-        unfin_end = (~term_paid) & valid_m[d]
-        r_acc = r_acc + unfin_end.float() * (0.5 * cur_trade)
+        # For full-battle horizons (>=420s), rely cleanly on V(s_T) bootstrap for unfinished battles (no artificial timer shaping)
+        if horizon_s < 420:
+            unfin_end = (~term_paid) & valid_m[d]
+            r_acc = r_acc + unfin_end.float() * (0.5 * cur_trade)
         pass_end = (~term_paid) & destroy & ~had_contact
         r_acc = r_acc - pass_end.float() * 0.20
         rew[d] = r_acc
@@ -780,6 +785,8 @@ def play_hybrid_batch(
                 "n": len(sel_o),
                 "trade": round(float(cur_trade[sel_o].mean().item()), 4),
                 "win": round(float(win_end[sel_o].float().mean().item()), 3),
+                "loss": round(float(loss_end[sel_o].float().mean().item()), 3),
+                "done": round(float(fin_end[sel_o].float().mean().item()), 3),
                 "contact": round(float(had_contact[sel_o].float().mean().item()), 3),
             }
     out_stats = {
@@ -1208,15 +1215,19 @@ def eval_suite(op_net, tac_net, P, device: str, *, n_battles: int = 8, per_side:
     opp_agg: Dict[str, Dict[str, float]] = {}
     for r in res_all:
         for onm, od in (r.get("by_opp") or {}).items():
-            a = opp_agg.setdefault(onm, {"n": 0, "trade": 0.0, "win": 0.0, "contact": 0.0})
+            a = opp_agg.setdefault(onm, {"n": 0, "trade": 0.0, "win": 0.0, "loss": 0.0, "done": 0.0, "contact": 0.0})
             a["n"] += od["n"]
             a["trade"] += od["trade"] * od["n"]
             a["win"] += od["win"] * od["n"]
+            a["loss"] += od.get("loss", 0.0) * od["n"]
+            a["done"] += od.get("done", 0.0) * od["n"]
             a["contact"] += od["contact"] * od["n"]
     for onm, a in opp_agg.items():
         nn = max(a["n"], 1)
         a["trade"] = round(a["trade"] / nn, 4)
         a["win"] = round(a["win"] / nn, 3)
+        a["loss"] = round(a["loss"] / nn, 3)
+        a["done"] = round(a["done"] / nn, 3)
         a["contact"] = round(a["contact"] / nn, 3)
     agg = {
         "trade_mean": round(float(np.mean([r["trade_mean"] for r in res_all])), 4),
@@ -1275,7 +1286,7 @@ def run_school(args):
         last_upd = upd
         ts = time.time()
         mname = TRAIN_MAPS[(upd - 1) % len(TRAIN_MAPS)]
-        per_side = 16 if (upd % 3 != 0) else 20
+        per_side = 20 if args.always_20 else (16 if (upd % 3 != 0) else 20)
         t_prob = max(0.0, tp_max * (1.0 - (upd - 1) / max(args.updates * 0.45, 1.0)))
         spec = build_stage4_batch(
             args.battles, per_side, mname, P, dev,
@@ -1367,23 +1378,36 @@ def run_ppo(args):
                 p.requires_grad_(False)
     opt_a = torch.optim.AdamW([p for p in op_net.parameters() if p.requires_grad], lr=args.lr, weight_decay=1e-4)
     opt_c = torch.optim.AdamW([p for p in critic.parameters() if p.requires_grad], lr=args.lr * 3.0, weight_decay=1e-4)
+    try:
+        torch._dynamo.config.suppress_errors = True
+    except Exception:
+        pass
     sim_step = sim_battle.stepper(dev, compile=(torch.device(dev).type == "cuda"))
 
     out_dir = Path(args.out)
+    if out_dir.name.lower() in {"hybrid_v1", "hybrid_v1_school", "hybrid_v2", "hybrid_v2_school", "o2_positional_v4"}:
+        raise ValueError(f"Refusing to overwrite protected Operative folder: {out_dir}")
     work_dir = Path(args.work)
     work_dir.mkdir(parents=True, exist_ok=True)
     log_p = work_dir / "ppo_log.jsonl"
     strat_pool = _load_strat_pool(args.strat_pool)
+    train_pool = strat_pool[0::2] if strat_pool else None
+    eval_pool = strat_pool[1::2] if strat_pool else None
+    eval_h = int(args.eval_horizon_s)
 
     t0 = time.time()
-    print(f"=== PHASE 2: FREE PPO (B={args.battles}, warmup={args.critic_warmup}, max {args.updates} upd / {args.minutes:.0f}m, lr={args.lr}, beta_kl={args.beta_kl}, opps={opp_pool}, sp={sp_frac:.2f} pool={[x[0] for x in sp_pool]}, strat_pool={len(strat_pool) if strat_pool else 0}) ===", flush=True)
-    base_ev = eval_suite(op_net, tac_net, P, dev, n_battles=args.eval_battles, per_side=20, horizon_s=240, sim_step=sim_step, compiled_b=args.battles, strat_pool=strat_pool)
-    print(f"  [PPO START BASELINE 20v20] {json.dumps({k: v for k, v in base_ev.items() if k != 'by_map'})}", flush=True)
-    best_score = base_ev["trade_mean"] + 0.35 * base_ev["win_rate"] - 0.05 * base_ev.get("sh_overlap", 0.0)
-    if not (out_dir / "final.pt").exists():
-        save_hybrid_ckpt(out_dir / "final.pt", op_net, critic, {"a": opt_a.state_dict(), "c": opt_c.state_dict()}, 0, {"phase": "ppo_init", "eval": base_ev})
+    print(f"=== PHASE 2: FREE PPO (B={args.battles}, H={args.horizon_s}s/eval={eval_h}s, warmup={args.critic_warmup}, max {args.updates} upd / {args.minutes:.0f}m, lr={args.lr}, beta_kl={args.beta_kl}, win_bonus={args.win_bonus}, opps={opp_pool}, sp={sp_frac:.2f} pool={[x[0] for x in sp_pool]}, strat_pool={len(strat_pool) if strat_pool else 0}) ===", flush=True)
+    if args.skip_start_eval:
+        best_score = float(args.base_score)
+        print(f"  [PPO SKIP START EVAL] using base_score={best_score:+.4f}", flush=True)
+    else:
+        base_ev = eval_suite(op_net, tac_net, P, dev, n_battles=args.eval_battles, per_side=20, horizon_s=eval_h, sim_step=sim_step, compiled_b=args.battles, strat_pool=eval_pool)
+        print(f"  [PPO START BASELINE 20v20 {eval_h}s] {json.dumps({k: v for k, v in base_ev.items() if k != 'by_map'})}", flush=True)
+        best_score = base_ev["trade_mean"] + 0.50 * (base_ev["win_rate"] - base_ev["loss_rate"]) - 0.03 * base_ev.get("sh_overlap", 0.0)
+        t0 = time.time()
 
     last_upd = 0
+    actor_updates = 0
     for upd in range(1, args.updates + 1):
         if args.minutes > 0 and (time.time() - t0) >= args.minutes * 60.0:
             break
@@ -1391,8 +1415,8 @@ def run_ppo(args):
         ts = time.time()
         critic_only = upd <= int(args.critic_warmup)
         mname = TRAIN_MAPS[(upd - 1) % len(TRAIN_MAPS)]
-        per_side = 16 if (upd % 3 != 0) else 20
-        use_pool_upd = strat_pool if (strat_pool and upd % 2 == 1) else None
+        per_side = 20 if args.always_20 else (16 if (upd % 3 != 0) else 20)
+        use_pool_upd = train_pool if (train_pool and upd % 2 == 1) else None
         spec = build_stage4_batch(
             args.battles, per_side, mname, P, dev, seed=5000 + seed_off + upd * 19,
             destroy_prob=-1.0, enemy_scripts_pool=opp_pool, pad_per_side=20, strat_pool=use_pool_upd,
@@ -1418,7 +1442,7 @@ def run_ppo(args):
             spec, op_net, critic, tac_net, P, dev,
             horizon_s=args.horizon_s, greedy=False, teacher_prob=0.0,
             keep_traj=True, sim_step=sim_step, check_parcels=False,
-            sp_op_net=sp_net_cur, sp_mask=sp_mask_cur,
+            sp_op_net=sp_net_cur, sp_mask=sp_mask_cur, win_bonus=args.win_bonus,
         )
         t_roll = time.time() - ts
         op_net.train(); critic.train()
@@ -1427,6 +1451,9 @@ def run_ppo(args):
             critic_only=critic_only, epochs=3, minibatch=args.minibatch,
             beta_kl=args.beta_kl, ent_coef=args.ent_coef, target_kl=args.target_kl,
         )
+        del traj
+        if not critic_only:
+            actor_updates += 1
         if torch.device(dev).type == "cuda":
             torch.cuda.empty_cache()
         row = {
@@ -1438,16 +1465,16 @@ def run_ppo(args):
         }
         with log_p.open("a", encoding="utf-8") as f:
             f.write(json.dumps(row) + "\n")
-        opp_s = " ".join(f"{k}:{v['trade']:+.2f}" for k, v in (rs.get("by_opp") or {}).items())
+        opp_s = " ".join(f"{k}:{v['win']:.2f}/{v.get('loss', 0.0):.2f}({v['trade']:+.2f})" for k, v in (rs.get("by_opp") or {}).items())
         print(
             f"  [{row['mode']:6s} {upd:3d} | {row['min']:5.1f}m] {mname:13s} {per_side:2d}v{per_side:2d} ({t_roll:.0f}+{row['upd_s']:.0f}s) | "
             f"pi={up['pi_loss']:+.4f} vl={up['v_loss']:.3f} ev={up['ev']:+.2f} kl_s={up['kl_school']:.4f} kl_o={up['kl_old_pc']:.4f} clp={up['clip']:.2f} | "
-            f"grp={rs['groups_mean']:.1f} ov={rs['sh_overlap']:.2f} tr={rs['trade_mean']:+.3f} ({opp_s}) mv={rs['moves_per_battle']:.1f} rf={rs['reforms_per_battle']:.1f}",
+            f"W/L={rs['win_rate']:.2f}/{rs['loss_rate']:.2f} grp={rs['groups_mean']:.1f} ov={rs['sh_overlap']:.2f} tr={rs['trade_mean']:+.3f} ({opp_s})",
             flush=True,
         )
-        if (not critic_only) and (upd % args.eval_every == 0 or upd == args.updates):
-            ev20 = eval_suite(op_net, tac_net, P, dev, n_battles=args.eval_battles, per_side=20, horizon_s=240, sim_step=sim_step, compiled_b=args.battles, strat_pool=strat_pool)
-            print(f"  [PPO EVAL 20v20 upd={upd}] {json.dumps({k: v for k, v in ev20.items() if k != 'by_map'})}", flush=True)
+        if actor_updates > 0 and (upd % args.eval_every == 0 or upd == args.updates):
+            ev20 = eval_suite(op_net, tac_net, P, dev, n_battles=args.eval_battles, per_side=20, horizon_s=eval_h, sim_step=sim_step, compiled_b=args.battles, strat_pool=eval_pool)
+            print(f"  [PPO EVAL 20v20 {eval_h}s upd={upd}] {json.dumps({k: v for k, v in ev20.items() if k != 'by_map'})}", flush=True)
             save_hybrid_ckpt(work_dir / "latest_ppo.pt", op_net, critic, {"a": opt_a.state_dict(), "c": opt_c.state_dict()}, upd, {"phase": "ppo", "eval": ev20})
             if sp_frac > 0.0:
                 m_snap = copy.deepcopy(op_net).eval()
@@ -1457,16 +1484,16 @@ def run_ppo(args):
                     sp_pool[1] = (f"live_u{upd}", m_snap)
                 else:
                     sp_pool.append((f"live_u{upd}", m_snap))
-            sc = ev20["trade_mean"] + 0.35 * ev20["win_rate"] - 0.05 * ev20.get("sh_overlap", 0.0) - 0.1 * ev20["parcel_errors"]
+            sc = ev20["trade_mean"] + 0.50 * (ev20["win_rate"] - ev20["loss_rate"]) - 0.03 * ev20.get("sh_overlap", 0.0) - 0.1 * ev20["parcel_errors"]
             if sc > best_score and ev20["parcel_errors"] == 0 and ev20["contact_rate"] >= 0.50:
                 best_score = sc
                 save_hybrid_ckpt(out_dir / "final.pt", op_net, critic, {"a": opt_a.state_dict(), "c": opt_c.state_dict()}, upd, {"phase": "ppo", "eval": ev20})
                 print(f"  -> NEW BEST HYBRID PPO saved to {out_dir / 'final.pt'} (score={sc:+.4f})", flush=True)
-    if last_upd > 0 and (last_upd % args.eval_every != 0):
-        ev20 = eval_suite(op_net, tac_net, P, dev, n_battles=args.eval_battles, per_side=20, horizon_s=240, sim_step=sim_step, compiled_b=args.battles, strat_pool=strat_pool)
-        print(f"  [PPO ROUND-END EVAL 20v20 upd={last_upd}] {json.dumps({k: v for k, v in ev20.items() if k != 'by_map'})}", flush=True)
+    if actor_updates > 0 and last_upd > 0 and (last_upd % args.eval_every != 0):
+        ev20 = eval_suite(op_net, tac_net, P, dev, n_battles=args.eval_battles, per_side=20, horizon_s=eval_h, sim_step=sim_step, compiled_b=args.battles, strat_pool=eval_pool)
+        print(f"  [PPO ROUND-END EVAL 20v20 {eval_h}s upd={last_upd}] {json.dumps({k: v for k, v in ev20.items() if k != 'by_map'})}", flush=True)
         save_hybrid_ckpt(work_dir / "latest_ppo.pt", op_net, critic, {"a": opt_a.state_dict(), "c": opt_c.state_dict()}, last_upd, {"phase": "ppo", "eval": ev20})
-        sc = ev20["trade_mean"] + 0.35 * ev20["win_rate"] - 0.05 * ev20.get("sh_overlap", 0.0) - 0.1 * ev20["parcel_errors"]
+        sc = ev20["trade_mean"] + 0.50 * (ev20["win_rate"] - ev20["loss_rate"]) - 0.03 * ev20.get("sh_overlap", 0.0) - 0.1 * ev20["parcel_errors"]
         if sc > best_score and ev20["parcel_errors"] == 0 and ev20["contact_rate"] >= 0.50:
             best_score = sc
             save_hybrid_ckpt(out_dir / "final.pt", op_net, critic, {"a": opt_a.state_dict(), "c": opt_c.state_dict()}, last_upd, {"phase": "ppo", "eval": ev20})
@@ -1525,6 +1552,10 @@ def main():
     ap.add_argument("--battles", type=int, default=16)
     ap.add_argument("--eval-battles", type=int, default=8)
     ap.add_argument("--horizon-s", type=int, default=240)
+    ap.add_argument("--eval-horizon-s", type=int, default=240)
+    ap.add_argument("--win-bonus", type=float, default=1.5)
+    ap.add_argument("--skip-start-eval", action="store_true")
+    ap.add_argument("--base-score", type=float, default=-1e9)
     ap.add_argument("--updates", type=int, default=60)
     ap.add_argument("--minutes", type=float, default=90.0)
     ap.add_argument("--critic-warmup", type=int, default=10)
@@ -1535,6 +1566,7 @@ def main():
     ap.add_argument("--target-kl", type=float, default=0.04)
     ap.add_argument("--eval-every", type=int, default=10)
     ap.add_argument("--freeze-comp", action="store_true")
+    ap.add_argument("--always-20", action="store_true")
     args = ap.parse_args()
 
     if args.cmd == "preflight":

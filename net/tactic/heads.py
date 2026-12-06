@@ -1359,7 +1359,8 @@ def choose_orders(enc, fx, pointer, given=None, greedy=True, extra_pair=None, si
         and getattr(fx, "pos_legal", None) is not None
     ):
         pos_lg = pointer.pos_logits(fx.pos_feats, fx.pos_legal)
-        pos_act = given_pos.to(dev).long() if given_pos is not None else _pick(pos_lg, greedy)
+        pos_raw = given_pos.to(dev).long() if given_pos is not None else _pick(pos_lg, greedy)
+        pos_act = pos_raw
         # Enforce at most 1 shielded melee unit advancing per battle per tick in slot order (even under given_pos!)
         is_adv = pos_act == 4
         if bool(is_adv.any()):
@@ -1369,7 +1370,7 @@ def choose_orders(enc, fx, pointer, given=None, greedy=True, extra_pair=None, si
                 dup = is_adv[:, g] & adv_seen
                 pos_act[:, g] = torch.where(dup, torch.zeros_like(pos_act[:, g]), pos_act[:, g])
                 adv_seen = adv_seen | (pos_act[:, g] == 4)
-        out.update(pos_action=pos_act, pos_logits=pos_lg, pos_legal=fx.pos_legal)
+        out.update(pos_action=pos_act, pos_action_raw=pos_raw, pos_logits=pos_lg, pos_legal=fx.pos_legal)
     return out
 
 

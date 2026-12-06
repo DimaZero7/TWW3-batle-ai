@@ -296,12 +296,12 @@ class Facts:
         # other own groups' units (stage 0: the anchor's infantry), never the anchored unit itself. bind: only the
         # enemies of its parcel's target mask are valid (lower.Tacticians module doc)
         self.ours = self.mine
+        if lord_ok is not None:         # (lord row whose parcel admits the enemy lord — works with or without anchor!)
+            self.valid = self.valid | (self.enemy & ~self.r & self.lord & lord_ok[:, None])
+        if ranged is not None:          # (ranged rows may target enemy lords when legal in the parcel target mask)
+            self.valid = self.valid | (self.enemy & ~self.r & self.lord & ranged[:, None])
         if bind is not None:
             self.ours = torch.where(bind[:, None], (who == RW.OWN_OTHER) & self.mask, self.mine)
-            if lord_ok is not None:     # (an anchored row whose parcel admits the enemy lord: its mask decides)
-                self.valid = self.valid | (self.enemy & ~self.r & self.lord & lord_ok[:, None])
-            if ranged is not None:       # (ranged rows may target enemy lords when legal in the parcel target mask)
-                self.valid = self.valid | (self.enemy & ~self.r & self.lord & ranged[:, None])
             self.valid = self.valid & (~bind[:, None] | (who == RW.ENEMY_TARGET))
         self.gap = geometry.rect_gap(self.s, self.f, self.b, self.front, self.depth)       # [R, K, K]
         self.dist = torch.sqrt((self.s[:, :, None] - self.s[:, None, :]) ** 2 + (self.f[:, :, None] - self.f[:, None, :]) ** 2)
