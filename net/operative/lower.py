@@ -786,10 +786,11 @@ class Tacticians:
             from net.tactic import heads as _HD
             S_pos_src = getattr(self, "_pos_full_raw", None)
             S_pos = S_pos_src[bi_idx] if S_pos_src is not None else S
-            # Check if battle b already has a standing G0 unit anchored on a tactical reposition (1-shield cap!)
-            g0_rows = bi_idx * self.G
+            # Check if battle b already has ANY standing non-ranged unit anchored on a tactical reposition (1-shield cap across ALL groups!)
             stand_pos = (S_pos[..., TR.I["alive"]] > 0) & ~(S_pos[..., TR.I["r"]] > 0) & ~(S_pos[..., TR.I["s"]] > 0)
-            already_adv_b = (self.reposition_on[g0_rows] & self.mine[g0_rows] & stand_pos).any(dim=1)
+            rep_all = (self.reposition_on & self.mine & (~self.ranged_row)[:, None]).view(self.B, self.G, self.N)
+            rep_any_b = rep_all[bi_idx].any(dim=1)
+            already_adv_b = (rep_any_b & stand_pos).any(dim=1)
             w_pos = OR.Walk(fx)
             has_open_tgt = torch.stack([w_pos.open(gg).any(dim=-1) for gg in range(fx.G)], dim=1)
             nav_all = getattr(self, "_pos_nav", None)

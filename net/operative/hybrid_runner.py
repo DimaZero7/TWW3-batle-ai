@@ -1,0 +1,209 @@
+"""Unified 3-level Hybrid Runner shared 1:1 by Simulator (`train_hybrid_ppo.py`) and WH3 Bridge (`HybridChain`).
+
+Architecture (05.12.2026 Hybrid School + Free PPO course):
+  - Level 2 (every 15 s): True multi-group `OperativeNet` (`operative_v1`, up to G=40 groups, dynamically builds &
+    re-forms groups, assigns form, seed target, turn, 32x32 cell, and verb in {destroy, hold}) with per-battle
+    Human Attention Cap (`max_changes=3` on t > 0, cyclic `g_order` to eliminate early-slot bias).
+  - Level 3 (every 5 s): Modern `s4_rl_p3` TacticNet (`PN.NetPlayer`) running simultaneously across ALL active groups
+    via `LW.Tacticians` (10s HP/MP history, `lord_rescue_open=True`, `pos_reposition_open=True`, per-group shooter
+    `legal_ranged` + LOS hysteresis + calm re-evaluation + `apply_blast_stop`, safe for both pure & mixed groups!).
+  - Level 4 (every 1 s): `SC.Unit(idle_face_infantry=True, no_shooter_stack=True, shooter_calm=True)` + `reissue.Gate`.
+"""
+from __future__ import annotations
+
+from typing import Any, Dict, List, Optional, Sequence, Tuple
+
+import torch
+
+from net.operative import cfg as ocfg
+from net.operative import env as OEN
+from net.operative import frame as FR
+from net.operative import groups as GR
+from net.operative import inputs as OIN
+from net.operative import lower as LW
+from net.operative import net as ONN
+from net.tactic import cfg as tcfg
+from net.tactic import decide as DC
+from net.tactic import parcel as PC
+from net.tactic import pin as PN
+from net.tactic import raw as TR
+from net.tactic import shootgrp as SG
+from net.tactic import side as TS
+from net.unit import scripts as SC
+
+HYBRID_VERBS_OPEN = ("destroy", "hold")
+HYBRID_MAX_CHANGES = 4
+
+
+def cyclic_g_order(step_idx: int, G: int) -> List[int]:
+    """Deterministic cyclic rotation over active slots [0..11] first so early melee slots never starve shooters/lord."""
+    span = min(int(G), 12)
+    off = (int(step_idx) * 3) % max(span, 1)
+    return [(off + i) % span for i in range(span)] + list(range(span, int(G)))
+
+
+def command_vec(destroy: torch.Tensor, device: str | torch.device) -> torch.Tensor:
+    """[B, 7] operative command vector (verb one-hot + pace 'any')."""
+    B = int(destroy.shape[0])
+    cmd = torch.zeros((B, len(DC.VERBS) + len(DC.PACES)), device=device)
+    i_des = DC.VERBS.index("destroy")
+    i_hld = DC.VERBS.index("hold")
+    i_any = len(DC.VERBS) + DC.PACES.index("any")
+    d_b = destroy.bool().to(device)
+    cmd[:, i_des] = d_b.float()
+    cmd[:, i_hld] = (~d_b).float()
+    cmd[:, i_any] = 1.0
+    return cmd
+
+
+class HybridTacticEngine:
+    """Drives `LW.Tacticians` with modern `s4_rl_p3` across ALL G dynamic groups (shared 1:1 by sim and WH3 bridge)."""
+
+    def __init__(
+        self,
+        B: int,
+        N: int,
+        G: int,
+        device: str | torch.device,
+        tac_net,
+        *,
+        greedy: bool = True,
+        nav_list: Optional[Sequence[Any]] = None,
+        own_side: int = 1,
+    ):
+        self.B, self.N, self.G = int(B), int(N), int(G)
+        self.device = device
+        self.own_side_val = int(own_side)
+        self.tac_net = tac_net
+        self.player = PN.NetPlayer(tac_net, greedy=greedy)
+        self.tac = LW.Tacticians(self.B, self.N, self.G, device, player=self.player, hygiene=True)
+        self.tac._pos_nav = list(nav_list) if nav_list is not None else None
+        self.lr_open = bool(getattr(tac_net, "lord_rescue_open", True))
+        self.pos_open = bool(getattr(tac_net, "pos_reposition_open", True))
+        self.ctx_open = bool(getattr(tac_net, "contextual_open", False))
+        self._sh_los_blk: Dict[Tuple[int, int], Tuple[int, float]] = {}
+
+    def apply_operative(self, groups: GR.Groups, task: torch.Tensor, moved: torch.Tensor, raw: torch.Tensor):
+        """Hand operative's group parcels to `Tacticians` (works for G=1..40)."""
+        return self.tac.apply(groups, task, moved, raw)
+
+    def tick_tactic(self, raw: torch.Tensor, card: torch.Tensor, bounds, now: float, sim=None):
+        """Run one 5-second tactic tick across ALL active dynamic groups with full `s4_rl_p3` role semantics."""
+        B, G, N = self.B, self.G, self.N
+        dev = self.device
+        I = TR.I
+
+        # 1. Update 10s observable (hp, mp) history ONCE per 5s tick
+        self.tac.step_hist(raw, now)
+
+        # 2. Identify own army & own missile infantry across all active groups
+        alive = raw[..., I["alive"]] > 0
+        own_side = raw[..., I["side"]].round().long() == self.own_side_val
+        own_all = own_side & alive
+        is_sh = own_all & SG.is_missile_infantry(card)
+        is_lord = own_all & (card[..., TS.LORD_CARD] > 0.5)
+
+        # 3. Assign per-row role semantics (`ranged_row` ONLY for pure shooter rows; `lord_ok` for lord rows)
+        mine_r = self.tac.mine & self.tac.active[:, None]                              # [B*G, N]
+        sh_r = is_sh[self.tac.bi]                                                      # [B*G, N]
+        lord_r = is_lord[self.tac.bi]                                                  # [B*G, N]
+        has_sh = (mine_r & sh_r).any(dim=1)
+        has_non_sh = (mine_r & ~sh_r).any(dim=1)
+        pure_ranged = has_sh & ~has_non_sh
+        mixed_ranged = has_sh & has_non_sh
+        self.tac.ranged_row[:] = pure_ranged
+        self.tac.lord_ok[:] = (mine_r & lord_r).any(dim=1)
+
+        # 4. Compute full-army physical shooter legality (`legal_ranged` + calm LOS hysteresis)
+        u_leg = None
+        saved_prev: Dict[Tuple[int, int], Tuple[int, int, int, float]] = {}
+        if bool(is_sh.any()):
+            u_leg, _ = SG.legal_ranged(
+                raw, card, is_sh, own_all,
+                cap_expendable=True, contextual_open=self.ctx_open,
+            )
+            u_leg = SG.apply_los_hysteresis(
+                u_leg, raw, card, self.tac, is_sh, own_all, now, self._sh_los_blk,
+                cap_expendable=True, contextual_open=self.ctx_open,
+            )
+            SG.unlock_shooter_reeval(
+                self.tac, raw, card, is_sh, u_leg, now,
+                calm=True, out_saved=saved_prev,
+                contextual_open=self.ctx_open, ctx_reeval_s=10.0,
+            )
+
+        # 5. Track active reposition count BEFORE tick so we can arbitrate <= 1 shield advance per battle
+        rep_before = (self.tac.reposition_on & self.tac.mine & (~pure_ranged)[:, None]).clone()
+
+        # 6. Tick ALL active groups via `Tacticians._tick_player` (pure melee, pure ranged, lord, and mixed!)
+        self.tac._lord_rescue_open = self.lr_open
+        self.tac._own_lord_raw = raw if self.lr_open else None
+        self.tac._pos_reposition_open = self.pos_open
+        self.tac._pos_full_raw = raw if self.pos_open else None
+        self.tac._ctx_open = self.ctx_open
+        try:
+            self.tac.tick(raw, card, bounds, now=now, sim=sim, unit_legal=u_leg)
+        finally:
+            self.tac._lord_rescue_open = False
+            self.tac._own_lord_raw = None
+            self.tac._pos_reposition_open = False
+            self.tac._pos_full_raw = None
+            self.tac._ctx_open = False
+
+        # 7. Cross-group arbitration: cap newly triggered non-ranged MOVE_FRAME (W3C shield advance) at <= 1 per battle!
+        if self.pos_open:
+            rep_after = self.tac.reposition_on & self.tac.mine & (~pure_ranged)[:, None]
+            new_shd = (rep_after & ~rep_before).view(B, G, N)
+            if bool((new_shd.sum(dim=(1, 2)) > 1).any()):
+                for b in range(B):
+                    pairs = new_shd[b].nonzero(as_tuple=False).tolist()
+                    if len(pairs) > 1:
+                        # Keep only the first newly triggered shield advance in battle b
+                        for g_i, s_i in pairs[1:]:
+                            r_i = b * G + g_i
+                            self.tac.reposition_on[r_i, s_i] = False
+                            self.tac.reposition_until[r_i, s_i] = -1e9
+                            self.tac.reposition_cd_until[r_i, s_i] = -1e9
+
+        # 8. Mixed-group shooter physical safety guard (if OperativeNet ever mixes melee + shooters in one group!)
+        if u_leg is not None and bool(mixed_ranged.any()):
+            for r_i in mixed_ranged.nonzero()[:, 0].tolist():
+                b = r_i // G
+                sh_in_r = (self.tac.mine[r_i] & is_sh[b]).nonzero()[:, 0].tolist()
+                for si in sh_in_r:
+                    tg = int(self.tac.tgt[r_i, si].item())
+                    if tg >= 0 and not bool(u_leg[b, si, tg].item()):
+                        self.tac.skill[r_i, si] = SC.HOLD
+                        self.tac.tgt[r_i, si] = -1
+
+        # 9. Restore previous legal target if calm re-evaluation returned HOLD (vectorized, zero per-shooter syncs!)
+        if u_leg is not None and saved_prev:
+            r_list, b_list, s_list, sk_list, tg_list, sd_list = [], [], [], [], [], []
+            for (bi, si), (sk, tg, sd, _bn) in saved_prev.items():
+                if tg < 0:
+                    continue
+                r_sh = SG._shooter_tac_row(self.tac, bi, si)
+                if r_sh < 0:
+                    continue
+                r_list.append(r_sh); b_list.append(bi); s_list.append(si)
+                sk_list.append(sk); tg_list.append(tg); sd_list.append(sd)
+            if r_list:
+                rt = torch.tensor(r_list, dtype=torch.long, device=dev)
+                bt = torch.tensor(b_list, dtype=torch.long, device=dev)
+                st_i = torch.tensor(s_list, dtype=torch.long, device=dev)
+                tgt_t = torch.tensor(tg_list, dtype=torch.long, device=dev)
+                ok = (self.tac.reposition_until[rt, st_i] <= now) & (self.tac.tgt[rt, st_i] < 0) & u_leg[bt, st_i, tgt_t]
+                if bool(ok.any()):
+                    rt_ok = rt[ok]; st_ok = st_i[ok]
+                    self.tac.skill[rt_ok, st_ok] = torch.tensor(sk_list, dtype=self.tac.skill.dtype, device=dev)[ok]
+                    self.tac.tgt[rt_ok, st_ok] = tgt_t[ok].to(self.tac.tgt.dtype)
+                    self.tac.side[rt_ok, st_ok] = torch.tensor(sd_list, dtype=self.tac.side.dtype, device=dev)[ok]
+                    self.tac.born[rt_ok, st_ok] = float(now)
+
+    def apply_blast_safety(self, out_orders, raw: torch.Tensor, card: torch.Tensor):
+        """1s blast friendly-fire safety across ALL groups owning shooters."""
+        own_all = (raw[..., TR.I["side"]].round().long() == self.own_side_val) & (raw[..., TR.I["alive"]] > 0)
+        is_sh = own_all & SG.is_missile_infantry(card)
+        if bool(is_sh.any()):
+            return SG.apply_blast_stop(out_orders, raw, card, is_sh, own_all, tac=self.tac)
+        return out_orders

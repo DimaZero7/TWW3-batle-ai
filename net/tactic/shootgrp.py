@@ -232,13 +232,12 @@ def apply_blast_stop(out, raw, card, shooters, own_all, tac=None):
     hf = torch.zeros_like(stop) if out.hold_fire is None else out.hold_fire.clone()
     out.hold_fire = hf | stop
     if tac is not None and bool(att_unsafe.any()):
-        # Also clear stale active attack order in Tacticians store so next tick knows order ended
+        # Clear stale active attack order in Tacticians store across whichever active group owns each unsafe shooter
         B, G, N = tac.B, tac.G, tac.N
-        if G >= 3:
-            r2 = torch.arange(B, device=stop.device) * G + 2
-            s_m = att_unsafe
-            tac.skill[r2] = torch.where(s_m, torch.full_like(tac.skill[r2], SC.HOLD), tac.skill[r2])
-            tac.tgt[r2] = torch.where(s_m, torch.full_like(tac.tgt[r2], -1), tac.tgt[r2])
+        s_m = att_unsafe[:, None, :].expand(B, G, N).reshape(B * G, N) & tac.mine & tac.active[:, None]
+        if bool(s_m.any()):
+            tac.skill = torch.where(s_m, torch.full_like(tac.skill, SC.HOLD), tac.skill)
+            tac.tgt = torch.where(s_m, torch.full_like(tac.tgt, -1), tac.tgt)
     return out
 
 
@@ -472,6 +471,18 @@ def _calm_target_scores(raw_b, card_b, shooter_i):
     return sc
 
 
+def _shooter_tac_row(tac, b, i):
+    """Find the active Tacticians row index `b * G + g` owning shooter slot `i` (works for both legacy G=3 g=2 and dynamic G=40)."""
+    G = tac.G
+    r_base = b * G
+    if G >= 3 and bool(tac.active[r_base + 2].item()) and bool(tac.mine[r_base + 2, i].item()):
+        return r_base + 2
+    col = tac.active[r_base:r_base + G] & tac.mine[r_base:r_base + G, i]
+    if bool(col.any()):
+        return r_base + int(col.nonzero()[0, 0].item())
+    return (r_base + 2) if G >= 3 else -1
+
+
 def apply_los_hysteresis(
     unit_legal,
     raw,
@@ -490,7 +501,7 @@ def apply_los_hysteresis(
     or drifted <= CALM_RANGE_HYST_M (12m) past range, keep it legal in `unit_legal` so 1-tick LOS flickers do not
     cause attack<->hold drops. NEVER restores targets masked out by cap_expendable / (a) small_lord /
     (b) direct-fire melee-FF / (c) shielded non-HP vs HP threat."""
-    if tac is None or tac.G < 3 or shooters is None or unit_legal is None or los_blk_state is None:
+    if tac is None or tac.G < 1 or shooters is None or unit_legal is None or los_blk_state is None:
         return unit_legal
     I = TR.I
     B, G = tac.B, tac.G
@@ -521,10 +532,13 @@ def apply_los_hysteresis(
     out = unit_legal
     cloned = False
     for b in range(B):
-        r2 = b * G + 2
         sh_sl = shooters[b].nonzero()[:, 0].tolist()
         for i in sh_sl:
             key = (b, i)
+            r2 = _shooter_tac_row(tac, b, i)
+            if r2 < 0:
+                los_blk_state.pop(key, None)
+                continue
             if int(tac.skill[r2, i].item()) != SC.ATTACK:
                 los_blk_state.pop(key, None)
                 continue
@@ -625,7 +639,7 @@ def unlock_shooter_reeval(
               new target score >= 1.35x current!
       - Records unlocked targets in `out_saved[(b, i)]` so caller restores them if TacticNet chooses KEEP
         (preventing 1-tick attack->hold->attack drops whenever a legal target exists!)."""
-    if tac is None or tac.G < 3 or shooters is None or unit_legal is None:
+    if tac is None or tac.G < 1 or shooters is None or unit_legal is None:
         return 0
     I = TR.I
     B, G = tac.B, tac.G
@@ -639,13 +653,15 @@ def unlock_shooter_reeval(
     hold_age_s = CALM_HOLD_S if calm else float(min_age_s)
     unlocked = 0
     for b in range(B):
-        r2 = b * G + 2
         sh_sl = shooters[b].nonzero()[:, 0].tolist()
         hp_b = hp_all[b] & ~exp_all[b]
         exp_b = exp_all[b]
         shld_b = shld_all[b]
         wav_b = wav_all[b]
         for i in sh_sl:
+            r2 = _shooter_tac_row(tac, b, i)
+            if r2 < 0:
+                continue
             if int(tac.skill[r2, i].item()) != SC.ATTACK:
                 continue
             t_cur = int(tac.tgt[r2, i].item())

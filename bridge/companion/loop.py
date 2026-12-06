@@ -259,6 +259,15 @@ def load_chain(op="formula", tactic="formula", unit=None, greedy=False, plans=No
                 op_full = str(_path(op_path))
                 op_ck = torch.load(op_full, map_location=device, weights_only=False)
                 op_kind = op_ck.get("kind")
+                if op_kind == OC.KIND:
+                    from bridge.companion.hybrid_chain import HybridChain
+                    op_net, _, _ = OC.restore(op_full, device)
+                    op_net.eval()
+                    tac_net.eval()
+                    return HybridChain(
+                        op_net, tac_net, op_greedy=greedy, tac_greedy=True,
+                        plans=plans, task=task, device=device,
+                    ), f"hybrid_v1: operative {op_kind} ({op_path}, greedy={greedy}, task={task}), tactic {path}, unit script"
                 if op_kind == O1B.KIND_O1_BRANCH:
                     op_net, _ = O1B.restore_o1_branch(op_full, device)
                 elif op_kind == O4.KIND_O4:

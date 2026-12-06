@@ -839,20 +839,43 @@ def pos_reposition_feats(
     # Map bounds & NavMap passability for actions 1..4
     in_bounds = torch.ones((M, G, POS_ACTIONS), dtype=torch.bool, device=dev)
     if bounds is not None:
-        lim = max(50.0, float(bounds) - 28.0)
-        in_bounds[:, :, 1:] = (tx[:, :, 1:].abs() <= lim) & (tz[:, :, 1:].abs() <= lim)
+        if torch.is_tensor(bounds):
+            lim_t = (bounds.to(dev).float() - 28.0).clamp(min=50.0)
+            if lim_t.ndim == 0:
+                lim_t = lim_t.view(1, 1, 1)
+            elif lim_t.numel() == M:
+                lim_t = lim_t.view(M, 1, 1)
+            else:
+                lim_t = lim_t.reshape(-1)[0].view(1, 1, 1)
+            in_bounds[:, :, 1:] = (tx[:, :, 1:].abs() <= lim_t) & (tz[:, :, 1:].abs() <= lim_t)
+        else:
+            lim = max(50.0, float(bounds) - 28.0)
+            in_bounds[:, :, 1:] = (tx[:, :, 1:].abs() <= lim) & (tz[:, :, 1:].abs() <= lim)
     if nav_list is not None:
-        for mi in range(M):
-            nv = nav_list[mi] if mi < len(nav_list) else None
-            if nv is None or not getattr(nv, "has_terrain", False):
-                continue
-            xs_c = tx[mi, :, 1:].detach().cpu().numpy().reshape(-1)
-            zs_c = tz[mi, :, 1:].detach().cpu().numpy().reshape(-1)
-            xm_c = (0.5 * (ux[mi, :, None] + tx[mi, :, 1:])).detach().cpu().numpy().reshape(-1)
-            zm_c = (0.5 * (uz[mi, :, None] + tz[mi, :, 1:])).detach().cpu().numpy().reshape(-1)
-            blk_c = nv.blocked_mask(xs_c, zs_c, r_m=6.0, margin=28.0) | nv.blocked_mask(xm_c, zm_c, r_m=6.0, margin=28.0)
-            blk_t = torch.from_numpy(blk_c.reshape(G, POS_ACTIONS - 1)).to(dev)
-            in_bounds[mi, :, 1:] = in_bounds[mi, :, 1:] & ~blk_t
+        # Fast path: when all non-None entries share a single NavMap object (standard training batch),
+        # run ONE batched blocked_mask call instead of M per-row GPU->CPU syncs!
+        uniq_nv = {id(nv): nv for nv in nav_list[:M] if nv is not None and getattr(nv, "has_terrain", False)}
+        if len(uniq_nv) == 1 and all(mi < len(nav_list) and nav_list[mi] is not None and getattr(nav_list[mi], "has_terrain", False) for mi in range(M)):
+            nv0 = next(iter(uniq_nv.values()))
+            xs_c = tx[:, :, 1:].detach().cpu().numpy().reshape(-1)
+            zs_c = tz[:, :, 1:].detach().cpu().numpy().reshape(-1)
+            xm_c = (0.5 * (ux[:, :, None] + tx[:, :, 1:])).detach().cpu().numpy().reshape(-1)
+            zm_c = (0.5 * (uz[:, :, None] + tz[:, :, 1:])).detach().cpu().numpy().reshape(-1)
+            blk_c = nv0.blocked_mask(xs_c, zs_c, r_m=6.0, margin=28.0) | nv0.blocked_mask(xm_c, zm_c, r_m=6.0, margin=28.0)
+            blk_t = torch.from_numpy(blk_c.reshape(M, G, POS_ACTIONS - 1)).to(dev)
+            in_bounds[:, :, 1:] = in_bounds[:, :, 1:] & ~blk_t
+        elif uniq_nv:
+            for mi in range(M):
+                nv = nav_list[mi] if mi < len(nav_list) else None
+                if nv is None or not getattr(nv, "has_terrain", False):
+                    continue
+                xs_c = tx[mi, :, 1:].detach().cpu().numpy().reshape(-1)
+                zs_c = tz[mi, :, 1:].detach().cpu().numpy().reshape(-1)
+                xm_c = (0.5 * (ux[mi, :, None] + tx[mi, :, 1:])).detach().cpu().numpy().reshape(-1)
+                zm_c = (0.5 * (uz[mi, :, None] + tz[mi, :, 1:])).detach().cpu().numpy().reshape(-1)
+                blk_c = nv.blocked_mask(xs_c, zs_c, r_m=6.0, margin=28.0) | nv.blocked_mask(xm_c, zm_c, r_m=6.0, margin=28.0)
+                blk_t = torch.from_numpy(blk_c.reshape(G, POS_ACTIONS - 1)).to(dev)
+                in_bounds[mi, :, 1:] = in_bounds[mi, :, 1:] & ~blk_t
 
     # Relative local coordinates (ds, df) from unit g to EVERY unit n in zone axes [M, G, N]
     ds_gn, df_gn = Z.local(
