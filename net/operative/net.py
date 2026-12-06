@@ -126,7 +126,7 @@ class Heads(nn.Module):
         self.turn = nn.Linear(W, S)
         self.turn_emb = nn.Embedding(S, W)
         self.where_core = nn.Linear(W, 64)
-        self.where_a = nn.Conv2d(64 + 2 + 2, 32, 3, padding=1)
+        self.where_a = nn.Conv2d(64 + 2 + 3, 32, 3, padding=1)  # +1 live placed-zones occupancy channel (0-init compatible!)
         self.join = nn.Linear(W, W)
         # the members' prior (a feature of the positions, learned scale): - distance to the group's centre so far / 100 m
         # for a group with members, a bias for an empty one; at the start 'join a group within join_m, else a new one'
@@ -459,8 +459,17 @@ def choose(enc, inp, ctx, heads, act=None, greedy=False, labels=None,
         other[:, g] = False
         fok = sep_ok(cx_, cz_, new, tgt, other, sep)
         cov = inp["cover"]
+        C_sz = int(c["cells"])
+        # Live occupancy map of ALL OTHER active/already-placed groups' zone cells (updated each group in the loop!)
+        # Gives OperativeNet eyes to see occupied cells and never stack shooter groups onto the same cell.
+        occ_flat = torch.zeros((B, C_sz * C_sz), dtype=cov.dtype, device=dev)
+        if bool(other.any()):
+            oc_idx = SP.cell_of(axes, new.cx, new.cz).clamp(0, C_sz * C_sz - 1)
+            occ_flat.scatter_add_(1, oc_idx, other.to(cov.dtype))
+        occ_map = occ_flat.clamp(max=1.0).view(B, C_sz, C_sz)
         extra = torch.stack([torch.einsum("bk,bkhw->bhw", sel.float(), cov),
-                             torch.einsum("bk,bkhw->bhw", trows.float(), cov)], 1).clamp(max=1.0)
+                             torch.einsum("bk,bkhw->bhw", trows.float(), cov),
+                             occ_map], 1).clamp(max=1.0)
         lw = heads.where(h, enc["map"], extra).masked_fill(~fok, NEG)
         cl = _pick(lw, None if A["cell"] is None else A["cell"][:, g], greedy)
         qc = None

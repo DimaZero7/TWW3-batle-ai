@@ -109,13 +109,21 @@ class HybridChain:
         self.verb = verb_task
         self.destroy = torch.tensor([verb_task == "destroy"], dtype=torch.bool, device=dev)
         self.order = HR.command_vec(self.destroy, dev)
-        self.groups = GR.Groups.empty(1, N, self.G, dev)
+        # True Strategist -> Operative handoff: seed initial live Groups directly from Strategist's deployment
+        # & BattlePlan so OperativeNet continues Strategist's plan via KEEP / MOVE / REFORM (zero t=0 scramble!).
+        self.groups = HR.strategist_to_groups(
+            r, self.card, self.G, self.own, self.destroy, plan_dicts=[plan_b],
+        )
         self.K = OEN.rows_of(N)
         self.op_step_idx = 0
 
         nav_map = NAV.load_nav_map(doc.get("map"))
         self.engine = HR.HybridTacticEngine(
             1, N, self.G, dev, self.tac_net, greedy=self.tac_greedy, nav_list=[nav_map],
+        )
+        # Apply Strategist's initial groups to Tacticians so any group OperativeNet chooses to KEEP is immediately active!
+        self.engine.apply_operative(
+            self.groups, self.groups.on.clone(), torch.zeros_like(self.groups.on), r, card=self.card,
         )
         side_n = r[..., TR.I["side"]].round().long() == self.own
         by_name = torch.tensor([[n.endswith("_lord") for n in self.names]], device=dev) & side_n

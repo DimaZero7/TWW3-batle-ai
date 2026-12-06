@@ -16,6 +16,7 @@ from typing import Any, Dict, List, Optional, Sequence, Tuple
 
 import torch
 
+from net.operative import army as AM
 from net.operative import cfg as ocfg
 from net.operative import env as OEN
 from net.operative import frame as FR
@@ -57,6 +58,141 @@ def command_vec(destroy: torch.Tensor, device: str | torch.device) -> torch.Tens
     return cmd
 
 
+def strategist_to_groups(
+    raw: torch.Tensor,
+    card: torch.Tensor,
+    G: int,
+    own_side: int,
+    destroy: torch.Tensor,
+    plan_dicts: Optional[Sequence[Optional[Dict[str, Any]]]] = None,
+) -> GR.Groups:
+    """True Strategist -> Operative handoff (shared 1:1 by sim & WH3 HybridChain, zero crutches!).
+
+    Translates Strategist's deployed unit positions & BattlePlan into live initial `Groups`
+    (left-to-right 2-3 unit infantry wings, reserve/anti pairs, separated shooter batteries, snipers, lord)
+    at their exact deployed `(cx, cz, heading)` with plan-consistent verbs (`OBLIQUE` strike wing vs refused wing,
+    `HOLD_CREST`/`REVERSE_SLOPE` hold, `ASSAULT` advance), so `OperativeNet` immediately sees Strategist's full
+    deployment in `inp['groups']` and continues it natively via `KEEP / MOVE / REFORM`."""
+    B, N, _ = raw.shape
+    dev = raw.device
+    I = TR.I
+    groups = GR.Groups.empty(B, N, G, dev)
+    v_des = DC.VERBS.index("destroy")
+    v_hld = DC.VERBS.index("hold")
+    p_any = DC.PACES.index("any")
+
+    alive = (raw[..., I["alive"]] > 0).cpu().numpy()
+    side_np = raw[..., I["side"]].round().long().cpu().numpy()
+    rout = (raw[..., I["r"]] > 0).cpu().numpy()
+    vis = (raw[..., I["vis"]] > 0).cpu().numpy()
+    xs = raw[..., I["x"]].float().cpu().numpy()
+    zs = raw[..., I["z"]].float().cpu().numpy()
+    bs = raw[..., I["b"]].float().cpu().numpy()
+    cards_np = card.float().cpu().numpy()
+    des_np = destroy.bool().cpu().numpy()
+
+    pref_sz = {"line": 3, "anti": 3, "shooter": 3, "sniper": 2, "art": 3, "fast": 2, "lord": 1}
+    max_sz = {"line": 4, "anti": 4, "shooter": 4, "sniper": 3, "art": 4, "fast": 2, "lord": 1}
+
+    for b in range(B):
+        own_sl = [i for i in range(N) if alive[b, i] and side_np[b, i] == own_side]
+        if not own_sl:
+            continue
+        en_sl = [i for i in range(N) if alive[b, i] and side_np[b, i] > 0 and side_np[b, i] != own_side and (not rout[b, i]) and vis[b, i]]
+        roles = AM.roles(cards_np[b])
+
+        ox = sum(float(xs[b, i]) for i in own_sl) / len(own_sl)
+        oz = sum(float(zs[b, i]) for i in own_sl) / len(own_sl)
+        if en_sl:
+            ex = sum(float(xs[b, i]) for i in en_sl) / len(en_sl)
+            ez = sum(float(zs[b, i]) for i in en_sl) / len(en_sl)
+            fx, fz = ex - ox, ez - oz
+            fn = max(math.hypot(fx, fz), 1e-6)
+            fx, fz = fx / fn, fz / fn
+        else:
+            fx, fz = (1.0, 0.0) if own_side == 1 else (-1.0, 0.0)
+        rx, rz = fz, -fx  # right lateral axis
+
+        def _lat(i: int) -> float:
+            return (float(xs[b, i]) - ox) * rx + (float(zs[b, i]) - oz) * rz
+
+        by_role: Dict[str, List[int]] = {}
+        for i in own_sl:
+            by_role.setdefault(roles[i], []).append(i)
+
+        plan_b = plan_dicts[b] if (plan_dicts is not None and b < len(plan_dicts)) else None
+        oblique_side = int(plan_b.get("oblique_side", 0)) if isinstance(plan_b, dict) else 0
+        doctrine = str(plan_b.get("doctrine", "")) if isinstance(plan_b, dict) else ""
+
+        # Build clean, spatially contiguous left-to-right groups preserving Strategist's exact layout
+        built: List[Tuple[str, List[int]]] = []
+        for r_nm in ("line", "anti", "shooter", "sniper", "art", "fast", "lord"):
+            us = sorted(by_role.get(r_nm, []), key=_lat)
+            if not us:
+                continue
+            k = pref_sz[r_nm]
+            i = 0
+            while i < len(us):
+                rem = len(us) - i
+                if rem <= max_sz[r_nm]:
+                    built.append((r_nm, us[i:]))
+                    break
+                if rem == k + 1 and max_sz[r_nm] >= k + 1:
+                    built.append((r_nm, us[i:i + k + 1]))
+                    break
+                built.append((r_nm, us[i:i + k]))
+                i += k
+
+        # Identify outer line wings for OBLIQUE doctrine continuity
+        line_gids = [gi for gi, (rn, _) in enumerate(built) if rn == "line"]
+        en_lords = [e for e in en_sl if roles[e] == "lord"]
+        en_no_lord = [e for e in en_sl if roles[e] != "lord"] or en_sl
+
+        for gi, (r_nm, sls) in enumerate(built[:G]):
+            mx = sum(float(xs[b, s]) for s in sls) / len(sls)
+            mz = sum(float(zs[b, s]) for s in sls) / len(sls)
+            s_sin = sum(math.sin(math.radians(float(bs[b, s]))) for s in sls) / len(sls)
+            s_cos = sum(math.cos(math.radians(float(bs[b, s]))) for s in sls) / len(sls)
+            mb = (math.degrees(math.atan2(s_sin, s_cos)) + 360.0) % 360.0
+
+            # Initial verb directly follows Strategist's battle task & OBLIQUE doctrine
+            if not bool(des_np[b]):
+                vb = v_hld
+            elif r_nm in ("shooter", "sniper", "art", "lord"):
+                vb = v_hld
+            elif oblique_side != 0 and len(line_gids) >= 2 and r_nm == "line":
+                # OBLIQUE_RIGHT (+1): right half strikes (`destroy`), refused left wing holds (`hold`)!
+                pos_idx = line_gids.index(gi)
+                is_strike = (pos_idx >= len(line_gids) // 2) if oblique_side > 0 else (pos_idx < (len(line_gids) + 1) // 2)
+                vb = v_des if is_strike else v_hld
+            else:
+                vb = v_des
+
+            # Nearest visible enemy seed (or enemy lord for our lord)
+            seed_e = -1
+            if r_nm == "lord" and en_lords:
+                seed_e = en_lords[0]
+            elif en_no_lord:
+                seed_e = min(en_no_lord, key=lambda e: math.hypot(float(xs[b, e]) - mx, float(zs[b, e]) - mz))
+
+            groups.on[b, gi] = True
+            for s in sls:
+                groups.member[b, s] = gi
+            groups.cx[b, gi] = mx
+            groups.cz[b, gi] = mz
+            groups.heading[b, gi] = mb
+            groups.line[b, gi] = r_nm in ("line", "shooter", "sniper")
+            groups.verb[b, gi] = vb
+            groups.pace[b, gi] = p_any
+            groups.n0[b, gi] = len(sls)
+            groups.age[b, gi] = 0.0
+            groups.seed[b, gi] = seed_e
+            if en_sl:
+                groups.target[b, gi, en_sl] = True
+
+    return groups
+
+
 class HybridTacticEngine:
     """Drives `LW.Tacticians` with modern `s4_rl_p3` across ALL G dynamic groups (shared 1:1 by sim and WH3 bridge)."""
 
@@ -96,139 +232,13 @@ class HybridTacticEngine:
         bounds=None,
         is_first: bool = False,
     ):
-        """Sanitize & hand operative's group parcels to `Tacticians` (1:1 shared by sim & WH3):
-          1. Strategist continuity on t=0 (`is_first`): pin `hold` groups (all groups on hold, shooters/lord on destroy)
-             to their exact deployed centroid & facing so Operative NEVER scrambles Strategist's deployment!
-          2. Calm shooters (t > 0): suppress pointless sideways cell shuffles when a shooter group is already in range
-             of a standing enemy and no enemy melee threatens it within 72 m.
-          3. Zero shooter stacking: de-overlap active shooter groups laterally (>= 44 m per unit) when two groups pick
-             the same coarse 64 m Operative grid cell.
-          4. Full target vision for pure-shooter & lord rows so `s4_rl_p3` ALWAYS sees Ratlings/Jezzails & Enemy Lord."""
-        task_eff = task.clone()
-        moved_eff = moved.clone()
-        I = TR.I
+        """Hand operative's group parcels to `Tacticians` (1:1 shared by sim & WH3, zero runtime crutches!).
+        Maintains the clean inter-level contract: Operative assigns group zones & maneuvers, while `s4_rl_p3`
+        on pure-shooter & lord rows always sees all standing visible enemies to apply its trained target priority
+        (enemy weapon teams / snipers and enemy lord)."""
+        parcels, idx = self.tac.apply(groups, task, moved, raw)
         if card is not None:
-            B, G, N = self.B, self.G, self.N
-            alive = raw[..., I["alive"]] > 0
-            side_n = raw[..., I["side"]].round().long()
-            own_all = (side_n == self.own_side_val) & alive
-            en_stand = (side_n != self.own_side_val) & (side_n > 0) & alive & ~(raw[..., I["r"]] > 0) & (raw[..., I["vis"]] > 0)
-            is_sh = own_all & SG.is_missile_infantry(card)
-            is_lord = own_all & (card[..., TS.LORD_CARD] > 0.5)
-            en_mel = en_stand & ~SG.is_missile_infantry(card) & ~(card[..., TS.LORD_CARD] > 0.5)
-            xs = raw[..., I["x"]].float()
-            zs = raw[..., I["z"]].float()
-            bs = raw[..., I["b"]].float()
-            rngs = raw[..., I["range"]].float()
-
-            for b in range(B):
-                own_b = own_all[b]
-                if not bool(own_b.any()):
-                    continue
-                ox = float(xs[b, own_b].mean().item())
-                oz = float(zs[b, own_b].mean().item())
-                en_b = en_stand[b]
-                if bool(en_b.any()):
-                    ex = float(xs[b, en_b].mean().item())
-                    ez = float(zs[b, en_b].mean().item())
-                    fx, fz = ex - ox, ez - oz
-                    fn = max(math.hypot(fx, fz), 1e-6)
-                    fx, fz = fx / fn, fz / fn
-                else:
-                    fx, fz = (1.0, 0.0) if self.own_side_val == 1 else (-1.0, 0.0)
-                rx, rz = fz, -fx  # right lateral axis
-
-                sh_groups = []
-                for g in range(G):
-                    if not bool(groups.on[b, g]):
-                        continue
-                    mem = (groups.member[b] == g) & own_b
-                    n_mem = int(mem.sum().item())
-                    if n_mem == 0:
-                        continue
-                    pure_sh_g = bool(is_sh[b, mem].all().item())
-                    mx = float(xs[b, mem].mean().item())
-                    mz = float(zs[b, mem].mean().item())
-
-                    # 1. t=0 Strategist continuity: pin every `hold` group (verb==1) to exact deployed centroid & facing!
-                    if is_first and int(groups.verb[b, g].item()) == 1:
-                        rad = bs[b, mem] * (math.pi / 180.0)
-                        mb = (math.degrees(math.atan2(float(rad.sin().mean().item()), float(rad.cos().mean().item()))) + 360.0) % 360.0
-                        groups.cx[b, g] = mx
-                        groups.cz[b, g] = mz
-                        groups.heading[b, g] = mb
-
-                    # 2. Calm shooters (t > 0): suppress aimless sideways shuffles while safely in firing range
-                    if (not is_first) and pure_sh_g and prev_groups is not None and bool(task_eff[b, g]) and bool(moved_eff[b, g]) and bool(prev_groups.on[b, g]):
-                        min_reach = float(rngs[b, mem].min().item())
-                        in_rng = False
-                        if bool(en_b.any()) and min_reach > 10.0:
-                            dx_e = xs[b, mem, None] - xs[b, None, en_b]
-                            dz_e = zs[b, mem, None] - zs[b, None, en_b]
-                            d_en_min = float(torch.sqrt(dx_e * dx_e + dz_e * dz_e).min().item())
-                            in_rng = d_en_min <= (min_reach - 10.0)
-                        mel_safe = True
-                        if bool(en_mel[b].any()):
-                            dx_m = xs[b, mem, None] - xs[b, None, en_mel[b]]
-                            dz_m = zs[b, mem, None] - zs[b, None, en_mel[b]]
-                            mel_safe = float(torch.sqrt(dx_m * dx_m + dz_m * dz_m).min().item()) > 72.0
-                        old_cx = float(prev_groups.cx[b, g].item())
-                        old_cz = float(prev_groups.cz[b, g].item())
-                        new_cx = float(groups.cx[b, g].item())
-                        new_cz = float(groups.cz[b, g].item())
-                        dfwd = (new_cx - old_cx) * fx + (new_cz - old_cz) * fz
-                        if in_rng and mel_safe and dfwd >= -25.0:
-                            groups.cx[b, g] = old_cx
-                            groups.cz[b, g] = old_cz
-                            groups.heading[b, g] = prev_groups.heading[b, g]
-                            task_eff[b, g] = False
-                            moved_eff[b, g] = False
-
-                    if pure_sh_g:
-                        mem_lat = (mx - ox) * rx + (mz - oz) * rz
-                        cx_g = float(groups.cx[b, g].item())
-                        cz_g = float(groups.cz[b, g].item())
-                        fwd_g = (cx_g - ox) * fx + (cz_g - oz) * fz
-                        lat_g = (cx_g - ox) * rx + (cz_g - oz) * rz
-                        half_span = 0.5 * n_mem * 44.0
-                        sh_groups.append([mem_lat, g, fwd_g, lat_g, half_span, cx_g, cz_g])
-
-                # 3. Zero shooter stacking: de-overlap active shooter groups along the firing line!
-                if len(sh_groups) >= 2:
-                    sh_groups.sort(key=lambda it: it[0])  # preserve left-to-right member order (no crossing!)
-                    if bounds is None:
-                        lim = 460.0
-                    elif torch.is_tensor(bounds):
-                        lim = max(80.0, float(bounds[b].item() if bounds.ndim > 0 else bounds.item()) - 42.0)
-                    else:
-                        lim = max(80.0, float(bounds) - 42.0)
-                    # Two-pass symmetric lateral spread for groups at similar depth (< 36 m)
-                    for _ in range(3):
-                        changed = False
-                        for i in range(len(sh_groups) - 1):
-                            a, c_it = sh_groups[i], sh_groups[i + 1]
-                            if abs(a[2] - c_it[2]) < 36.0:
-                                min_gap = a[4] + c_it[4]
-                                gap = c_it[3] - a[3]
-                                if gap < min_gap:
-                                    push = 0.5 * (min_gap - gap) + 1.0
-                                    a[3] -= push
-                                    c_it[3] += push
-                                    changed = True
-                        if not changed:
-                            break
-                    for _, g, fwd_g, lat_g, _, old_x, old_z in sh_groups:
-                        nx = max(-lim, min(lim, ox + fwd_g * fx + lat_g * rx))
-                        nz = max(-lim, min(lim, oz + fwd_g * fz + lat_g * rz))
-                        if math.hypot(nx - old_x, nz - old_z) > 4.0:
-                            groups.cx[b, g] = nx
-                            groups.cz[b, g] = nz
-                            task_eff[b, g] = True
-
-        parcels, idx = self.tac.apply(groups, task_eff, moved_eff, raw)
-
-        # 4. Full battlefield target vision for pure-shooter & lord rows (never blind s4_rl_p3 to Ratlings or Enemy Lord!)
-        if card is not None:
+            I = TR.I
             alive = raw[..., I["alive"]] > 0
             side_n = raw[..., I["side"]].round().long()
             own_all = (side_n == self.own_side_val) & alive
@@ -243,7 +253,6 @@ class HybridTacticEngine:
             widen = pure_sh_r | lord_r
             if bool(widen.any()):
                 self.tac.target[widen] = en_vis[self.tac.bi[widen]]
-
         return parcels, idx
 
     def tick_tactic(self, raw: torch.Tensor, card: torch.Tensor, bounds, now: float, sim=None):

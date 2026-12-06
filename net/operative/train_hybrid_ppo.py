@@ -156,18 +156,48 @@ def build_stage4_batch(
     enemy_scripts_pool: Sequence[str] = ("ai_like", "human", "nearest"),
     fixed_destroy: Optional[bool] = None,
     pad_per_side: Optional[int] = None,
+    strat_pool: Optional[List[Dict[str, Any]]] = None,
 ) -> Dict[str, Any]:
     """Build a diverse, cost-balanced Stage-4 battle batch (10v10..20v20) on `map_name`.
+    When `strat_pool` is provided, samples REAL `s2_positional_v2` deployed starts & BattlePlans!
     When `pad_per_side` is fixed (e.g. 20), tensor shape `(B, 2*pad_per_side)` stays constant so
     `torch.compile` compiles ONCE across all army sizes!"""
     rng = random.Random(seed)
     armies = []
     destroy_list = []
     en_scripts = []
+    plans_list: List[Optional[Dict[str, Any]]] = []
     bids = []
     facs = ("wh_main_emp_empire", "wh2_main_skv_skaven")
 
+    pool_m = None
+    if strat_pool:
+        pool_m = [e for e in strat_pool if e.get("map") == map_name and int(e.get("per_side", 0)) == int(per_side)]
+        if not pool_m:
+            pool_m = [e for e in strat_pool if e.get("map") == map_name]
+        if pool_m and fixed_destroy is not None:
+            want = "destroy" if fixed_destroy else "hold"
+            pool_t = [e for e in pool_m if str(e.get("plan", {}).get("task", "")) == want]
+            if pool_t:
+                pool_m = pool_t
+
     for b in range(B):
+        if pool_m:
+            ent = pool_m[(seed * 7 + b) % len(pool_m)]
+            army_b = copy.deepcopy(ent["army"])
+            army_b["sides"] = {int(k): v for k, v in army_b["sides"].items()}
+            plan_b = copy.deepcopy(ent["plan"])
+            des = bool(fixed_destroy) if fixed_destroy is not None else (plan_b.get("task") == "destroy")
+            if fixed_destroy is not None:
+                army_b["attacker"] = 1 if des else 2
+                plan_b["task"] = "destroy" if des else "hold"
+            armies.append(army_b)
+            plans_list.append(plan_b)
+            destroy_list.append(des)
+            en_scripts.append(enemy_scripts_pool[b % len(enemy_scripts_pool)])
+            bids.append(700_000 + seed * 100 + b)
+            continue
+
         own_fac = facs[b % 2] if (b % 3 != 2) else rng.choice(facs)
         en_fac = facs[1 - (b % 2)] if (b % 3 != 2) else rng.choice(facs)
         u1, c1 = _sample_side_units(own_fac, per_side, rng, P, side_sign=-1.0)
@@ -182,7 +212,6 @@ def build_stage4_batch(
         if fixed_destroy is not None:
             des = bool(fixed_destroy)
         elif destroy_prob < 0.0:
-            # Strict deterministic 50/50 split PER OPPONENT in `enemy_scripts_pool`!
             des = ((b // max(len(enemy_scripts_pool), 1)) % 2 == 0)
         else:
             des = (rng.random() < destroy_prob)
@@ -195,6 +224,7 @@ def build_stage4_batch(
         })
         destroy_list.append(des)
         en_scripts.append(enemy_scripts_pool[b % len(enemy_scripts_pool)])
+        plans_list.append(None)
         bids.append(700_000 + seed * 100 + b)
 
     ps_eff = int(pad_per_side) if pad_per_side is not None else int(per_side)
@@ -213,7 +243,117 @@ def build_stage4_batch(
         "map_name": map_name,
         "nav_list": [nav_m] * B,
         "armies": armies,
+        "plans": plans_list,
     }
+
+
+def build_strategist_pool(
+    out_path: str,
+    strat_ckpt: str = "weights/strategist/s2_positional_v2/final.pt",
+    n_per_map: int = 64,
+    seed: int = 2026,
+) -> List[Dict[str, Any]]:
+    """Pre-deploy `n_per_map` diverse Stage-4 battles per map using REAL `s2_positional_v2` (auto task!),
+    saving exact deployed Side-1 coordinates & BattlePlans for 1:1 Strategist->Operative training."""
+    from bridge.companion import deploy as DEP
+    P = load_params()
+    strat = DEP.StrategistS1Branch(strat_ckpt, task="auto", device="cpu")
+    entries = []
+    t0 = time.time()
+    for mi, mname in enumerate(TRAIN_MAPS):
+        meta = json.loads((Path("sim/maps") / mname / "meta.json").read_text(encoding="utf-8"))
+        zs = meta.get("game_deployment_zones") or []
+        if len(zs) >= 2:
+            z_west, z_east = (zs[0], zs[1]) if float(zs[0]["x"]) <= float(zs[1]["x"]) else (zs[1], zs[0])
+            oz = {"x": float(z_west["x"]), "z": float(z_west["z"]), "b": float(z_west["bearing_deg"]),
+                  "front": float(z_west.get("width", z_west.get("front", 416.0))), "depth": float(z_west.get("depth", 176.0))}
+            ez = {"x": float(z_east["x"]), "z": float(z_east["z"]), "b": float(z_east["bearing_deg"]),
+                  "front": float(z_east.get("width", z_east.get("front", 416.0))), "depth": float(z_east.get("depth", 176.0))}
+        else:
+            oz = {"x": -184.0, "z": 0.0, "b": 90.0, "front": 416.0, "depth": 176.0}
+            ez = {"x": 184.0, "z": 0.0, "b": 270.0, "front": 416.0, "depth": 176.0}
+        rng = random.Random(seed + mi * 997)
+        facs = ("wh_main_emp_empire", "wh2_main_skv_skaven")
+        for bi in range(n_per_map):
+            ps = 16 if (bi % 2 == 0) else 20
+            # Alternate attacker (1, 1, 2, 2) so both 16v16 and 20v20 get exact 50/50 attack & defend!
+            attacker = 1 if ((bi // 2) % 2 == 0) else 2
+            own_fac = facs[bi % 2] if (bi % 3 != 2) else rng.choice(facs)
+            en_fac = facs[1 - (bi % 2)] if (bi % 3 != 2) else rng.choice(facs)
+            u1, c1 = _sample_side_units(own_fac, ps, rng, P, side_sign=-1.0)
+            best_u2, best_diff = None, 1e9
+            for _ in range(5):
+                u2, c2 = _sample_side_units(en_fac, ps, rng, P, side_sign=1.0)
+                if abs(c1 - c2) < best_diff:
+                    best_diff = abs(c1 - c2)
+                    best_u2 = u2
+                    if best_diff <= 0.08 * max(c1, 1):
+                        break
+            units_doc = []
+            for j, u in enumerate(u1):
+                nm = "own_lord" if j == 0 else f"own_u_{j:02d}"
+                men_j = int(u.get("men", P.units[u["key"]].get("men", 1 if j == 0 else 120)))
+                units_doc.append({
+                    "n": nm, "key": u["key"], "side": 1,
+                    "x": float(u["x"]), "z": float(u["z"]), "b": float(u["b"]),
+                    "men": men_j, "w": float(u["width"]),
+                })
+            for j, u in enumerate(best_u2):
+                nm = "enemy_lord" if j == 0 else f"enemy_u_{j:02d}"
+                men_j = int(u.get("men", P.units[u["key"]].get("men", 1 if j == 0 else 120)))
+                units_doc.append({
+                    "n": nm, "key": u["key"], "side": 2,
+                    "x": float(u["x"]), "z": float(u["z"]), "b": float(u["b"]),
+                    "men": men_j, "w": float(u["width"]),
+                })
+            doc = {
+                "batch": f"sp_{mname}_{bi}",
+                "map": mname,
+                "attacker": attacker,
+                "factions": {"1": own_fac, "2": en_fac},
+                "zones": {"own": oz, "enemy": ez},
+                "units": units_doc,
+            }
+            _, rec = strat.decide(doc)
+            places = rec["places"]
+            u1_dep = []
+            for j, u in enumerate(u1):
+                nm = "own_lord" if j == 0 else f"own_u_{j:02d}"
+                u_c = dict(u)
+                if nm in places:
+                    px, pz, pb, pw = places[nm]
+                    u_c["x"] = round(float(px), 2)
+                    u_c["z"] = round(float(pz), 2)
+                    u_c["b"] = round(float(pb), 2)
+                    u_c["width"] = round(float(pw), 2)
+                u1_dep.append(u_c)
+            entries.append({
+                "map": mname,
+                "per_side": ps,
+                "attacker": attacker,
+                "plan": rec["battle_plan"],
+                "plan_name": rec.get("plan_name", ""),
+                "army": {
+                    "attacker": attacker,
+                    "sides": {
+                        1: {"faction": own_fac, "units": u1_dep, "ai": False, "skirmish": False},
+                        2: {"faction": en_fac, "units": best_u2, "ai": True, "skirmish": False},
+                    },
+                },
+            })
+        print(f"  [STRAT POOL] {mname}: {n_per_map} real s2_positional_v2 starts built ({time.time()-t0:.1f}s)", flush=True)
+    out_p = Path(out_path)
+    out_p.parent.mkdir(parents=True, exist_ok=True)
+    out_p.write_text(json.dumps(entries), encoding="utf-8")
+    docs_cnt: Dict[str, int] = {}
+    task_cnt: Dict[str, int] = {}
+    for e in entries:
+        pn = str(e.get("plan_name") or e["plan"].get("doctrine", "?"))
+        docs_cnt[pn] = docs_cnt.get(pn, 0) + 1
+        tk = str(e["plan"].get("task", "?"))
+        task_cnt[tk] = task_cnt.get(tk, 0) + 1
+    print(f"=== STRAT POOL SAVED -> {out_p} ({len(entries)} starts, {time.time()-t0:.1f}s) | plans={docs_cnt} | auto_tasks={task_cnt} ===", flush=True)
+    return entries
 
 
 def _battle_done_and_winner(st: S.State) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
@@ -271,6 +411,21 @@ def _enemy_shooter_breached(raw: torch.Tensor, card: torch.Tensor, dist_m: float
     d = torch.sqrt((x[:, :, None] - x[:, None, :]) ** 2 + (z[:, :, None] - z[:, None, :]) ** 2)
     hit = (own_mel[:, :, None] & en_sh[:, None, :] & (d <= dist_m)).any(dim=(1, 2))
     return hit.float()
+
+
+def _shooter_overlap(raw: torch.Tensor, card: torch.Tensor, dist_m: float = 30.0) -> torch.Tensor:
+    """[B] float: count of overlapping standing own shooter pairs closer than `dist_m` (models WH3 firing-line collision)."""
+    I = TR.I
+    B, N, _ = raw.shape
+    side = raw[..., I["side"]].round().long()
+    stand = (raw[..., I["alive"]] > 0) & ~(raw[..., I["r"]] > 0) & ~(raw[..., I["s"]] > 0)
+    own_sh = stand & (side == 1) & SG.is_missile_infantry(card)
+    x = raw[..., I["x"]].float()
+    z = raw[..., I["z"]].float()
+    d = torch.sqrt((x[:, :, None] - x[:, None, :]) ** 2 + (z[:, :, None] - z[:, None, :]) ** 2)
+    tri = torch.triu(torch.ones((N, N), dtype=torch.bool, device=raw.device), diagonal=1)[None]
+    ov = (own_sh[:, :, None] & own_sh[:, None, :] & tri & (d < dist_m)).sum(dim=(1, 2))
+    return ov.float()
 
 
 @torch.no_grad()
@@ -385,6 +540,7 @@ def play_hybrid_batch(
         "decisions": 0, "reforms": 0.0, "moves": 0.0, "keeps": 0.0,
         "groups_on": 0.0, "parcels": 0, "parcel_errors": 0,
         "destroy_groups": 0.0, "hold_groups": 0.0, "orders_given": 0,
+        "sh_overlap": 0.0,
         "ent": {h: 0.0 for h in ONN.HEADS}, "n_choices": 0.0,
     }
 
@@ -401,6 +557,16 @@ def play_hybrid_batch(
         if axes is None:
             axes = FR.Axes.of(raw_t, side_t, st.bounds)
             prev_gap = _min_front_gap(raw_t)
+            # True Strategist -> Operative handoff: seed initial Groups from Strategist's deployment & BattlePlan
+            # (identical 1:1 to WH3 HybridChain.start(), zero t=0 scramble!)
+            groups = HR.strategist_to_groups(raw_t, card, G, 1, destroy, plan_dicts=batch_spec.get("plans"))
+            engine.apply_operative(groups, groups.on.clone(), torch.zeros_like(groups.on), raw_t, card=card)
+            if use_sp:
+                axes_en = FR.Axes.of(raw_t, side2_t, st.bounds)
+                groups_en = HR.strategist_to_groups(raw_t, card, G, 2, ~destroy)
+                engine_en.apply_operative(
+                    groups_en, groups_en.on & sp_mask_b[:, None], torch.zeros_like(groups_en.on), raw_t, card=card,
+                )
 
         # Track real melee contact
         own_m = (raw_t[..., TR.I["side"]].round().long() == 1) & (raw_t[..., TR.I["alive"]] > 0) & (raw_t[..., TR.I["m"]] > 0)
@@ -417,11 +583,15 @@ def play_hybrid_batch(
                 cur_gap = _min_front_gap(raw_t)
                 gap_prog = ((prev_gap - cur_gap) / 100.0).clamp(-1.0, 1.0)
                 prev_gap = cur_gap
+                sh_ov = _shooter_overlap(raw_t, card, dist_m=20.0)
+                sh_ov_hard = _shooter_overlap(raw_t, card, dist_m=16.0)
                 live_prev = valid_m[d] & ~term_paid
-                # Pure battle outcome reward (NO heuristic sh_br/en_sh_br hacks that made shooters park 300m away!)
+                stats["sh_overlap"] += float((sh_ov * live_prev.float()).sum().item())
+                # Pure battle outcome + gentle physical shooter-stacking penalty (<16m model-in-model, keeps trade dominant!)
                 r_acc = r_acc + live_prev.float() * (
                     2.0 * d_tr
                     + 0.02 * gap_prog * (destroy & ~had_contact).float()
+                    - 0.008 * sh_ov_hard.clamp(max=2.0)
                 )
                 # Terminal bonus for battles that finished during this interval
                 just_fin = fin_now & ~term_paid
@@ -474,7 +644,13 @@ def play_hybrid_batch(
             paid_ref = o["reformed"] & live[:, None]
             far = ((new.cx - groups.cx) ** 2 + (new.cz - groups.cz) ** 2) >= (move_m ** 2)
             paid_mv = o["task"] & o["moved"] & far & live[:, None]
-            r_acc = r_acc - 0.002 * paid_ref.sum(1).float() - 0.0005 * paid_mv.sum(1).float()
+            # Physical volley-loss cost when repositioning pure-shooter groups unnecessarily
+            is_sh_u = SG.is_missile_infantry(card)
+            mem_b = (new.member[:, None, :] == torch.arange(G, device=device)[None, :, None])
+            mem_cnt = mem_b.float().sum(2).clamp(min=1.0)
+            sh_grp = new.on & ((mem_b & is_sh_u[:, None, :]).float().sum(2) >= 0.5 * mem_cnt)
+            paid_sh_mv = o["task"] & o["moved"] & sh_grp & live[:, None]
+            r_acc = r_acc - 0.002 * paid_ref.sum(1).float() - 0.0005 * paid_mv.sum(1).float() - 0.0015 * paid_sh_mv.sum(1).float()
 
             stats["decisions"] += int(live.sum())
             stats["reforms"] += float(paid_ref.sum())
@@ -619,6 +795,7 @@ def play_hybrid_batch(
         "destroy_grp_share": round(stats["destroy_groups"] / max(stats["groups_on"], 1.0), 3),
         "moves_per_battle": round(stats["moves"] / B, 2),
         "reforms_per_battle": round(stats["reforms"] / B, 2),
+        "sh_overlap": round(stats["sh_overlap"] / max(n_dec, 1), 3),
         "orders_per_unit_min": round(float(units.gate.per_minute(own_mask).mean().item()), 2),
         "parcel_errors": stats["parcel_errors"],
         "reward_mean": round(float(rew[:D].sum().item()) / B, 4),
@@ -1006,7 +1183,7 @@ def run_preflight(tac_ckpt: str, device: str = "cpu") -> Dict[str, Any]:
 
 
 @torch.no_grad()
-def eval_suite(op_net, tac_net, P, device: str, *, n_battles: int = 8, per_side: int = 20, horizon_s: int = 240, seed: int = 88001, sim_step=None, compiled_b: int = 0) -> Dict[str, Any]:
+def eval_suite(op_net, tac_net, P, device: str, *, n_battles: int = 8, per_side: int = 20, horizon_s: int = 240, seed: int = 88001, sim_step=None, compiled_b: int = 0, strat_pool=None) -> Dict[str, Any]:
     """Evaluate policy on held-out 20v20 battles across `brt_hills_01` + `ksl_plains_01`, strict 50/50 `destroy`/`hold`.
     When `n_battles // 2 == compiled_b` and `sim_step is not None`, reuses compiled `sim_step` (128 battles in ~2.5 min!)."""
     if op_net is not None:
@@ -1018,7 +1195,8 @@ def eval_suite(op_net, tac_net, P, device: str, *, n_battles: int = 8, per_side:
     for mi, mname in enumerate(("brt_hills_01", "ksl_plains_01")):
         spec = build_stage4_batch(
             per_map, per_side, mname, P, device, seed=seed + mi * 17,
-            destroy_prob=-1.0, enemy_scripts_pool=("human", "human", "nearest", "ai_like"), pad_per_side=20,
+            destroy_prob=-1.0, enemy_scripts_pool=("human", "human", "nearest", "ai_like"),
+            pad_per_side=20, strat_pool=strat_pool,
         )
         _, st_m = play_hybrid_batch(
             spec, op_net, None, tac_net, P, device,
@@ -1049,11 +1227,21 @@ def eval_suite(op_net, tac_net, P, device: str, *, n_battles: int = 8, per_side:
         "destroy_grp_share": round(float(np.mean([r["destroy_grp_share"] for r in res_all])), 3),
         "moves_per_battle": round(float(np.mean([r["moves_per_battle"] for r in res_all])), 2),
         "reforms_per_battle": round(float(np.mean([r["reforms_per_battle"] for r in res_all])), 2),
+        "sh_overlap": round(float(np.mean([r.get("sh_overlap", 0.0) for r in res_all])), 3),
         "parcel_errors": sum(r["parcel_errors"] for r in res_all),
         "by_opp": opp_agg,
         "by_map": {"brt_hills_01": res_all[0], "ksl_plains_01": res_all[1]},
     }
     return agg
+
+
+def _load_strat_pool(path_str: Optional[str]) -> Optional[List[Dict[str, Any]]]:
+    if not path_str:
+        return None
+    p = Path(path_str)
+    if not p.exists():
+        raise FileNotFoundError(f"Strategist pool not found: {p}")
+    return json.loads(p.read_text(encoding="utf-8"))
 
 
 def run_school(args):
@@ -1064,6 +1252,7 @@ def run_school(args):
     critic = ONN.OperativeCritic().to(dev)
     if args.init:
         op_net, critic, _ = OC.restore(args.init, dev)
+    strat_pool = _load_strat_pool(args.strat_pool)
 
     params = [p for p in op_net.parameters() if p.requires_grad] + [p for p in critic.parameters() if p.requires_grad]
     opt = torch.optim.AdamW(params, lr=args.lr, weight_decay=1e-4)
@@ -1078,7 +1267,7 @@ def run_school(args):
     best_score = -1e9
     seed_off = int(args.seed_offset)
     tp_max = float(args.t_prob_max)
-    print(f"=== PHASE 1: SCHOOL (max {args.updates} updates / {args.minutes:.0f} min, B={args.battles}, H={args.horizon_s}s, tp_max={tp_max:.2f}) ===", flush=True)
+    print(f"=== PHASE 1: SCHOOL (max {args.updates} updates / {args.minutes:.0f} min, B={args.battles}, H={args.horizon_s}s, tp_max={tp_max:.2f}, strat_pool={len(strat_pool) if strat_pool else 0}) ===", flush=True)
     last_upd = 0
     for upd in range(1, args.updates + 1):
         if args.minutes > 0 and (time.time() - t0) >= args.minutes * 60.0:
@@ -1087,11 +1276,10 @@ def run_school(args):
         ts = time.time()
         mname = TRAIN_MAPS[(upd - 1) % len(TRAIN_MAPS)]
         per_side = 16 if (upd % 3 != 0) else 20
-        # DAgger schedule: start tp_max teacher trajectories -> decay smoothly to 0% (100% own trajectories!)
         t_prob = max(0.0, tp_max * (1.0 - (upd - 1) / max(args.updates * 0.45, 1.0)))
         spec = build_stage4_batch(
             args.battles, per_side, mname, P, dev,
-            seed=1000 + seed_off + upd * 13, destroy_prob=-1.0, pad_per_side=20,
+            seed=1000 + seed_off + upd * 13, destroy_prob=-1.0, pad_per_side=20, strat_pool=strat_pool,
         )
         op_net.eval(); critic.eval()
         traj, rs = play_hybrid_batch(
@@ -1116,24 +1304,23 @@ def run_school(args):
         print(
             f"  [SCH {upd:3d} | {row['min']:5.1f}m] {mname:13s} {per_side:2d}v{per_side:2d} tp={t_prob:.2f} | "
             f"tl={us['teach_loss']:.3f} ev={us['ev']:+.2f} ag(k={ag.get('keep')} c={ag.get('comp')} cl={ag.get('cell')} v={ag.get('verb')}) | "
-            f"grp={rs['groups_mean']:.1f} tr={rs['trade_mean']:+.3f} w={rs['win_rate']:.2f} mv={rs['moves_per_battle']:.1f} err={rs['parcel_errors']}",
+            f"grp={rs['groups_mean']:.1f} tr={rs['trade_mean']:+.3f} ov={rs['sh_overlap']:.2f} mv={rs['moves_per_battle']:.1f} err={rs['parcel_errors']}",
             flush=True,
         )
         if upd % args.eval_every == 0 or upd == args.updates:
-            ev20 = eval_suite(op_net, tac_net, P, dev, n_battles=args.eval_battles, per_side=20, horizon_s=240, sim_step=sim_step, compiled_b=args.battles)
+            ev20 = eval_suite(op_net, tac_net, P, dev, n_battles=args.eval_battles, per_side=20, horizon_s=240, sim_step=sim_step, compiled_b=args.battles, strat_pool=strat_pool)
             print(f"  [SCH EVAL 20v20 upd={upd}] {json.dumps({k: v for k, v in ev20.items() if k != 'by_map'})}", flush=True)
-            sc = ev20["trade_mean"] + 0.3 * ev20["win_rate"] - 0.1 * ev20["parcel_errors"]
+            sc = ev20["trade_mean"] + 0.3 * ev20["win_rate"] - 0.05 * ev20["sh_overlap"] - 0.1 * ev20["parcel_errors"]
             save_hybrid_ckpt(work_dir / "latest_school.pt", op_net, critic, opt.state_dict(), upd, {"phase": "school", "eval": ev20})
             if sc > best_score and ev20["parcel_errors"] == 0:
                 best_score = sc
                 save_hybrid_ckpt(out_dir / "final.pt", op_net, critic, opt.state_dict(), upd, {"phase": "school", "eval": ev20})
                 print(f"  -> NEW BEST SCHOOL saved to {out_dir / 'final.pt'} (score={sc:+.4f})", flush=True)
-    # Always run round-end eval & save latest_school.pt
     if last_upd > 0 and (last_upd % args.eval_every != 0):
-        ev20 = eval_suite(op_net, tac_net, P, dev, n_battles=args.eval_battles, per_side=20, horizon_s=240, sim_step=sim_step, compiled_b=args.battles)
+        ev20 = eval_suite(op_net, tac_net, P, dev, n_battles=args.eval_battles, per_side=20, horizon_s=240, sim_step=sim_step, compiled_b=args.battles, strat_pool=strat_pool)
         print(f"  [SCH ROUND-END EVAL 20v20 upd={last_upd}] {json.dumps({k: v for k, v in ev20.items() if k != 'by_map'})}", flush=True)
         save_hybrid_ckpt(work_dir / "latest_school.pt", op_net, critic, opt.state_dict(), last_upd, {"phase": "school", "eval": ev20})
-        sc = ev20["trade_mean"] + 0.3 * ev20["win_rate"] - 0.1 * ev20["parcel_errors"]
+        sc = ev20["trade_mean"] + 0.3 * ev20["win_rate"] - 0.05 * ev20["sh_overlap"] - 0.1 * ev20["parcel_errors"]
         if sc > best_score and ev20["parcel_errors"] == 0:
             best_score = sc
             save_hybrid_ckpt(out_dir / "final.pt", op_net, critic, opt.state_dict(), last_upd, {"phase": "school", "eval": ev20})
@@ -1186,12 +1373,13 @@ def run_ppo(args):
     work_dir = Path(args.work)
     work_dir.mkdir(parents=True, exist_ok=True)
     log_p = work_dir / "ppo_log.jsonl"
+    strat_pool = _load_strat_pool(args.strat_pool)
 
     t0 = time.time()
-    print(f"=== PHASE 2: FREE PPO (B={args.battles}, warmup={args.critic_warmup}, max {args.updates} upd / {args.minutes:.0f}m, lr={args.lr}, beta_kl={args.beta_kl}, opps={opp_pool}, sp={sp_frac:.2f} pool={[x[0] for x in sp_pool]}) ===", flush=True)
-    base_ev = eval_suite(op_net, tac_net, P, dev, n_battles=args.eval_battles, per_side=20, horizon_s=240, sim_step=sim_step, compiled_b=args.battles)
+    print(f"=== PHASE 2: FREE PPO (B={args.battles}, warmup={args.critic_warmup}, max {args.updates} upd / {args.minutes:.0f}m, lr={args.lr}, beta_kl={args.beta_kl}, opps={opp_pool}, sp={sp_frac:.2f} pool={[x[0] for x in sp_pool]}, strat_pool={len(strat_pool) if strat_pool else 0}) ===", flush=True)
+    base_ev = eval_suite(op_net, tac_net, P, dev, n_battles=args.eval_battles, per_side=20, horizon_s=240, sim_step=sim_step, compiled_b=args.battles, strat_pool=strat_pool)
     print(f"  [PPO START BASELINE 20v20] {json.dumps({k: v for k, v in base_ev.items() if k != 'by_map'})}", flush=True)
-    best_score = base_ev["trade_mean"] + 0.35 * base_ev["win_rate"]
+    best_score = base_ev["trade_mean"] + 0.35 * base_ev["win_rate"] - 0.05 * base_ev.get("sh_overlap", 0.0)
     if not (out_dir / "final.pt").exists():
         save_hybrid_ckpt(out_dir / "final.pt", op_net, critic, {"a": opt_a.state_dict(), "c": opt_c.state_dict()}, 0, {"phase": "ppo_init", "eval": base_ev})
 
@@ -1204,11 +1392,12 @@ def run_ppo(args):
         critic_only = upd <= int(args.critic_warmup)
         mname = TRAIN_MAPS[(upd - 1) % len(TRAIN_MAPS)]
         per_side = 16 if (upd % 3 != 0) else 20
+        use_pool_upd = strat_pool if (strat_pool and upd % 2 == 1) else None
         spec = build_stage4_batch(
             args.battles, per_side, mname, P, dev, seed=5000 + seed_off + upd * 19,
-            destroy_prob=-1.0, enemy_scripts_pool=opp_pool, pad_per_side=20,
+            destroy_prob=-1.0, enemy_scripts_pool=opp_pool, pad_per_side=20, strat_pool=use_pool_upd,
         )
-        # Assign Side-2 Self-Play to `round(B * sp_frac)` battles cleanly (exact 50/50 destroy/hold!)
+        # Assign Side-2 Self-Play to `round(B * sp_frac)` battles cleanly
         sp_net_cur = None
         sp_mask_cur = None
         n_sp = 0
@@ -1218,9 +1407,10 @@ def run_ppo(args):
             for idx_sp, bi in enumerate(range(args.battles - n_sp, args.battles)):
                 sp_mask_cur[bi] = True
                 spec["enemy_scripts"][bi] = "selfplay"
-                des_sp = (idx_sp % 2 == 0)
-                spec["destroy"][bi] = des_sp
-                spec["st"].attacker[bi] = 1 if des_sp else 2
+                if not use_pool_upd:
+                    des_sp = (idx_sp % 2 == 0)
+                    spec["destroy"][bi] = des_sp
+                    spec["st"].attacker[bi] = 1 if des_sp else 2
             _, sp_net_cur = sp_pool[(upd - 1) % len(sp_pool)]
 
         op_net.eval(); critic.eval()
@@ -1252,14 +1442,13 @@ def run_ppo(args):
         print(
             f"  [{row['mode']:6s} {upd:3d} | {row['min']:5.1f}m] {mname:13s} {per_side:2d}v{per_side:2d} ({t_roll:.0f}+{row['upd_s']:.0f}s) | "
             f"pi={up['pi_loss']:+.4f} vl={up['v_loss']:.3f} ev={up['ev']:+.2f} kl_s={up['kl_school']:.4f} kl_o={up['kl_old_pc']:.4f} clp={up['clip']:.2f} | "
-            f"grp={rs['groups_mean']:.1f} tr={rs['trade_mean']:+.3f} ({opp_s}) mv={rs['moves_per_battle']:.1f} rf={rs['reforms_per_battle']:.1f}",
+            f"grp={rs['groups_mean']:.1f} ov={rs['sh_overlap']:.2f} tr={rs['trade_mean']:+.3f} ({opp_s}) mv={rs['moves_per_battle']:.1f} rf={rs['reforms_per_battle']:.1f}",
             flush=True,
         )
         if (not critic_only) and (upd % args.eval_every == 0 or upd == args.updates):
-            ev20 = eval_suite(op_net, tac_net, P, dev, n_battles=args.eval_battles, per_side=20, horizon_s=240, sim_step=sim_step, compiled_b=args.battles)
+            ev20 = eval_suite(op_net, tac_net, P, dev, n_battles=args.eval_battles, per_side=20, horizon_s=240, sim_step=sim_step, compiled_b=args.battles, strat_pool=strat_pool)
             print(f"  [PPO EVAL 20v20 upd={upd}] {json.dumps({k: v for k, v in ev20.items() if k != 'by_map'})}", flush=True)
             save_hybrid_ckpt(work_dir / "latest_ppo.pt", op_net, critic, {"a": opt_a.state_dict(), "c": opt_c.state_dict()}, upd, {"phase": "ppo", "eval": ev20})
-            # Refresh live self-play snapshot into pool (keep max 4 snapshots: school + recent!)
             if sp_frac > 0.0:
                 m_snap = copy.deepcopy(op_net).eval()
                 for p in m_snap.parameters():
@@ -1268,17 +1457,16 @@ def run_ppo(args):
                     sp_pool[1] = (f"live_u{upd}", m_snap)
                 else:
                     sp_pool.append((f"live_u{upd}", m_snap))
-            sc = ev20["trade_mean"] + 0.35 * ev20["win_rate"] - 0.1 * ev20["parcel_errors"]
+            sc = ev20["trade_mean"] + 0.35 * ev20["win_rate"] - 0.05 * ev20.get("sh_overlap", 0.0) - 0.1 * ev20["parcel_errors"]
             if sc > best_score and ev20["parcel_errors"] == 0 and ev20["contact_rate"] >= 0.50:
                 best_score = sc
                 save_hybrid_ckpt(out_dir / "final.pt", op_net, critic, {"a": opt_a.state_dict(), "c": opt_c.state_dict()}, upd, {"phase": "ppo", "eval": ev20})
                 print(f"  -> NEW BEST HYBRID PPO saved to {out_dir / 'final.pt'} (score={sc:+.4f})", flush=True)
-    # Always run final mini-exam and save latest checkpoint at the end of a timed round!
     if last_upd > 0 and (last_upd % args.eval_every != 0):
-        ev20 = eval_suite(op_net, tac_net, P, dev, n_battles=args.eval_battles, per_side=20, horizon_s=240, sim_step=sim_step, compiled_b=args.battles)
+        ev20 = eval_suite(op_net, tac_net, P, dev, n_battles=args.eval_battles, per_side=20, horizon_s=240, sim_step=sim_step, compiled_b=args.battles, strat_pool=strat_pool)
         print(f"  [PPO ROUND-END EVAL 20v20 upd={last_upd}] {json.dumps({k: v for k, v in ev20.items() if k != 'by_map'})}", flush=True)
         save_hybrid_ckpt(work_dir / "latest_ppo.pt", op_net, critic, {"a": opt_a.state_dict(), "c": opt_c.state_dict()}, last_upd, {"phase": "ppo", "eval": ev20})
-        sc = ev20["trade_mean"] + 0.35 * ev20["win_rate"] - 0.1 * ev20["parcel_errors"]
+        sc = ev20["trade_mean"] + 0.35 * ev20["win_rate"] - 0.05 * ev20.get("sh_overlap", 0.0) - 0.1 * ev20["parcel_errors"]
         if sc > best_score and ev20["parcel_errors"] == 0 and ev20["contact_rate"] >= 0.50:
             best_score = sc
             save_hybrid_ckpt(out_dir / "final.pt", op_net, critic, {"a": opt_a.state_dict(), "c": opt_c.state_dict()}, last_upd, {"phase": "ppo", "eval": ev20})
@@ -1319,8 +1507,11 @@ def run_bench(args):
 
 def main():
     ap = argparse.ArgumentParser()
-    ap.add_argument("cmd", choices=("preflight", "bench", "school", "ppo"))
+    ap.add_argument("cmd", choices=("preflight", "bench", "strat_pool", "school", "ppo"))
     ap.add_argument("--tactic", default="weights/tactic/s4_rl_p3/final.pt")
+    ap.add_argument("--strategist", default="weights/strategist/s2_positional_v2/final.pt")
+    ap.add_argument("--strat-pool", default=None)
+    ap.add_argument("--pool-per-map", type=int, default=64)
     ap.add_argument("--init", default=None)
     ap.add_argument("--school-ref", default=None)
     ap.add_argument("--opponents", default="human,human,nearest,ai_like")
@@ -1350,6 +1541,8 @@ def main():
         run_preflight(args.tactic, device=args.device)
     elif args.cmd == "bench":
         run_bench(args)
+    elif args.cmd == "strat_pool":
+        build_strategist_pool(args.strat_pool or "tmp/neon_fast/hybrid_v2/strat_pool.json", args.strategist, n_per_map=args.pool_per_map)
     elif args.cmd == "school":
         run_school(args)
     elif args.cmd == "ppo":

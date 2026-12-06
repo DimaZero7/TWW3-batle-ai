@@ -457,13 +457,21 @@ def teacher_targets(
                 tgt_rows[b, g_id, K] = 1.0
                 tgt_act[b, g_id] = K
 
-    # Compute target cells & turn sectors (using exact same `SP.cell_of` and `TG.base_heading` as `OperativeNet`)
+    # Compute target cells & turn sectors (avoiding already-occupied cells so OperativeNet's `occ_map` learns zero stacking!)
     S = int(c["sectors"])
+    C_sz = int(c["cells"])
     turn_l = np.zeros((B, G), dtype=np.int64)
     cell_l = np.zeros((B, G), dtype=np.int64)
     for b in range(B):
         ax_b = axes.take(torch.tensor([b], device=dev))
-        for g_id in range(G):
+        # Seed occupied cells with all active groups that are staying via KEEP
+        used_cells = set()
+        for g_k in range(G):
+            if on[b, g_k] and keep[b, g_k] == GR.KEEP:
+                ck = SP.cell_of(ax_b, torch.tensor([float(old_cx[b, g_k])], device=dev),
+                                torch.tensor([float(old_cz[b, g_k])], device=dev))
+                used_cells.add(int(ck[0].item()))
+        for g_id in order:
             if not want[b, g_id]:
                 continue
             gx, gz = float(gxy[b, g_id, 0]), float(gxy[b, g_id, 1])
@@ -472,7 +480,21 @@ def teacher_targets(
             else:
                 px, pz = gx, gz
             cl = SP.cell_of(ax_b, torch.tensor([px], device=dev), torch.tensor([pz], device=dev))
-            cell_l[b, g_id] = int(cl[0].item())
+            cl_i = int(cl[0].item())
+            if cl_i in used_cells:
+                r0, c0 = divmod(cl_i, C_sz)
+                # Prefer nearest laterally adjacent free cell (same depth first, then +-1 depth)
+                best_c = cl_i
+                for dr, dc in ((0, 1), (0, -1), (0, 2), (0, -2), (-1, 0), (1, 0), (-1, 1), (-1, -1), (1, 1), (1, -1)):
+                    rr, cc = r0 + dr, c0 + dc
+                    if 0 <= rr < C_sz and 0 <= cc < C_sz:
+                        cand_c = rr * C_sz + cc
+                        if cand_c not in used_cells:
+                            best_c = cand_c
+                            break
+                cl_i = best_c
+            used_cells.add(cl_i)
+            cell_l[b, g_id] = cl_i
             # Sector 0 always faces the target (or axes.heading when no target)
             turn_l[b, g_id] = 0
 
