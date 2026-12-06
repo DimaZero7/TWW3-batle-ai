@@ -34,7 +34,7 @@ from net.tactic import side as TS
 from net.unit import scripts as SC
 
 HYBRID_VERBS_OPEN = ("destroy", "hold")
-HYBRID_MAX_CHANGES = 4
+HYBRID_MAX_CHANGES = 6
 
 
 def cyclic_g_order(step_idx: int, G: int) -> List[int]:
@@ -123,25 +123,43 @@ def strategist_to_groups(
         plan_b = plan_dicts[b] if (plan_dicts is not None and b < len(plan_dicts)) else None
         oblique_side = int(plan_b.get("oblique_side", 0)) if isinstance(plan_b, dict) else 0
         doctrine = str(plan_b.get("doctrine", "")) if isinstance(plan_b, dict) else ""
+        archetype = str(plan_b.get("archetype", "")) if isinstance(plan_b, dict) else ""
+
+        def _fwd(i: int) -> float:
+            return (float(xs[b, i]) - ox) * fx + (float(zs[b, i]) - oz) * fz
 
         # Build clean, spatially contiguous left-to-right groups preserving Strategist's exact layout
+        # (and for DEEP_RESERVE, cleanly separating front echelon vs rear reserve echelon by forward depth!)
         built: List[Tuple[str, List[int]]] = []
         for r_nm in ("line", "anti", "shooter", "sniper", "art", "fast", "lord"):
             us = sorted(by_role.get(r_nm, []), key=_lat)
             if not us:
                 continue
             k = pref_sz[r_nm]
-            i = 0
-            while i < len(us):
-                rem = len(us) - i
-                if rem <= max_sz[r_nm]:
-                    built.append((r_nm, us[i:]))
-                    break
-                if rem == k + 1 and max_sz[r_nm] >= k + 1:
-                    built.append((r_nm, us[i:i + k + 1]))
-                    break
-                built.append((r_nm, us[i:i + k]))
-                i += k
+            if archetype == "DEEP_RESERVE" and r_nm in ("line", "anti") and len(us) >= 4:
+                f_vals = [_fwd(u) for u in us]
+                f_mid = 0.5 * (min(f_vals) + max(f_vals))
+                if (max(f_vals) - min(f_vals)) >= 35.0:
+                    sub_lists = [
+                        sorted([u for u in us if _fwd(u) >= f_mid], key=_lat),
+                        sorted([u for u in us if _fwd(u) < f_mid], key=_lat),
+                    ]
+                else:
+                    sub_lists = [us]
+            else:
+                sub_lists = [us]
+            for sub_u in sub_lists:
+                i = 0
+                while i < len(sub_u):
+                    rem = len(sub_u) - i
+                    if rem <= max_sz[r_nm]:
+                        built.append((r_nm, sub_u[i:]))
+                        break
+                    if rem == k + 1 and max_sz[r_nm] >= k + 1:
+                        built.append((r_nm, sub_u[i:i + k + 1]))
+                        break
+                    built.append((r_nm, sub_u[i:i + k]))
+                    i += k
 
         # Identify outer line wings for OBLIQUE doctrine continuity
         line_gids = [gi for gi, (rn, _) in enumerate(built) if rn == "line"]
@@ -304,6 +322,19 @@ class HybridTacticEngine:
         rep_before = (self.tac.reposition_on & self.tac.mine & (~pure_ranged)[:, None]).clone()
 
         # 6. Tick ALL active groups via `Tacticians._tick_player` (pure melee, pure ranged, lord, and mixed!)
+        if self.ctx_open and saved_prev:
+            ptgt = torch.full_like(self.tac.tgt, -1)
+            page = torch.zeros_like(self.tac.born)
+            for (bi, si), (_, tg, _, bn) in saved_prev.items():
+                r_sh = SG._shooter_tac_row(self.tac, bi, si)
+                if r_sh >= 0:
+                    ptgt[r_sh, si] = int(tg)
+                    page[r_sh, si] = max(0.0, float(now) - float(bn))
+            self.tac._ctx_prev_tgt = ptgt
+            self.tac._ctx_prev_age = page
+        else:
+            self.tac._ctx_prev_tgt = None
+            self.tac._ctx_prev_age = None
         self.tac._lord_rescue_open = self.lr_open
         self.tac._own_lord_raw = raw if self.lr_open else None
         self.tac._pos_reposition_open = self.pos_open
@@ -317,6 +348,8 @@ class HybridTacticEngine:
             self.tac._pos_reposition_open = False
             self.tac._pos_full_raw = None
             self.tac._ctx_open = False
+            self.tac._ctx_prev_tgt = None
+            self.tac._ctx_prev_age = None
 
         # 7. Cross-group arbitration: cap newly triggered non-ranged MOVE_FRAME (W3C shield advance) at <= 1 per battle!
         if self.pos_open:

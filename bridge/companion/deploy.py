@@ -573,6 +573,7 @@ class StrategistS3:
         anchor_info=None,
         use_corridors=False,
         G=None,
+        archetype="",
     ):
         """Build {name: (x, z, b, width)} for all own units in a compact, role-sorted, staggered formation
         strictly inside `own_zone` with 0 errors.
@@ -652,6 +653,30 @@ class StrategistS3:
                 cx, cz, b_eng, max_half_s_zone, f_samples=f_scan, G=G, nav=nav_map, own_zone=own_zone
             )
             span_width_m = max(0.0, sR - sL)
+
+            if archetype:
+                items = FM.build_archetype_local(
+                    str(archetype),
+                    [_fm_desc(u) for u in front_melee],
+                    [_fm_desc(u) for u in shooters],
+                    [_fm_desc(u) for u in lords],
+                    [_fm_desc(u) for u in escort],
+                    max_half_s=max_half_s_zone,
+                    span_width_m=span_width_m,
+                )
+                if items:
+                    f_hi = max(it["f"] for it in items)
+                    f_lo = min(it["f"] for it in items)
+                    f_mid = 0.5 * (f_hi + f_lo)
+                    out = {}
+                    for it in items:
+                        f_c = it["f"] - f_mid
+                        s_c = it["s"]
+                        ux = cx + s_c * ca + f_c * sa
+                        uz = cz - s_c * sa + f_c * ca
+                        bu = float(DP.round_bearing(torch.tensor(float(b_eng + it["db"]))).item())
+                        out[it["id"]] = (float(ux), float(uz), bu, float(it["w"]))
+                    return out
 
             if oblique_side in (-1, 1) and len(front_melee) >= 3:
                 items, ob_meta = FM.build_oblique_local(
@@ -1414,6 +1439,7 @@ class StrategistS1Branch(StrategistS3):
             anchor_info=anc,
             use_corridors=use_corr,
             G=G,
+            archetype=pre_plan.archetype,
         )
         escort_names = list(getattr(self, "_last_escort", []) or [])
         battle_plan = BP.plan_from_s1_action(

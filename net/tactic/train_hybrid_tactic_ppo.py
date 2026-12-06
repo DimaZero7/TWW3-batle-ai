@@ -359,6 +359,11 @@ def play_tactic_batch(
     sp_tac_net: Optional[TH.TacticNet3] = None,
     sp_mask: Optional[torch.Tensor] = None,
     win_bonus: float = 1.5,
+    stall_s: int = 105,
+    stall_pen: float = 0.85,
+    twitch_pen: float = 0.004,
+    order_pen: float = 0.0015,
+    blob_pen: float = 0.0,
 ) -> Tuple[Optional[Dict[str, Any]], Dict[str, Any]]:
     """Run B full battles to completion (`horizon_s`) recording Tactic transitions at every 5s tick."""
     st = batch_spec["st"]
@@ -438,6 +443,14 @@ def play_tactic_batch(
     groups = GR.Groups.empty(B, N, G, device)
     prev_trade = torch.zeros(B, device=device)
     term_paid = torch.zeros(B, dtype=torch.bool, device=device)
+    stalled = torch.zeros(B, dtype=torch.bool, device=device)
+    # Frozen per-battle terminal snapshots captured ONCE at first terminal event (zero batch cross-contamination!)
+    term_win = torch.zeros(B, dtype=torch.bool, device=device)
+    term_loss = torch.zeros(B, dtype=torch.bool, device=device)
+    term_stall = torch.zeros(B, dtype=torch.bool, device=device)
+    term_trade = torch.zeros(B, device=device)
+    last_hp = OP_T._army_hp_sum(st)
+    last_dmg_sec = torch.zeros(B, device=device)
     had_contact = torch.zeros(B, dtype=torch.bool, device=device)
     op_step_idx = 0
 
@@ -448,11 +461,25 @@ def play_tactic_batch(
     tac_t = -1
     sh_ov_sum = 0.0
     sh_ov_n = 0
+    blob_sum = 0.0
     orders_given = 0
+    prev_gate_sent = torch.zeros((B, N), device=device)
+    prev_tgt = torch.full((B, N), -1, dtype=torch.long, device=device)
+    switches_tot = 0.0
+    flank_att_n = 0
+    total_att_n = 0
 
     for sec in range(horizon_s):
         fin_now, win_now, loss_now = OP_T._battle_done_and_winner(st)
-        if bool(fin_now.all()):
+        if stall_s > 0 and sec % tac_every == 0 and sec > 0:
+            cur_hp = OP_T._army_hp_sum(st)
+            dmg_ok = (last_hp - cur_hp) >= 0.004
+            last_hp = torch.where(dmg_ok, cur_hp, last_hp)
+            last_dmg_sec = torch.where(dmg_ok, torch.full_like(last_dmg_sec, float(sec)), last_dmg_sec)
+            if sec >= max(120, int(stall_s)):
+                stalled = stalled | ((~fin_now) & (~stalled) & ((float(sec) - last_dmg_sec) >= float(stall_s)))
+        done_eff = fin_now | stalled
+        if bool(done_eff.all()):
             break
         raw_t = seer.raw(st)
         if axes is None:
@@ -478,7 +505,7 @@ def play_tactic_batch(
             o, _ = op_net(inp, ctx, greedy=True, verbs_open=HR.HYBRID_VERBS_OPEN,
                           max_changes=HR.HYBRID_MAX_CHANGES, g_order=g_ord)
             new = o["new"]
-            live = ~fin_now & ctx.own.any(1)
+            live = ~done_eff & ctx.own.any(1)
             new.age = torch.where(new.on, new.age + op_every, new.age)
             engine.apply_operative(new, o["task"] & live[:, None], o["moved"], raw_t, card=card, prev_groups=groups, bounds=st.bounds)
             groups = new
@@ -490,7 +517,7 @@ def play_tactic_batch(
                 o2, _ = sp_op_net(inp2, ctx2, greedy=True, verbs_open=HR.HYBRID_VERBS_OPEN,
                                   max_changes=HR.HYBRID_MAX_CHANGES, g_order=g_ord)
                 new2 = o2["new"]
-                live2 = ~fin_now & sp_mask_b & ctx2.own.any(1)
+                live2 = ~done_eff & sp_mask_b & ctx2.own.any(1)
                 new2.age = torch.where(new2.on, new2.age + op_every, new2.age)
                 engine_en.apply_operative(new2, o2["task"] & live2[:, None], o2["moved"], raw_t, card=card, prev_groups=groups_en, bounds=st.bounds)
                 groups_en = new2
@@ -502,21 +529,56 @@ def play_tactic_batch(
                 prev_trade = cur_trade
                 live_prev = step_valid[tac_t] & ~term_paid
                 sh_ov = OP_T._shooter_overlap(raw_t, card, dist_m=20.0)
+                m_blob = OP_T._melee_blob_score(raw_t, card, own_side=1, dist_m=18.0)
                 sh_ov_sum += float((sh_ov * live_prev.float()).sum().item())
+                blob_sum += float((m_blob * live_prev.float()).sum().item())
                 sh_ov_n += int(live_prev.sum().item())
-                r_s = live_prev.float() * (2.0 * d_tr)
-                just_fin = fin_now & ~term_paid
+
+                # Anti-AI-god human-feel check: count target flips on STILL-STANDING previous targets + excess 5s order spam
+                cur_tgt = units.prio  # [B, N]
+                en_alive_st = (raw_t[..., TR.I["alive"]] > 0) & ~(raw_t[..., TR.I["r"]] > 0) & ~(raw_t[..., TR.I["s"]] > 0)
+                prev_ok = prev_tgt >= 0
+                prev_still_up = en_alive_st.gather(1, prev_tgt.clamp(min=0)) & prev_ok
+                flipped = own_mask & prev_still_up & (cur_tgt >= 0) & (cur_tgt != prev_tgt)
+                sw_5s = flipped.float().sum(1)
+                switches_tot += float((sw_5s * live_prev.float()).sum().item())
+                prev_tgt = torch.where(own_mask, cur_tgt, prev_tgt)
+
+                # Anti-AI-god human-feel check: true NEW gate-sent orders (delta of `units.gate.sent`, 0 on steady ATTACK!)
+                sent_now = units.gate.sent.clone()
+                new_ord_5s = ((sent_now - prev_gate_sent).clamp(min=0.0) * own_mask.float()).sum(1)
+                prev_gate_sent = sent_now
+                ord_excess = (new_ord_5s - 4.0).clamp(min=0.0)
+                r_s = live_prev.float() * (
+                    2.0 * d_tr
+                    - float(twitch_pen) * sw_5s
+                    - float(order_pen) * ord_excess
+                    - float(blob_pen) * m_blob.clamp(max=4.0)
+                )
+
+                just_fin = done_eff & ~term_paid
                 if bool(just_fin.any()):
-                    t_bon = torch.where(win_now, torch.full((B,), win_bonus, device=device),
-                                        torch.where(loss_now, torch.full((B,), -win_bonus, device=device),
-                                                    torch.zeros(B, device=device)))
-                    r_s = r_s + just_fin.float() * (t_bon + 1.0 * cur_trade)
+                    is_st_j = stalled & ~fin_now
+                    term_win = torch.where(just_fin, win_now, term_win)
+                    term_loss = torch.where(just_fin, loss_now, term_loss)
+                    term_stall = torch.where(just_fin, is_st_j, term_stall)
+                    term_trade = torch.where(just_fin, cur_trade, term_trade)
+                    t_bon = torch.where(
+                        win_now, torch.full((B,), win_bonus, device=device),
+                        torch.where(
+                            loss_now, torch.full((B,), -win_bonus, device=device),
+                            torch.where(is_st_j, torch.full((B,), -float(stall_pen), device=device),
+                                        torch.zeros(B, device=device)),
+                        ),
+                    )
+                    tr_scale = torch.where(is_st_j, torch.full((B,), 0.5, device=device), torch.ones(B, device=device))
+                    r_s = r_s + just_fin.float() * (t_bon + tr_scale * cur_trade)
                     term_paid = term_paid | just_fin
                 step_rew[tac_t] = r_s
-                step_done[tac_t] = step_valid[tac_t] & fin_now
+                step_done[tac_t] = step_valid[tac_t] & done_eff
 
             tac_t += 1
-            step_valid[tac_t] = ~fin_now
+            step_valid[tac_t] = ~done_eff
             rec_player.cur_step = tac_t
             if record:
                 stand_u = (raw_t[..., TR.I["alive"]] > 0) & ~(raw_t[..., TR.I["r"]] > 0) & ~(raw_t[..., TR.I["s"]] > 0)
@@ -527,6 +589,12 @@ def play_tactic_batch(
                 t_f = torch.full((B,), float(sec) / max(float(horizon_s), 1.0), device=device)
                 rec_player.cur_gctx = torch.stack([prev_trade, own_f, en_f, sh_f, t_f], dim=-1)
             engine.tick_tactic(raw_t, card, st.bounds, now=float(sec), sim=st)
+            if rec_player.last is not None and "approach" in rec_player.last:
+                k_l = rec_player.last["k"]
+                ap_l = rec_player.last["approach"]
+                att_m = (k_l >= 0) & rec_player.last["head"]
+                total_att_n += int(att_m.sum().item())
+                flank_att_n += int((att_m & (ap_l > OR.FRONT)).sum().item())
             units.write(engine.tac)
             if use_sp:
                 engine_en.tick_tactic(raw_t, card, st.bounds, now=float(sec), sim=st)
@@ -545,7 +613,7 @@ def play_tactic_batch(
         out_o = units.gate.apply(intended, live_u)
         out_o = engine.apply_blast_safety(out_o, raw_t, card)
         units.intended = out_o
-        orders_given += int((own_mask & (out_o.kind != O.KEEP) & ~fin_now[:, None]).sum().item())
+        orders_given = int((units.gate.sent * own_mask.float()).sum().item())
 
         en_o = en_fn(st)
         if use_sp:
@@ -571,49 +639,97 @@ def play_tactic_batch(
                 hold_fire=(None if o_step.hold_fire is None else o_step.hold_fire.clone()),
             )
 
-    # Final interval reward: terminal bonus ONLY on truly finished battles; unfinished battles bootstrap V(s_T)!
+    # Final interval reward (IDENTICAL formula to mid-rollout intervals!) + frozen terminal snapshots
     fin_end, win_end, loss_end = OP_T._battle_done_and_winner(st)
+    done_end = fin_end | stalled
     cur_trade = BR.trade_score(st, st_root)
+    raw_end = seer.raw(st)
     if tac_t >= 0:
         d_tr = cur_trade - prev_trade
         live_last = step_valid[tac_t] & ~term_paid
-        just_fin = fin_end & live_last
-        t_bon = torch.where(win_end, torch.full((B,), win_bonus, device=device),
-                            torch.where(loss_end, torch.full((B,), -win_bonus, device=device),
-                                        torch.zeros(B, device=device)))
-        step_rew[tac_t] = live_last.float() * (2.0 * d_tr) + just_fin.float() * (t_bon + 1.0 * cur_trade)
-        step_done[tac_t] = step_valid[tac_t] & fin_end
+        m_blob_e = OP_T._melee_blob_score(raw_end, card, own_side=1, dist_m=18.0)
+        cur_tgt_e = units.prio
+        en_up_e = (raw_end[..., TR.I["alive"]] > 0) & ~(raw_end[..., TR.I["r"]] > 0) & ~(raw_end[..., TR.I["s"]] > 0)
+        prev_up_e = en_up_e.gather(1, prev_tgt.clamp(min=0)) & (prev_tgt >= 0)
+        sw_end = (own_mask & prev_up_e & (cur_tgt_e >= 0) & (cur_tgt_e != prev_tgt)).float().sum(1)
+        new_ord_end = ((units.gate.sent - prev_gate_sent).clamp(min=0.0) * own_mask.float()).sum(1)
+        ord_ex_end = (new_ord_end - 4.0).clamp(min=0.0)
+        r_last = live_last.float() * (
+            2.0 * d_tr
+            - float(twitch_pen) * sw_end
+            - float(order_pen) * ord_ex_end
+            - float(blob_pen) * m_blob_e.clamp(max=4.0)
+        )
+        just_fin = done_end & ~term_paid
+        if bool(just_fin.any()):
+            is_st_e = stalled & ~fin_end
+            term_win = torch.where(just_fin, win_end, term_win)
+            term_loss = torch.where(just_fin, loss_end, term_loss)
+            term_stall = torch.where(just_fin, is_st_e, term_stall)
+            term_trade = torch.where(just_fin, cur_trade, term_trade)
+            t_bon = torch.where(
+                win_end, torch.full((B,), win_bonus, device=device),
+                torch.where(
+                    loss_end, torch.full((B,), -win_bonus, device=device),
+                    torch.where(is_st_e, torch.full((B,), -float(stall_pen), device=device),
+                                torch.zeros(B, device=device)),
+                ),
+            )
+            tr_scale = torch.where(is_st_e, torch.full((B,), 0.5, device=device), torch.ones(B, device=device))
+            r_last = r_last + just_fin.float() * (t_bon + tr_scale * cur_trade)
+            term_paid = term_paid | just_fin
+        step_rew[tac_t] = r_last
+        step_done[tac_t] = step_valid[tac_t] & done_end
+
+    # Use frozen snapshots for every battle that terminated (win/loss/stall); live state for unfinished timeout rows!
+    final_win = torch.where(term_paid, term_win, win_end)
+    final_loss = torch.where(term_paid, term_loss, loss_end)
+    final_stall = torch.where(term_paid, term_stall, stalled & ~fin_end)
+    final_done = final_win | final_loss
+    final_trade = torch.where(term_paid, term_trade, cur_trade)
 
     T_eff = tac_t + 1
     by_opp: Dict[str, Dict[str, Any]] = {}
     for bi in range(B):
         onm = en_scripts[bi]
-        a = by_opp.setdefault(onm, {"n": 0, "trade": 0.0, "win": 0.0, "loss": 0.0, "done": 0.0, "contact": 0.0})
+        a = by_opp.setdefault(onm, {"n": 0, "trade": 0.0, "win": 0.0, "loss": 0.0, "stall": 0.0, "done": 0.0, "contact": 0.0})
         a["n"] += 1
-        a["trade"] += float(cur_trade[bi].item())
-        a["win"] += float(win_end[bi].item())
-        a["loss"] += float(loss_end[bi].item())
-        a["done"] += float(fin_end[bi].item())
+        a["trade"] += float(final_trade[bi].item())
+        a["win"] += float(final_win[bi].item())
+        a["loss"] += float(final_loss[bi].item())
+        a["stall"] += float(final_stall[bi].item())
+        a["done"] += float(final_done[bi].item())
         a["contact"] += float(had_contact[bi].item())
     for onm, a in by_opp.items():
         nn_c = max(a["n"], 1)
         a["trade"] = round(a["trade"] / nn_c, 4)
         a["win"] = round(a["win"] / nn_c, 3)
         a["loss"] = round(a["loss"] / nn_c, 3)
+        a["stall"] = round(a["stall"] / nn_c, 3)
         a["done"] = round(a["done"] / nn_c, 3)
         a["contact"] = round(a["contact"] / nn_c, 3)
 
+    live_min = max((sh_ov_n * float(tac_every)) / 60.0, 1e-3)
     stats = {
         "battles": B,
-        "trade_mean": round(float(cur_trade.mean().item()), 4),
-        "win_rate": round(float(win_end.float().mean().item()), 3),
-        "loss_rate": round(float(loss_end.float().mean().item()), 3),
-        "done_rate": round(float(fin_end.float().mean().item()), 3),
+        "trade_mean": round(float(final_trade.mean().item()), 4),
+        "win_rate": round(float(final_win.float().mean().item()), 3),
+        "loss_rate": round(float(final_loss.float().mean().item()), 3),
+        "done_rate": round(float(final_done.float().mean().item()), 3),
+        "stall_rate": round(float(final_stall.float().mean().item()), 3),
         "contact_rate": round(float(had_contact.float().mean().item()), 3),
         "sh_overlap": round(sh_ov_sum / max(sh_ov_n, 1), 3),
+        "melee_blob": round(blob_sum / max(sh_ov_n, 1), 3),
+        "switches_per_min": round(switches_tot / live_min, 2),
+        "orders_per_unit_min": round(float(units.gate.per_minute(own_mask).mean().item()), 2),
+        "flank_rate": round(flank_att_n / max(total_att_n, 1), 3),
         "rec_ticks": len(rec_player.records),
         "rec_rows": sum(int(r["bi"].numel()) for r in rec_player.records),
         "by_opp": by_opp,
+        "_term_win": final_win.float().cpu().numpy(),
+        "_term_loss": final_loss.float().cpu().numpy(),
+        "_term_stall": final_stall.float().cpu().numpy(),
+        "_term_trade": final_trade.float().cpu().numpy(),
     }
     if not record:
         return None, stats
@@ -851,10 +967,33 @@ def eval_tactic_full(
         "win_rate": round(float(np.mean([r["win_rate"] for r in res_all])), 3),
         "loss_rate": round(float(np.mean([r["loss_rate"] for r in res_all])), 3),
         "done_rate": round(float(np.mean([r["done_rate"] for r in res_all])), 3),
+        "stall_rate": round(float(np.mean([r.get("stall_rate", 0.0) for r in res_all])), 3),
         "contact_rate": round(float(np.mean([r["contact_rate"] for r in res_all])), 3),
         "sh_overlap": round(float(np.mean([r["sh_overlap"] for r in res_all])), 3),
+        "melee_blob": round(float(np.mean([r.get("melee_blob", 0.0) for r in res_all])), 3),
+        "switches_per_min": round(float(np.mean([r.get("switches_per_min", 0.0) for r in res_all])), 2),
+        "orders_per_unit_min": round(float(np.mean([r.get("orders_per_unit_min", 0.0) for r in res_all])), 2),
+        "flank_rate": round(float(np.mean([r.get("flank_rate", 0.0) for r in res_all])), 3),
         "by_opp": opp_agg,
     }
+
+
+def upgrade_v2_to_v3(tac_net, device: str, side_front_bias: float = 1.5) -> TH.TacticNet3:
+    """Lossless zero-init upgrade from `TacticNet2` -> `TacticNet3` (`SideHead` unlocks FRONT/LEFT/RIGHT flanks).
+    Sets `side.l2.bias[FRONT] = side_front_bias` (default 1.5 -> greedy argmax is 100% FRONT with 0.0 diff while
+    stochastic PPO explores LEFT/RIGHT at ~15.5% each from step 1!)."""
+    if hasattr(tac_net, "side"):
+        return tac_net
+    v3 = TH.TacticNet3(card=False).to(device)
+    v3.load_v2(tac_net.state_dict())
+    with torch.no_grad():
+        v3.side.l2.weight.zero_()
+        v3.side.l2.bias.zero_()
+        v3.side.l2.bias[OR.FRONT] = float(side_front_bias)
+    for attr in ("contextual_open", "lord_rescue_open", "pos_reposition_open"):
+        if hasattr(tac_net, attr):
+            setattr(v3, attr, getattr(tac_net, attr))
+    return v3
 
 
 def save_tactic_ckpt(path: Path, tac_net, parent_ck: Dict[str, Any], extra: Dict[str, Any]) -> None:
@@ -937,17 +1076,25 @@ def run_ppo(args) -> None:
         p.requires_grad_(False)
 
     tac_net, _, parent_ck = TK.restore(args.init, dev)
+    if args.upgrade_v3 and not hasattr(tac_net, "side"):
+        tac_net = upgrade_v2_to_v3(tac_net, dev, side_front_bias=float(args.side_front_bias))
+        print(f"  [UPGRADE] TacticNet2 -> TacticNet3 (SideHead FRONT/LEFT/RIGHT, front_bias={args.side_front_bias})", flush=True)
+    if args.open_ctx:
+        tac_net.contextual_open = True
     freeze_tactic_backbone(tac_net)
     ref_net, _, _ = TK.restore(args.ref or args.init, dev)
+    if hasattr(tac_net, "side") and not hasattr(ref_net, "side"):
+        ref_net = upgrade_v2_to_v3(ref_net, dev, side_front_bias=float(args.side_front_bias))
+    if args.open_ctx:
+        ref_net.contextual_open = True
     ref_net.eval()
     for p in ref_net.parameters():
         p.requires_grad_(False)
 
     v_head = TacticValueHead().to(dev)
     strat_pool = OP_T._load_strat_pool(args.strat_pool)
-    # Disjoint train/eval split of strat_pool so held-out evaluation never overlaps training starts!
-    train_pool = strat_pool[0::2] if strat_pool else None
-    eval_pool = strat_pool[1::2] if strat_pool else None
+    # Stratified disjoint train/eval split across (map, per_side, faction) so BOTH splits are 50/50 balanced!
+    train_pool, eval_pool = OP_T._split_strat_pool(strat_pool)
     opp_pool = tuple(s.strip() for s in args.opponents.split(",") if s.strip())
     sp_frac = float(args.selfplay_frac)
     sp_op = OC.restore(args.operative, dev)[0].eval() if sp_frac > 0.0 else None
@@ -955,7 +1102,7 @@ def run_ppo(args) -> None:
 
     # Protect accepted parent checkpoints from accidental overwrite
     out_dir = Path(args.out)
-    protected = ("s4_rl_p3", "s4_rl_p2", "s4_cb2", "s4_cb1", "s4_tp1", "s4_c1_v2")
+    protected = ("s4_rl_p4", "s4_rl_p3", "s4_rl_p2", "s4_cb2", "s4_cb1", "s4_tp1", "s4_c1_v2")
     assert out_dir.name not in protected, f"Refusing to write into protected checkpoint folder: {out_dir}"
 
     # Differential LR: slower for encoder/council, standard for decision heads (ptr + side)
@@ -1026,8 +1173,11 @@ def run_ppo(args) -> None:
             spec, op_net, tac_net, v_head, P, dev,
             horizon_s=args.horizon_s, greedy_tac=False, record=True,
             sim_step=sim_step, sp_op_net=sp_op, sp_tac_net=sp_tac_cur, sp_mask=sp_mask_cur,
-            win_bonus=args.win_bonus,
+            win_bonus=args.win_bonus, stall_s=args.stall_s, stall_pen=args.stall_pen,
+            twitch_pen=args.twitch_pen, order_pen=args.order_pen, blob_pen=args.blob_pen,
         )
+        for _k in ("_term_win", "_term_loss", "_term_stall", "_term_trade"):
+            rs.pop(_k, None)
         t_roll = time.time() - ts
         tac_net.train(); v_head.train()
         up = update_tactic_ppo(
@@ -1038,6 +1188,7 @@ def run_ppo(args) -> None:
         del traj
         if not critic_only:
             actor_updates += 1
+            save_tactic_ckpt(work_dir / "latest_tactic.pt", tac_net, parent_ck, {"phase": "tactic_ppo", "upd": upd})
         if torch.device(dev).type == "cuda":
             torch.cuda.empty_cache()
 
@@ -1114,6 +1265,14 @@ def main() -> None:
     ap.add_argument("--ent-coef", type=float, default=0.0)
     ap.add_argument("--target-kl", type=float, default=0.025)
     ap.add_argument("--win-bonus", type=float, default=1.5)
+    ap.add_argument("--stall-s", type=int, default=105)
+    ap.add_argument("--stall-pen", type=float, default=0.85)
+    ap.add_argument("--twitch-pen", type=float, default=0.004)
+    ap.add_argument("--order-pen", type=float, default=0.0015)
+    ap.add_argument("--blob-pen", type=float, default=0.0)
+    ap.add_argument("--upgrade-v3", action="store_true")
+    ap.add_argument("--side-front-bias", type=float, default=1.5)
+    ap.add_argument("--open-ctx", action="store_true")
     ap.add_argument("--eval-every", type=int, default=6)
     ap.add_argument("--skip-start-eval", action="store_true")
     ap.add_argument("--base-score", type=float, default=-1e9)

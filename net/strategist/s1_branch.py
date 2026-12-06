@@ -421,6 +421,19 @@ def legal_plans_for_names(
                 continue
             placed_ob = _deploy_plan_units(rep_keys, rep_pass, own_zone, ref_tok, pname, anchor_info=anchor_info, G=G)
             legal.append(_verify_final_layout(placed_ob, G, own_zone, edge_margin_m=4.0))
+        elif pname in BP.S3_EXTRA_PLANS:
+            ranged_count = len(rep_keys) - 1 - melee_count
+            if pname == "WIDE_SKIRMISH_LINE" and ranged_count < 2:
+                legal.append(False)
+                continue
+            if pname in ("DOUBLE_ENVELOPMENT", "DEEP_RESERVE") and melee_count < 5:
+                legal.append(False)
+                continue
+            if pname == "SPLIT_WINGS" and melee_count < 4:
+                legal.append(False)
+                continue
+            placed_s3 = _deploy_plan_units(rep_keys, rep_pass, own_zone, ref_tok, pname, anchor_info=anchor_info, G=G)
+            legal.append(_verify_final_layout(placed_s3, G, own_zone, edge_margin_m=4.0))
         else:
             legal.append(False)
 
@@ -639,10 +652,11 @@ def reflect_s1_sample(
         xr[a0 + 4], xr[a0 + 5] = x[a0 + 5], x[a0 + 4]
 
     # S2_PLANS: 0:HC1, 1:HC2, 2:RS1, 3:RS2, 4:CLOSE, 5:ASSAULT, 6:OBL_L, 7:OBL_R
+    # S3_EXTRA_PLANS (8..11): WIDE_SKIRMISH_LINE, DOUBLE_ENVELOPMENT, DEEP_RESERVE, SPLIT_WINGS (all L<->R self-symmetric!)
     mask_slot0 = perm_k[0] >= 2  # True iff 3 valid ridges -> new slot 0 = old ridge 2 (not in S2_PLANS)
     src0 = 0 if mask_slot0 else perm_k[0]
     src1 = perm_k[1] if perm_k[1] < 2 else 1
-    act_perm = [src0, src1, 2 + src0, 2 + src1, 4, 5, 7, 6]
+    act_perm = [src0, src1, 2 + src0, 2 + src1, 4, 5, 7, 6] + list(range(8, int(legal.shape[0])))
 
     leg_r = legal[act_perm].copy()
     if mask_slot0:
@@ -733,6 +747,30 @@ def restore_s1_branch(path: str | Path, device: str = "cpu") -> Tuple[StratBranc
     net = StratBranchNet(in_dim=int(ck["in_dim"]), n_actions=int(ck["n_actions"])).to(device)
     net.load_state_dict(ck["net"])
     return net, ck
+
+
+def expand_s1_branch_actions(net: StratBranchNet, new_n_actions: int) -> StratBranchNet:
+    """Zero-init expand `StratBranchNet.head` from `old_n` (e.g. 8) to `new_n_actions` (e.g. 12).
+    Preserves exact bit-for-bit logits on actions `0..old_n-1` and initializes new actions `old_n..new_n-1`
+    with zero weights and bias = mean(old_bias) - 0.15 so greedy step-0 behavior is unchanged while GRPO explores cleanly."""
+    old_n = int(net.n_actions)
+    new_n = int(new_n_actions)
+    if new_n <= old_n:
+        return net
+    dev = next(net.parameters()).device
+    hidden = int(net.fc1.out_features)
+    out = StratBranchNet(in_dim=net.in_dim, hidden=hidden, n_actions=new_n).to(dev)
+    with torch.no_grad():
+        out.b1.load_state_dict(net.b1.state_dict())
+        out.fc1.load_state_dict(net.fc1.state_dict())
+        out.fc2.load_state_dict(net.fc2.state_dict())
+        out.head.weight.zero_()
+        out.head.bias.zero_()
+        out.head.weight[:old_n].copy_(net.head.weight)
+        out.head.bias[:old_n].copy_(net.head.bias)
+        b_init = float(net.head.bias.mean().item()) - 0.15
+        out.head.bias[old_n:].fill_(b_init)
+    return out
 
 
 def s0_3_anchor_probs(s03_logits_4: np.ndarray, legal_8: np.ndarray, eps: float = 0.02) -> np.ndarray:
@@ -1013,6 +1051,33 @@ def _deploy_plan_units(
         f_scan = (0.0, -25.0) if is_rev else (0.0, 20.0, -25.0)
         sL, sR = FM.passable_lateral_span(cx, cz_p, heading, max_half_s, f_samples=f_scan, G=G, own_zone=own_zone)
         span_width_m = max(0.0, sR - sL)
+
+        if plan_name in BP.S3_EXTRA_PLANS:
+            items = FM.build_archetype_local(
+                plan_name,
+                melee_u, ranged_u, lord_rec, [],
+                max_half_s=max_half_s,
+                span_width_m=span_width_m,
+            )
+            placed_s3: List[Dict[str, Any]] = []
+            if items:
+                f_hi = max(it["f"] for it in items)
+                f_lo = min(it["f"] for it in items)
+                f_mid = 0.5 * (f_hi + f_lo)
+                items_sorted = sorted(items, key=lambda it: (0 if it["id"] == 0 else 1, it["id"]))
+                for it in items_sorted:
+                    f_c = it["f"] - f_mid
+                    ux = cx + it["s"] * ca + f_c * sa
+                    uz = cz_p - it["s"] * sa + f_c * ca
+                    placed_s3.append({
+                        "key": key_by_id[it["id"]],
+                        "x": ux, "z": uz,
+                        "b": (heading + float(it["db"])) % 360.0,
+                        "width": float(it["w"]),
+                        "depth_est": 2.0 if it["id"] == 0 else 8.0,
+                        "general": (it["id"] == 0),
+                    })
+            return placed_s3
 
         if is_obl and len(melee_u) >= 3:
             ob_side = -1 if plan_name == "OBLIQUE_LEFT" else 1

@@ -30,6 +30,13 @@ S2_PLANS = (
     "OBLIQUE_LEFT",
     "OBLIQUE_RIGHT",
 )
+S3_EXTRA_PLANS = (
+    "WIDE_SKIRMISH_LINE",
+    "DOUBLE_ENVELOPMENT",
+    "DEEP_RESERVE",
+    "SPLIT_WINGS",
+)
+S3_PLANS = S2_PLANS + S3_EXTRA_PLANS
 REVERSE_SLOPE_BACK_M = 22.0  # 20-25 m behind selected ridge crest facing enemy
 
 LONG_RANGE_MIN_M = 200.0
@@ -61,6 +68,7 @@ class BattlePlan:
     crest_xy: Optional[List[float]] = None
     oblique_side: int = 0
     oblique_ratio: float = 0.0
+    archetype: str = ""
 
     def to_dict(self) -> Dict[str, Any]:
         return asdict(self)
@@ -96,6 +104,7 @@ class BattlePlan:
             crest_xy=cxy,
             oblique_side=int(data.get("oblique_side", 0)),
             oblique_ratio=float(data.get("oblique_ratio", 0.0)),
+            archetype=str(data.get("archetype", "")),
         )
 
 
@@ -126,9 +135,9 @@ def plan_from_s1_action(
     back_m: float = REVERSE_SLOPE_BACK_M,
 ) -> BattlePlan:
     """Convert any S1_PLANS or S2_PLANS action into a concrete BattlePlan contract."""
-    valid_all = set(S1_PLANS) | set(S2_PLANS)
+    valid_all = set(S1_PLANS) | set(S2_PLANS) | set(S3_PLANS)
     if action_name not in valid_all:
-        raise ValueError(f"Unknown S1/S2 action {action_name!r}, expected one of {S2_PLANS} or {S1_PLANS}")
+        raise ValueError(f"Unknown S1/S2/S3 action {action_name!r}, expected one of {S3_PLANS} or {S1_PLANS}")
     base = assess_battle_plan(own_units, enemy_units, passports, task=task, escort_names=escort_names)
     base.oblique_side = 0
     if action_name.startswith("HOLD_CREST_"):
@@ -164,8 +173,18 @@ def plan_from_s1_action(
         base.ridge_idx = -1
         base.reverse_slope_back_m = 0.0
         base.oblique_side = -1 if action_name == "OBLIQUE_LEFT" else 1
+    elif action_name in S3_EXTRA_PLANS:
+        base.doctrine = "HOLD_CREST"
+        base.initial_op_ptr = "KEEP"
+        base.deploy_front_edge = False
+        base.ridge_idx = -1
+        base.reverse_slope_back_m = 0.0
+        base.archetype = str(action_name)
     base.plan_name = action_name
-    base.reason = f"s2_plan:{action_name}" if action_name in ("OBLIQUE_LEFT", "OBLIQUE_RIGHT") else f"s1_plan:{action_name}"
+    base.reason = (
+        f"s3_plan:{action_name}" if action_name in S3_EXTRA_PLANS
+        else (f"s2_plan:{action_name}" if action_name in ("OBLIQUE_LEFT", "OBLIQUE_RIGHT") else f"s1_plan:{action_name}")
+    )
     return base
 
 

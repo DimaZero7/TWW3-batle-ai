@@ -152,6 +152,7 @@ def _deploy_for_action(strat: DEP.StrategistS1Branch, start: Dict[str, Any], ctx
         anchor_info=ctx["anc"],
         use_corridors=True,
         G=ctx["G"],
+        archetype=pre_plan.archetype,
     )
     escort_names = list(getattr(strat, "_last_escort", []) or [])
     bp = BP.plan_from_s1_action(plan_name, ctx["own_all_units"], ctx["enemy_all_units"], strat.P.units, task=eff_task, escort_names=escort_names)
@@ -311,7 +312,7 @@ def update_strategist_mpo(
     temp: float = 0.25,
     beta_kl: float = 0.05,
     steps: int = 4,
-    max_kl: float = 0.08,
+    max_kl: float = 0.25,
 ) -> Dict[str, Any]:
     """Full-support CRN-MPO update with exact L<->R reflection augmentation (`reflect_s1_sample`) and post-step KL guard."""
     S_n = len(group_meta)
@@ -358,8 +359,10 @@ def update_strategist_mpo(
         leg_list.append(leg_np)
         q_list.append(q_full.astype(np.float32))
 
-        # Exact L<->R reflection augmentation (`reflect_s1_sample`) to preserve symmetry!
-        if len(gm["feat"]) == S1B.S1_FEAT_DIM and n_act == len(BP.S2_PLANS):
+        # Exact L<->R reflection augmentation (`reflect_s1_sample`) when evaluated plans are L<->R symmetric
+        # (skip reflection only if `SPLIT_WINGS` was evaluated on an odd-unit split where left!=right wing size!)
+        sw_eval = any(str(gm["plan_names"][j]) == "SPLIT_WINGS" for j in uniq_pos)
+        if len(gm["feat"]) == S1B.S1_FEAT_DIM and n_act in (len(BP.S2_PLANS), len(BP.S3_PLANS)) and not sw_eval:
             reflected = S1B.reflect_s1_sample(gm["feat"], leg_np, q=q_full)
             if bool(reflected["legal"].any()) and float(reflected["q"].sum()) > 1e-6:
                 x_list.append(reflected["x"].astype(np.float32))
@@ -419,15 +422,19 @@ def evaluate_strategist_pair(
     sim_step=None,
     win_bonus: float = 1.5,
     ov0_coef: float = 0.01,
+    stall_s: int = 105,
+    stall_pen: float = 0.85,
 ) -> Dict[str, Any]:
     """TRUE CRN paired evaluation: packs `32 cand + 32 ref` into ONE compiled `B=64` batch per map with IDENTICAL `BATTLE_ID`
-    per pair `(i, i+32)` and compares unrounded paired `Delta R` using the exact training reward formula!"""
+    per pair `(i, i+32)` and compares unrounded paired `Delta R` using the exact training reward formula!
+    Handles different action-pool sizes (e.g. 12-plan S3 `cand` vs 8-plan S2 `ref`) cleanly."""
     opp_pool = ("ai_like", "nearest", "human", "human")
     n_opp = len(opp_pool)
     step_fn = sim_step if sim_step is not None else sim_battle.stepper(device, compile=(torch.device(device).type == "cuda"))
     paired_deltas: List[float] = []
-    cand_w, cand_l, cand_tr, cand_ov = [], [], [], []
-    ref_w, ref_l, ref_tr, ref_ov = [], [], [], []
+    cand_w, cand_l, cand_st, cand_tr, cand_ov = [], [], [], [], []
+    ref_w, ref_l, ref_st, ref_tr, ref_ov = [], [], [], [], []
+    cand_picks_cnt: Dict[str, int] = {}
     diff_picks = 0
     tot_starts = 0
 
@@ -443,19 +450,35 @@ def evaluate_strategist_pair(
             opp = opp_pool[si % n_opp]
             attacker = 1 if ((si // n_opp) % 2 == 0) else 2
             start = _sample_battle_start(mname, 20, attacker, rng, P)
-            ctx = _extract_start_context(strat_cand, start["doc"])
-            xt = torch.tensor(ctx["feat"][None], dtype=torch.float32, device=strat_cand.device)
-            lt = torch.tensor([ctx["legal"]], dtype=torch.bool, device=strat_cand.device)
-            leg_idx = [i for i, ok in enumerate(ctx["legal"]) if ok] or [0]
-            lg_c = strat_cand.net(xt, lt)[0].cpu()
-            lg_r = strat_ref.net(xt, lt)[0].cpu()
-            pk_c = max(leg_idx, key=lambda i: float(lg_c[i].item()))
-            pk_r = max(leg_idx, key=lambda i: float(lg_r[i].item()))
+            ctx_c = _extract_start_context(strat_cand, start["doc"])
+            xt_c = torch.tensor(ctx_c["feat"][None], dtype=torch.float32, device=strat_cand.device)
+            lt_c = torch.tensor([ctx_c["legal"]], dtype=torch.bool, device=strat_cand.device)
+            leg_c = [i for i, ok in enumerate(ctx_c["legal"]) if ok] or [0]
+            lg_c = strat_cand.net(xt_c, lt_c)[0].cpu()
+            pk_c = max(leg_c, key=lambda i: float(lg_c[i].item()))
+            pn_c = str(ctx_c["plan_names"][pk_c])
+            cand_picks_cnt[pn_c] = cand_picks_cnt.get(pn_c, 0) + 1
+
+            # Ref may have a smaller plan pool (e.g. 8 S2 plans vs 12 S3 plans)
+            ref_n = int(strat_ref.net.n_actions)
+            if ref_n == int(strat_cand.net.n_actions):
+                ctx_r = ctx_c
+            else:
+                ctx_r = dict(ctx_c)
+                ctx_r["plan_names"] = tuple(strat_ref.ckpt_meta.get("plan_names") or BP.S2_PLANS)[:ref_n]
+                ctx_r["legal"] = list(ctx_c["legal"][:ref_n])
+            xt_r = torch.tensor(ctx_r["feat"][None], dtype=torch.float32, device=strat_ref.device)
+            lt_r = torch.tensor([ctx_r["legal"]], dtype=torch.bool, device=strat_ref.device)
+            leg_r = [i for i, ok in enumerate(ctx_r["legal"]) if ok] or [0]
+            lg_r = strat_ref.net(xt_r, lt_r)[0].cpu()
+            pk_r = max(leg_r, key=lambda i: float(lg_r[i].item()))
+            pn_r = str(ctx_r["plan_names"][pk_r])
+
             tot_starts += 1
-            if pk_c != pk_r:
+            if pn_c != pn_r:
                 diff_picks += 1
-            ac, bpc = _deploy_for_action(strat_cand, start, ctx, pk_c, nav_m)
-            ar, bpr = _deploy_for_action(strat_ref, start, ctx, pk_r, nav_m)
+            ac, bpc = _deploy_for_action(strat_cand, start, ctx_c, pk_c, nav_m)
+            ar, bpr = _deploy_for_action(strat_ref, start, ctx_r, pk_r, nav_m)
             bid = 900_000 + seed * 10 + mi * 100 + si
             armies_c.append(ac); plans_c.append(bpc); des_c.append(bpc.get("task") == "destroy"); opps_c.append(opp); bids_c.append(bid)
             armies_r.append(ar); plans_r.append(bpr); des_r.append(bpr.get("task") == "destroy"); opps_r.append(opp); bids_r.append(bid)
@@ -479,35 +502,44 @@ def evaluate_strategist_pair(
         seer = TR.Seer(P)
         ov0 = OP_T._shooter_overlap(seer.raw(st), card, dist_m=20.0).cpu().numpy()
         st_root = OP_T.BR._slice_state(st, list(range(B)))
-        TAC_T.play_tactic_batch(spec, op_net, tac_net, None, P, device, horizon_s=horizon_s, greedy_tac=True, record=False, sim_step=step_fn, win_bonus=win_bonus)
-        _, win_e, loss_e = OP_T._battle_done_and_winner(st)
-        tr_e = OP_T.BR.trade_score(st, st_root).cpu().numpy()
-        w_np = win_e.float().cpu().numpy()
-        l_np = loss_e.float().cpu().numpy()
-        R_all = win_bonus * (w_np - l_np) + 1.0 * tr_e - ov0_coef * np.minimum(ov0, 3.0)
+        _, rs_p = TAC_T.play_tactic_batch(
+            spec, op_net, tac_net, None, P, device,
+            horizon_s=horizon_s, greedy_tac=True, record=False, sim_step=step_fn,
+            win_bonus=win_bonus, stall_s=stall_s, stall_pen=stall_pen,
+        )
+        # Use frozen per-battle terminal snapshots (zero batch cross-contamination when a row stalls early!)
+        w_np = np.asarray(rs_p["_term_win"], dtype=np.float32)
+        l_np = np.asarray(rs_p["_term_loss"], dtype=np.float32)
+        st_np = np.asarray(rs_p["_term_stall"], dtype=np.float32)
+        tr_e = np.asarray(rs_p["_term_trade"], dtype=np.float32)
+        tr_w = np.where(st_np > 0.5, 0.5, 1.0)
+        R_all = win_bonus * (w_np - l_np) - float(stall_pen) * st_np + tr_w * tr_e - ov0_coef * np.minimum(ov0, 3.0)
 
         M = n_pairs_per_map
         for i in range(M):
             paired_deltas.append(float(R_all[i] - R_all[M + i]))
-            cand_w.append(float(w_np[i])); cand_l.append(float(l_np[i])); cand_tr.append(float(tr_e[i])); cand_ov.append(float(ov0[i]))
-            ref_w.append(float(w_np[M + i])); ref_l.append(float(l_np[M + i])); ref_tr.append(float(tr_e[M + i])); ref_ov.append(float(ov0[M + i]))
+            cand_w.append(float(w_np[i])); cand_l.append(float(l_np[i])); cand_st.append(float(st_np[i])); cand_tr.append(float(tr_e[i])); cand_ov.append(float(ov0[i]))
+            ref_w.append(float(w_np[M + i])); ref_l.append(float(l_np[M + i])); ref_st.append(float(st_np[M + i])); ref_tr.append(float(tr_e[M + i])); ref_ov.append(float(ov0[M + i]))
 
     d_arr = np.asarray(paired_deltas, dtype=np.float64)
     mean_d = float(d_arr.mean())
     se_d = float(d_arr.std(ddof=1) / np.sqrt(max(len(d_arr), 1))) if len(d_arr) > 1 else 0.0
     return {
         "cand": {"trade": round(float(np.mean(cand_tr)), 4), "win": round(float(np.mean(cand_w)), 3),
-                 "loss": round(float(np.mean(cand_l)), 3), "ov0": round(float(np.mean(cand_ov)), 3)},
+                 "loss": round(float(np.mean(cand_l)), 3), "stall": round(float(np.mean(cand_st)), 3),
+                 "ov0": round(float(np.mean(cand_ov)), 3)},
         "ref": {"trade": round(float(np.mean(ref_tr)), 4), "win": round(float(np.mean(ref_w)), 3),
-                "loss": round(float(np.mean(ref_l)), 3), "ov0": round(float(np.mean(ref_ov)), 3)},
+                "loss": round(float(np.mean(ref_l)), 3), "stall": round(float(np.mean(ref_st)), 3),
+                "ov0": round(float(np.mean(ref_ov)), 3)},
         "delta_R": round(mean_d, 4),
         "se_R": round(se_d, 4),
         "diff_picks": f"{diff_picks}/{tot_starts}",
+        "cand_picks": cand_picks_cnt,
     }
 
 
 def _check_safe_out(out_dir: Path, init_p: str, ref_p: Optional[str]) -> None:
-    protected_names = {"s2_positional_v2", "s0_3", "s0_2", "s0_1"}
+    protected_names = {"s2_positional_v2", "s2_positional_v3", "s0_3", "s0_2", "s0_1"}
     if out_dir.name.lower() in protected_names:
         raise ValueError(f"Refusing to write into protected Strategist folder: {out_dir}")
     target = (out_dir / "final.pt").resolve()
@@ -559,7 +591,15 @@ def run_grpo(args) -> None:
 
     strat = DEP.StrategistS1Branch(args.init, task="auto", device="cpu")
     ref_strat = DEP.StrategistS1Branch(args.ref or args.init, task="auto", device="cpu")
-    ref_net = ref_strat.net.eval()
+    if args.expand_s3 and int(strat.net.n_actions) < len(BP.S3_PLANS):
+        strat.net = S1B.expand_s1_branch_actions(strat.net, len(BP.S3_PLANS))
+        strat.ckpt_meta["plan_names"] = list(BP.S3_PLANS)
+        print(f"  [EXPAND] StratBranchNet {int(ref_strat.net.n_actions)} -> {len(BP.S3_PLANS)} S3_PLANS (zero-init)", flush=True)
+    # Ref net for MPO KL anchor matches `strat.net.n_actions` (expanded with zero-init if needed),
+    # while `ref_strat` stays unmodified for true paired eval against the original parent!
+    ref_net = copy.deepcopy(ref_strat.net).eval()
+    if int(ref_net.n_actions) < int(strat.net.n_actions):
+        ref_net = S1B.expand_s1_branch_actions(ref_net, int(strat.net.n_actions)).eval()
     for p in ref_net.parameters():
         p.requires_grad_(False)
 
@@ -604,13 +644,15 @@ def run_grpo(args) -> None:
         st_root = OP_T.BR._slice_state(spec["st"], list(range(spec["st"].B)))
         _, rs = TAC_T.play_tactic_batch(
             spec, op_net, tac_net, None, P, dev,
-            horizon_s=args.horizon_s, greedy_tac=True, record=False, sim_step=sim_step, win_bonus=args.win_bonus,
+            horizon_s=args.horizon_s, greedy_tac=True, record=False, sim_step=sim_step,
+            win_bonus=args.win_bonus, stall_s=args.stall_s, stall_pen=args.stall_pen,
         )
-        _, win_end, loss_end = OP_T._battle_done_and_winner(spec["st"])
-        tr_end = OP_T.BR.trade_score(spec["st"], st_root).cpu().numpy()
-        w_np = win_end.float().cpu().numpy()
-        l_np = loss_end.float().cpu().numpy()
-        rewards = args.win_bonus * (w_np - l_np) + 1.0 * tr_end - args.ov0_coef * np.minimum(ov0, 3.0)
+        w_np = np.asarray(rs.pop("_term_win"), dtype=np.float32)
+        l_np = np.asarray(rs.pop("_term_loss"), dtype=np.float32)
+        st_np = np.asarray(rs.pop("_term_stall"), dtype=np.float32)
+        tr_end = np.asarray(rs.pop("_term_trade"), dtype=np.float32)
+        tr_w = np.where(st_np > 0.5, 0.5, 1.0)
+        rewards = args.win_bonus * (w_np - l_np) - float(args.stall_pen) * st_np + tr_w * tr_end - args.ov0_coef * np.minimum(ov0, 3.0)
 
         t_roll = time.time() - ts
         up = update_strategist_mpo(
@@ -637,7 +679,8 @@ def run_grpo(args) -> None:
     # Final TRUE CRN paired eval (64 cand vs 64 ref packed into B=64 compiled batches!)
     ev = evaluate_strategist_pair(
         strat, ref_strat, op_net, tac_net, P, dev,
-        n_pairs_per_map=32, horizon_s=args.eval_horizon_s, sim_step=sim_step, win_bonus=args.win_bonus, ov0_coef=args.ov0_coef,
+        n_pairs_per_map=32, horizon_s=args.eval_horizon_s, sim_step=sim_step,
+        win_bonus=args.win_bonus, ov0_coef=args.ov0_coef, stall_s=args.stall_s, stall_pen=args.stall_pen,
     )
     print(f"  [STRAT PAIRED CRN EVAL {args.eval_horizon_s}s] {json.dumps(ev)}", flush=True)
     S1B.save_s1_branch(work_dir / "latest_strat.pt", strat.net, extra={**extra_meta, "grpo_eval": ev})
@@ -665,7 +708,10 @@ def main() -> None:
     ap.add_argument("--temp", type=float, default=0.25)
     ap.add_argument("--beta-kl", type=float, default=0.05)
     ap.add_argument("--win-bonus", type=float, default=1.5)
+    ap.add_argument("--stall-s", type=int, default=105)
+    ap.add_argument("--stall-pen", type=float, default=0.85)
     ap.add_argument("--ov0-coef", type=float, default=0.01)
+    ap.add_argument("--expand-s3", action="store_true")
     ap.add_argument("--best-delta", type=float, default=0.0)
     ap.add_argument("--seed-offset", type=int, default=0)
     ap.add_argument("--always-20", action="store_true")

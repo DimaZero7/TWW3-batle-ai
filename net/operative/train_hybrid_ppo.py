@@ -428,6 +428,38 @@ def _shooter_overlap(raw: torch.Tensor, card: torch.Tensor, dist_m: float = 30.0
     return ov.float()
 
 
+def _melee_blob_score(raw: torch.Tensor, card: torch.Tensor, *, own_side: int = 1, dist_m: float = 18.0) -> torch.Tensor:
+    """[B] float: excess melee infantry clustering (`>= 3` friendly standing melee units within `dist_m`).
+    Directly measures and discourages the s27 4-5 infantry stacking anomaly (easy to surround) while
+    allowing normal 2-unit adjacent frontline pairs (zero penalty for <= 1 neighbor within `dist_m`)."""
+    I = TR.I
+    B, N, _ = raw.shape
+    side = raw[..., I["side"]].round().long()
+    stand = (raw[..., I["alive"]] > 0) & ~(raw[..., I["r"]] > 0) & ~(raw[..., I["s"]] > 0)
+    own_mel = stand & (side == own_side) & ~SG.is_missile_infantry(card) & ~(card[..., TS.LORD_CARD] > 0.5)
+    x = raw[..., I["x"]].float()
+    z = raw[..., I["z"]].float()
+    d = torch.sqrt((x[:, :, None] - x[:, None, :]) ** 2 + (z[:, :, None] - z[:, None, :]) ** 2)
+    eye = torch.eye(N, dtype=torch.bool, device=raw.device)[None]
+    nbrs = (own_mel[:, :, None] & own_mel[:, None, :] & ~eye & (d < dist_m)).sum(dim=2)
+    excess = (nbrs - 1).clamp(min=0).float() * own_mel.float()
+    return excess.sum(dim=1)
+
+
+def _army_hp_sum(st: S.State) -> torch.Tensor:
+    """[B] combined remaining gold-weighted HP of both armies (2.0 at start -> 0.0 when both destroyed)."""
+    u = st.u
+    cost = u["cost"].float()
+    side = u["side"]
+    alive = (u["men"] > 0) & ~u["gone"]
+    hp_a = u["hp"].clamp(0.0, 1.0) * alive.float()
+    g1 = (cost * (side == 1).float()).sum(1).clamp(min=1e-6)
+    g2 = (cost * (side == 2).float()).sum(1).clamp(min=1e-6)
+    own_hp = (cost * hp_a * (side == 1).float()).sum(1) / g1
+    en_hp = (cost * hp_a * (side == 2).float()).sum(1) / g2
+    return own_hp + en_hp
+
+
 @torch.no_grad()
 def play_hybrid_batch(
     batch_spec: Dict[str, Any],
@@ -447,6 +479,9 @@ def play_hybrid_batch(
     sp_op_net: Optional[ONN.OperativeNet] = None,
     sp_mask: Optional[torch.Tensor] = None,
     win_bonus: float = 1.5,
+    stall_s: int = 105,
+    stall_pen: float = 0.85,
+    blob_pen: float = 0.0,
 ) -> Tuple[Optional[Dict[str, Any]], Dict[str, Any]]:
     """Run one full multi-group hybrid battle batch in the simulator (1:1 with WH3 HybridChain!).
     Returns `(traj_batch, stats)` with proper `last_value` bootstrap on unfinished battles.
@@ -535,13 +570,21 @@ def play_hybrid_batch(
     had_contact = torch.zeros(B, dtype=torch.bool, device=device)
     first_contact_t = torch.full((B,), -1.0, device=device)
     term_paid = torch.zeros(B, dtype=torch.bool, device=device)
+    stalled = torch.zeros(B, dtype=torch.bool, device=device)
+    term_win = torch.zeros(B, dtype=torch.bool, device=device)
+    term_loss = torch.zeros(B, dtype=torch.bool, device=device)
+    term_stall = torch.zeros(B, dtype=torch.bool, device=device)
+    term_trade = torch.zeros(B, device=device)
+    last_hp = _army_hp_sum(st)
+    last_dmg_sec = torch.zeros(B, device=device)
     r_acc = torch.zeros(B, device=device)
 
     stats = {
         "decisions": 0, "reforms": 0.0, "moves": 0.0, "keeps": 0.0,
         "groups_on": 0.0, "parcels": 0, "parcel_errors": 0,
         "destroy_groups": 0.0, "hold_groups": 0.0, "orders_given": 0,
-        "sh_overlap": 0.0,
+        "sh_overlap": 0.0, "melee_blob": 0.0,
+        "grp_hist": {"1": 0, "2_3": 0, "4_6": 0, "7p": 0},
         "ent": {h: 0.0 for h in ONN.HEADS}, "n_choices": 0.0,
     }
 
@@ -552,7 +595,15 @@ def play_hybrid_batch(
 
     for sec in range(horizon_s):
         fin_now, win_now, loss_now = _battle_done_and_winner(st)
-        if bool(fin_now.all()):
+        if stall_s > 0 and sec % every == 0 and sec > 0:
+            cur_hp = _army_hp_sum(st)
+            dmg_ok = (last_hp - cur_hp) >= 0.004
+            last_hp = torch.where(dmg_ok, cur_hp, last_hp)
+            last_dmg_sec = torch.where(dmg_ok, torch.full_like(last_dmg_sec, float(sec)), last_dmg_sec)
+            if sec >= max(120, int(stall_s)):
+                stalled = stalled | ((~fin_now) & (~stalled) & ((float(sec) - last_dmg_sec) >= float(stall_s)))
+        done_eff = fin_now | stalled
+        if bool(done_eff.all()):
             break
         raw_t = seer.raw(st)
         if axes is None:
@@ -586,25 +637,39 @@ def play_hybrid_batch(
                 prev_gap = cur_gap
                 sh_ov = _shooter_overlap(raw_t, card, dist_m=20.0)
                 sh_ov_hard = _shooter_overlap(raw_t, card, dist_m=16.0)
+                m_blob = _melee_blob_score(raw_t, card, own_side=1, dist_m=18.0)
                 live_prev = valid_m[d] & ~term_paid
                 stats["sh_overlap"] += float((sh_ov * live_prev.float()).sum().item())
-                # Pure battle outcome + gentle physical shooter-stacking penalty (<16m model-in-model, keeps trade dominant!)
+                stats["melee_blob"] += float((m_blob * live_prev.float()).sum().item())
+                # Pure battle outcome + gentle physical shooter-stacking & melee-blobbing penalties (keeps trade/win dominant!)
                 r_acc = r_acc + live_prev.float() * (
                     2.0 * d_tr
                     + 0.02 * gap_prog * (destroy & ~had_contact).float()
                     - 0.008 * sh_ov_hard.clamp(max=2.0)
+                    - float(blob_pen) * m_blob.clamp(max=4.0)
                 )
-                # Terminal bonus for battles that finished during this interval
-                just_fin = fin_now & ~term_paid
+                # Terminal bonus/penalty for battles that finished OR stalled during this interval
+                just_fin = done_eff & ~term_paid
                 if bool(just_fin.any()):
-                    t_bon = torch.where(win_now, torch.full((B,), float(win_bonus), device=device),
-                                        torch.where(loss_now, torch.full((B,), -float(win_bonus), device=device),
-                                                    torch.zeros(B, device=device)))
+                    is_st_j = stalled & ~fin_now
+                    term_win = torch.where(just_fin, win_now, term_win)
+                    term_loss = torch.where(just_fin, loss_now, term_loss)
+                    term_stall = torch.where(just_fin, is_st_j, term_stall)
+                    term_trade = torch.where(just_fin, cur_trade, term_trade)
+                    t_bon = torch.where(
+                        win_now, torch.full((B,), float(win_bonus), device=device),
+                        torch.where(
+                            loss_now, torch.full((B,), -float(win_bonus), device=device),
+                            torch.where(is_st_j, torch.full((B,), -float(stall_pen), device=device),
+                                        torch.zeros(B, device=device)),
+                        ),
+                    )
+                    tr_scale = torch.where(is_st_j, torch.full((B,), 0.5, device=device), torch.ones(B, device=device))
                     pass_pen = (destroy & ~had_contact).float() * 0.20
-                    r_acc = r_acc + just_fin.float() * (t_bon + 1.0 * cur_trade - pass_pen)
+                    r_acc = r_acc + just_fin.float() * (t_bon + tr_scale * cur_trade - pass_pen)
                     term_paid = term_paid | just_fin
                 rew[d] = r_acc
-                done_m[d] = valid_m[d] & fin_now
+                done_m[d] = valid_m[d] & done_eff
                 r_acc = torch.zeros(B, device=device)
 
             d += 1
@@ -634,7 +699,7 @@ def play_hybrid_batch(
                     stats["ent"][h] += float(o["ent"][h][~fin_now].sum())
                 stats["n_choices"] += float(o["n_choices"][~fin_now].sum())
 
-            valid_m[d] = ~fin_now & ctx.own.any(1)
+            valid_m[d] = ~done_eff & ctx.own.any(1)
             if keep_traj:
                 store["raw"].append(raw_t)
                 store["groups"].append(groups.clone())
@@ -643,6 +708,12 @@ def play_hybrid_batch(
 
             new = o["new"]
             live = valid_m[d]
+            if bool(live.any()):
+                g_cnts = new.on.sum(dim=1)[live]
+                stats["grp_hist"]["1"] += int((g_cnts <= 1).sum().item())
+                stats["grp_hist"]["2_3"] += int(((g_cnts >= 2) & (g_cnts <= 3)).sum().item())
+                stats["grp_hist"]["4_6"] += int(((g_cnts >= 4) & (g_cnts <= 6)).sum().item())
+                stats["grp_hist"]["7p"] += int((g_cnts >= 7).sum().item())
             paid_ref = o["reformed"] & live[:, None]
             far = ((new.cx - groups.cx) ** 2 + (new.cz - groups.cz) ** 2) >= (move_m ** 2)
             paid_mv = o["task"] & o["moved"] & far & live[:, None]
@@ -743,37 +814,55 @@ def play_hybrid_batch(
                 hold_fire=(None if o_step.hold_fire is None else o_step.hold_fire.clone()),
             )
 
-    # Finalize last decision reward + PROPER bootstrap `last_value` on unfinished battles!
+    # Finalize last decision reward + frozen terminal snapshots + PROPER bootstrap `last_value` on unfinished battles!
     fin_end, win_end, loss_end = _battle_done_and_winner(st)
+    done_end = fin_end | stalled
     cur_trade = BR.trade_score(st, st_root)
     if d >= 0:
         d_tr = cur_trade - prev_trade
         live_last = valid_m[d] & ~term_paid
         r_acc = r_acc + live_last.float() * (2.0 * d_tr)
-        just_fin = fin_end & ~term_paid
+        just_fin = done_end & ~term_paid
         if bool(just_fin.any()):
-            t_bon = torch.where(win_end, torch.full((B,), float(win_bonus), device=device),
-                                torch.where(loss_end, torch.full((B,), -float(win_bonus), device=device),
-                                            torch.zeros(B, device=device)))
-            r_acc = r_acc + just_fin.float() * (t_bon + 1.0 * cur_trade)
+            is_st_e = stalled & ~fin_end
+            term_win = torch.where(just_fin, win_end, term_win)
+            term_loss = torch.where(just_fin, loss_end, term_loss)
+            term_stall = torch.where(just_fin, is_st_e, term_stall)
+            term_trade = torch.where(just_fin, cur_trade, term_trade)
+            t_bon = torch.where(
+                win_end, torch.full((B,), float(win_bonus), device=device),
+                torch.where(
+                    loss_end, torch.full((B,), -float(win_bonus), device=device),
+                    torch.where(is_st_e, torch.full((B,), -float(stall_pen), device=device),
+                                torch.zeros(B, device=device)),
+                ),
+            )
+            tr_scale = torch.where(is_st_e, torch.full((B,), 0.5, device=device), torch.ones(B, device=device))
+            pass_pen_f = (destroy & ~had_contact).float() * 0.20
+            r_acc = r_acc + just_fin.float() * (t_bon + tr_scale * cur_trade - pass_pen_f)
             term_paid = term_paid | just_fin
-        # For full-battle horizons (>=420s), rely cleanly on V(s_T) bootstrap for unfinished battles (no artificial timer shaping)
         if horizon_s < 420:
             unfin_end = (~term_paid) & valid_m[d]
             r_acc = r_acc + unfin_end.float() * (0.5 * cur_trade)
         pass_end = (~term_paid) & destroy & ~had_contact
         r_acc = r_acc - pass_end.float() * 0.20
         rew[d] = r_acc
-        done_m[d] = valid_m[d] & fin_end
+        done_m[d] = valid_m[d] & done_end
+
+    final_win = torch.where(term_paid, term_win, win_end)
+    final_loss = torch.where(term_paid, term_loss, loss_end)
+    final_stall = torch.where(term_paid, term_stall, stalled & ~fin_end)
+    final_done = final_win | final_loss
+    final_trade = torch.where(term_paid, term_trade, cur_trade)
 
     D = d + 1
     last_val = torch.zeros(B, device=device)
-    if critic is not None and bool((~fin_end).any()):
+    if critic is not None and bool((~done_end).any()):
         raw_end = seer.raw(st)
         groups.drop_dead(raw_end)
         inp_end = OIN.build(raw_end, card, side_t, axes, groups, cmd_t, bounds=st.bounds, K=K)
         lv = critic(inp_end)
-        last_val = torch.where(~fin_end, lv, torch.zeros_like(lv))
+        last_val = torch.where(~done_end, lv, torch.zeros_like(lv))
 
     n_dec = max(stats["decisions"], 1)
     ct_valid = first_contact_t[had_contact]
@@ -783,26 +872,32 @@ def play_hybrid_batch(
         if sel_o:
             by_opp[opp_nm] = {
                 "n": len(sel_o),
-                "trade": round(float(cur_trade[sel_o].mean().item()), 4),
-                "win": round(float(win_end[sel_o].float().mean().item()), 3),
-                "loss": round(float(loss_end[sel_o].float().mean().item()), 3),
-                "done": round(float(fin_end[sel_o].float().mean().item()), 3),
+                "trade": round(float(final_trade[sel_o].mean().item()), 4),
+                "win": round(float(final_win[sel_o].float().mean().item()), 3),
+                "loss": round(float(final_loss[sel_o].float().mean().item()), 3),
+                "stall": round(float(final_stall[sel_o].float().mean().item()), 3),
+                "done": round(float(final_done[sel_o].float().mean().item()), 3),
                 "contact": round(float(had_contact[sel_o].float().mean().item()), 3),
             }
+    gh_tot = max(sum(stats["grp_hist"].values()), 1)
+    grp_dist = {k: round(v / gh_tot, 3) for k, v in stats["grp_hist"].items()}
     out_stats = {
         "battles": B,
         "decisions": stats["decisions"],
-        "trade_mean": round(float(cur_trade.mean().item()), 4),
-        "win_rate": round(float(win_end.float().mean().item()), 3),
-        "loss_rate": round(float(loss_end.float().mean().item()), 3),
-        "done_rate": round(float(fin_end.float().mean().item()), 3),
+        "trade_mean": round(float(final_trade.mean().item()), 4),
+        "win_rate": round(float(final_win.float().mean().item()), 3),
+        "loss_rate": round(float(final_loss.float().mean().item()), 3),
+        "done_rate": round(float(final_done.float().mean().item()), 3),
+        "stall_rate": round(float(final_stall.float().mean().item()), 3),
         "contact_rate": round(float(had_contact.float().mean().item()), 3),
         "contact_t_mean": round(float(ct_valid.mean().item()), 1) if ct_valid.numel() else None,
         "groups_mean": round(stats["groups_on"] / n_dec, 2),
+        "grp_dist": grp_dist,
         "destroy_grp_share": round(stats["destroy_groups"] / max(stats["groups_on"], 1.0), 3),
         "moves_per_battle": round(stats["moves"] / B, 2),
         "reforms_per_battle": round(stats["reforms"] / B, 2),
         "sh_overlap": round(stats["sh_overlap"] / max(n_dec, 1), 3),
+        "melee_blob": round(stats["melee_blob"] / max(n_dec, 1), 3),
         "orders_per_unit_min": round(float(units.gate.per_minute(own_mask).mean().item()), 2),
         "parcel_errors": stats["parcel_errors"],
         "reward_mean": round(float(rew[:D].sum().item()) / B, 4),
@@ -966,30 +1061,32 @@ def update_ppo(
     preds, rets = [], []
     stop_actor = False
 
-    # Precompute `(inp, ctx, act)` AND frozen `school_net` KL prefixes ONCE per `dv` (6x faster!)
-    cached_d = {}
+    # Build (inp, ctx, act) on the fly per `dv` so H=900s (60 ticks x B=64) NEVER OOMs VRAM!
+    # Cache only lightweight `kl_ref` on CPU when `not critic_only` (~10 MB total).
+    dv_slices = {}
+    kl_ref_cpu = {}
     with torch.no_grad():
         for dv in unique_d:
             sel = (d_idx == dv).nonzero()[:, 0]
-            di_d, bi_d = d_idx[sel], b_idx[sel]
-            inp_d, ctx_d, act_d = rebuild_minibatch(traj, di_d, bi_d)
-            g_ord = traj["g_order"][int(dv)]
-            kl_ref = None
-            if not critic_only:
+            dv_slices[int(dv)] = (d_idx[sel], b_idx[sel], a_all[sel], r_all[sel], lp_all[sel], traj["g_order"][int(dv)])
+            if not critic_only and float(beta_kl) > 0.0:
+                di_d, bi_d = dv_slices[int(dv)][0], dv_slices[int(dv)][1]
+                inp_d, ctx_d, act_d = rebuild_minibatch(traj, di_d, bi_d)
                 res_sch, _ = school_net(
                     inp_d, ctx_d, act=act_d,
                     verbs_open=HR.HYBRID_VERBS_OPEN,
                     max_changes=max_changes,
-                    g_order=g_ord,
+                    g_order=dv_slices[int(dv)][5],
                     collect_kl=True,
                 )
-                kl_ref = res_sch["kl_steps"]
-            cached_d[int(dv)] = (inp_d, ctx_d, act_d, kl_ref, a_all[sel], r_all[sel], lp_all[sel], g_ord)
+                kl_ref_cpu[int(dv)] = [(nm_r, lg_r.detach().cpu(), u_r.detach().cpu()) for nm_r, lg_r, u_r in res_sch["kl_steps"]]
+                del inp_d, ctx_d, act_d, res_sch
 
     for _ in range(epochs):
         random.shuffle(unique_d)
         for dv in unique_d:
-            inp_d, ctx_d, act_d, kl_ref, adv_d, ret_d, lp_d, g_ord = cached_d[int(dv)]
+            di_d, bi_d, adv_d, ret_d, lp_d, g_ord = dv_slices[int(dv)]
+            inp_d, ctx_d, act_d = rebuild_minibatch(traj, di_d, bi_d)
 
             # Critic update (always runs)
             v = critic(inp_d).float()
@@ -1006,26 +1103,36 @@ def update_ppo(
                 continue
 
             # Actor PPO update with exact categorical KL to frozen school_net
+            need_kl = float(beta_kl) > 0.0 and int(dv) in kl_ref_cpu
             res_cur, _ = net(
                 inp_d, ctx_d, act=act_d,
                 verbs_open=HR.HYBRID_VERBS_OPEN,
                 max_changes=max_changes,
                 g_order=g_ord,
-                collect_kl=True,
+                collect_kl=need_kl,
             )
 
             lp_cur = res_cur["lp"].float()
             n_ch = res_cur["n_choices"].float().clamp(min=1.0)
-            # Autoregressive sqrt(K) log-ratio scaling: makes PPO clip invariant to choice count
-            # so t=0 (50+ grouping choices) and t>0 (5-12 maneuver choices) learn smoothly at the same rate!
-            log_r = ((lp_cur - lp_d) / n_ch.sqrt()).clamp(-4.0, 4.0)
+            # Exact unbiased joint PPO ratio + Schulman positive-definite KL guard (both per-choice AND joint!)
+            log_r = (lp_cur - lp_d).clamp(-4.0, 4.0)
             ratio = log_r.exp()
+            kl_sch_vec = (ratio.detach() - 1.0) - log_r.detach()
+            kl_old_pc_pre = float((kl_sch_vec / n_ch).mean().item())
+            kl_old_joint_pre = float(kl_sch_vec.mean().item())
+            if kl_old_pc_pre > float(target_kl) * 2.0 or kl_old_joint_pre > 0.45:
+                stop_actor = True
+                continue
             surr1 = ratio * adv_d
             surr2 = ratio.clamp(1.0 - clip_eps, 1.0 + clip_eps) * adv_d
             pi_loss = -torch.minimum(surr1, surr2).mean()
             clip_f = float(((ratio - 1.0).abs() > clip_eps).float().mean().item())
 
-            kl_sch = ONN.exact_kl_to_ref(res_cur["kl_steps"], kl_ref)
+            if need_kl:
+                kl_ref_d = [(nm_r, lg_r.to(device), u_r.to(device)) for nm_r, lg_r, u_r in kl_ref_cpu[int(dv)]]
+                kl_sch = ONN.exact_kl_to_ref(res_cur["kl_steps"], kl_ref_d)
+            else:
+                kl_sch = torch.zeros((), device=device)
             ent_sum = sum(res_cur["ent"].values()).float()
             ent_norm = (ent_sum / n_ch).mean()
 
@@ -1037,13 +1144,12 @@ def update_ppo(
             torch.nn.utils.clip_grad_norm_(pa, 0.8)
             opt_a.step()
 
-            approx_kl_pc = float(((lp_d - lp_cur.detach()) / n_ch).mean().abs().item())
             pi_ls.append(float(pi_loss.detach()))
             kl_schs.append(float(kl_sch.detach()))
-            kl_olds.append(approx_kl_pc)
+            kl_olds.append(kl_old_pc_pre)
             clips.append(clip_f)
             ents.append(float(ent_norm.detach()))
-            if approx_kl_pc > float(target_kl):
+            if kl_old_pc_pre > float(target_kl) or kl_old_joint_pre > 0.30:
                 stop_actor = True
 
     ev = float(ppo.explained_variance(torch.cat(preds), torch.cat(rets))) if preds else 0.0
@@ -1233,12 +1339,16 @@ def eval_suite(op_net, tac_net, P, device: str, *, n_battles: int = 8, per_side:
         "trade_mean": round(float(np.mean([r["trade_mean"] for r in res_all])), 4),
         "win_rate": round(float(np.mean([r["win_rate"] for r in res_all])), 3),
         "loss_rate": round(float(np.mean([r["loss_rate"] for r in res_all])), 3),
+        "done_rate": round(float(np.mean([r.get("done_rate", 0.0) for r in res_all])), 3),
+        "stall_rate": round(float(np.mean([r.get("stall_rate", 0.0) for r in res_all])), 3),
         "contact_rate": round(float(np.mean([r["contact_rate"] for r in res_all])), 3),
         "groups_mean": round(float(np.mean([r["groups_mean"] for r in res_all])), 2),
         "destroy_grp_share": round(float(np.mean([r["destroy_grp_share"] for r in res_all])), 3),
         "moves_per_battle": round(float(np.mean([r["moves_per_battle"] for r in res_all])), 2),
         "reforms_per_battle": round(float(np.mean([r["reforms_per_battle"] for r in res_all])), 2),
         "sh_overlap": round(float(np.mean([r.get("sh_overlap", 0.0) for r in res_all])), 3),
+        "melee_blob": round(float(np.mean([r.get("melee_blob", 0.0) for r in res_all])), 3),
+        "orders_per_unit_min": round(float(np.mean([r.get("orders_per_unit_min", 0.0) for r in res_all])), 2),
         "parcel_errors": sum(r["parcel_errors"] for r in res_all),
         "by_opp": opp_agg,
         "by_map": {"brt_hills_01": res_all[0], "ksl_plains_01": res_all[1]},
@@ -1253,6 +1363,28 @@ def _load_strat_pool(path_str: Optional[str]) -> Optional[List[Dict[str, Any]]]:
     if not p.exists():
         raise FileNotFoundError(f"Strategist pool not found: {p}")
     return json.loads(p.read_text(encoding="utf-8"))
+
+
+def _split_strat_pool(pool: Optional[List[Dict[str, Any]]]) -> Tuple[Optional[List[Dict[str, Any]]], Optional[List[Dict[str, Any]]]]:
+    """Stratified 50/50 disjoint train/eval split inside every `(map, per_side, own_faction)` stratum
+    so BOTH splits contain exact balanced 16v16/20v20 and Empire/Skaven starts (fixes Astra P1 split bias!)."""
+    if not pool:
+        return None, None
+    buckets: Dict[Tuple[str, int, str], List[Dict[str, Any]]] = {}
+    for e in pool:
+        sides = e.get("army", {}).get("sides", {})
+        s1 = sides.get("1") or sides.get(1) or {}
+        key = (str(e.get("map", "")), int(e.get("per_side", 0)), str(s1.get("faction", "")))
+        buckets.setdefault(key, []).append(e)
+    train_p, eval_p = [], []
+    for k in sorted(buckets.keys()):
+        items = buckets[k]
+        for i, it in enumerate(items):
+            if i % 2 == 0:
+                train_p.append(it)
+            else:
+                eval_p.append(it)
+    return train_p, eval_p
 
 
 def run_school(args):
@@ -1391,8 +1523,7 @@ def run_ppo(args):
     work_dir.mkdir(parents=True, exist_ok=True)
     log_p = work_dir / "ppo_log.jsonl"
     strat_pool = _load_strat_pool(args.strat_pool)
-    train_pool = strat_pool[0::2] if strat_pool else None
-    eval_pool = strat_pool[1::2] if strat_pool else None
+    train_pool, eval_pool = _split_strat_pool(strat_pool)
     eval_h = int(args.eval_horizon_s)
 
     t0 = time.time()
@@ -1441,8 +1572,9 @@ def run_ppo(args):
         traj, rs = play_hybrid_batch(
             spec, op_net, critic, tac_net, P, dev,
             horizon_s=args.horizon_s, greedy=False, teacher_prob=0.0,
-            keep_traj=True, sim_step=sim_step, check_parcels=False,
+            keep_traj=True, max_changes=args.max_changes, sim_step=sim_step, check_parcels=False,
             sp_op_net=sp_net_cur, sp_mask=sp_mask_cur, win_bonus=args.win_bonus,
+            stall_s=args.stall_s, stall_pen=args.stall_pen, blob_pen=args.blob_pen,
         )
         t_roll = time.time() - ts
         op_net.train(); critic.train()
@@ -1450,10 +1582,12 @@ def run_ppo(args):
             op_net, critic, school_net, opt_a, opt_c, traj, dev,
             critic_only=critic_only, epochs=3, minibatch=args.minibatch,
             beta_kl=args.beta_kl, ent_coef=args.ent_coef, target_kl=args.target_kl,
+            max_changes=args.max_changes,
         )
         del traj
         if not critic_only:
             actor_updates += 1
+            save_hybrid_ckpt(work_dir / "latest_ppo.pt", op_net, critic, {"a": opt_a.state_dict(), "c": opt_c.state_dict()}, upd, {"phase": "ppo", "upd": upd})
         if torch.device(dev).type == "cuda":
             torch.cuda.empty_cache()
         row = {
@@ -1554,6 +1688,10 @@ def main():
     ap.add_argument("--horizon-s", type=int, default=240)
     ap.add_argument("--eval-horizon-s", type=int, default=240)
     ap.add_argument("--win-bonus", type=float, default=1.5)
+    ap.add_argument("--stall-s", type=int, default=105)
+    ap.add_argument("--stall-pen", type=float, default=0.85)
+    ap.add_argument("--blob-pen", type=float, default=0.0)
+    ap.add_argument("--max-changes", type=int, default=HR.HYBRID_MAX_CHANGES)
     ap.add_argument("--skip-start-eval", action="store_true")
     ap.add_argument("--base-score", type=float, default=-1e9)
     ap.add_argument("--updates", type=int, default=60)

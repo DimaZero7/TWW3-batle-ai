@@ -1498,3 +1498,152 @@ def nudge_displaced_shooter(
                 if ok:
                     return (float(nx), float(nz))
     return None
+
+
+def build_archetype_local(
+    archetype: str,
+    melee: Sequence[Mapping[str, Any]],
+    shooters: Sequence[Mapping[str, Any]],
+    lords: Sequence[Mapping[str, Any]],
+    escort: Sequence[Mapping[str, Any]],
+    *,
+    max_half_s: float = 180.0,
+    span_width_m: float = 0.0,
+) -> List[Dict[str, Any]]:
+    """Shared local `(s, f, db, w)` layout for the 4 L<->R-symmetric S3 tactical archetypes
+    (used 1:1 by both simulator `s1_branch._deploy_plan_units` and WH3 `bridge/companion/deploy._layout_points`):
+      - `WIDE_SKIRMISH_LINE`: wide 1-rank shooter line (ZERO 2-rank stacking) behind a spread front melee screen.
+      - `DOUBLE_ENVELOPMENT`: refused center + shooters in fire pocket, strong forward left & right melee horns angled inward.
+      - `DEEP_RESERVE`: two-echelon defense — sturdy front melee line, shooters behind, dedicated 2nd-line melee reserve behind shooters.
+      - `SPLIT_WINGS`: two independent left & right task forces (each with melee screen + rear shooters) framing an open center kill-zone."""
+    row_half_cap = min(float(max_half_s), max(100.0, 0.5 * float(span_width_m))) if span_width_m > 0.0 else float(max_half_s)
+    m_all = list(melee) + list(escort)
+    s_all = list(shooters)
+    l_all = list(lords)
+    items: List[Dict[str, Any]] = []
+
+    def _add_row(units, f_off, s_min, s_max, db=0.0, prio=1, min_step=34.0, w_cap=32.0):
+        k = len(units)
+        if k == 0:
+            return []
+        ws = [min(float(u.get("w", 28.0)), w_cap) for u in units]
+        if k == 1:
+            xs = [0.5 * (s_min + s_max)]
+        else:
+            avail = max(10.0, (s_max - s_min) - 0.5 * (ws[0] + ws[-1]))
+            step = max(min_step, avail / float(k - 1))
+            tot = step * float(k - 1)
+            if tot > avail:
+                step = avail / float(k - 1)
+                tot = avail
+            mid = 0.5 * (s_min + s_max)
+            xs = [mid - 0.5 * tot + i * step for i in range(k)]
+        xs = _fit_row_within_span(xs, ws, row_half_cap, min_gap=4.0)
+        out_xs = []
+        for u, sc, w in zip(units, xs, ws):
+            items.append({
+                "id": u["id"], "s": float(sc), "f": float(f_off),
+                "db": float(db), "w": float(w), "prio": int(prio),
+            })
+            out_xs.append(float(sc))
+        return out_xs
+
+    if archetype == "WIDE_SKIRMISH_LINE":
+        # Wide single-rank shooter line (zero 2-rank stacking) behind a spread front melee screen
+        n_m = len(m_all)
+        n1 = min(n_m, max(6, min(10, int(2.0 * row_half_cap // 34.0))))
+        m1, m2 = m_all[:n1], m_all[n1:]
+        _add_row(m1, +24.0, -row_half_cap + 12.0, +row_half_cap - 12.0, db=0.0, prio=0, min_step=36.0, w_cap=30.0)
+        if m2:
+            _add_row(m2, +2.0, -row_half_cap * 0.72, +row_half_cap * 0.72, db=0.0, prio=1, min_step=36.0, w_cap=30.0)
+        # ALL shooters in 1 wide rank with clean >= 34m separation
+        sh_f = -24.0 if not m2 else -26.0
+        _add_row(s_all, sh_f, -row_half_cap + 8.0, +row_half_cap - 8.0, db=0.0, prio=2, min_step=36.0, w_cap=30.0)
+        if l_all:
+            _add_row(l_all, 0.0 if not m2 else -12.0, -10.0, 10.0, db=0.0, prio=2, min_step=12.0, w_cap=12.0)
+
+    elif archetype == "DOUBLE_ENVELOPMENT":
+        # Cannae / horns: strong forward left & right melee wings angled inward + refused center & fire pocket
+        # Sort heaviest/shielded into center/horns symmetrically
+        m_sorted = sorted(m_all, key=lambda u: (0 if u.get("shielded") else 1, -float(u.get("ap", 0.0)), int(u.get("slot_no", 0))))
+        n_m = len(m_sorted)
+        n_ctr = max(1, min(4, int(round(n_m * 0.30))))
+        # Guarantee exact L<->R wing count symmetry (`len(m_left) == len(m_right)`) by assigning odd remainder to center!
+        if (n_m - n_ctr) % 2 == 1:
+            n_ctr = (n_ctr + 1) if n_ctr < n_m - 2 else max(1, n_ctr - 1)
+        rem_m = m_sorted[n_ctr:]
+        m_ctr = m_sorted[:n_ctr]
+        m_left = rem_m[0::2]
+        m_right = rem_m[1::2]
+        wing_in = max(48.0, row_half_cap * 0.34)
+        wing_out = max(wing_in + 36.0, row_half_cap - 10.0)
+        # Left horn (s < 0, forward +24m, angled +12 deg right toward pocket)
+        _add_row(m_left[:4], +24.0, -wing_out, -wing_in, db=+12.0, prio=0, min_step=34.0, w_cap=28.0)
+        if len(m_left) > 4:
+            _add_row(m_left[4:], 0.0, -wing_out, -wing_in, db=+8.0, prio=1, min_step=34.0, w_cap=28.0)
+        # Right horn (s > 0, forward +24m, angled -12 deg left toward pocket)
+        _add_row(m_right[:4], +24.0, +wing_in, +wing_out, db=-12.0, prio=0, min_step=34.0, w_cap=28.0)
+        if len(m_right) > 4:
+            _add_row(m_right[4:], 0.0, +wing_in, +wing_out, db=-8.0, prio=1, min_step=34.0, w_cap=28.0)
+        # Refused center
+        _add_row(m_ctr, -8.0, -wing_in + 12.0, +wing_in - 12.0, db=0.0, prio=0, min_step=34.0, w_cap=28.0)
+        # Shooters inside open center firing pocket
+        if len(s_all) <= 5:
+            _add_row(s_all, -38.0, -row_half_cap * 0.72, +row_half_cap * 0.72, db=0.0, prio=2, min_step=36.0, w_cap=30.0)
+        else:
+            half_s = (len(s_all) + 1) // 2
+            _add_row(s_all[:half_s], -34.0, -row_half_cap * 0.72, +row_half_cap * 0.72, db=0.0, prio=2, min_step=36.0, w_cap=30.0)
+            _add_row(s_all[half_s:], -56.0, -row_half_cap * 0.65, +row_half_cap * 0.65, db=0.0, prio=2, min_step=36.0, w_cap=30.0)
+        if l_all:
+            _add_row(l_all, -22.0, -10.0, 10.0, db=0.0, prio=2, min_step=12.0, w_cap=12.0)
+
+    elif archetype == "DEEP_RESERVE":
+        # Two-echelon defense: front shield line + shooters + dedicated 2nd-line counter-punch reserve behind shooters
+        m_front_pref = [u for u in m_all if u.get("shielded") and not u.get("anti_large")]
+        m_res_pref = [u for u in m_all if u not in m_front_pref]
+        n_res = max(2, min(5, int(round(len(m_all) * 0.35))))
+        ordered = m_front_pref + m_res_pref
+        m_res = ordered[-n_res:]
+        m_fr = ordered[:-n_res]
+        if not m_fr:
+            m_fr, m_res = m_all, []
+        _add_row(m_fr[:7], +28.0, -row_half_cap * 0.85, +row_half_cap * 0.85, db=0.0, prio=0, min_step=36.0, w_cap=28.0)
+        if len(m_fr) > 7:
+            _add_row(m_fr[7:], +6.0, -row_half_cap * 0.75, +row_half_cap * 0.75, db=0.0, prio=1, min_step=36.0, w_cap=28.0)
+        # Shooters in protected mid-layer
+        if len(s_all) <= 6:
+            _add_row(s_all, -16.0, -row_half_cap * 0.85, +row_half_cap * 0.85, db=0.0, prio=2, min_step=36.0, w_cap=30.0)
+        else:
+            half_s = (len(s_all) + 1) // 2
+            _add_row(s_all[:half_s], -14.0, -row_half_cap * 0.85, +row_half_cap * 0.85, db=0.0, prio=2, min_step=36.0, w_cap=30.0)
+            _add_row(s_all[half_s:], -36.0, -row_half_cap * 0.75, +row_half_cap * 0.75, db=0.0, prio=2, min_step=36.0, w_cap=30.0)
+        # Dedicated 2nd-line reserve behind shooters
+        res_f = -46.0 if len(s_all) <= 6 else -60.0
+        _add_row(m_res, res_f, -row_half_cap * 0.78, +row_half_cap * 0.78, db=0.0, prio=1, min_step=38.0, w_cap=28.0)
+        if l_all:
+            _add_row(l_all, 0.0, -10.0, 10.0, db=0.0, prio=2, min_step=12.0, w_cap=12.0)
+
+    elif archetype == "SPLIT_WINGS":
+        # Two self-contained left & right task forces framing an open center fire-corridor (~60-70m gap)
+        m_left = m_all[0::2]
+        m_right = m_all[1::2]
+        s_left = s_all[0::2]
+        s_right = s_all[1::2]
+        gap_half = max(32.0, min(46.0, row_half_cap * 0.24))
+        wing_out = max(gap_half + 42.0, row_half_cap - 8.0)
+        # Left wing (melee screen + own rear shooters)
+        _add_row(m_left[:4], +22.0, -wing_out, -gap_half, db=+6.0, prio=0, min_step=34.0, w_cap=28.0)
+        if len(m_left) > 4:
+            _add_row(m_left[4:], -2.0, -wing_out, -gap_half, db=+4.0, prio=1, min_step=34.0, w_cap=28.0)
+        _add_row(s_left, -30.0, -wing_out, -gap_half, db=+4.0, prio=2, min_step=34.0, w_cap=28.0)
+        # Right wing (melee screen + own rear shooters)
+        _add_row(m_right[:4], +22.0, +gap_half, +wing_out, db=-6.0, prio=0, min_step=34.0, w_cap=28.0)
+        if len(m_right) > 4:
+            _add_row(m_right[4:], -2.0, +gap_half, +wing_out, db=-4.0, prio=1, min_step=34.0, w_cap=28.0)
+        _add_row(s_right, -30.0, +gap_half, +wing_out, db=-4.0, prio=2, min_step=34.0, w_cap=28.0)
+        if l_all:
+            _add_row(l_all, -40.0, -10.0, 10.0, db=0.0, prio=2, min_step=12.0, w_cap=12.0)
+
+    if items:
+        _resolve_overlaps_local(items, max_half_s=row_half_cap, depth_clear_m=15.0)
+    return items
