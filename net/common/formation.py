@@ -385,7 +385,7 @@ def _fit_row_within_span(
 def _resolve_overlaps_local(
     items: List[Dict[str, Any]],
     max_half_s: float,
-    depth_clear_m: float = 15.0,
+    depth_clear_m: float = 21.0,
     lat_gap_m: float = 4.5,
     min_center_dist_m: float = 10.0,
 ) -> None:
@@ -1645,5 +1645,5 @@ def build_archetype_local(
             _add_row(l_all, -40.0, -10.0, 10.0, db=0.0, prio=2, min_step=12.0, w_cap=12.0)
 
     if items:
-        _resolve_overlaps_local(items, max_half_s=row_half_cap, depth_clear_m=15.0)
+        _resolve_overlaps_local(items, max_half_s=row_half_cap, depth_clear_m=21.0)
     return items

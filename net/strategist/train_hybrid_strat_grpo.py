@@ -55,20 +55,28 @@ def _zones_for_map(mname: str) -> Tuple[Dict[str, float], Dict[str, float]]:
     return oz, ez
 
 
-def _sample_battle_start(mname: str, per_side: int, attacker: int, rng: random.Random, P) -> Dict[str, Any]:
+def _sample_battle_start(
+    mname: str, per_side: int, attacker: int, rng: random.Random, P, *, swap_zones: bool = False,
+) -> Dict[str, Any]:
     oz, ez = _zones_for_map(mname)
+    if swap_zones:
+        oz, ez = ez, oz
+    own_sign = 1.0 if swap_zones else -1.0
     facs = ("wh_main_emp_empire", "wh2_main_skv_skaven")
     own_fac = rng.choice(facs)
     en_fac = facs[1 - facs.index(own_fac)] if rng.random() < 0.7 else rng.choice(facs)
-    u1, c1 = OP_T._sample_side_units(own_fac, per_side, rng, P, side_sign=-1.0)
+    u1, c1 = OP_T._sample_side_units(own_fac, per_side, rng, P, side_sign=own_sign)
     best_u2, best_diff = None, 1e9
     for _ in range(5):
-        u2, c2 = OP_T._sample_side_units(en_fac, per_side, rng, P, side_sign=1.0)
+        u2, c2 = OP_T._sample_side_units(en_fac, per_side, rng, P, side_sign=-own_sign)
         if abs(c1 - c2) < best_diff:
             best_diff = abs(c1 - c2)
             best_u2 = u2
             if best_diff <= 0.08 * max(c1, 1):
                 break
+    nav_m = NAV.load_nav_map(mname)
+    OP_T._snap_units_passable(best_u2, nav_m, zone=ez)
+    OP_T._snap_units_passable(u1, nav_m, zone=oz)
     units_doc = []
     for j, u in enumerate(u1):
         nm = "own_lord" if j == 0 else f"own_u_{j:02d}"
@@ -252,10 +260,11 @@ def build_crn_batch(
 
     strat.net.eval()
     for si in range(n_starts):
-        # Balanced orthogonal pairing of `attacker x opp_pool`!
+        # Balanced orthogonal pairing of `attacker x opp_pool x West/East zone`!
         opp = opp_pool[si % n_opp]
         attacker = 1 if ((si // n_opp) % 2 == 0) else 2
-        start = _sample_battle_start(mname, per_side, attacker, rng, P)
+        swap_z = ((si // (2 * n_opp)) % 2 == 1)
+        start = _sample_battle_start(mname, per_side, attacker, rng, P, swap_zones=swap_z)
         ctx = _extract_start_context(strat, start["doc"])
         xt = torch.tensor(ctx["feat"][None], dtype=torch.float32, device=strat.device)
         lt = torch.tensor([ctx["legal"]], dtype=torch.bool, device=strat.device)
@@ -310,11 +319,13 @@ def update_strategist_mpo(
     K: int,
     *,
     temp: float = 0.25,
-    beta_kl: float = 0.05,
+    beta_kl: float = 0.015,
     steps: int = 4,
     max_kl: float = 0.25,
+    max_step_kl: float = 0.08,
 ) -> Dict[str, Any]:
-    """Full-support CRN-MPO update with exact L<->R reflection augmentation (`reflect_s1_sample`) and post-step KL guard."""
+    """Online Full-Support CRN-MPO update with exact L<->R reflection augmentation (`reflect_s1_sample`),
+    online `p_cur` prior inside `q_full` (so winning S3 plans can compound past `argmax`!), and trust-region KL guard."""
     S_n = len(group_meta)
     rew = rewards_flat.reshape(S_n, K).astype(np.float64)
     n_act = int(strat_net.n_actions)
@@ -322,6 +333,7 @@ def update_strategist_mpo(
     x_list, leg_list, q_list = [], [], []
     gains = []
     ref_net.eval()
+    strat_net.eval()
 
     for si, gm in enumerate(group_meta):
         umask = gm["uniq_mask"]
@@ -337,18 +349,19 @@ def update_strategist_mpo(
         xf_i = torch.tensor(gm["feat"][None], dtype=torch.float32)
         lf_i = torch.tensor([gm["legal"]], dtype=torch.bool)
         with torch.no_grad():
-            p_ref_i = F.softmax(ref_net(xf_i, lf_i), dim=-1)[0].numpy().astype(np.float64)
+            # Online current policy prior so cumulative CRN improvements compound cleanly across updates!
+            p_cur_i = F.softmax(strat_net(xf_i, lf_i), dim=-1)[0].numpy().astype(np.float64)
 
-        # Full-support MPO target: redistribute ONLY the evaluated subset's total prior mass using CRN advantages!
+        # Full-support online MPO target: redistribute ONLY the evaluated subset's current mass using CRN advantages!
         adv_u = r_u - r_u.mean()
-        prior_u = np.array([max(p_ref_i[a], 1e-6) for a in picks_u], dtype=np.float64)
-        sub_mass = float(sum(p_ref_i[a] for a in picks_u))
+        prior_u = np.array([max(p_cur_i[a], 1e-6) for a in picks_u], dtype=np.float64)
+        sub_mass = float(sum(p_cur_i[a] for a in picks_u))
         log_w = np.log(prior_u) + np.clip(adv_u / max(temp, 0.05), -4.0, 4.0)
         log_w = log_w - log_w.max()
         w_u = np.exp(log_w)
         w_u = w_u / max(w_u.sum(), 1e-12)
 
-        q_full = p_ref_i.copy()
+        q_full = p_cur_i.copy()
         for a, w in zip(picks_u, w_u):
             q_full[a] = sub_mass * float(w)
         leg_np = np.asarray(gm["legal"], dtype=bool)
@@ -377,10 +390,12 @@ def update_strategist_mpo(
     qf = torch.tensor(np.stack(q_list), dtype=torch.float32)
     with torch.no_grad():
         lsm_ref = F.log_softmax(ref_net(xf, lf), dim=-1)
+        lsm_old = F.log_softmax(strat_net(xf, lf), dim=-1)
 
     strat_net.train()
-    last_loss, last_kl = 0.0, 0.0
+    last_loss, last_kl, last_step_kl = 0.0, 0.0, 0.0
     for _ in range(steps):
+        prev_sd = {k: v.detach().clone() for k, v in strat_net.state_dict().items()}
         lg = strat_net(xf, lf)
         lsm = F.log_softmax(lg, dim=-1)
         p = lsm.exp()
@@ -391,17 +406,22 @@ def update_strategist_mpo(
         loss.backward()
         torch.nn.utils.clip_grad_norm_(strat_net.parameters(), 0.5)
         opt.step()
-        last_loss = float(loss.item())
         with torch.no_grad():
             lsm_post = F.log_softmax(strat_net(xf, lf), dim=-1)
             p_post = lsm_post.exp()
-            last_kl = float(torch.where(lf, p_post * (lsm_post - lsm_ref), torch.zeros_like(lsm_post)).sum(dim=-1).clamp(min=0.0).mean().item())
-        if last_kl > max_kl:
+            kl_post = float(torch.where(lf, p_post * (lsm_post - lsm_ref), torch.zeros_like(lsm_post)).sum(dim=-1).clamp(min=0.0).mean().item())
+            step_kl_post = float(torch.where(lf, p_post * (lsm_post - lsm_old), torch.zeros_like(lsm_post)).sum(dim=-1).clamp(min=0.0).mean().item())
+        if step_kl_post > max_step_kl or kl_post > max_kl:
+            strat_net.load_state_dict(prev_sd)
             break
+        last_loss = float(loss.item())
+        last_kl = kl_post
+        last_step_kl = step_kl_post
 
     return {
         "loss": round(last_loss, 4),
         "kl_ref": round(last_kl, 4),
+        "kl_step": round(last_step_kl, 4),
         "active_starts": int(len(gains)),
         "best_gain": round(float(np.mean(gains)) if gains else 0.0, 4),
     }
@@ -428,7 +448,7 @@ def evaluate_strategist_pair(
     """TRUE CRN paired evaluation: packs `32 cand + 32 ref` into ONE compiled `B=64` batch per map with IDENTICAL `BATTLE_ID`
     per pair `(i, i+32)` and compares unrounded paired `Delta R` using the exact training reward formula!
     Handles different action-pool sizes (e.g. 12-plan S3 `cand` vs 8-plan S2 `ref`) cleanly."""
-    opp_pool = ("ai_like", "nearest", "human", "human")
+    opp_pool = ("ai_train", "nearest", "human_train", "human_train")
     n_opp = len(opp_pool)
     step_fn = sim_step if sim_step is not None else sim_battle.stepper(device, compile=(torch.device(device).type == "cuda"))
     paired_deltas: List[float] = []
@@ -449,7 +469,8 @@ def evaluate_strategist_pair(
         for si in range(n_pairs_per_map):
             opp = opp_pool[si % n_opp]
             attacker = 1 if ((si // n_opp) % 2 == 0) else 2
-            start = _sample_battle_start(mname, 20, attacker, rng, P)
+            swap_z = ((si // (2 * n_opp)) % 2 == 1)
+            start = _sample_battle_start(mname, 20, attacker, rng, P, swap_zones=swap_z)
             ctx_c = _extract_start_context(strat_cand, start["doc"])
             xt_c = torch.tensor(ctx_c["feat"][None], dtype=torch.float32, device=strat_cand.device)
             lt_c = torch.tensor([ctx_c["legal"]], dtype=torch.bool, device=strat_cand.device)
@@ -512,8 +533,9 @@ def evaluate_strategist_pair(
         l_np = np.asarray(rs_p["_term_loss"], dtype=np.float32)
         st_np = np.asarray(rs_p["_term_stall"], dtype=np.float32)
         tr_e = np.asarray(rs_p["_term_trade"], dtype=np.float32)
+        bon_e = np.asarray(rs_p["_term_bon"], dtype=np.float32)
         tr_w = np.where(st_np > 0.5, 0.5, 1.0)
-        R_all = win_bonus * (w_np - l_np) - float(stall_pen) * st_np + tr_w * tr_e - ov0_coef * np.minimum(ov0, 3.0)
+        R_all = bon_e + tr_w * tr_e - ov0_coef * np.minimum(ov0, 3.0)
 
         M = n_pairs_per_map
         for i in range(M):
@@ -539,7 +561,7 @@ def evaluate_strategist_pair(
 
 
 def _check_safe_out(out_dir: Path, init_p: str, ref_p: Optional[str]) -> None:
-    protected_names = {"s2_positional_v2", "s2_positional_v3", "s0_3", "s0_2", "s0_1"}
+    protected_names = {"s2_positional_v2", "s2_positional_v3", "s2_positional_v4", "s0_3", "s0_2", "s0_1"}
     if out_dir.name.lower() in protected_names:
         raise ValueError(f"Refusing to write into protected Strategist folder: {out_dir}")
     target = (out_dir / "final.pt").resolve()
@@ -652,8 +674,9 @@ def run_grpo(args) -> None:
         l_np = np.asarray(rs.pop("_term_loss"), dtype=np.float32)
         st_np = np.asarray(rs.pop("_term_stall"), dtype=np.float32)
         tr_end = np.asarray(rs.pop("_term_trade"), dtype=np.float32)
+        bon_end = np.asarray(rs.pop("_term_bon"), dtype=np.float32)
         tr_w = np.where(st_np > 0.5, 0.5, 1.0)
-        rewards = args.win_bonus * (w_np - l_np) - float(args.stall_pen) * st_np + tr_w * tr_end - args.ov0_coef * np.minimum(ov0, 3.0)
+        rewards = bon_end + tr_w * tr_end - args.ov0_coef * np.minimum(ov0, 3.0)
 
         t_roll = time.time() - ts
         up = update_strategist_mpo(
@@ -698,7 +721,7 @@ def main() -> None:
     ap.add_argument("--ref", default=None)
     ap.add_argument("--operative", default="weights/operative/hybrid_v2/final.pt")
     ap.add_argument("--tactic", default="weights/tactic/s4_rl_p3/final.pt")
-    ap.add_argument("--opponents", default="ai_like,ai_like,nearest,human")
+    ap.add_argument("--opponents", default="ai_train,ai_train,nearest,human_train")
     ap.add_argument("--battles", type=int, default=64)
     ap.add_argument("--k-plans", type=int, default=4)
     ap.add_argument("--horizon-s", type=int, default=540)
@@ -707,7 +730,7 @@ def main() -> None:
     ap.add_argument("--minutes", type=float, default=26.0)
     ap.add_argument("--lr", type=float, default=2e-4)
     ap.add_argument("--temp", type=float, default=0.25)
-    ap.add_argument("--beta-kl", type=float, default=0.05)
+    ap.add_argument("--beta-kl", type=float, default=0.015)
     ap.add_argument("--win-bonus", type=float, default=1.5)
     ap.add_argument("--stall-s", type=int, default=105)
     ap.add_argument("--stall-pen", type=float, default=0.85)

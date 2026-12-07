@@ -479,12 +479,13 @@ class Tacticians:
                     )
                     is_destroy_row = self.order[idx, DC.VERBS.index("destroy")] > 0.5  # [r]
                     is_breakout_row = is_destroy_row & self.lm_breakout[idx]           # [r]
+                    des_leash_m = float(getattr(self, "_hybrid_destroy_leash_m", None) or 110.0)
                     max_leash_d = torch.where(
                         is_breakout_row,
                         torch.full_like(is_destroy_row, 400.0, dtype=gap_mat.dtype),
                         torch.where(
                             is_destroy_row,
-                            torch.full_like(is_destroy_row, 110.0, dtype=gap_mat.dtype),
+                            torch.full_like(is_destroy_row, des_leash_m, dtype=gap_mat.dtype),
                             torch.full_like(is_destroy_row, 60.0, dtype=gap_mat.dtype),
                         ),
                     )                                                                  # [r]

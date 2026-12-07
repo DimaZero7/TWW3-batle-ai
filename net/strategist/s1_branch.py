@@ -323,7 +323,7 @@ def _verify_final_layout(
         s_loc = dx * cz - dz * sz
         f_loc = dx * sz + dz * cz
         hs_u, hf_u = _unit_half_extents(u, zb_deg)
-        if abs(s_loc) + hs_u > half_f or abs(f_loc) + hf_u > half_d:
+        if abs(s_loc) + hs_u > half_f + 1e-3 or abs(f_loc) + hf_u > half_d + 1e-3:
             return False
         if int(CR._node(G, "blk", ux, uz)) != 0:
             return False
@@ -1027,8 +1027,8 @@ def _deploy_plan_units(
     # Enable 18m direct-fire corridors on ALL plans (HOLD_CREST, REVERSE_SLOPE, OBLIQUE, CLOSE_TO_MIDRANGE, ASSAULT)
     # whenever direct-fire shooters exist (apply_corridors_to_standard_rows cleanly no-ops if none exist).
     use_corridors = True
-    edge_pad_f = 4.0
-    edge_pad_d = 4.0
+    edge_pad_f = 4.5
+    edge_pad_d = 4.5
     half_f = float(own_zone["front"]) / 2.0 - edge_pad_f
     half_d = float(own_zone["depth"]) / 2.0 - edge_pad_d
     zrad = math.radians(zb)

@@ -368,7 +368,7 @@ def play_tactic_batch(
     """Run B full battles to completion (`horizon_s`) recording Tactic transitions at every 5s tick."""
     st = batch_spec["st"]
     card = batch_spec["card"]
-    destroy = batch_spec["destroy"]
+    destroy = batch_spec["destroy"].clone()
     en_scripts = list(batch_spec["enemy_scripts"])
     nav_list = batch_spec["nav_list"]
     B, N = st.B, st.N
@@ -449,6 +449,7 @@ def play_tactic_batch(
     term_loss = torch.zeros(B, dtype=torch.bool, device=device)
     term_stall = torch.zeros(B, dtype=torch.bool, device=device)
     term_trade = torch.zeros(B, device=device)
+    term_bon = torch.zeros(B, device=device)
     last_hp = OP_T._army_hp_sum(st)
     last_dmg_sec = torch.zeros(B, device=device)
     had_contact = torch.zeros(B, dtype=torch.bool, device=device)
@@ -500,6 +501,9 @@ def play_tactic_batch(
         had_contact = had_contact | own_m.any(dim=1)
 
         if sec % op_every == 0:
+            destroy, esc_now = HR.maybe_escalate_attacker(st.attacker, raw_t, destroy, sec, own_side=1)
+            if esc_now:
+                cmd_t = HR.command_vec(destroy, device)
             groups.drop_dead(raw_t)
             inp = OIN.build(raw_t, card, side_t, axes, groups, cmd_t, bounds=st.bounds, K=K)
             ctx = ONN.ctx_of(inp, raw_t, axes, groups)
@@ -562,18 +566,13 @@ def play_tactic_batch(
                 just_fin = done_eff & ~term_paid
                 if bool(just_fin.any()):
                     is_st_j = stalled & ~fin_now
+                    is_att_b = (st.attacker == 1)
                     term_win = torch.where(just_fin, win_now, term_win)
-                    term_loss = torch.where(just_fin, loss_now, term_loss)
+                    term_loss = torch.where(just_fin, loss_now | (is_st_j & is_att_b), term_loss)
                     term_stall = torch.where(just_fin, is_st_j, term_stall)
                     term_trade = torch.where(just_fin, cur_trade, term_trade)
-                    t_bon = torch.where(
-                        win_now, torch.full((B,), win_bonus, device=device),
-                        torch.where(
-                            loss_now, torch.full((B,), -win_bonus, device=device),
-                            torch.where(is_st_j, torch.full((B,), -float(stall_pen), device=device),
-                                        torch.zeros(B, device=device)),
-                        ),
-                    )
+                    t_bon = OP_T._terminal_bonus(win_now, loss_now, is_st_j, torch.zeros_like(is_st_j), is_att_b, win_bonus, stall_pen)
+                    term_bon = torch.where(just_fin, t_bon, term_bon)
                     tr_scale = torch.where(is_st_j, torch.full((B,), 0.5, device=device), torch.ones(B, device=device))
                     r_s = r_s + just_fin.float() * (t_bon + tr_scale * cur_trade)
                     term_paid = term_paid | just_fin
@@ -663,33 +662,34 @@ def play_tactic_batch(
             - float(order_pen) * ord_ex_end
             - float(blob_pen) * m_blob_e.clamp(max=4.0)
         )
-        just_fin = done_end & ~term_paid
+        is_att_b = (st.attacker == 1)
+        timeout_end = (horizon_s >= 420) & (~term_paid) & (~done_end)
+        just_fin = (done_end | timeout_end) & ~term_paid
         if bool(just_fin.any()):
             is_st_e = stalled & ~fin_end
-            term_win = torch.where(just_fin, win_end, term_win)
-            term_loss = torch.where(just_fin, loss_end, term_loss)
+            is_to_e = timeout_end & ~done_end
+            to_win = is_to_e & (~is_att_b)
+            to_loss = is_to_e & is_att_b
+            term_win = torch.where(just_fin, win_end | to_win, term_win)
+            term_loss = torch.where(just_fin, loss_end | to_loss | (is_st_e & is_att_b), term_loss)
             term_stall = torch.where(just_fin, is_st_e, term_stall)
             term_trade = torch.where(just_fin, cur_trade, term_trade)
-            t_bon = torch.where(
-                win_end, torch.full((B,), win_bonus, device=device),
-                torch.where(
-                    loss_end, torch.full((B,), -win_bonus, device=device),
-                    torch.where(is_st_e, torch.full((B,), -float(stall_pen), device=device),
-                                torch.zeros(B, device=device)),
-                ),
-            )
+            t_bon = OP_T._terminal_bonus(win_end, loss_end, is_st_e, is_to_e, is_att_b, win_bonus, stall_pen)
+            term_bon = torch.where(just_fin, t_bon, term_bon)
             tr_scale = torch.where(is_st_e, torch.full((B,), 0.5, device=device), torch.ones(B, device=device))
             r_last = r_last + just_fin.float() * (t_bon + tr_scale * cur_trade)
             term_paid = term_paid | just_fin
         step_rew[tac_t] = r_last
-        step_done[tac_t] = step_valid[tac_t] & done_end
+        step_done[tac_t] = step_valid[tac_t] & (done_end | timeout_end)
 
-    # Use frozen snapshots for every battle that terminated (win/loss/stall); live state for unfinished timeout rows!
+    # Use frozen snapshots for every battle that terminated (win/loss/stall/timeout); live state for short smokes!
     final_win = torch.where(term_paid, term_win, win_end)
     final_loss = torch.where(term_paid, term_loss, loss_end)
     final_stall = torch.where(term_paid, term_stall, stalled & ~fin_end)
-    final_done = final_win | final_loss
+    final_done = fin_end & ~final_stall
+    final_timeout = (horizon_s >= 420) & (~fin_end) & (~final_stall)
     final_trade = torch.where(term_paid, term_trade, cur_trade)
+    final_bon = torch.where(term_paid, term_bon, torch.zeros_like(term_bon))
 
     T_eff = tac_t + 1
     by_opp: Dict[str, Dict[str, Any]] = {}
@@ -719,6 +719,7 @@ def play_tactic_batch(
         "win_rate": round(float(final_win.float().mean().item()), 3),
         "loss_rate": round(float(final_loss.float().mean().item()), 3),
         "done_rate": round(float(final_done.float().mean().item()), 3),
+        "timeout_rate": round(float(final_timeout.float().mean().item()), 3),
         "stall_rate": round(float(final_stall.float().mean().item()), 3),
         "contact_rate": round(float(had_contact.float().mean().item()), 3),
         "sh_overlap": round(sh_ov_sum / max(sh_ov_n, 1), 3),
@@ -733,6 +734,7 @@ def play_tactic_batch(
         "_term_loss": final_loss.float().cpu().numpy(),
         "_term_stall": final_stall.float().cpu().numpy(),
         "_term_trade": final_trade.float().cpu().numpy(),
+        "_term_bon": final_bon.float().cpu().numpy(),
     }
     if not record:
         return None, stats
@@ -943,7 +945,7 @@ def eval_tactic_full(
     for mi, mname in enumerate(("brt_hills_01", "ksl_plains_01")):
         spec = OP_T.build_stage4_batch(
             per_map, per_side, mname, P, device, seed=seed + mi * 17,
-            destroy_prob=-1.0, enemy_scripts_pool=("human", "human", "nearest", "ai_like"),
+            destroy_prob=-1.0, enemy_scripts_pool=("human_train", "human_train", "nearest", "ai_train"),
             pad_per_side=20, strat_pool=strat_pool,
         )
         _, st_m = play_tactic_batch(
@@ -1105,7 +1107,7 @@ def run_ppo(args) -> None:
 
     # Protect accepted parent checkpoints from accidental overwrite
     out_dir = Path(args.out)
-    protected = ("s4_rl_p4", "s4_rl_p3", "s4_rl_p2", "s4_cb2", "s4_cb1", "s4_tp1", "s4_c1_v2")
+    protected = ("s4_rl_p5", "s4_rl_p4", "s4_rl_p3", "s4_rl_p2", "s4_cb2", "s4_cb1", "s4_tp1", "s4_c1_v2")
     assert out_dir.name not in protected, f"Refusing to write into protected checkpoint folder: {out_dir}"
 
     # Differential LR: slower for encoder/council, standard for decision heads (ptr + side)
@@ -1184,7 +1186,7 @@ def run_ppo(args) -> None:
             win_bonus=args.win_bonus, stall_s=args.stall_s, stall_pen=args.stall_pen,
             twitch_pen=args.twitch_pen, order_pen=args.order_pen, blob_pen=args.blob_pen,
         )
-        for _k in ("_term_win", "_term_loss", "_term_stall", "_term_trade"):
+        for _k in ("_term_win", "_term_loss", "_term_stall", "_term_trade", "_term_bon"):
             rs.pop(_k, None)
         t_roll = time.time() - ts
         tac_net.train(); v_head.train()
@@ -1259,7 +1261,7 @@ def main() -> None:
     ap.add_argument("--init", default="weights/tactic/s4_rl_p3/final.pt")
     ap.add_argument("--ref", default=None)
     ap.add_argument("--strat-pool", default="tmp/neon_fast/hybrid_v2/strat_pool.json")
-    ap.add_argument("--opponents", default="ai_like,ai_like,nearest,human")
+    ap.add_argument("--opponents", default="ai_train,ai_train,nearest,human_train")
     ap.add_argument("--selfplay-frac", type=float, default=0.25)
     ap.add_argument("--battles", type=int, default=64)
     ap.add_argument("--eval-battles", type=int, default=128)
@@ -1275,8 +1277,8 @@ def main() -> None:
     ap.add_argument("--win-bonus", type=float, default=1.5)
     ap.add_argument("--stall-s", type=int, default=105)
     ap.add_argument("--stall-pen", type=float, default=0.85)
-    ap.add_argument("--twitch-pen", type=float, default=0.004)
-    ap.add_argument("--order-pen", type=float, default=0.0015)
+    ap.add_argument("--twitch-pen", type=float, default=0.008)
+    ap.add_argument("--order-pen", type=float, default=0.003)
     ap.add_argument("--blob-pen", type=float, default=0.0)
     ap.add_argument("--upgrade-v3", action="store_true")
     ap.add_argument("--side-front-bias", type=float, default=1.5)

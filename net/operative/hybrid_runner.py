@@ -34,7 +34,7 @@ from net.tactic import side as TS
 from net.unit import scripts as SC
 
 HYBRID_VERBS_OPEN = ("destroy", "hold")
-HYBRID_MAX_CHANGES = 6
+HYBRID_MAX_CHANGES = 4
 
 
 def cyclic_g_order(step_idx: int, G: int) -> List[int]:
@@ -56,6 +56,45 @@ def command_vec(destroy: torch.Tensor, device: str | torch.device) -> torch.Tens
     cmd[:, i_hld] = (~d_b).float()
     cmd[:, i_any] = 1.0
     return cmd
+
+
+def maybe_escalate_attacker(
+    attacker: torch.Tensor,
+    raw: torch.Tensor,
+    destroy: torch.Tensor,
+    sec: int,
+    *,
+    own_side: int = 1,
+) -> Tuple[torch.Tensor, bool]:
+    """1:1 batched parity with WH3 `HybridChain.decide:184`: if WE are the battle attacker (`attacker == own_side`)
+    and started in `hold` (e.g. ranged poke), escalate to `destroy` if enemy refuses to advance and stays undamaged
+    past 45s (`min_gap > 170m` and `en_hp > 0.96`). NEVER escalates a battle DEFENDER (`attacker != own_side`)!"""
+    if int(sec) < 45:
+        return destroy, False
+    cand = (attacker == int(own_side)) & (~destroy)
+    if not bool(cand.any()):
+        return destroy, False
+    I = TR.I
+    s_n = raw[..., I["side"]].round().long()
+    st_n = (raw[..., I["alive"]] > 0) & ~(raw[..., I["r"]] > 0)
+    own_st = st_n & (s_n == int(own_side))
+    en_st = st_n & (s_n != int(own_side)) & (s_n > 0) & (raw[..., I["vis"]] > 0)
+    in_melee = (own_st & (raw[..., I["m"]] > 0)).any(dim=1)
+    can_b = cand & (~in_melee) & own_st.any(dim=1) & en_st.any(dim=1)
+    if not bool(can_b.any()):
+        return destroy, False
+    hp_en = raw[..., I["hp"]].clamp(0.0, 1.0)
+    en_cnt = en_st.float().sum(dim=1).clamp(min=1.0)
+    en_hp_mean = (hp_en * en_st.float()).sum(dim=1) / en_cnt
+    x = raw[..., I["x"]].float()
+    z = raw[..., I["z"]].float()
+    d = torch.sqrt((x[:, :, None] - x[:, None, :]) ** 2 + (z[:, :, None] - z[:, None, :]) ** 2)
+    pair = own_st[:, :, None] & en_st[:, None, :]
+    min_gap = torch.where(pair, d, torch.full_like(d, 1e6)).amin(dim=(1, 2))
+    esc = can_b & (min_gap > 170.0) & (en_hp_mean > 0.96)
+    if not bool(esc.any()):
+        return destroy, False
+    return destroy | esc, True
 
 
 def strategist_to_groups(
@@ -129,7 +168,7 @@ def strategist_to_groups(
             return (float(xs[b, i]) - ox) * fx + (float(zs[b, i]) - oz) * fz
 
         # Build clean, spatially contiguous left-to-right groups preserving Strategist's exact layout
-        # (and for DEEP_RESERVE, cleanly separating front echelon vs rear reserve echelon by forward depth!)
+        # (and separating front/rear depth echelons for DEEP_RESERVE or direct-vs-arching shooters so t=0 never scrambles!)
         built: List[Tuple[str, List[int]]] = []
         for r_nm in ("line", "anti", "shooter", "sniper", "art", "fast", "lord"):
             us = sorted(by_role.get(r_nm, []), key=_lat)
@@ -146,6 +185,12 @@ def strategist_to_groups(
                     ]
                 else:
                     sub_lists = [us]
+            elif r_nm == "shooter" and len(us) >= 2:
+                # Separate direct-fire (corridor front) from arching shooters (rear) so neither group's centroid
+                # pulls units 50m off their deployed firing lanes on t=0!
+                dir_u = sorted([u for u in us if float(cards_np[b, u, SG.DIRECT_COL]) > 0.5], key=_lat)
+                arc_u = sorted([u for u in us if float(cards_np[b, u, SG.DIRECT_COL]) <= 0.5], key=_lat)
+                sub_lists = [s_l for s_l in (dir_u, arc_u) if s_l]
             else:
                 sub_lists = [us]
             for sub_u in sub_lists:
@@ -300,6 +345,38 @@ class HybridTacticEngine:
         self.tac.ranged_row[:] = pure_ranged
         self.tac.lord_ok[:] = (mine_r & lord_r).any(dim=1)
 
+        # 3b. If an active non-shooter group with explicit verb='destroy' HAD an assigned target set (`target.any()`),
+        #     and ALL assigned targets have since died/routed/vanished, refresh ONLY to the nearest visible enemy cluster
+        #     (within 140m of nearest visible enemy to preserve parcel cohesion; never overrides explicit `target=none`
+        #     nor touches `verb='hold'` groups!).
+        en_vis = (
+            (raw[..., I["side"]].round().long() != self.own_side_val)
+            & (raw[..., I["side"]].round().long() > 0)
+            & alive
+            & ~(raw[..., I["r"]] > 0)
+            & (raw[..., I["vis"]] > 0)
+        )
+        v_des = DC.VERBS.index("destroy")
+        des_rows = self.tac.active & (~pure_ranged) & (self.tac.order[:, v_des] > 0.5) & self.tac.target.any(dim=1)
+        if bool(des_rows.any()):
+            en_vis_r = en_vis[self.tac.bi]
+            no_live_tgt = des_rows & ~(self.tac.target & en_vis_r).any(dim=1) & en_vis_r.any(dim=1)
+            if bool(no_live_tgt.any()):
+                x_all = raw[..., I["x"]].float()
+                z_all = raw[..., I["z"]].float()
+                for r_idx in no_live_tgt.nonzero()[:, 0].tolist():
+                    bi_r = int(self.tac.bi[r_idx].item())
+                    ev_sl = en_vis[bi_r].nonzero()[:, 0]
+                    if ev_sl.numel() == 0:
+                        continue
+                    cx_r = float(self.tac.cx[r_idx].item())
+                    cz_r = float(self.tac.cz[r_idx].item())
+                    d_to_c = torch.sqrt((x_all[bi_r, ev_sl] - cx_r) ** 2 + (z_all[bi_r, ev_sl] - cz_r) ** 2)
+                    seed_e = int(ev_sl[int(d_to_c.argmin().item())].item())
+                    sx_e, sz_e = x_all[bi_r, seed_e], z_all[bi_r, seed_e]
+                    d_from_s = torch.sqrt((x_all[bi_r] - sx_e) ** 2 + (z_all[bi_r] - sz_e) ** 2)
+                    self.tac.target[r_idx] = en_vis[bi_r] & (d_from_s <= 140.0)
+
         # 4. Compute full-army physical shooter legality (`legal_ranged` + calm LOS hysteresis)
         u_leg = None
         saved_prev: Dict[Tuple[int, int], Tuple[int, int, int, float]] = {}
@@ -315,7 +392,7 @@ class HybridTacticEngine:
             SG.unlock_shooter_reeval(
                 self.tac, raw, card, is_sh, u_leg, now,
                 calm=True, out_saved=saved_prev,
-                contextual_open=self.ctx_open, ctx_reeval_s=10.0,
+                contextual_open=self.ctx_open, ctx_reeval_s=20.0,
             )
 
         # 5. Track active reposition count BEFORE tick so we can arbitrate <= 1 shield advance per battle
@@ -340,6 +417,7 @@ class HybridTacticEngine:
         self.tac._pos_reposition_open = self.pos_open
         self.tac._pos_full_raw = raw if self.pos_open else None
         self.tac._ctx_open = self.ctx_open
+        self.tac._hybrid_destroy_leash_m = 600.0
         try:
             self.tac.tick(raw, card, bounds, now=now, sim=sim, unit_legal=u_leg)
         finally:
@@ -348,6 +426,7 @@ class HybridTacticEngine:
             self.tac._pos_reposition_open = False
             self.tac._pos_full_raw = None
             self.tac._ctx_open = False
+            self.tac._hybrid_destroy_leash_m = None
             self.tac._ctx_prev_tgt = None
             self.tac._ctx_prev_age = None
 

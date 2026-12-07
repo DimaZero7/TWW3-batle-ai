@@ -899,7 +899,7 @@ class StrategistS3:
                     "w": float(u["ow"]), "prio": 3,
                 })
             FM._resolve_overlaps_local(
-                local_items, max_half_s=max_half_s_zone, depth_clear_m=13.0 if is_rev else 15.0
+                local_items, max_half_s=max_half_s_zone, depth_clear_m=13.0 if is_rev else 21.0
             )
 
             # Center forward span around anchor
@@ -1115,7 +1115,7 @@ class StrategistS3:
                                         if chk_box:
                                             dso = abs(ddx * cz_z - ddz * sz_z)
                                             dfo = abs(ddx * sz_z + ddz * cz_z)
-                                            if dfo < 14.0 and dso < 0.5 * (float(uw0) + float(op[3])) + 3.0:
+                                            if dfo < 21.0 and dso < 0.5 * (float(uw0) + float(op[3])) + 3.0:
                                                 bad_o = True
                                                 break
                                     if bad_o:

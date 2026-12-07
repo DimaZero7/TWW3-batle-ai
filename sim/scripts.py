@@ -306,6 +306,8 @@ class Line:
     #                               the unit holds where it stands. Every other order: AROUND as before. (): off
     wait_all: bool = False        # start_wait_s holds every standing unit of the side out of melee (shooters and the
     #                               lord too), not only the melee line's moves. False: as before
+    endgame_shooters: bool = False  # when own melee line is completely gone (~has_line), attacking/active shooters
+    #                                 advance into firing range instead of freezing behind an empty line's post
 
 
 def _centroid(x, z, mask):
@@ -600,7 +602,8 @@ def ai_like(st, p=Line()):
     ld, li = lord_d.min(2)
     closer = shooter & has & ~fighting & advance_side & behind & (near_d > p.missile_stop * u["range"])
     if p.missile_post_m > 0:                                   # after the first fight: not past the post
-        closer = closer & ~(side_fought & (ahead >= -p.missile_post_m))
+        hold_post = (side_fought & has_line & (ahead >= -p.missile_post_m)) if p.endgame_shooters else (side_fought & (ahead >= -p.missile_post_m))
+        closer = closer & ~hold_post
     put(closer, O.MOVE, fwd_x, fwd_z, r=p.advance_run)
     if p.flank_post_m > 0:
         # short-range skirmishers (Line flank_post_m): a post beyond the nearer end of the own melee line
@@ -882,6 +885,8 @@ class Human:
     flank_arrive_m: float = 15.0  # ... and attacks it within this of the point (net/config/stage0.json behaviours:
     #                               flank_gap_m 20, arrive_m 15 - the tactician's scripted flank)
     flank_far_m: float = 30.0     # (a reserve unit whose move point is this far off its post is on its flank run)
+    endgame_commit: bool = False  # when attacking and the front line is wiped out, commit remaining reserve/shooters
+    #                               cleanly instead of freezing 60m behind; empty-quiver shooters stop kiting forever
 
 
 def human(st, p=Human()):
@@ -903,7 +908,8 @@ def human(st, p=Human()):
     fighting = u["m"] & standing
     attacker = side == st.attacker[:, None]
     # the line and the reserve: the first line_share of each side's melee slots (a fixed split: a dead line unit
-    # leaves its gap, the reserve stays the reserve)
+    # leaves its gap, the reserve stays the reserve; with endgame_commit on, an attacking side whose entire front
+    # line is wiped out promotes its standing reserve into the attacking line instead of freezing 60m behind forever)
     line_slot = torch.zeros_like(melee_slot)
     for s in (1, 2):
         mine = melee_slot & (side == s)
@@ -912,6 +918,14 @@ def human(st, p=Human()):
         line_slot = line_slot | (mine & (rank < torch.ceil(p.line_share * n.float()).long()))
     line = line_slot & standing
     reserve = melee_slot & ~line_slot & standing
+    if p.endgame_commit:
+        for s in (1, 2):
+            mine = side == s
+            att_s = (attacker & mine).any(1, keepdim=True)
+            no_line = ~(line & mine).any(1, keepdim=True)
+            promote = att_s & no_line & reserve & mine
+            line = line | promote
+            reserve = reserve & ~promote
     shooter = shooter_slot & standing
     # the side's forward (its line's centre to the enemy's centre), the line's centre; per side: whether its melee
     # units fight now (engaged), whether an enemy unit has routed (or fallen), the enemy's span across our forward
@@ -1137,6 +1151,22 @@ def human(st, p=Human()):
     px = clamp(cx + lx * sgn * (half + p.flank_m) + fx * ahead)
     pz = clamp(cz + lz * sgn * (half + p.flank_m) + fz * ahead)
     go_to(shooter & ~fighting & has, px, pz)
+    if p.endgame_commit:
+        # Attacking side with all melee gone: loaded shooters hold and fire at will once within 0.9 * range
+        # (never running 50m sideways to a self-referenced flank post!), advance only when out of range;
+        # empty-quiver shooters attack instead of kiting endlessly on the map edge.
+        has_any_mel = torch.zeros_like(standing)
+        for s in (1, 2):
+            mine = side == s
+            has_any_mel = torch.where(mine, (melee_slot & standing & mine).any(1, keepdim=True), has_any_mel)
+        sh_ammo = u["a"] > 0
+        sh_no_mel = shooter & ~fighting & has & ~has_any_mel
+        sh_hold_fire = sh_no_mel & sh_ammo & (near_d <= 0.9 * u["range"])
+        put(sh_hold_fire, O.HOLD, x, z)
+        sh_close = att & sh_no_mel & sh_ammo & (near_d > 0.9 * u["range"])
+        put(sh_close, O.MOVE, clamp(x + fx * 30.0), clamp(z + fz * 30.0), r=True)
+        sh_empty_go = att & sh_no_mel & ~sh_ammo
+        put(sh_empty_go, O.ATTACK, tg=near_i, r=True)
     foe_sh = foe & (u["range"] > 0)[:, None, :] & (d <= u["range"][:, :, None])
     sd, si = torch.where(foe_sh, d, torch.full_like(d, BIG)).min(2)
     put(shooter & ~fighting & (sd < BIG), O.ATTACK, tg=si, r=False)
@@ -1147,7 +1177,8 @@ def human(st, p=Human()):
     wx, wz = ax / an - fx, az / an - fz                        # away from it, and back
     wn = torch.sqrt(wx * wx + wz * wz).clamp(min=1e-6)
     wx, wz = torch.where(wn > 1e-3, wx / wn, -fx), torch.where(wn > 1e-3, wz / wn, -fz)
-    put(shooter & ~fighting & (md <= p.skirmish_m), O.WITHDRAW, clamp(x + wx * p.withdraw_m),
+    sk_ok = (shooter & ~fighting & (md <= p.skirmish_m) & (u["a"] > 0)) if p.endgame_commit else (shooter & ~fighting & (md <= p.skirmish_m))
+    put(sk_ok, O.WITHDRAW, clamp(x + wx * p.withdraw_m),
         clamp(z + wz * p.withdraw_m), r=True)
     # the lord: at the reserve's post; attacks an enemy that comes close
     the_lord = lord & standing
@@ -1169,4 +1200,27 @@ def human(st, p=Human()):
                                                                        | (kind == O.WITHDRAW)))
 
 
-SCRIPTS = {"nearest": nearest, "hold_shoot": hold_shoot, "hold": hold, "ai_like": ai_like, "human": human}
+AI_TRAIN = Line(step_around=True, step_beyond=(1.5, 2.0, 3.0), start_wait_s=0.0, endgame_shooters=True)
+HUMAN_TRAIN = Human(endgame_commit=True)
+
+
+def ai_train(st):
+    """Training sparring `ai_like` on real terrain maps: paths around blocked rocks/cliffs and finishes endgame."""
+    return ai_like(st, AI_TRAIN)
+
+
+def human_train(st):
+    """Training sparring `human`: commits attacking reserve/shooters when front line falls instead of freezing."""
+    return human(st, HUMAN_TRAIN)
+
+
+SCRIPTS = {
+    "nearest": nearest,
+    "hold_shoot": hold_shoot,
+    "hold": hold,
+    "ai_like": ai_like,
+    "ai_game": ai_game,
+    "ai_train": ai_train,
+    "human": human,
+    "human_train": human_train,
+}

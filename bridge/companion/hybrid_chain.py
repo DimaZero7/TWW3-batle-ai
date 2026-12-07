@@ -186,7 +186,7 @@ class HybridChain:
                 s_n = r[0, :, I["side"]].round().long()
                 st_n = (r[0, :, I["alive"]] > 0) & ~(r[0, :, I["r"]] > 0)
                 own_st = st_n & (s_n == self.own)
-                en_st = st_n & (s_n != self.own) & (s_n > 0)
+                en_st = st_n & (s_n != self.own) & (s_n > 0) & (r[0, :, I["vis"]] > 0)
                 in_melee = bool((own_st & (r[0, :, I["m"]] > 0)).any().item())
                 if (not in_melee) and bool(own_st.any()) and bool(en_st.any()):
                     en_hp = float(r[0, en_st, I["hp"]].mean().item())
