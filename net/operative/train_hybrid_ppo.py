@@ -600,8 +600,10 @@ def play_hybrid_batch(
             dmg_ok = (last_hp - cur_hp) >= 0.004
             last_hp = torch.where(dmg_ok, cur_hp, last_hp)
             last_dmg_sec = torch.where(dmg_ok, torch.full_like(last_dmg_sec, float(sec)), last_dmg_sec)
-            if sec >= max(120, int(stall_s)):
-                stalled = stalled | ((~fin_now) & (~stalled) & ((float(sec) - last_dmg_sec) >= float(stall_s)))
+            if sec >= max(180, int(stall_s)):
+                st_lim = torch.where(last_dmg_sec > 0.5, torch.full_like(last_dmg_sec, float(stall_s)),
+                                     torch.full_like(last_dmg_sec, float(max(180, int(stall_s)))))
+                stalled = stalled | ((~fin_now) & (~stalled) & ((float(sec) - last_dmg_sec) >= st_lim))
         done_eff = fin_now | stalled
         if bool(done_eff.all()):
             break
@@ -1512,6 +1514,7 @@ def run_ppo(args):
     opt_c = torch.optim.AdamW([p for p in critic.parameters() if p.requires_grad], lr=args.lr * 3.0, weight_decay=1e-4)
     try:
         torch._dynamo.config.suppress_errors = True
+        torch._dynamo.config.recompile_limit = 64
     except Exception:
         pass
     sim_step = sim_battle.stepper(dev, compile=(torch.device(dev).type == "cuda"))

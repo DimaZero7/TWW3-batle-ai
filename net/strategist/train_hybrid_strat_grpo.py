@@ -611,6 +611,7 @@ def run_grpo(args) -> None:
     opt = torch.optim.AdamW(strat.net.parameters(), lr=args.lr, weight_decay=1e-4)
     try:
         torch._dynamo.config.suppress_errors = True
+        torch._dynamo.config.recompile_limit = 64
     except Exception:
         pass
     sim_step = sim_battle.stepper(dev, compile=(torch.device(dev).type == "cuda"))

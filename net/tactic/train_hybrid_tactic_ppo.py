@@ -476,8 +476,11 @@ def play_tactic_batch(
             dmg_ok = (last_hp - cur_hp) >= 0.004
             last_hp = torch.where(dmg_ok, cur_hp, last_hp)
             last_dmg_sec = torch.where(dmg_ok, torch.full_like(last_dmg_sec, float(sec)), last_dmg_sec)
-            if sec >= max(120, int(stall_s)):
-                stalled = stalled | ((~fin_now) & (~stalled) & ((float(sec) - last_dmg_sec) >= float(stall_s)))
+            if sec >= max(180, int(stall_s)):
+                # Allow 180s for slow marching armies to close initial 360m gap; after damage begins, enforce `stall_s`!
+                st_lim = torch.where(last_dmg_sec > 0.5, torch.full_like(last_dmg_sec, float(stall_s)),
+                                     torch.full_like(last_dmg_sec, float(max(180, int(stall_s)))))
+                stalled = stalled | ((~fin_now) & (~stalled) & ((float(sec) - last_dmg_sec) >= st_lim))
         done_eff = fin_now | stalled
         if bool(done_eff.all()):
             break
@@ -1114,6 +1117,11 @@ def run_ppo(args) -> None:
     ], weight_decay=1e-4)
     opt_v = torch.optim.AdamW(v_head.parameters(), lr=1e-3, weight_decay=1e-4)
 
+    try:
+        torch._dynamo.config.suppress_errors = True
+        torch._dynamo.config.recompile_limit = 64
+    except Exception:
+        pass
     sim_step = sim_battle.stepper(dev, compile=(torch.device(dev).type == "cuda"))
     work_dir = Path(args.work)
     work_dir.mkdir(parents=True, exist_ok=True)
