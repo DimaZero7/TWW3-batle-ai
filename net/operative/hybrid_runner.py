@@ -167,47 +167,78 @@ def strategist_to_groups(
         def _fwd(i: int) -> float:
             return (float(xs[b, i]) - ox) * fx + (float(zs[b, i]) - oz) * fz
 
-        # Build clean, spatially contiguous left-to-right groups preserving Strategist's exact layout
-        # (and separating front/rear depth echelons for DEEP_RESERVE or direct-vs-arching shooters so t=0 never scrambles!)
+        # Build clean, spatially contiguous left-to-right groups preserving Strategist's exact layout:
+        # - Merge shoulder-to-shoulder `line` + `anti` melee infantry into cohesive spatial wings so flank anti-large
+        #   units on opposite ends of the battlefield are NEVER grouped 200m+ apart into a split-brain group!
+        # - Split front/rear depth echelons for DEEP_RESERVE and direct-vs-arching shooters so t=0 never scrambles.
+        # - Enforce strict spatial contiguity (gap <= 85m, span <= 105m < spread_m=120m) on EVERY role cluster.
         built: List[Tuple[str, List[int]]] = []
-        for r_nm in ("line", "anti", "shooter", "sniper", "art", "fast", "lord"):
-            us = sorted(by_role.get(r_nm, []), key=_lat)
+        melee_u = sorted(by_role.get("line", []) + by_role.get("anti", []), key=_lat)
+        role_stream: List[Tuple[str, List[int]]] = [("melee", melee_u)]
+        for r_nm in ("shooter", "sniper", "art", "fast", "lord"):
+            role_stream.append((r_nm, sorted(by_role.get(r_nm, []), key=_lat)))
+
+        def _split_spatial(units_lat: List[int], max_gap_m: float = 85.0, max_diam_m: float = 105.0) -> List[List[int]]:
+            """Split sorted units into true 2D spatially cohesive clusters (adjacent gap <= max_gap_m AND full 2D
+            cluster diameter <= max_diam_m < spread_m=120m across both width and depth!)."""
+            if len(units_lat) <= 1:
+                return [units_lat] if units_lat else []
+            clusters: List[List[int]] = [[units_lat[0]]]
+            for u in units_lat[1:]:
+                cur = clusters[-1]
+                prev_u = cur[-1]
+                ux, uz = float(xs[b, u]), float(zs[b, u])
+                d_prev = math.hypot(ux - float(xs[b, prev_u]), uz - float(zs[b, prev_u]))
+                d_max = max(math.hypot(ux - float(xs[b, m]), uz - float(zs[b, m])) for m in cur)
+                if d_prev > max_gap_m or d_max > max_diam_m:
+                    clusters.append([u])
+                else:
+                    cur.append(u)
+            return clusters
+
+        for r_nm, us in role_stream:
             if not us:
                 continue
-            k = pref_sz[r_nm]
-            if archetype == "DEEP_RESERVE" and r_nm in ("line", "anti") and len(us) >= 4:
+            k = pref_sz.get(r_nm, 3)
+            mx_sz = max_sz.get(r_nm, 4)
+            if archetype == "DEEP_RESERVE" and r_nm == "melee" and len(us) >= 4:
                 f_vals = [_fwd(u) for u in us]
                 f_mid = 0.5 * (min(f_vals) + max(f_vals))
                 if (max(f_vals) - min(f_vals)) >= 35.0:
-                    sub_lists = [
+                    echelons = [
                         sorted([u for u in us if _fwd(u) >= f_mid], key=_lat),
                         sorted([u for u in us if _fwd(u) < f_mid], key=_lat),
                     ]
                 else:
-                    sub_lists = [us]
+                    echelons = [us]
             elif r_nm == "shooter" and len(us) >= 2:
                 # Separate direct-fire (corridor front) from arching shooters (rear) so neither group's centroid
                 # pulls units 50m off their deployed firing lanes on t=0!
                 dir_u = sorted([u for u in us if float(cards_np[b, u, SG.DIRECT_COL]) > 0.5], key=_lat)
                 arc_u = sorted([u for u in us if float(cards_np[b, u, SG.DIRECT_COL]) <= 0.5], key=_lat)
-                sub_lists = [s_l for s_l in (dir_u, arc_u) if s_l]
+                echelons = [s_l for s_l in (dir_u, arc_u) if s_l]
             else:
-                sub_lists = [us]
+                echelons = [us]
+
+            sub_lists: List[List[int]] = []
+            for ech in echelons:
+                sub_lists.extend(_split_spatial(ech, max_gap_m=85.0, max_diam_m=105.0))
+
             for sub_u in sub_lists:
                 i = 0
                 while i < len(sub_u):
                     rem = len(sub_u) - i
-                    if rem <= max_sz[r_nm]:
+                    if rem <= mx_sz:
                         built.append((r_nm, sub_u[i:]))
                         break
-                    if rem == k + 1 and max_sz[r_nm] >= k + 1:
+                    if rem == k + 1 and mx_sz >= k + 1:
                         built.append((r_nm, sub_u[i:i + k + 1]))
                         break
                     built.append((r_nm, sub_u[i:i + k]))
                     i += k
 
-        # Identify outer line wings for OBLIQUE doctrine continuity
-        line_gids = [gi for gi, (rn, _) in enumerate(built) if rn == "line"]
+        # Identify outer melee wings for OBLIQUE doctrine continuity
+        line_gids = [gi for gi, (rn, _) in enumerate(built) if rn == "melee"]
         en_lords = [e for e in en_sl if roles[e] == "lord"]
         en_no_lord = [e for e in en_sl if roles[e] != "lord"] or en_sl
 
@@ -223,10 +254,12 @@ def strategist_to_groups(
                 vb = v_hld
             elif r_nm in ("shooter", "sniper", "art", "lord"):
                 vb = v_hld
-            elif oblique_side != 0 and len(line_gids) >= 2 and r_nm == "line":
-                # OBLIQUE_RIGHT (+1): right half strikes (`destroy`), refused left wing holds (`hold`)!
+            elif oblique_side != 0 and len(line_gids) >= 2 and r_nm == "melee":
+                # Match `formation.py:546,919` exact sign convention (+lat = right):
+                #   OBLIQUE_LEFT (-1): refused on -lat (left), STRIKE on +lat (right -> higher pos_idx)
+                #   OBLIQUE_RIGHT (+1): mirrored -> refused on +lat (right), STRIKE on -lat (left -> lower pos_idx)!
                 pos_idx = line_gids.index(gi)
-                is_strike = (pos_idx >= len(line_gids) // 2) if oblique_side > 0 else (pos_idx < (len(line_gids) + 1) // 2)
+                is_strike = (pos_idx < (len(line_gids) + 1) // 2) if oblique_side > 0 else (pos_idx >= len(line_gids) // 2)
                 vb = v_des if is_strike else v_hld
             else:
                 vb = v_des
@@ -244,7 +277,9 @@ def strategist_to_groups(
             groups.cx[b, gi] = mx
             groups.cz[b, gi] = mz
             groups.heading[b, gi] = mb
-            groups.line[b, gi] = r_nm in ("line", "shooter", "sniper")
+            # Preserve pure `anti` square-reserve formation (`line=False`); mixed/line melee & shooters use `line=True`.
+            pure_anti = (r_nm == "melee") and all(roles[s] == "anti" for s in sls)
+            groups.line[b, gi] = (r_nm in ("shooter", "sniper")) or (r_nm == "melee" and not pure_anti)
             groups.verb[b, gi] = vb
             groups.pace[b, gi] = p_any
             groups.n0[b, gi] = len(sls)

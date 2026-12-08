@@ -245,6 +245,8 @@ def choose(enc, inp, ctx, heads, act=None, greedy=False, labels=None,
     units, tok = enc["units"], enc["tokens"]
     lp = torch.zeros(B, device=dev)
     n_choices = torch.zeros(B, device=dev)
+    lp_head = {h: torch.zeros(B, device=dev) for h in HEADS}
+    n_head = {h: torch.zeros(B, device=dev) for h in HEADS}
     ent = {h: torch.zeros(B, device=dev) for h in HEADS}
     kl_steps = [] if collect_kl else None
     teach = {"term": torch.zeros((), device=dev), "keep_term": torch.zeros((), device=dev), "n": 0.0, **{f"{h}_ok": 0.0 for h in HEADS},
@@ -260,6 +262,8 @@ def choose(enc, inp, ctx, heads, act=None, greedy=False, labels=None,
         l, e = _lp_ent(lg, x)
         lp = lp + l * use
         n_choices = n_choices + use.float()
+        lp_head[name] = lp_head[name] + l * use
+        n_head[name] = n_head[name] + use.float()
         ent[name] = ent[name] + e * use
         if kl_steps is not None and bool(use.any()):
             kl_steps.append((name, lg, use))
@@ -522,8 +526,8 @@ def choose(enc, inp, ctx, heads, act=None, greedy=False, labels=None,
         moved[:, g] = a & keep_tiles
         placed[:, g] = placed[:, g] | a
     new.target = new.target & new.on[..., None]
-    ret = {"act": out, "lp": lp, "ent": ent, "n_choices": n_choices, "new": new, "task": task, "moved": moved,
-           "reformed": reformed, "goal_x": goal_x, "goal_z": goal_z, "teach": teach}
+    ret = {"act": out, "lp": lp, "lp_head": lp_head, "n_head": n_head, "ent": ent, "n_choices": n_choices,
+           "new": new, "task": task, "moved": moved, "reformed": reformed, "goal_x": goal_x, "goal_z": goal_z, "teach": teach}
     if kl_steps is not None:
         ret["kl_steps"] = kl_steps
     return ret

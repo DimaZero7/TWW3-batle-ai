@@ -561,7 +561,7 @@ def evaluate_strategist_pair(
 
 
 def _check_safe_out(out_dir: Path, init_p: str, ref_p: Optional[str]) -> None:
-    protected_names = {"s2_positional_v2", "s2_positional_v3", "s2_positional_v4", "s0_3", "s0_2", "s0_1"}
+    protected_names = {"s2_positional_v2", "s2_positional_v3", "s2_positional_v4", "s2_positional_v5", "s0_3", "s0_2", "s0_1"}
     if out_dir.name.lower() in protected_names:
         raise ValueError(f"Refusing to write into protected Strategist folder: {out_dir}")
     target = (out_dir / "final.pt").resolve()

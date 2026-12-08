@@ -221,23 +221,29 @@ def compute_tactic_lp_and_kl(
     return lp, n_ch, kl, ent
 
 
-class TacticValueHead(nn.Module):
-    """Lightweight value head on top of `EncoderV3`'s `summary [R, 128]` + global battle context `[R, 5]`."""
+GCTX_DIM = 12
 
-    def __init__(self, width: int = 128, gctx_dim: int = 5):
+
+class TacticValueHead(nn.Module):
+    """CTDE (Centralized Training, Decentralized Execution) value head on top of `EncoderV3`'s `summary [R, 128]`
+    + 12-dim global battle context (trade, standing fractions, gold HP, attacker/defender, lord status, melee, gap).
+    Training-only: `TacticNet3` actor remains 100% decentralized and identical to live WH3."""
+
+    def __init__(self, width: int = 128, gctx_dim: int = GCTX_DIM):
         super().__init__()
+        self.g_norm = nn.LayerNorm(gctx_dim)
         self.net = nn.Sequential(
-            nn.Linear(width + gctx_dim, 128),
+            nn.Linear(width + gctx_dim, 192),
             nn.ReLU(),
-            nn.Linear(128, 64),
+            nn.Linear(192, 96),
             nn.ReLU(),
-            nn.Linear(64, 1),
+            nn.Linear(96, 1),
         )
         nn.init.zeros_(self.net[-1].weight)
         nn.init.zeros_(self.net[-1].bias)
 
     def forward(self, summary: torch.Tensor, gctx: torch.Tensor) -> torch.Tensor:
-        return self.net(torch.cat([summary, gctx], dim=-1))[..., 0]
+        return self.net(torch.cat([summary, self.g_norm(gctx)], dim=-1))[..., 0]
 
 
 class RecordingNetPlayer(PN.NetPlayer):
@@ -284,7 +290,7 @@ class RecordingNetPlayer(PN.NetPlayer):
                 gctx_all = (
                     self.cur_gctx[bi_dev]
                     if self.cur_gctx is not None
-                    else torch.zeros((int(fx.R), 5), device=enc["summary"].device)
+                    else torch.zeros((int(fx.R), GCTX_DIM), device=enc["summary"].device)
                 )
                 val_all = self.v_head(enc["summary"], gctx_all).detach().cpu() if self.v_head is not None else torch.zeros(int(fx.R))
                 self.tick_vals[int(self.cur_step)] = (bi_all, val_all)
@@ -364,6 +370,7 @@ def play_tactic_batch(
     twitch_pen: float = 0.004,
     order_pen: float = 0.0015,
     blob_pen: float = 0.0,
+    early_lord_pen: float = 0.20,
 ) -> Tuple[Optional[Dict[str, Any]], Dict[str, Any]]:
     """Run B full battles to completion (`horizon_s`) recording Tactic transitions at every 5s tick."""
     st = batch_spec["st"]
@@ -443,6 +450,7 @@ def play_tactic_batch(
     groups = GR.Groups.empty(B, N, G, device)
     prev_trade = torch.zeros(B, device=device)
     term_paid = torch.zeros(B, dtype=torch.bool, device=device)
+    lord_lost_paid = torch.zeros(B, dtype=torch.bool, device=device)
     stalled = torch.zeros(B, dtype=torch.bool, device=device)
     # Frozen per-battle terminal snapshots captured ONCE at first terminal event (zero batch cross-contamination!)
     term_win = torch.zeros(B, dtype=torch.bool, device=device)
@@ -556,12 +564,23 @@ def play_tactic_batch(
                 new_ord_5s = ((sent_now - prev_gate_sent).clamp(min=0.0) * own_mask.float()).sum(1)
                 prev_gate_sent = sent_now
                 ord_excess = (new_ord_5s - 4.0).clamp(min=0.0)
+
+                # Real Total War early-Lord-loss penalty (one-time when Lord routs/dies while >= 40% non-lord stand)
+                is_lord_u = (card[..., OP_T.TS.LORD_CARD] > 0.5)
+                own_st_u = (raw_t[..., TR.I["alive"]] > 0) & ~(raw_t[..., TR.I["r"]] > 0) & ~(raw_t[..., TR.I["s"]] > 0) & own_mask
+                has_own_lord = (own_mask & is_lord_u).any(dim=1)
+                lord_up_now = (own_st_u & is_lord_u).any(dim=1)
+                nl_tot = (own_mask & ~is_lord_u).float().sum(dim=1).clamp(min=1.0)
+                nl_frac = (own_st_u & ~is_lord_u).float().sum(dim=1) / nl_tot
+                just_lord_lost = live_prev & has_own_lord & (~lord_up_now) & (~lord_lost_paid) & (nl_frac >= 0.40)
+                lord_lost_paid = lord_lost_paid | just_lord_lost
+
                 r_s = live_prev.float() * (
                     2.0 * d_tr
                     - float(twitch_pen) * sw_5s
                     - float(order_pen) * ord_excess
                     - float(blob_pen) * m_blob.clamp(max=4.0)
-                )
+                ) - float(early_lord_pen) * just_lord_lost.float()
 
                 just_fin = done_eff & ~term_paid
                 if bool(just_fin.any()):
@@ -589,7 +608,24 @@ def play_tactic_batch(
                 sh_m = OP_T.SG.is_missile_infantry(card) & own_mask
                 sh_f = (stand_u & sh_m).float().sum(1) / sh_m.float().sum(1).clamp(min=1.0)
                 t_f = torch.full((B,), float(sec) / max(float(horizon_s), 1.0), device=device)
-                rec_player.cur_gctx = torch.stack([prev_trade, own_f, en_f, sh_f, t_f], dim=-1)
+                is_att_f = (st.attacker == 1).float()
+                u_st = st.u
+                cost_u = u_st["cost"].float()
+                al_u = (u_st["men"] > 0) & ~u_st["gone"]
+                hp_u = u_st["hp"].clamp(0.0, 1.0) * al_u.float()
+                g1_c = (cost_u * own_mask.float()).sum(1).clamp(min=1e-6)
+                g2_c = (cost_u * en_mask.float()).sum(1).clamp(min=1e-6)
+                own_hp_g = (cost_u * hp_u * own_mask.float()).sum(1) / g1_c
+                en_hp_g = (cost_u * hp_u * en_mask.float()).sum(1) / g2_c
+                is_lord_c = (card[..., OP_T.TS.LORD_CARD] > 0.5)
+                own_l_up = (stand_u & own_mask & is_lord_c).any(dim=1).float()
+                en_l_up = (stand_u & en_mask & is_lord_c).any(dim=1).float()
+                mel_f = (stand_u & own_mask & (raw_t[..., TR.I["m"]] > 0)).float().sum(1) / own_mask.float().sum(1).clamp(min=1.0)
+                gap_n = (OP_T._min_front_gap(raw_t).clamp(0.0, 400.0) / 400.0)
+                rec_player.cur_gctx = torch.stack(
+                    [prev_trade, own_f, en_f, sh_f, t_f, is_att_f, own_hp_g, en_hp_g, own_l_up, en_l_up, mel_f, gap_n],
+                    dim=-1,
+                )
             engine.tick_tactic(raw_t, card, st.bounds, now=float(sec), sim=st)
             if rec_player.last is not None and "approach" in rec_player.last:
                 k_l = rec_player.last["k"]
@@ -656,12 +692,20 @@ def play_tactic_batch(
         sw_end = (own_mask & prev_up_e & (cur_tgt_e >= 0) & (cur_tgt_e != prev_tgt)).float().sum(1)
         new_ord_end = ((units.gate.sent - prev_gate_sent).clamp(min=0.0) * own_mask.float()).sum(1)
         ord_ex_end = (new_ord_end - 4.0).clamp(min=0.0)
+        is_lord_e = (card[..., OP_T.TS.LORD_CARD] > 0.5)
+        own_st_e = (raw_end[..., TR.I["alive"]] > 0) & ~(raw_end[..., TR.I["r"]] > 0) & ~(raw_end[..., TR.I["s"]] > 0) & own_mask
+        has_own_l_e = (own_mask & is_lord_e).any(dim=1)
+        lord_up_e = (own_st_e & is_lord_e).any(dim=1)
+        nl_tot_e = (own_mask & ~is_lord_e).float().sum(dim=1).clamp(min=1.0)
+        nl_frac_e = (own_st_e & ~is_lord_e).float().sum(dim=1) / nl_tot_e
+        just_lord_e = live_last & has_own_l_e & (~lord_up_e) & (~lord_lost_paid) & (nl_frac_e >= 0.40)
+        lord_lost_paid = lord_lost_paid | just_lord_e
         r_last = live_last.float() * (
             2.0 * d_tr
             - float(twitch_pen) * sw_end
             - float(order_pen) * ord_ex_end
             - float(blob_pen) * m_blob_e.clamp(max=4.0)
-        )
+        ) - float(early_lord_pen) * just_lord_e.float()
         is_att_b = (st.attacker == 1)
         timeout_end = (horizon_s >= 420) & (~term_paid) & (~done_end)
         just_fin = (done_end | timeout_end) & ~term_paid
@@ -751,7 +795,7 @@ def play_tactic_batch(
     return traj, stats
 
 
-def compute_battle_gae(traj: Dict[str, Any], gamma: float = 0.92, lam: float = 0.95) -> Tuple[torch.Tensor, torch.Tensor]:
+def compute_battle_gae(traj: Dict[str, Any], gamma: float = 0.99, lam: float = 0.95) -> Tuple[torch.Tensor, torch.Tensor]:
     """Compute per-(step, battle) GAE `(adv [T, B], ret [T, B])` using ALL live-tick values + proper bootstrap on ~done[-1]."""
     T_eff, B = int(traj["T"]), int(traj["B"])
     rew = traj["step_rew"]
@@ -803,7 +847,7 @@ def update_tactic_ppo(
     beta_kl: float = 0.05,
     ent_coef: float = 0.0,
     target_kl: float = 0.025,
-    gamma: float = 0.92,
+    gamma: float = 0.99,
     lam: float = 0.95,
     max_ticks_per_epoch: int = 80,
 ) -> Dict[str, Any]:
@@ -1185,6 +1229,7 @@ def run_ppo(args) -> None:
             sim_step=sim_step, sp_op_net=sp_op, sp_tac_net=sp_tac_cur, sp_mask=sp_mask_cur,
             win_bonus=args.win_bonus, stall_s=args.stall_s, stall_pen=args.stall_pen,
             twitch_pen=args.twitch_pen, order_pen=args.order_pen, blob_pen=args.blob_pen,
+            early_lord_pen=args.early_lord_pen,
         )
         for _k in ("_term_win", "_term_loss", "_term_stall", "_term_trade", "_term_bon"):
             rs.pop(_k, None)
@@ -1193,7 +1238,7 @@ def run_ppo(args) -> None:
         up = update_tactic_ppo(
             tac_net, v_head, ref_net, opt_a, opt_v, traj, dev,
             critic_only=critic_only, epochs=2, beta_kl=args.beta_kl,
-            ent_coef=args.ent_coef, target_kl=args.target_kl,
+            ent_coef=args.ent_coef, target_kl=args.target_kl, gamma=args.gamma,
         )
         del traj
         if not critic_only:
@@ -1280,6 +1325,8 @@ def main() -> None:
     ap.add_argument("--twitch-pen", type=float, default=0.008)
     ap.add_argument("--order-pen", type=float, default=0.003)
     ap.add_argument("--blob-pen", type=float, default=0.0)
+    ap.add_argument("--early-lord-pen", type=float, default=0.20)
+    ap.add_argument("--gamma", type=float, default=0.99)
     ap.add_argument("--upgrade-v3", action="store_true")
     ap.add_argument("--side-front-bias", type=float, default=1.5)
     ap.add_argument("--open-ctx", action="store_true")
