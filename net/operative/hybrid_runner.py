@@ -316,6 +316,7 @@ class HybridTacticEngine:
         self.lr_open = bool(getattr(tac_net, "lord_rescue_open", True))
         self.pos_open = bool(getattr(tac_net, "pos_reposition_open", True))
         self.ctx_open = bool(getattr(tac_net, "contextual_open", False))
+        self.screen_open = bool(getattr(tac_net, "shooter_screen_open", False))
         self._sh_los_blk: Dict[Tuple[int, int], Tuple[int, float]] = {}
 
     def apply_operative(
@@ -418,30 +419,78 @@ class HybridTacticEngine:
         if bool(is_sh.any()):
             u_leg, _ = SG.legal_ranged(
                 raw, card, is_sh, own_all,
-                cap_expendable=True, contextual_open=self.ctx_open,
+                cap_expendable=True, contextual_open=self.ctx_open, screen_open=self.screen_open,
             )
             u_leg = SG.apply_los_hysteresis(
                 u_leg, raw, card, self.tac, is_sh, own_all, now, self._sh_los_blk,
-                cap_expendable=True, contextual_open=self.ctx_open,
+                cap_expendable=True, contextual_open=self.ctx_open, screen_open=self.screen_open,
             )
             SG.unlock_shooter_reeval(
                 self.tac, raw, card, is_sh, u_leg, now,
                 calm=True, out_saved=saved_prev,
-                contextual_open=self.ctx_open, ctx_reeval_s=20.0,
+                contextual_open=self.ctx_open,
+                ctx_reeval_s=20.0,
             )
+
+        # 4b. Calm long-march free-melee/lord re-evaluation (ONLY when `screen_open=True`):
+        #     A free non-melee infantry/lord unit still on a LONG march (>55m from its target, >=20s old —
+        #     never disrupting active <55m charges!) gets a neutral KEEP/SWITCH turn so reserves do not zombie-walk past flanks.
+        saved_prev_mel: List[Tuple[int, int, int, int, int, int]] = []
+        if self.screen_open:
+            melee_u = raw[..., I["m"]] > 0
+            free_mel_u = own_all & (~is_sh) & (~melee_u) & ~(raw[..., I["r"]] > 0) & ~(raw[..., I["s"]] > 0)
+            act_m = self.tac.active & (~pure_ranged)
+            if bool(act_m.any()) and bool(free_mel_u.any()):
+                x_all = raw[..., I["x"]].float()
+                z_all = raw[..., I["z"]].float()
+                bi_m = self.tac.bi
+                tg_c = self.tac.tgt.clamp(min=0)
+                tg_vis = en_vis[bi_m].gather(1, tg_c)
+                dx_ut = x_all[bi_m].gather(1, tg_c) - x_all[bi_m]
+                dz_ut = z_all[bi_m].gather(1, tg_c) - z_all[bi_m]
+                d2_ut = dx_ut * dx_ut + dz_ut * dz_ut
+                cand_rm = (
+                    act_m[:, None]
+                    & self.tac.mine
+                    & free_mel_u[bi_m]
+                    & (self.tac.skill == SC.ATTACK)
+                    & (self.tac.tgt >= 0)
+                    & tg_vis
+                    & ((float(now) - self.tac.born) >= 20.0)
+                    & (d2_ut > (55.0 * 55.0))
+                )
+                if bool(cand_rm.any()):
+                    pairs_rm = cand_rm.nonzero(as_tuple=False).tolist()
+                    for r_i, s_i in pairs_rm:
+                        b_i = int(bi_m[r_i].item())
+                        tg = int(self.tac.tgt[r_i, s_i].item())
+                        saved_prev_mel.append((
+                            r_i, b_i, s_i,
+                            int(self.tac.skill[r_i, s_i].item()),
+                            tg,
+                            int(self.tac.side[r_i, s_i].item()),
+                        ))
+                    r_t = cand_rm.nonzero(as_tuple=False)[:, 0]
+                    s_t = cand_rm.nonzero(as_tuple=False)[:, 1]
+                    self.tac.tgt[r_t, s_t] = -1
+                    self.tac.skill[r_t, s_t] = SC.HOLD
 
         # 5. Track active reposition count BEFORE tick so we can arbitrate <= 1 shield advance per battle
         rep_before = (self.tac.reposition_on & self.tac.mine & (~pure_ranged)[:, None]).clone()
 
         # 6. Tick ALL active groups via `Tacticians._tick_player` (pure melee, pure ranged, lord, and mixed!)
-        if self.ctx_open and saved_prev:
+        if (self.ctx_open and saved_prev) or saved_prev_mel:
             ptgt = torch.full_like(self.tac.tgt, -1)
             page = torch.zeros_like(self.tac.born)
-            for (bi, si), (_, tg, _, bn) in saved_prev.items():
-                r_sh = SG._shooter_tac_row(self.tac, bi, si)
-                if r_sh >= 0:
-                    ptgt[r_sh, si] = int(tg)
-                    page[r_sh, si] = max(0.0, float(now) - float(bn))
+            if self.ctx_open and saved_prev:
+                for (bi, si), (_, tg, _, bn) in saved_prev.items():
+                    r_sh = SG._shooter_tac_row(self.tac, bi, si)
+                    if r_sh >= 0:
+                        ptgt[r_sh, si] = int(tg)
+                        page[r_sh, si] = max(0.0, float(now) - float(bn))
+            for r_i, _bi, s_i, _sk, tg, _sd in saved_prev_mel:
+                ptgt[r_i, s_i] = int(tg)
+                page[r_i, s_i] = max(0.0, float(now) - float(self.tac.born[r_i, s_i].item()))
             self.tac._ctx_prev_tgt = ptgt
             self.tac._ctx_prev_age = page
         else:
@@ -452,7 +501,9 @@ class HybridTacticEngine:
         self.tac._pos_reposition_open = self.pos_open
         self.tac._pos_full_raw = raw if self.pos_open else None
         self.tac._ctx_open = self.ctx_open
+        self.tac._shooter_screen_open = self.screen_open
         self.tac._hybrid_destroy_leash_m = 600.0
+        self.tac._hybrid_hold_leash_m = (130.0 if self.screen_open else None)
         try:
             self.tac.tick(raw, card, bounds, now=now, sim=sim, unit_legal=u_leg)
         finally:
@@ -461,7 +512,9 @@ class HybridTacticEngine:
             self.tac._pos_reposition_open = False
             self.tac._pos_full_raw = None
             self.tac._ctx_open = False
+            self.tac._shooter_screen_open = False
             self.tac._hybrid_destroy_leash_m = None
+            self.tac._hybrid_hold_leash_m = None
             self.tac._ctx_prev_tgt = None
             self.tac._ctx_prev_age = None
 
@@ -514,6 +567,17 @@ class HybridTacticEngine:
                     self.tac.tgt[rt_ok, st_ok] = tgt_t[ok].to(self.tac.tgt.dtype)
                     self.tac.side[rt_ok, st_ok] = torch.tensor(sd_list, dtype=self.tac.side.dtype, device=dev)[ok]
                     self.tac.born[rt_ok, st_ok] = float(now)
+
+        # 9b. Restore previous live target for free melee/lord units if neutral re-evaluation chose HOLD (`tgt < 0`)
+        if saved_prev_mel:
+            for r_i, b_i, s_i, sk, tg, sd in saved_prev_mel:
+                if int(self.tac.tgt[r_i, s_i].item()) < 0 and bool(en_vis[b_i, tg].item()):
+                    self.tac.skill[r_i, s_i] = sk
+                    self.tac.tgt[r_i, s_i] = tg
+                    self.tac.side[r_i, s_i] = sd
+                    self.tac.born[r_i, s_i] = float(now)
+                elif int(self.tac.tgt[r_i, s_i].item()) == tg:
+                    self.tac.born[r_i, s_i] = float(now)
 
     def apply_blast_safety(self, out_orders, raw: torch.Tensor, card: torch.Tensor):
         """1s blast friendly-fire safety across ALL groups owning shooters."""

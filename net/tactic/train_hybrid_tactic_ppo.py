@@ -1039,7 +1039,7 @@ def upgrade_v2_to_v3(tac_net, device: str, side_front_bias: float = 1.5) -> TH.T
         v3.side.l2.weight.zero_()
         v3.side.l2.bias.zero_()
         v3.side.l2.bias[OR.FRONT] = float(side_front_bias)
-    for attr in ("contextual_open", "lord_rescue_open", "pos_reposition_open"):
+    for attr in ("contextual_open", "lord_rescue_open", "pos_reposition_open", "shooter_screen_open"):
         if hasattr(tac_net, attr):
             setattr(v3, attr, getattr(tac_net, attr))
     return v3
@@ -1056,6 +1056,7 @@ def save_tactic_ckpt(path: Path, tac_net, parent_ck: Dict[str, Any], extra: Dict
         contextual_open=bool(getattr(tac_net, "contextual_open", parent_ck.get("contextual_open", False))),
         lord_rescue_open=bool(getattr(tac_net, "lord_rescue_open", parent_ck.get("lord_rescue_open", True))),
         pos_reposition_open=bool(getattr(tac_net, "pos_reposition_open", parent_ck.get("pos_reposition_open", True))),
+        shooter_screen_open=bool(getattr(tac_net, "shooter_screen_open", parent_ck.get("shooter_screen_open", False))),
         **extra,
     )
 
@@ -1130,12 +1131,16 @@ def run_ppo(args) -> None:
         print(f"  [UPGRADE] TacticNet2 -> TacticNet3 (SideHead FRONT/LEFT/RIGHT, front_bias={args.side_front_bias})", flush=True)
     if args.open_ctx:
         tac_net.contextual_open = True
+    if args.open_screen:
+        tac_net.shooter_screen_open = True
     freeze_tactic_backbone(tac_net)
     ref_net, _, _ = TK.restore(args.ref or args.init, dev)
     if hasattr(tac_net, "side") and not hasattr(ref_net, "side"):
         ref_net = upgrade_v2_to_v3(ref_net, dev, side_front_bias=float(args.side_front_bias))
     if args.open_ctx:
         ref_net.contextual_open = True
+    if args.open_screen:
+        ref_net.shooter_screen_open = True
     ref_net.eval()
     for p in ref_net.parameters():
         p.requires_grad_(False)
@@ -1151,15 +1156,18 @@ def run_ppo(args) -> None:
 
     # Protect accepted parent checkpoints from accidental overwrite
     out_dir = Path(args.out)
-    protected = ("s4_rl_p5", "s4_rl_p4", "s4_rl_p3", "s4_rl_p2", "s4_cb2", "s4_cb1", "s4_tp1", "s4_c1_v2")
+    protected = ("s4_rl_p5", "s4_rl_p4", "s4_rl_p3", "s4_rl_p2", "s4_cb2", "s4_cb1", "s4_tp1", "s4_c1_v2", "s4_cf_v1", "s4_cf_v3")
     assert out_dir.name not in protected, f"Refusing to write into protected checkpoint folder: {out_dir}"
 
-    # Differential LR: slower for encoder/council, standard for decision heads (ptr + side)
+    # Differential LR: slower for encoder/council, standard for decision heads, optional separate LR for ptr.screen_mlp*
     enc_params = [p for n, p in tac_net.named_parameters() if p.requires_grad and n.startswith("enc.")]
-    head_params = [p for n, p in tac_net.named_parameters() if p.requires_grad and not n.startswith("enc.")]
+    screen_params = [p for n, p in tac_net.named_parameters() if p.requires_grad and n.startswith("ptr.screen_mlp")]
+    head_params = [p for n, p in tac_net.named_parameters() if p.requires_grad and not n.startswith("enc.") and not n.startswith("ptr.screen_mlp")]
+    lr_scr = float(args.lr_screen) if float(args.lr_screen) > 0.0 else float(args.lr)
     opt_a = torch.optim.AdamW([
         {"params": enc_params, "lr": args.lr * 0.4},
         {"params": head_params, "lr": args.lr},
+        {"params": screen_params, "lr": lr_scr},
     ], weight_decay=1e-4)
     opt_v = torch.optim.AdamW(v_head.parameters(), lr=1e-3, weight_decay=1e-4)
 
@@ -1228,8 +1236,10 @@ def run_ppo(args) -> None:
             horizon_s=args.horizon_s, greedy_tac=False, record=True,
             sim_step=sim_step, sp_op_net=sp_op, sp_tac_net=sp_tac_cur, sp_mask=sp_mask_cur,
             win_bonus=args.win_bonus, stall_s=args.stall_s, stall_pen=args.stall_pen,
-            twitch_pen=args.twitch_pen, order_pen=args.order_pen, blob_pen=args.blob_pen,
-            early_lord_pen=args.early_lord_pen,
+            twitch_pen=(0.0 if args.pure_outcome else args.twitch_pen),
+            order_pen=(0.0 if args.pure_outcome else args.order_pen),
+            blob_pen=args.blob_pen,
+            early_lord_pen=(0.0 if args.pure_outcome else args.early_lord_pen),
         )
         for _k in ("_term_win", "_term_loss", "_term_stall", "_term_trade", "_term_bon"):
             rs.pop(_k, None)
@@ -1330,6 +1340,9 @@ def main() -> None:
     ap.add_argument("--upgrade-v3", action="store_true")
     ap.add_argument("--side-front-bias", type=float, default=1.5)
     ap.add_argument("--open-ctx", action="store_true")
+    ap.add_argument("--open-screen", action="store_true")
+    ap.add_argument("--lr-screen", type=float, default=0.0)
+    ap.add_argument("--pure-outcome", action="store_true")
     ap.add_argument("--eval-every", type=int, default=6)
     ap.add_argument("--skip-start-eval", action="store_true")
     ap.add_argument("--base-score", type=float, default=-1e9)

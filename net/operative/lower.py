@@ -43,6 +43,7 @@ from net.operative.groups import grid
 from net.common import cadence
 from net.unit import decode as Dc
 from net.unit import net as Nt
+from net.unit import scripts as SC
 from net.unit import ckpt as UT
 from net.unit import view as V
 
@@ -480,13 +481,14 @@ class Tacticians:
                     is_destroy_row = self.order[idx, DC.VERBS.index("destroy")] > 0.5  # [r]
                     is_breakout_row = is_destroy_row & self.lm_breakout[idx]           # [r]
                     des_leash_m = float(getattr(self, "_hybrid_destroy_leash_m", None) or 110.0)
+                    hold_leash_m = float(getattr(self, "_hybrid_hold_leash_m", None) or 60.0)
                     max_leash_d = torch.where(
                         is_breakout_row,
                         torch.full_like(is_destroy_row, 400.0, dtype=gap_mat.dtype),
                         torch.where(
                             is_destroy_row,
                             torch.full_like(is_destroy_row, des_leash_m, dtype=gap_mat.dtype),
-                            torch.full_like(is_destroy_row, 60.0, dtype=gap_mat.dtype),
+                            torch.full_like(is_destroy_row, hold_leash_m, dtype=gap_mat.dtype),
                         ),
                     )                                                                  # [r]
                     # Unified leash mask over all battle slots N for each free melee infantry unit g: [r, Gm, N].
@@ -647,12 +649,19 @@ class Tacticians:
         ranged = self.ranged_row[idx]
         has_ranged = bool(ranged.any())
         ul_rgk = None
+        screen_open_f = bool(getattr(self, "_shooter_screen_open", False))
         if unit_legal is not None and has_ranged:
             ul = unit_legal.to(self.dev)
             ul_r = ul[self.bi[idx]] if ul.shape[0] == self.B else ul              # [r, N, N]
             tc = order["tgt"].clamp(min=0)
             bad_ul = on_my & ranged[:, None] & (order["tgt"] >= 0) & ~ul_r[k, s0, tc]
             order["tgt"] = torch.where(bad_ul, torch.full_like(order["tgt"], -1), order["tgt"])
+            if screen_open_f:
+                order["skill"] = torch.where(
+                    bad_ul & (order["skill"] == SC.ATTACK),
+                    torch.full_like(order["skill"], SC.HOLD),
+                    order["skill"],
+                )
             order["chase"] = order["chase"] & ~bad_ul
             self._count("ended_unit_illegal", idx, bad_ul)
             rr_sl = rr["slot"].clamp(min=0)
@@ -734,10 +743,34 @@ class Tacticians:
             own_lord_dist_k = torch.where(rr["mask"] & has_l[:, None], dist_l_n.gather(1, sl_c), big_g)
             is_unb = torch.ones(r, dtype=torch.bool, device=self.dev) if bind is None else ~bind
             g0_lord_ok_k = (is_unb & ~ranged & has_l)[:, None] & (own_lord_gap_k <= 45.0)
+        if screen_open_f:
+            # Symmetrically lift legacy `~self.lord` exclusion for unbound non-ranged groups so the neural
+            # policy itself decides when infantry should intercept an enemy Lord (independent of own-Lord status!).
+            is_unb_s = torch.ones(r, dtype=torch.bool, device=self.dev) if bind is None else ~bind
+            scr_lord_ok = (is_unb_s & ~ranged)[:, None].expand(r, rr["slot"].shape[1])
+            g0_lord_ok_k = scr_lord_ok if g0_lord_ok_k is None else (g0_lord_ok_k | scr_lord_ok)
         fx = OR.Facts(rr, ctx, order, bind=bind, lord_ok=lord_ok,
                       ranged=ranged if has_ranged else None, unit_legal=ul_rgk,
                       inf_leash_ok=inf_leash_ok, chase_leash_ok=chase_leash_ok,
                       chase_slot_valid=chase_slot_valid, g0_lord_ok_k=g0_lord_ok_k)
+        # Attach observable shooter-screening / rescue static features BEFORE `_slice_fx` (1:1 sim == WH3 bridge!)
+        fx.shooter_screen_open = screen_open_f
+        if screen_open_f and card is not None:
+            from net.tactic import heads as _TH
+            S_scr = raw[bi_idx] if raw.shape[0] == self.B else raw
+            cd_scr = card[bi_idx] if card.shape[0] == self.B else card
+            side_scr = S_scr[..., TR.I["side"]].round().long()
+            own_side_scr = torch.where(self.mine[idx], side_scr, torch.zeros_like(side_scr)).amax(1, keepdim=True)
+            s_stat, s_cbase, s_has = _TH.build_shooter_screen_static(
+                S_scr, cd_scr, own_side_scr, ctx.my, rr["slot"], rr["mask"],
+            )
+            fx.screen_static = s_stat
+            fx.screen_crisis_base = s_cbase
+            fx.screen_has_sh = s_has
+        else:
+            fx.screen_static = None
+            fx.screen_crisis_base = None
+            fx.screen_has_sh = None
         # ticks in melee (self.mt): this tick counts; the rows read it as fx.mt [r, K]
         seen_m = torch.zeros((r, self.N + 1), dtype=torch.bool, device=self.dev)     # (column N: the empty rows)
         on_m = rr["mask"] & (rr["rows"][..., RW.RI["m"]] > 0.5)
@@ -817,7 +850,6 @@ class Tacticians:
             # executor would defer. Exclude ranged rows: shooters check ~fx.g_m / legal_ranged, never lord.engaged_of!)
             bind_lord = bind & ~self.ranged_row[idx]
             if bool(bind_lord.any()):
-                from net.unit import scripts as SC
                 shat = rr["rows"][..., RW.RI["s"]] > 0.5
                 foe = fx.enemy & ~fx.r & ~shat                                     # [r, K]
                 eng = ((fx.g_gap <= SC.TOUCH_M) & foe[:, None, :]).any(2) & fx.able # [r, G]

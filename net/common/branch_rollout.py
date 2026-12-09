@@ -844,14 +844,20 @@ def controller_signature(st: S.State, ctrl: StackController, b: int) -> Dict[str
     }
 
 
+def _resolve_enemy_script(name: str) -> Callable[[S.State], O.Orders]:
+    from net.common.sparring import EXTRA_SCRIPTS
+    if name in EXTRA_SCRIPTS:
+        return EXTRA_SCRIPTS[name]
+    return getattr(opponents, name)
+
+
 def make_enemy_fn(names: Sequence[str]) -> Callable[[S.State], O.Orders]:
-    """Mixed per-battle enemy script callable (supports 'ai_like', 'human', 'nearest', 'hold_shoot', 'hold')."""
+    """Mixed per-battle enemy script callable (supports sim.scripts + net.common.sparring.EXTRA_SCRIPTS)."""
     unique = list(dict.fromkeys(names))
     if len(unique) == 1:
-        fn = getattr(opponents, unique[0])
-        return fn
+        return _resolve_enemy_script(unique[0])
 
-    fns = {nm: getattr(opponents, nm) for nm in unique}
+    fns = {nm: _resolve_enemy_script(nm) for nm in unique}
 
     def mixed(st: S.State) -> O.Orders:
         out = O.hold(st.B, st.N, st.device)

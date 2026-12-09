@@ -92,6 +92,7 @@ def _restore_v2(ck, path, device):
     net.contextual_open = bool(ck.get("contextual_open", False))
     net.lord_rescue_open = bool(ck.get("lord_rescue_open", False))
     net.pos_reposition_open = bool(ck.get("pos_reposition_open", False))
+    net.shooter_screen_open = bool(ck.get("shooter_screen_open", False))
     for p in net.frozen():
         p.requires_grad_(False)
     return net, None, ck
@@ -125,6 +126,7 @@ def _restore_v3(ck, path, device):
     net.contextual_open = bool(ck.get("contextual_open", False))
     net.lord_rescue_open = bool(ck.get("lord_rescue_open", False))
     net.pos_reposition_open = bool(ck.get("pos_reposition_open", False))
+    net.shooter_screen_open = bool(ck.get("shooter_screen_open", False))
     for p in net.frozen():
         p.requires_grad_(False)
     return net, None, ck

@@ -182,6 +182,7 @@ def _slice_engine(
     dst.lr_open = bool(e_src.lr_open)
     dst.pos_open = bool(e_src.pos_open)
     dst.ctx_open = bool(e_src.ctx_open)
+    dst.screen_open = bool(getattr(e_src, "screen_open", False))
 
     # Remap per-battle shooter LOS hysteresis dict `(old_bi, si) -> (new_bi, si)`
     new_blk: Dict[Tuple[int, int], Tuple[int, float]] = {}

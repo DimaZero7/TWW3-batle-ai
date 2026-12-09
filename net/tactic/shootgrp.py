@@ -266,9 +266,12 @@ def is_small_lord(card):
     return (card[..., LORD_COL] > 0.5) & ~is_large_unit(card)
 
 
-def direct_melee_ff_enemies(raw, card, own_all):
+def direct_melee_ff_enemies(raw, card, own_all, allow_shooter_rescue=False):
     """[B, N] bool: small (non-large) standing enemy j locked in melee (m > 0) with a standing
-    non-expendable own unit within <= DIRECT_MELEE_FF_GAP_M (14.0 m) formation edge gap."""
+    non-expendable own unit within <= DIRECT_MELEE_FF_GAP_M (14.0 m) formation edge gap.
+    When `allow_shooter_rescue=True`, exempts enemies locked in melee (`m > 0`) with an own standing
+    shooter (also `m > 0`, gap <= 14m) so neighboring direct-fire shooters with clear physical LOS
+    (`~line_closed_raw`) can legally rescue our shooters."""
     I = TR.I
     alive = raw[..., I["alive"]] > 0
     stand = alive & ~(raw[..., I["r"]] > 0) & ~(raw[..., I["s"]] > 0)
@@ -288,7 +291,13 @@ def direct_melee_ff_enemies(raw, card, own_all):
     gap = geometry.rect_gap(x, z, b_ang, front, depth)                  # [B, f, j]
     inf = torch.full_like(gap, float("inf"))
     min_ally_gap = torch.where(ally_val[:, :, None], gap, inf).amin(1)  # [B, j]
-    return small_melee & (min_ally_gap <= DIRECT_MELEE_FF_GAP_M)
+    res = small_melee & (min_ally_gap <= DIRECT_MELEE_FF_GAP_M)
+    if allow_shooter_rescue and bool(res.any()):
+        own_sh_m = own_all & stand & melee & is_missile_infantry(card)
+        if bool(own_sh_m.any()):
+            min_sh_gap = torch.where(own_sh_m[:, :, None], gap, inf).amin(1)
+            res = res & ~(min_sh_gap <= DIRECT_MELEE_FF_GAP_M)
+    return res
 
 
 def high_priority_threats(card):
@@ -306,7 +315,7 @@ def high_priority_threats(card):
     return hp
 
 
-def legal_ranged(raw, card, shooters, own_all, cap_expendable=False, contextual_open=False):
+def legal_ranged(raw, card, shooters, own_all, cap_expendable=False, contextual_open=False, screen_open=False):
     """([B, N, N] per-shooter legal [i, j], [B, N] group mask any_i) for ranged group 2.
     For each shooter slot i in `shooters`:
       - shooter is alive, standing (not routing/shattered), not in melee, ammo > 0
@@ -363,7 +372,7 @@ def legal_ranged(raw, card, shooters, own_all, cap_expendable=False, contextual_
         is_hp = high_priority_threats(card) & ~is_exp                    # [B, N]
         small_lord = is_small_lord(card)                                 # [B, N]
         shld = card[..., SHIELD_COL] > 0.05                              # [B, N]
-        melee_ff = direct_melee_ff_enemies(raw, card, own_all) if bool((sh_ok & direct).any()) else None
+        melee_ff = direct_melee_ff_enemies(raw, card, own_all, allow_shooter_rescue=screen_open) if bool((sh_ok & direct).any()) else None
         B, N = shooters.shape
         ok = ok.clone()
         for b in range(B):
@@ -371,7 +380,7 @@ def legal_ranged(raw, card, shooters, own_all, cap_expendable=False, contextual_
             if not sh_list:
                 continue
             sm_lord_b = small_lord[b]
-            has_sm_lord = bool(sm_lord_b.any().item())
+            has_sm_lord = (not screen_open) and bool(sm_lord_b.any().item())
             melee_ff_b = melee_ff[b] if melee_ff is not None else None
             has_melee_ff = bool(melee_ff_b is not None and melee_ff_b.any().item())
             hp_unexp = is_hp[b] & ~sm_lord_b
@@ -495,6 +504,7 @@ def apply_los_hysteresis(
     block_s=CALM_LOS_BLOCK_S,
     cap_expendable=True,
     contextual_open=False,
+    screen_open=False,
 ):
     """Calm mode LOS flicker tolerance: if a shooter's current live target is still alive, standing, visible,
     in range, ammo > 0, and blast-safe, and ONLY blocked by direct-fire `line_closed_raw` for < `block_s` (8s)
@@ -524,7 +534,7 @@ def apply_los_hysteresis(
         is_hp = high_priority_threats(card) & ~is_exp
         small_lord = is_small_lord(card)
         shld = card[..., SHIELD_COL] > 0.05
-        melee_ff = direct_melee_ff_enemies(raw, card, own_all) if bool((shooters & direct).any()) else None
+        melee_ff = direct_melee_ff_enemies(raw, card, own_all, allow_shooter_rescue=screen_open) if bool((shooters & direct).any()) else None
     else:
         eff_closed = closed
         is_exp = is_hp = small_lord = shld = melee_ff = None
@@ -554,7 +564,7 @@ def apply_los_hysteresis(
             if cap_expendable and bool(unit_legal[b, i].any().item()):
                 sm_lord_b = small_lord[b]
                 hp_unexp = is_hp[b] & ~sm_lord_b
-                if bool(sm_lord_b[t_cur].item()) and bool((unit_legal[b, i] & ~sm_lord_b).any().item()):
+                if (not screen_open) and bool(sm_lord_b[t_cur].item()) and bool((unit_legal[b, i] & ~sm_lord_b).any().item()):
                     los_blk_state.pop(key, None)
                     continue
                 if (

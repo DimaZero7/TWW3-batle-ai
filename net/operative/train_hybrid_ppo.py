@@ -1747,7 +1747,7 @@ def run_ppo(args):
     sim_step = sim_battle.stepper(dev, compile=(torch.device(dev).type == "cuda"))
 
     out_dir = Path(args.out)
-    if out_dir.name.lower() in {"hybrid_v1", "hybrid_v1_school", "hybrid_v2", "hybrid_v2_school", "hybrid_v4", "hybrid_v5", "hybrid_v6", "o2_positional_v4"}:
+    if out_dir.name.lower() in {"hybrid_v1", "hybrid_v1_school", "hybrid_v2", "hybrid_v2_school", "hybrid_v4", "hybrid_v5", "hybrid_v6", "hybrid_v7", "o2_positional_v4"}:
         raise ValueError(f"Refusing to overwrite protected Operative folder: {out_dir}")
     work_dir = Path(args.work)
     work_dir.mkdir(parents=True, exist_ok=True)

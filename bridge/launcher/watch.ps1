@@ -134,7 +134,7 @@ $isStage4 = $Chain -and (($ChainOp -match 'o2_positional') -or ($ChainTactic -ma
 $effLordMode = if ($LordMode) { $LordMode } elseif ($env:BAI_LORD_MODE) { $env:BAI_LORD_MODE } elseif ($isStage4 -and $LordScript -eq 'T') { 'group' } else { '' }
 $effRanged = if ($RangedGroup) { '1' } elseif ($env:BAI_RANGED_GROUP) { $env:BAI_RANGED_GROUP } elseif ($isStage4) { '1' } else { '' }
 $effEscort = if ($EscortGroup) { '1' } elseif ($env:BAI_ESCORT_GROUP) { $env:BAI_ESCORT_GROUP } elseif ($isStage4) { '1' } else { '' }
-$effChase = if ($ChaseOn) { '1' } elseif ($env:BAI_CHASE_ON) { $env:BAI_CHASE_ON } elseif ($ChainTactic -match 'tp1|cb\d+|rl_p\d+') { '1' } else { '' }
+$effChase = if ($ChaseOn) { '1' } elseif ($env:BAI_CHASE_ON) { $env:BAI_CHASE_ON } elseif ($ChainTactic -match 'tp1|cb\d+|rl_p\d+|cf_v\d+') { '1' } else { '' }
 Write-Output ("Groups config: lord_script={0} lord_mode={1} ranged={2} escort={3} chase_on={4}" -f $LordScript, $effLordMode, $effRanged, $effEscort, $effChase)
 $dockerArgs = "run --rm --init --name $container -v `"${repo}:/repo`" -v `"${game}:/game`" -w /repo -e PYTHONPATH=/repo " +
     "-e PYTHONUNBUFFERED=1 -e BAI_TICK_MS=$env:BAI_TICK_MS -e BAI_OP_SCRIPT=$env:BAI_OP_SCRIPT -e BAI_LORD_SCRIPT=$LordScript -e BAI_LORD_MODE=$effLordMode -e BAI_LORD_PRESS=$env:BAI_LORD_PRESS -e BAI_RANGED_GROUP=$effRanged -e BAI_ESCORT_GROUP=$effEscort -e BAI_CHASE_ON=$effChase -e BAI_READY_TOKEN=$stamp snake-ai-trainer python -m bridge.companion --game /game --log /repo/$logRel --threads $PyThreads"

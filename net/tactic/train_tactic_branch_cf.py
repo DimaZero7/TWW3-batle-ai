@@ -120,8 +120,20 @@ class InspectHeadPlayer(PN.NetPlayer):
             max_open_unit = int(n_open_per_u.max().item())
             n_head = int(h_i.sum().item())
             n_att = int((h_i & (k_ch[i] >= 0)).sum().item())
-            # Genuine per-unit choice: >=2 open enemies on at least 1 unit, OR melee attack with open SideHead!
-            ok_choice = (max_open_unit >= 2) or (bucket == "melee" and n_att >= 1 and max_open_unit >= 1)
+            max_crisis = 0.0
+            if getattr(fx, "shooter_screen_open", False) and getattr(fx, "screen_crisis_base", None) is not None:
+                cb_i = fx.screen_crisis_base[i]
+                if bool(open_en_mask.any()):
+                    max_crisis = float(torch.where(open_en_mask, cb_i, torch.zeros_like(cb_i)).max().item())
+            is_scr_crisis = max_crisis >= 0.20
+            # Genuine per-unit choice: >=2 open enemies on >=1 unit, OR melee attack with SideHead,
+            # OR single-threat crisis with open NULL option!
+            null_open = bool(((lg[i, :, 0] > (TH.NEG * 0.5)) & h_i).any().item())
+            ok_choice = (
+                (max_open_unit >= 2)
+                or (bucket == "melee" and n_att >= 1 and max_open_unit >= 1)
+                or (is_scr_crisis and max_open_unit >= 1 and null_open)
+            )
             if not ok_choice:
                 continue
             row_id = int(v_row[i].item())
@@ -134,6 +146,9 @@ class InspectHeadPlayer(PN.NetPlayer):
                 "n_head": n_head,
                 "n_att": n_att,
                 "max_open_unit": max_open_unit,
+                "max_crisis": round(max_crisis, 3),
+                "is_screen_crisis": is_scr_crisis,
+                "lookback_hit": False,
             })
         self.last_candidates = cands
         return res
@@ -210,50 +225,18 @@ def _live_slot_logits(
     own_lord_gap_k: Optional[torch.Tensor],
     own_lord_dist_k: Optional[torch.Tensor],
 ) -> torch.Tensor:
-    """Compute exact live `[1+K]` pointer logits for slot `g` under CURRENT walk state `(op, pr)` (1:1 with `TH.choose_orders`)."""
-    pr_use = torch.cat([pr, extra_pair[:, g]], -1) if extra_pair is not None else pr
-    pf = TH.cos_front_pair(enc_1["rows"], fx_1.g_row[:, g:g + 1]) if "rows" in enc_1 else None
-    pc, ir = None, None
-    if use_chase:
-        pc = CH.chase_pair_feats(
-            enc_1["rows"], fx_1.g_row[:, g:g + 1], pr_use[:, None],
-            mask=enc_1.get("mask"), sv=sv_cached, edge_k=enc_1.get("edge_k"),
-        )
-        ir = ir_cached
-    pcb, irg = (
-        TH.cb_pair_feats(enc_1["rows"], fx_1.g_row[:, g:g + 1], pr_use[:, None], mask=enc_1.get("mask"), opn=op[:, None])
-        if "rows" in enc_1 else (None, None)
+    """Compute exact live `[1+K]` pointer logits for slot `g` via unified `TH.slot_logits_for_g` (1:1 with live & PPO!)."""
+    head_full = torch.zeros((1, fx_1.G), dtype=torch.bool, device=head_g.device)
+    head_full[:, g] = head_g
+    lg = TH.slot_logits_for_g(
+        pointer, enc_1, fx_1, g, op, pr,
+        head=head_full, extra_pair=extra_pair, use_chase=use_chase,
+        sv_cached=sv_cached, ir_cached=ir_cached,
+        ctx_dhp=ctx_dhp, ctx_dmp=ctx_dmp,
+        ctx_prev_row=ctx_prev_row, ctx_prev_age=ctx_prev_age,
+        ctx_open_mode=ctx_open_mode,
+        own_lord_obs=own_lord_obs, own_lord_gap_k=own_lord_gap_k, own_lord_dist_k=own_lord_dist_k,
     )
-    pctx = None
-    if "rows" in enc_1 and irg is not None and bool(irg.any()):
-        p_row_g = None if ctx_prev_row is None else ctx_prev_row[:, g:g + 1]
-        p_age_g = None if ctx_prev_age is None else ctx_prev_age[:, g:g + 1]
-        pctx, _ = TH.ctx_pair_feats(
-            enc_1["rows"], fx_1.g_row[:, g:g + 1], pr_use[:, None], mask=enc_1.get("mask"), opn=op[:, None],
-            ctx_dhp=ctx_dhp, ctx_dmp=ctx_dmp, prev_row=p_row_g, prev_age=p_age_g,
-        )
-    plord, img = None, None
-    if "rows" in enc_1 and own_lord_obs is not None:
-        plord, img = TH.lord_rescue_pair_feats(
-            enc_1["rows"], fx_1.g_row[:, g:g + 1], pr_use[:, None],
-            own_lord_obs, own_lord_gap_k, own_lord_dist_k,
-            mask=enc_1.get("mask"), opn=op[:, None],
-        )
-    lg = pointer.logits_all(
-        enc_1["cards"], enc_1["own"][:, g:g + 1], fx_1.g_row[:, g:g + 1], pr_use[:, None],
-        op[:, None], pair_front=pf, pair_chase=pc, is_router=ir,
-        pair_cb=pcb, is_ranged_g=irg, pair_ctx=pctx,
-        pair_lord=plord, is_melee_g=img,
-    )[:, 0]  # [1, 1 + K]
-    if ctx_open_mode and ctx_prev_row is not None and irg is not None:
-        pr_g = ctx_prev_row[:, g]
-        has_prev_open = (
-            head_g & irg[:, 0, 0] & (pr_g >= 0)
-            & op.gather(1, pr_g.clamp(min=0)[:, None])[:, 0]
-        )
-        if bool(has_prev_open.any()):
-            lg = lg.clone()
-            lg[:, 0] = torch.where(has_prev_open, torch.full_like(lg[:, 0], TH.NEG), lg[:, 0])
     lg = torch.where(head_g[:, None], lg, torch.full_like(lg, TH.NEG))
     lg[:, 0] = torch.where(head_g, lg[:, 0], torch.zeros_like(lg[:, 0]))
     return lg[0]  # [1 + K]
@@ -313,10 +296,12 @@ def _sample_row_perturbation(
     # Mirror TH.choose_orders auxiliary context setup on 1-row `fx_1`
     has_side = hasattr(net, "side")
     extra_pair = getattr(fx_1, "extra_pair", None)
-    use_chase = CH.chase_on() and ("rows" in enc_1)
+    use_chase = getattr(fx_1, "chase_on", False) and ("rows" in enc_1)
     sv_cached = enc_1.get("sv") if use_chase else None
+    if use_chase and sv_cached is None:
+        sv_cached = CH.strategic_value_from_rows(enc_1["rows"], mask=enc_1.get("mask"))
     ir_cached = (
-        CH.is_router_mask(enc_1["rows"], mask=enc_1.get("mask"))
+        CH.router_mask(enc_1["rows"], mask=enc_1.get("mask"))[:, None, :]
         if use_chase else None
     )
     ctx_dhp = getattr(fx_1, "ctx_dhp", None)
@@ -356,6 +341,72 @@ def _sample_row_perturbation(
             ctx_dhp, ctx_dmp, ctx_prev_row, ctx_prev_age, ctx_open_mode,
             own_lord_obs, own_lord_gap_k, own_lord_dist_k,
         )
+
+    # Shooter-screening crisis counterfactual branches (Branches 1/2/3 when an active open shooter threat exists!):
+    #   Branch 1 (`screen_intercept_1`): 1 nearest free unit intercepts/shoots the top shooter threat
+    #   Branch 2 (`screen_intercept_2`): up to 2 units (or all shooters in group) focus the top shooter threat
+    #   Branch 3 (`screen_ignore_alt`):  explicit "do NOT rescue — hit highest-value non-threat / hold" control!
+    top_threat_k = -1
+    if getattr(fx_1, "shooter_screen_open", False) and getattr(fx_1, "screen_crisis_base", None) is not None:
+        cb_0 = fx_1.screen_crisis_base[0]                                         # [G_u, K]
+        g_t = torch.tensor(head_idx, dtype=torch.long, device=dev)
+        max_cb_k = cb_0[g_t].max(dim=0).values                                    # [K]
+        max_cb_open = torch.where(open_union, max_cb_k, torch.zeros_like(max_cb_k))
+        best_val = float(max_cb_open.max().item())
+        if best_val >= 0.15:
+            top_threat_k = int(max_cb_open.argmax().item())
+
+    if top_threat_k >= 0 and branch_k in (1, 2, 3):
+        if branch_k in (1, 2):
+            # Rank head units by distance to top_threat_k so Branch 1 picks the single closest interceptor
+            d_to_th = [(float(fx_1.g_dist[0, g, top_threat_k].item()), g) for g in head_idx]
+            d_to_th.sort(key=lambda t: t[0])
+            n_assign = 1 if branch_k == 1 else (len(head_idx) if bucket == "shooter" else min(2, len(head_idx)))
+            assigned_g = set(g for _, g in d_to_th[:n_assign])
+            tag = "screen_intercept_1" if branch_k == 1 else "screen_intercept_2"
+            for g in range(G_u):
+                op_1 = w.open(g)
+                op = op_1[0]
+                if not bool(head_1[0, g].item()):
+                    continue
+                pr_1 = fx_1.pair(g, w.count)
+                lg_g = _slot_lg(g, op_1, pr_1)
+                if g in assigned_g and bool(op[top_threat_k].item()) and float(lg_g[top_threat_k + 1].item()) > (TH.NEG * 0.5):
+                    pick_k = top_threat_k
+                else:
+                    pick_k = _pick_valid_argmax(lg_g, op)
+                k_out[0, g] = pick_k
+                ap_out[0, g] = 0
+                if pick_k >= 0:
+                    assert bool(op[pick_k].item())
+                    w.give(g, torch.tensor([pick_k], device=dev, dtype=torch.long),
+                           torch.tensor([True], device=dev, dtype=torch.bool),
+                           approach=torch.tensor([0], device=dev, dtype=torch.long))
+            return k_out, ap_out, tag
+        else:
+            # Branch 3: explicit "do NOT rescue top_threat_k — pick best alternative legal target or HOLD"
+            tag = "screen_ignore_alt"
+            for g in range(G_u):
+                op_1 = w.open(g)
+                op = op_1[0]
+                if not bool(head_1[0, g].item()):
+                    continue
+                pr_1 = fx_1.pair(g, w.count)
+                lg_g = _slot_lg(g, op_1, pr_1)
+                op_no_th = op.clone()
+                op_no_th[top_threat_k] = False
+                if bool(op_no_th.any()) or float(lg_g[0].item()) > (TH.NEG * 0.5):
+                    pick_k = _pick_valid_argmax(lg_g, op_no_th)
+                else:
+                    pick_k = _pick_valid_argmax(lg_g, op)
+                k_out[0, g] = pick_k
+                ap_out[0, g] = 0
+                if pick_k >= 0:
+                    assert bool(op[pick_k].item())
+                    w.give(g, torch.tensor([pick_k], device=dev, dtype=torch.long),
+                           torch.tensor([True], device=dev, dtype=torch.bool),
+                           approach=torch.tensor([0], device=dev, dtype=torch.long))
+            return k_out, ap_out, tag
 
     if bucket in ("shooter", "lord"):
         alt_targets = [e for e in diverse_e if e not in greedy_set] + [e for e in diverse_e if e in greedy_set]
@@ -694,21 +745,51 @@ def _select_balanced_snapshots(
     n_pick: int,
     rng: random.Random,
     used_battles: set,
+    screen_focus_frac: float = 0.0,
 ) -> List[Dict[str, Any]]:
+    crisis_pools: Dict[str, List[Dict[str, Any]]] = {"melee": [], "shooter": [], "lord": []}
     pools: Dict[str, List[Dict[str, Any]]] = {"shooter": [], "melee": [], "lord": []}
     for bi, lst in cands_by_b.items():
         if bool(done_eff[bi].item()) or bi in used_battles:
             continue
         for item in lst:
             pools[item["bucket"]].append(item)
+            if item.get("lookback_hit") or item.get("is_screen_crisis"):
+                crisis_pools[item["bucket"]].append(item)
 
-    # Pure random shuffle within each role bucket (no bias toward largest groups!)
+    # Pure random shuffle within each role bucket (prioritize lookback_hit within crisis pools)
     for bkt in pools:
         rng.shuffle(pools[bkt])
+    for bkt in crisis_pools:
+        rng.shuffle(crisis_pools[bkt])
+        crisis_pools[bkt].sort(key=lambda x: (0 if x.get("lookback_hit") else 1, -float(x.get("max_crisis", 0.0))))
 
     picked: List[Dict[str, Any]] = []
     picked_b = set()
-    # Balanced random round-robin across shooter / melee / lord
+
+    # Phase A: reserve `screen_focus_frac` of unique snaps for real look-back / shooter-crisis moments!
+    n_crisis_target = int(round(float(n_pick) * max(0.0, min(1.0, float(screen_focus_frac)))))
+    if n_crisis_target > 0:
+        c_order = ["melee", "shooter", "melee", "lord", "melee", "shooter"]
+        rng.shuffle(c_order)
+        for bkt in c_order:
+            if len(picked) >= n_crisis_target:
+                break
+            for item in crisis_pools[bkt]:
+                if item["bi"] not in picked_b:
+                    picked.append(item)
+                    picked_b.add(item["bi"])
+                    break
+        if len(picked) < n_crisis_target:
+            c_rest = [x for bkt in ("melee", "shooter", "lord") for x in crisis_pools[bkt]]
+            for item in c_rest:
+                if len(picked) >= n_crisis_target:
+                    break
+                if item["bi"] not in picked_b:
+                    picked.append(item)
+                    picked_b.add(item["bi"])
+
+    # Phase B: balanced random round-robin across shooter / melee / lord for remaining slots
     order = ["shooter", "melee", "shooter", "melee", "shooter", "melee", "lord", "melee"]
     rng.shuffle(order)
     for bkt in order:
@@ -751,8 +832,11 @@ def collect_counterfactual_round(
     temp_awr: float = 0.12,
     w_short: float = 0.30,
     opp_pool: Sequence[str] = ("ai_train", "human_train", "nearest"),
+    screen_focus_frac: float = 0.0,
+    pure_outcome: bool = False,
 ) -> Tuple[List[Dict[str, Any]], List[Dict[str, Any]], Dict[str, Any]]:
-    """Run 1 full counterfactual discovery round on `B_batch=64` battles across `snap_secs`."""
+    """Run 1 full counterfactual discovery round on `B_batch=64` battles across `snap_secs`
+    (with optional hindsight look-back shooter-breakthrough tagging & pure-outcome scoring)."""
     assert B_batch % K_branches == 0
     snap_set = sorted(int(s) for s in snap_secs)
     assert all(s % 5 == 0 for s in snap_set), f"All snap_secs must be multiples of 5s tactic tick: {snap_set}"
@@ -771,24 +855,64 @@ def collect_counterfactual_round(
         player_factory=lambda _net: insp,
     )
 
+    # Hindsight look-back: when `screen_focus_frac > 0`, roll 45s past `max_snap_sec` to record exact seconds
+    # `hit_secs[bi]` when an enemy actually reaches melee with our shooters, then look back [sec, sec+50s]!
     max_snap_sec = snap_set[-1]
-    queued_phases: List[Tuple[int, HS.HybridRollout, List[Dict[str, Any]], int]] = []
-    used_battles: set = set()
+    use_lookback = float(screen_focus_frac) > 0.0
+    roll_until = (max_snap_sec + 45) if use_lookback else max_snap_sec
+    raw_phases: List[Tuple[int, HS.HybridRollout, Dict[int, List[Dict[str, Any]]], torch.Tensor]] = []
+    hit_secs_by_b: Dict[int, List[int]] = {}
+    I_tr = OP_T.TR.I
+    card_b = spec["card"]
+    is_sh_card = OP_T.SG.is_missile_infantry(card_b)
 
-    for sec in range(max_snap_sec + 1):
+    for sec in range(roll_until + 1):
         snap_before = None
         if sec in snap_set:
             snap_before = base_rollout.gather(list(range(B_batch)))
         done_eff = base_rollout.step_second(sim_step)
         if snap_before is not None:
-            n_cand_b = sum(1 for bi in insp.last_candidates if not bool(done_eff[bi].item()))
-            picked = _select_balanced_snapshots(insp.last_candidates, done_eff, snaps_per_phase, rng, used_battles)
-            if picked:
-                for p_it in picked:
-                    used_battles.add(p_it["bi"])
-                queued_phases.append((sec, snap_before, picked, n_cand_b))
+            raw_phases.append((sec, snap_before, copy.deepcopy(insp.last_candidates), done_eff.clone()))
+        if use_lookback and sec % 5 == 0:
+            r_cur = base_rollout.seer.raw(base_rollout.st)
+            own_sh_m = (
+                (r_cur[..., I_tr["side"]].round().long() == 1)
+                & (r_cur[..., I_tr["alive"]] > 0)
+                & ~(r_cur[..., I_tr["r"]] > 0)
+                & ~(r_cur[..., I_tr["s"]] > 0)
+                & (r_cur[..., I_tr["m"]] > 0)
+                & is_sh_card
+            ).any(dim=1)
+            for bi_h in own_sh_m.nonzero(as_tuple=False)[:, 0].tolist():
+                hit_secs_by_b.setdefault(int(bi_h), []).append(sec)
         if bool(done_eff.all()):
             break
+
+    # Tag look-back shooter breakthrough windows [sec, sec+50s] BEFORE selecting unique snapshots!
+    queued_phases: List[Tuple[int, HS.HybridRollout, List[Dict[str, Any]], int]] = []
+    used_battles: set = set()
+    n_crisis_picked = 0
+    n_lookback_picked = 0
+    for sec, snap_before, cands_sec, done_sec in raw_phases:
+        if use_lookback and hit_secs_by_b:
+            for bi_c, lst_c in cands_sec.items():
+                h_list = hit_secs_by_b.get(bi_c)
+                if h_list and any(sec <= hs <= sec + 50 for hs in h_list):
+                    for it_c in lst_c:
+                        it_c["lookback_hit"] = True
+        n_cand_b = sum(1 for bi in cands_sec if not bool(done_sec[bi].item()))
+        picked = _select_balanced_snapshots(
+            cands_sec, done_sec, snaps_per_phase, rng, used_battles,
+            screen_focus_frac=float(screen_focus_frac),
+        )
+        if picked:
+            for p_it in picked:
+                used_battles.add(p_it["bi"])
+                if p_it.get("lookback_hit") or p_it.get("is_screen_crisis"):
+                    n_crisis_picked += 1
+                if p_it.get("lookback_hit"):
+                    n_lookback_picked += 1
+            queued_phases.append((sec, snap_before, picked, n_cand_b))
 
     discoveries: List[Dict[str, Any]] = []
     anchors: List[Dict[str, Any]] = []
@@ -856,8 +980,8 @@ def collect_counterfactual_round(
             trade_short = tr_at_short - trade_fork
 
         out = cf_rollout.finalize_outcome(win_bonus=1.5, stall_pen=0.85, timeout_on_horizon=False)
-        # Consistent stall/win/loss reward matching OP_T._terminal_bonus (scaled by 0.30 so trade + outcome balance cleanly)
-        r_long = out["trade"] + 0.30 * out["bonus"] + 0.08 * out["lord_up"].float()
+        # Pure battle outcome (`pure_outcome=True`: strictly trade + win/loss bonus, zero auxiliary shaping!)
+        r_long = out["trade"] + 0.30 * out["bonus"] + (0.0 if pure_outcome else 0.08 * out["lord_up"].float())
         r_tot = float(w_short) * trade_short + r_long
 
         p_unique = 0
@@ -1013,6 +1137,8 @@ def collect_counterfactual_round(
     summary = {
         "map": map_name,
         "snaps_total": n_snaps_total,
+        "crisis_snaps": n_crisis_picked,
+        "lookback_snaps": n_lookback_picked,
         "snaps_beat": n_snaps_beat,
         "beat_rate": round(n_snaps_beat / max(n_snaps_total, 1), 3),
         "snaps_beat_010": n_snaps_beat_010,
@@ -1226,15 +1352,21 @@ def update_tactic_cf(
                 (float(beta_kl) * float(anchor_kl_w) * kl_l * inv_n).backward()
 
         torch.nn.utils.clip_grad_norm_([p for p in tac_net.parameters() if p.requires_grad], float(grad_clip))
+        # Strict post-step KL guard (Astra P0 #5): snapshot weights + AdamW state BEFORE step; rollback if violated!
+        pre_sd = {k: v.detach().clone() for k, v in tac_net.state_dict().items()}
+        pre_opt = copy.deepcopy(opt.state_dict())
         opt.step()
-        epochs_done += 1
 
         # Measure ACTUAL post-step KL(cur || ref) on discoveries + anchors!
         tac_net.eval()
         kl_after = _measure_batch_kl(tac_net, ref_net, discoveries + sel_anchors, device)
         tac_net.train()
         if kl_after > float(target_kl):
+            tac_net.load_state_dict(pre_sd)
+            opt.load_state_dict(pre_opt)
+            kl_after = _measure_batch_kl(tac_net, ref_net, discoveries + sel_anchors, device)
             break
+        epochs_done += 1
 
     tac_net.eval()
     return {
@@ -1418,14 +1550,18 @@ def run_train(args) -> None:
         p.requires_grad_(False)
 
     tac_net, _, parent_ck = TK.restore(args.init, dev)
+    if args.open_screen:
+        tac_net.shooter_screen_open = True
     TAC_T.freeze_tactic_backbone(tac_net)
     ref_net, _, _ = TK.restore(args.ref or args.init, dev)
+    if args.open_screen:
+        ref_net.shooter_screen_open = True
     ref_net.eval()
     for p in ref_net.parameters():
         p.requires_grad_(False)
 
     out_dir = Path(args.out)
-    protected = ("s4_rl_p5", "s4_rl_p4", "s4_rl_p3", "s4_rl_p2", "s4_cb2", "s4_cb1", "s4_tp1", "s4_c1_v2")
+    protected = ("s4_rl_p5", "s4_rl_p4", "s4_rl_p3", "s4_rl_p2", "s4_cb2", "s4_cb1", "s4_tp1", "s4_c1_v2", "s4_cf_v1", "s4_cf_v3")
     assert out_dir.name not in protected, f"Refusing to write into protected folder: {out_dir}"
 
     strat_pool = OP_T._load_strat_pool(args.strat_pool) if args.strat_pool else None
@@ -1433,12 +1569,18 @@ def run_train(args) -> None:
 
     enc_params = [p for n, p in tac_net.named_parameters() if p.requires_grad and n.startswith("enc.")]
     side_params = [p for n, p in tac_net.named_parameters() if p.requires_grad and n.startswith("side.")]
-    head_params = [p for n, p in tac_net.named_parameters() if p.requires_grad and not n.startswith("enc.") and not n.startswith("side.")]
+    screen_params = [p for n, p in tac_net.named_parameters() if p.requires_grad and n.startswith("ptr.screen_mlp")]
+    head_params = [
+        p for n, p in tac_net.named_parameters()
+        if p.requires_grad and not n.startswith("enc.") and not n.startswith("side.") and not n.startswith("ptr.screen_mlp")
+    ]
     lr_side = float(args.lr_side) if float(args.lr_side) > 0.0 else float(args.lr)
+    lr_screen = float(args.lr_screen) if float(args.lr_screen) > 0.0 else float(args.lr)
     opt = torch.optim.AdamW([
         {"params": enc_params, "lr": args.lr * 0.4},
         {"params": head_params, "lr": args.lr},
         {"params": side_params, "lr": lr_side},
+        {"params": screen_params, "lr": lr_screen},
     ], weight_decay=1e-4)
 
     try:
@@ -1492,6 +1634,8 @@ def run_train(args) -> None:
             K_branches=args.branches, B_batch=args.battles, rollout_s=args.rollout_s,
             short_s=args.short_s, margin=args.margin, temp_awr=args.temp_awr,
             w_short=args.w_short, opp_pool=opp_pool,
+            screen_focus_frac=float(args.screen_focus_frac),
+            pure_outcome=bool(args.pure_outcome),
         )
         disc_buf.extend(disc)
         anch_buf.extend(anch)
@@ -1615,6 +1759,10 @@ def main():
     ap.add_argument("--epochs", type=int, default=3)
     ap.add_argument("--lr", type=float, default=4e-5)
     ap.add_argument("--lr-side", type=float, default=0.0)
+    ap.add_argument("--lr-screen", type=float, default=0.0)
+    ap.add_argument("--open-screen", action="store_true")
+    ap.add_argument("--screen-focus-frac", type=float, default=0.0)
+    ap.add_argument("--pure-outcome", action="store_true")
     ap.add_argument("--beta-kl", type=float, default=0.08)
     ap.add_argument("--anchor-kl-w", type=float, default=0.50)
     ap.add_argument("--target-kl", type=float, default=0.035)
