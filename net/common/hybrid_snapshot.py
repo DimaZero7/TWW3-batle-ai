@@ -1,0 +1,550 @@
+"""Bit-Exact Hybrid Stack Snapshot & Counterfactual Branching Engine (`HybridRollout`).
+
+Supports BOTH Tactic-level (5s) and Operative-level (15s) counterfactual branching on top of the
+exact modern Hybrid v7 stack (`OperativeNet` + `HybridTacticEngine` + `LW.Units` + `reissue.Gate` +
+`TR.Seer` + `FR.Axes` + `GR.Groups` + `sim.state.State`).
+
+Key invariants:
+  - `gather(idx_list, battle_id_offsets=None)` clones EVERY tensor and remaps per-battle Python dicts
+    (notably `engine._sh_los_blk[(bi, si)] -> (new_bi, si)` and `tac._pos_nav[bi]`).
+  - With `battle_id_offsets=None`, cloning battle `b` into branch `0..K-1` preserves `st.u[S.BATTLE_ID]`
+    (Common Random Numbers / CRN): physics RNG and enemy script RNG (`ai_train` / `human_train` / `nearest`)
+    stay BIT-IDENTICAL across branches until an action diverges!
+  - Verified by `verify_clone_parity()` (`max_diff == 0.0` between unbranched rollout and cloned branch 0).
+"""
+from __future__ import annotations
+
+import copy
+from types import SimpleNamespace
+from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
+
+import torch
+
+from net.common import branch_rollout as BR
+from net.common import reissue
+from net.operative import cfg as ocfg
+from net.operative import env as OEN
+from net.operative import frame as FR
+from net.operative import groups as GR
+from net.operative import hybrid_runner as HR
+from net.operative import inputs as OIN
+from net.operative import lower as LW
+from net.operative import net as ONN
+from net.operative import train_hybrid_ppo as OP_T
+from net.tactic import pin as PN
+from net.tactic import raw as TR
+from net.unit import decode as Dc
+from net.unit import scripts as SC
+from net.unit import view as V
+from sim import battle as sim_battle
+from sim import orders as O
+from sim import state as S
+
+
+def _slice_axes(axes: FR.Axes, idx: torch.Tensor) -> FR.Axes:
+    return FR.Axes(
+        axes.cx[idx].clone(),
+        axes.cz[idx].clone(),
+        axes.heading[idx].clone(),
+        {k: v[idx].clone() for k, v in axes.field.items()},
+    )
+
+
+def _slice_tacticians(t_src: LW.Tacticians, idx: torch.Tensor, idx_list: Sequence[int], player: Any) -> LW.Tacticians:
+    B_src, G = int(t_src.B), int(t_src.G)
+    B_dst = len(idx_list)
+    dev = t_src.dev
+    t = LW.Tacticians.__new__(LW.Tacticians)
+    t.B, t.N, t.G, t.R = B_dst, int(t_src.N), G, B_dst * G
+    t.dev = dev
+    t.net, t.greedy = t_src.net, t_src.greedy
+    t.player, t.hygiene = player, t_src.hygiene
+    t.clock = float(t_src.clock)
+    t.fell = float(t_src.fell)
+    t.ticks = int(t_src.ticks)
+    t.by_battle = bool(t_src.by_battle)
+    t.view = None
+    t.view_lord = None
+    t.view_ranged = None
+    t.bi = torch.arange(B_dst, device=dev).repeat_interleave(G)
+    t.gi = torch.arange(G, device=dev).repeat(B_dst)
+
+    for name in (
+        "skill", "tgt", "side", "approach", "born", "pace", "mt", "active", "mine", "target",
+        "seed", "cx", "cz", "heading", "line", "rows", "cols", "tmask", "order",
+        "fr_on", "out", "last", "tile", "anchor", "lord_ok", "ranged_row", "lm_breakout",
+        "chase", "chase_cd_until", "hunt_lock", "hunt_tgt",
+        "reposition_on", "reposition_x", "reposition_z", "reposition_until", "reposition_cd_until",
+    ):
+        setattr(t, name, BR._slice_rg_tensor(getattr(t_src, name), B_src, G, idx))
+
+    t.fr = {k: BR._slice_rg_tensor(v, B_src, G, idx) for k, v in t_src.fr.items()}
+    t.cnt = {k: BR._slice_rg_tensor(v, B_src, G, idx) for k, v in t_src.cnt.items()}
+    t.lcnt = {k: v[idx].clone() for k, v in t_src.lcnt.items()}
+
+    t.hist_t = getattr(t_src, "hist_t", None)
+    t.hist_hp = t_src.hist_hp[idx].clone()
+    t.hist_mp = t_src.hist_mp[idx].clone()
+    t.hist_ok = t_src.hist_ok[idx].clone()
+    t._cur_hist_t = getattr(t_src, "_cur_hist_t", None)
+    t._cur_dhp = t_src._cur_dhp[idx].clone()
+    t._cur_dmp = t_src._cur_dmp[idx].clone()
+
+    t._ctx_prev_tgt = None
+    t._ctx_prev_age = None
+    t._ctx_open = False
+    t._lord_rescue_open = False
+    t._own_lord_raw = None
+    t._pos_reposition_open = False
+    t._pos_full_raw = None
+    src_pnav = getattr(t_src, "_pos_nav", None)
+    t._pos_nav = None if src_pnav is None else [src_pnav[i] if i < len(src_pnav) else None for i in idx_list]
+    return t
+
+
+def _slice_orders_full(o: O.Orders, idx: torch.Tensor) -> O.Orders:
+    hf = None if getattr(o, "hold_fire", None) is None else o.hold_fire[idx].clone()
+    return O.Orders(*(getattr(o, f)[idx].clone() for f in O.FIELDS), hold_fire=hf)
+
+
+def _clone_unit_script(u_net: Any) -> Any:
+    if isinstance(u_net, SC.Unit):
+        return SC.Unit(
+            idle_face_infantry=bool(getattr(u_net, "idle_face_infantry", True)),
+            no_shooter_stack=bool(getattr(u_net, "no_shooter_stack", True)),
+            shooter_calm=bool(getattr(u_net, "shooter_calm", True)),
+        )
+    return u_net
+
+
+def _slice_units(u_src: LW.Units, st_new: S.State, card_new: torch.Tensor, P: Any, idx: torch.Tensor, own_side: int) -> LW.Units:
+    dev = st_new.device
+    B_dst, N = st_new.B, st_new.N
+    own_mask = st_new.u["side"] == int(own_side)
+    setup_new = SimpleNamespace(
+        st=st_new, P=P, device=dev, own=own_mask,
+        shooter=(st_new.u["range"] > 0) & own_mask, card=card_new,
+    )
+    u = LW.Units.__new__(LW.Units)
+    u.setup = setup_new
+    u.net = _clone_unit_script(u_src.net)
+    u.greedy = u_src.greedy
+    u.targets = u_src.targets
+    u.still = u_src.still
+    u.aim = u_src.aim
+    u.spacing = u_src.spacing
+    u.cad = u_src.cad
+    u.n = int(u_src.n)
+    u.wlim = tuple(v[idx].clone() for v in u_src.wlim)
+    u.ubuf = u_src.ubuf[:, idx].clone()
+    u.in_force = _slice_orders_full(u_src.in_force, idx)
+    u.intended = _slice_orders_full(u_src.intended, idx)
+    u.area = {k: v[idx].clone() for k, v in u_src.area.items()}
+    for name in (
+        "prio", "arrived", "pace", "skill", "approach", "chase", "born",
+        "walk_s", "walk_d", "face0", "move_t", "fresh",
+    ):
+        setattr(u, name, getattr(u_src, name)[idx].clone())
+    u.leash = Dc.Leash(B_dst, N, dev)
+    u.leash.on = u_src.leash.on[idx].clone()
+    if u_src.gate is not None:
+        g = reissue.Gate.__new__(reissue.Gate)
+        g.move_m, g.face_deg, g.width_m = u_src.gate.move_m, u_src.gate.face_deg, u_src.gate.width_m
+        g.last = _slice_orders_full(u_src.gate.last, idx)
+        g.prev = _slice_orders_full(u_src.gate.prev, idx)
+        g.sent = u_src.gate.sent[idx].clone()
+        g.raw = u_src.gate.raw[idx].clone()
+        g.live_s = u_src.gate.live_s[idx].clone()
+        u.gate = g
+    else:
+        u.gate = None
+    u.bi, u.ii = own_mask.nonzero(as_tuple=True)
+    return u
+
+
+def _slice_engine(
+    e_src: HR.HybridTacticEngine,
+    idx: torch.Tensor,
+    idx_list: Sequence[int],
+    tac_net: Any,
+    player_factory: Optional[Callable[[Any], Any]] = None,
+    greedy: bool = True,
+) -> HR.HybridTacticEngine:
+    dst = HR.HybridTacticEngine.__new__(HR.HybridTacticEngine)
+    dst.B = len(idx_list)
+    dst.N = int(e_src.N)
+    dst.G = int(e_src.G)
+    dst.device = e_src.device
+    dst.own_side_val = int(e_src.own_side_val)
+    dst.tac_net = tac_net
+    dst.player = player_factory(tac_net) if player_factory is not None else PN.NetPlayer(tac_net, greedy=greedy)
+    dst.tac = _slice_tacticians(e_src.tac, idx, idx_list, dst.player)
+    dst.lr_open = bool(e_src.lr_open)
+    dst.pos_open = bool(e_src.pos_open)
+    dst.ctx_open = bool(e_src.ctx_open)
+
+    # Remap per-battle shooter LOS hysteresis dict `(old_bi, si) -> (new_bi, si)`
+    new_blk: Dict[Tuple[int, int], Tuple[int, float]] = {}
+    if e_src._sh_los_blk:
+        by_old: Dict[int, List[Tuple[int, Tuple[int, float]]]] = {}
+        for (old_bi, si), val in e_src._sh_los_blk.items():
+            by_old.setdefault(int(old_bi), []).append((int(si), (int(val[0]), float(val[1]))))
+        for new_bi, old_bi in enumerate(idx_list):
+            for si, val in by_old.get(int(old_bi), ()):
+                new_blk[(new_bi, si)] = val
+    dst._sh_los_blk = new_blk
+    return dst
+
+
+class HybridRollout:
+    """Mutable full-stack hybrid battle state that steps 1s at a time and clones/gathers bit-identically."""
+
+    def __init__(
+        self,
+        batch_spec: Dict[str, Any],
+        op_net: ONN.OperativeNet,
+        tac_net: Any,
+        P: Any,
+        device: str | torch.device,
+        *,
+        greedy_op: bool = True,
+        greedy_tac: bool = True,
+        player_factory: Optional[Callable[[Any], Any]] = None,
+    ):
+        self.P = P
+        self.device = device
+        self.op_net = op_net
+        self.tac_net = tac_net
+        self.greedy_op = bool(greedy_op)
+        self.greedy_tac = bool(greedy_tac)
+
+        self.st: S.State = batch_spec["st"]
+        self.st_root: S.State = BR._slice_state(self.st, list(range(self.st.B)))
+        self.card: torch.Tensor = batch_spec["card"]
+        self.destroy: torch.Tensor = batch_spec["destroy"].clone()
+        self.en_scripts: List[str] = list(batch_spec["enemy_scripts"])
+        self.nav_list: List[Any] = list(batch_spec["nav_list"])
+        self.plans: Optional[List[Any]] = batch_spec.get("plans")
+
+        self.B, self.N = int(self.st.B), int(self.st.N)
+        c = ocfg()
+        self.G = int(c["groups"])
+        self.K = OEN.rows_of(self.N)
+        self.op_every = int(c["decide_s"])
+        self.tac_every = int(c.get("tactic_decide_s", 5))
+        self.steps = round(1.0 / P.dt)
+
+        self.side_t = torch.ones(self.B, dtype=torch.long, device=device)
+        self.cmd_t = HR.command_vec(self.destroy, device)
+        self.seer = TR.Seer(P)
+        self.own_mask = self.st.u["side"] == 1
+        self.en_mask = self.st.u["side"] == 2
+
+        self.engine = HR.HybridTacticEngine(
+            self.B, self.N, self.G, device, tac_net,
+            greedy=greedy_tac, nav_list=self.nav_list, own_side=1,
+        )
+        if player_factory is not None:
+            pl = player_factory(tac_net)
+            self.engine.player = pl
+            self.engine.tac.player = pl
+
+        setup_u = SimpleNamespace(
+            st=self.st, P=P, device=device, own=self.own_mask,
+            shooter=(self.st.u["range"] > 0) & self.own_mask, card=self.card,
+        )
+        unit_script = SC.Unit(idle_face_infantry=True, no_shooter_stack=True, shooter_calm=True)
+        self.units = LW.Units(setup_u, unit_script, False, targets=False, still=True, aim=True)
+        self.units.gate = reissue.Gate(self.B, self.N, device)
+        _ar0 = self.units.area
+        _ar0["x"] = self.st.u["x"].clone()
+        _ar0["z"] = self.st.u["z"].clone()
+        _ar0["b"] = self.st.u["b"].clone()
+        _ar0["front"] = torch.full((self.B, self.N), 40.0, device=device)
+        _ar0["depth"] = torch.full((self.B, self.N), 40.0, device=device)
+        _ar0["on"] = self.own_mask.clone()
+
+        self.en_fn = BR.make_enemy_fn([s if s != "selfplay" else "human_train" for s in self.en_scripts])
+        self.axes: Optional[FR.Axes] = None
+        self.groups: GR.Groups = GR.Groups.empty(self.B, self.N, self.G, device)
+        self.sec: int = 0
+        self.op_step_idx: int = 0
+
+        self.had_contact = torch.zeros(self.B, dtype=torch.bool, device=device)
+        self.last_hp = OP_T._army_hp_sum(self.st)
+        self.last_dmg_sec = torch.zeros(self.B, device=device)
+        self.stalled = torch.zeros(self.B, dtype=torch.bool, device=device)
+        self.lord_lost_paid = torch.zeros(self.B, dtype=torch.bool, device=device)
+        self.term_paid = torch.zeros(self.B, dtype=torch.bool, device=device)
+        self.term_win = torch.zeros(self.B, dtype=torch.bool, device=device)
+        self.term_loss = torch.zeros(self.B, dtype=torch.bool, device=device)
+        self.term_stall = torch.zeros(self.B, dtype=torch.bool, device=device)
+        self.term_trade = torch.zeros(self.B, device=device)
+        self.term_lord_up = torch.zeros(self.B, dtype=torch.bool, device=device)
+        self.term_sec = torch.full((self.B,), -1, dtype=torch.long, device=device)
+
+    def gather(
+        self,
+        idx_list: Sequence[int],
+        *,
+        battle_id_offsets: Optional[Sequence[int]] = None,
+        tac_net: Optional[Any] = None,
+        op_net: Optional[ONN.OperativeNet] = None,
+        player_factory: Optional[Callable[[Any], Any]] = None,
+        greedy_tac: Optional[bool] = None,
+        greedy_op: Optional[bool] = None,
+    ) -> "HybridRollout":
+        """Clone/select battles `idx_list` into a fresh independent `HybridRollout` (bit-exact with original)."""
+        dev = self.device
+        idx = torch.tensor(list(idx_list), dtype=torch.long, device=dev)
+        B_dst = len(idx_list)
+
+        dst = HybridRollout.__new__(HybridRollout)
+        dst.P = self.P
+        dst.device = dev
+        dst.op_net = self.op_net if op_net is None else op_net
+        dst.tac_net = self.tac_net if tac_net is None else tac_net
+        dst.greedy_op = self.greedy_op if greedy_op is None else bool(greedy_op)
+        dst.greedy_tac = self.greedy_tac if greedy_tac is None else bool(greedy_tac)
+
+        dst.st = BR._slice_state(self.st, idx_list, battle_id_offsets=battle_id_offsets)
+        dst.st_root = BR._slice_state(self.st_root, idx_list, battle_id_offsets=battle_id_offsets)
+        dst.card = self.card[idx].clone()
+        dst.destroy = self.destroy[idx].clone()
+        dst.en_scripts = [self.en_scripts[i] for i in idx_list]
+        dst.nav_list = [self.nav_list[i] for i in idx_list]
+        dst.plans = None if self.plans is None else [copy.deepcopy(self.plans[i]) for i in idx_list]
+
+        dst.B, dst.N = B_dst, self.N
+        dst.G, dst.K = self.G, self.K
+        dst.op_every, dst.tac_every, dst.steps = self.op_every, self.tac_every, self.steps
+
+        dst.side_t = torch.ones(B_dst, dtype=torch.long, device=dev)
+        dst.cmd_t = self.cmd_t[idx].clone()
+        dst.seer = TR.Seer(self.P)
+        dst.seer.prev = None if self.seer.prev is None else self.seer.prev[idx].clone()
+        dst.own_mask = dst.st.u["side"] == 1
+        dst.en_mask = dst.st.u["side"] == 2
+
+        dst.engine = _slice_engine(
+            self.engine, idx, idx_list, dst.tac_net,
+            player_factory=player_factory, greedy=dst.greedy_tac,
+        )
+        dst.units = _slice_units(self.units, dst.st, dst.card, self.P, idx, own_side=1)
+        dst.en_fn = BR.make_enemy_fn([s if s != "selfplay" else "human_train" for s in dst.en_scripts])
+        dst.axes = None if self.axes is None else _slice_axes(self.axes, idx)
+        dst.groups = BR._slice_groups(self.groups, idx)
+        dst.sec = int(self.sec)
+        dst.op_step_idx = int(self.op_step_idx)
+
+        for name in (
+            "had_contact", "last_hp", "last_dmg_sec", "stalled", "lord_lost_paid",
+            "term_paid", "term_win", "term_loss", "term_stall", "term_trade", "term_lord_up", "term_sec",
+        ):
+            setattr(dst, name, getattr(self, name)[idx].clone())
+        return dst
+
+    @torch.no_grad()
+    def step_second(
+        self,
+        sim_step: Callable[..., Any],
+        *,
+        stall_s: int = 105,
+        op_override: Optional[Callable[["HybridRollout", torch.Tensor, torch.Tensor], bool]] = None,
+        post_tactic_hook: Optional[Callable[["HybridRollout", torch.Tensor], None]] = None,
+    ) -> torch.Tensor:
+        """Advance the entire batch by exactly 1 battle-second (returns `done_eff [B]`).
+
+        - `op_override(rollout, raw_t, done_eff) -> bool`: if provided and returns True on an operative tick,
+          replaces the default `op_net` call (used for Operative counterfactual branching / hold windows).
+        - `post_tactic_hook(rollout, raw_t)`: called right AFTER `engine.tick_tactic(...)` and BEFORE
+          `units.write(engine.tac)` on a tactic tick (used for Tactic counterfactual interventions!).
+        """
+        sec = self.sec
+        fin_now, win_now, loss_now = OP_T._battle_done_and_winner(self.st)
+        if stall_s > 0 and sec % self.tac_every == 0 and sec > 0:
+            cur_hp = OP_T._army_hp_sum(self.st)
+            dmg_ok = (self.last_hp - cur_hp) >= 0.004
+            self.last_hp = torch.where(dmg_ok, cur_hp, self.last_hp)
+            self.last_dmg_sec = torch.where(dmg_ok, torch.full_like(self.last_dmg_sec, float(sec)), self.last_dmg_sec)
+            if sec >= max(180, int(stall_s)):
+                st_lim = torch.where(
+                    self.last_dmg_sec > 0.5,
+                    torch.full_like(self.last_dmg_sec, float(stall_s)),
+                    torch.full_like(self.last_dmg_sec, float(max(180, int(stall_s)))),
+                )
+                self.stalled = self.stalled | ((~fin_now) & (~self.stalled) & ((float(sec) - self.last_dmg_sec) >= st_lim))
+
+        done_eff = fin_now | self.stalled
+        just_fin = done_eff & ~self.term_paid
+        if bool(just_fin.any()):
+            cur_trade = BR.trade_score(self.st, self.st_root)
+            is_st_j = self.stalled & ~fin_now
+            is_att_b = self.st.attacker == 1
+            u_j = self.st.u
+            is_lord_j = (self.card[..., OP_T.TS.LORD_CARD] > 0.5) & self.own_mask
+            lord_up_j = (is_lord_j & (u_j["men"] > 0) & ~u_j["gone"] & ~u_j["r"]).any(dim=1)
+            self.term_win = torch.where(just_fin, win_now, self.term_win)
+            self.term_loss = torch.where(just_fin, loss_now | (is_st_j & is_att_b), self.term_loss)
+            self.term_stall = torch.where(just_fin, is_st_j, self.term_stall)
+            self.term_trade = torch.where(just_fin, cur_trade, self.term_trade)
+            self.term_lord_up = torch.where(just_fin, lord_up_j, self.term_lord_up)
+            self.term_sec = torch.where(just_fin, torch.full_like(self.term_sec, int(sec)), self.term_sec)
+            self.term_paid = self.term_paid | just_fin
+
+        if bool(done_eff.all()):
+            self.sec = sec + 1
+            return done_eff
+
+        raw_t = self.seer.raw(self.st)
+        self.last_raw = raw_t
+        if self.axes is None:
+            self.axes = FR.Axes.of(raw_t, self.side_t, self.st.bounds)
+            self.groups = HR.strategist_to_groups(
+                raw_t, self.card, self.G, 1, self.destroy, plan_dicts=self.plans,
+            )
+            self.engine.apply_operative(
+                self.groups, self.groups.on.clone(), torch.zeros_like(self.groups.on), raw_t, card=self.card,
+            )
+
+        own_m = (raw_t[..., TR.I["side"]].round().long() == 1) & (raw_t[..., TR.I["alive"]] > 0) & (raw_t[..., TR.I["m"]] > 0)
+        self.had_contact = self.had_contact | own_m.any(dim=1)
+
+        if sec % self.op_every == 0:
+            self.destroy, esc_now = HR.maybe_escalate_attacker(self.st.attacker, raw_t, self.destroy, sec, own_side=1)
+            if esc_now:
+                self.cmd_t = HR.command_vec(self.destroy, self.device)
+            self.groups.drop_dead(raw_t)
+            handled = False if op_override is None else bool(op_override(self, raw_t, done_eff))
+            if not handled:
+                inp = OIN.build(raw_t, self.card, self.side_t, self.axes, self.groups, self.cmd_t, bounds=self.st.bounds, K=self.K)
+                ctx = ONN.ctx_of(inp, raw_t, self.axes, self.groups)
+                g_ord = HR.cyclic_g_order(self.op_step_idx, self.G)
+                self.op_step_idx += 1
+                o, _ = self.op_net(
+                    inp, ctx, greedy=self.greedy_op, verbs_open=HR.HYBRID_VERBS_OPEN,
+                    max_changes=HR.HYBRID_MAX_CHANGES, g_order=g_ord,
+                )
+                new = o["new"]
+                live = ~done_eff & ctx.own.any(1)
+                new.age = torch.where(new.on, new.age + self.op_every, new.age)
+                self.engine.apply_operative(
+                    new, o["task"] & live[:, None], o["moved"], raw_t,
+                    card=self.card, prev_groups=self.groups, bounds=self.st.bounds,
+                )
+                self.groups = new
+
+        if sec % self.tac_every == 0:
+            self.engine.tick_tactic(raw_t, self.card, self.st.bounds, now=float(sec), sim=self.st)
+            if post_tactic_hook is not None:
+                post_tactic_hook(self, raw_t)
+            self.units.write(self.engine.tac)
+
+        # 1-second unit script step (exact parity with play_tactic_batch & WH3 bridge!)
+        raw_u = raw_t[..., :TR.BASE]
+        ar = {k: self.units.area[k] for k in ("x", "z", "b", "front", "depth")}
+        inside = Dc.signed_dist(raw_u[..., V.I["x"]], raw_u[..., V.I["z"]], ar) >= 0
+        self.units.arrived = self.units.arrived | (inside & self.own_mask)
+        live_u = self.own_mask & (raw_u[..., V.I["alive"]] > 0) & ~(raw_u[..., V.I["r"]] > 0)
+        now_t = torch.full_like(self.units.born, float(sec))
+        ord_u = self.units.script_order(raw_u, ar, now_t)
+        intended = self.units.net.intend(raw_u, ord_u, live_u)
+        self.units.note_sent(intended, live_u, now_t)
+        out_o = self.units.gate.apply(intended, live_u)
+        out_o = self.engine.apply_blast_safety(out_o, raw_t, self.card)
+        self.units.intended = out_o
+
+        en_o = self.en_fn(self.st)
+        o_step = O.merge(out_o, en_o, self.en_mask)
+        for _ in range(self.steps):
+            sim_step(self.st, o_step, self.P)
+            o_step = O.Orders(
+                torch.where(self.own_mask, torch.full_like(o_step.kind, O.KEEP), o_step.kind),
+                o_step.x, o_step.z, o_step.target, o_step.run, o_step.ability, o_step.cast_target,
+                o_step.face, o_step.width,
+                hold_fire=(None if o_step.hold_fire is None else o_step.hold_fire.clone()),
+            )
+        self.sec = sec + 1
+        return done_eff
+
+    def finalize_outcome(self, *, win_bonus: float = 1.5, stall_pen: float = 0.85, timeout_on_horizon: bool = True) -> Dict[str, torch.Tensor]:
+        """Return per-battle frozen outcome `(trade, win, loss, stall, total_return, lord_up)` at end of rollout."""
+        fin_end, win_end, loss_end = OP_T._battle_done_and_winner(self.st)
+        cur_trade = BR.trade_score(self.st, self.st_root)
+        is_att_b = self.st.attacker == 1
+        done_end = fin_end | self.stalled
+        timeout_end = (torch.ones_like(fin_end) if timeout_on_horizon else torch.zeros_like(fin_end)) & (~self.term_paid) & (~done_end)
+        is_st_e = self.stalled & ~fin_end
+        is_to_e = timeout_end & ~done_end
+        to_win = is_to_e & (~is_att_b)
+        to_loss = is_to_e & is_att_b
+
+        final_win = torch.where(self.term_paid, self.term_win, win_end | to_win)
+        final_loss = torch.where(self.term_paid, self.term_loss, loss_end | to_loss | (is_st_e & is_att_b))
+        final_stall = torch.where(self.term_paid, self.term_stall, is_st_e)
+        final_trade = torch.where(self.term_paid, self.term_trade, cur_trade)
+
+        # Terminal bonus matching Total War rules (`OP_T._terminal_bonus`: attacker loses on stall, defender 0 on stall)
+        bon = OP_T._terminal_bonus(final_win & ~to_win, final_loss & ~to_loss & ~(final_stall & is_att_b),
+                                   final_stall, is_to_e, is_att_b, float(win_bonus), float(stall_pen))
+
+        # Frozen standing own lord status at first terminal (prevents batch neighbor contamination!)
+        u = self.st.u
+        is_lord_u = (self.card[..., OP_T.TS.LORD_CARD] > 0.5) & self.own_mask
+        has_lord = is_lord_u.any(dim=1)
+        lord_up_now = (is_lord_u & (u["men"] > 0) & ~u["gone"] & ~u["r"]).any(dim=1)
+        lord_up = torch.where(self.term_paid, self.term_lord_up, lord_up_now)
+        lord_hp = (u["hp"].clamp(0.0, 1.0) * is_lord_u.float() * ((u["men"] > 0) & ~u["gone"]).float()).sum(dim=1)
+
+        return {
+            "trade": final_trade,
+            "win": final_win,
+            "loss": final_loss,
+            "stall": final_stall,
+            "done": final_win | final_loss | final_stall,
+            "bonus": bon,
+            "has_lord": has_lord,
+            "lord_up": lord_up,
+            "lord_hp": lord_hp,
+        }
+
+
+@torch.no_grad()
+def verify_clone_parity(
+    op_net: ONN.OperativeNet,
+    tac_net: Any,
+    P: Any,
+    device: str | torch.device,
+    *,
+    strat_pool: Optional[List[Dict[str, Any]]] = None,
+    snap_sec: int = 90,
+    after_sec: int = 60,
+) -> float:
+    """Verify that cloning battles at `snap_sec` (including duplicating & permuting!) matches unbranched BIT-FOR-BIT."""
+    spec = OP_T.build_stage4_batch(
+        4, 20, "brt_hills_01", P, device, seed=91234, destroy_prob=-1.0,
+        enemy_scripts_pool=("ai_train", "human_train", "nearest"),
+        strat_pool=strat_pool, pad_per_side=20,
+    )
+    sim_step = sim_battle.stepper(device, compile=False)
+    r_orig = HybridRollout(spec, op_net, tac_net, P, device, greedy_op=True, greedy_tac=True)
+    for _ in range(snap_sec):
+        r_orig.step_second(sim_step)
+
+    # Permute & duplicate: [2, 0, 2, 1, 3, 0] — tests BOTH cloning AND batch-order invariance!
+    idx_list = [2, 0, 2, 1, 3, 0]
+    r_clone = r_orig.gather(idx_list)
+
+    for _ in range(after_sec):
+        r_orig.step_second(sim_step)
+        r_clone.step_second(sim_step)
+
+    max_diff = 0.0
+    for new_b, orig_b in enumerate(idx_list):
+        for k in ("x", "z", "hp", "mp", "b"):
+            d = float((r_clone.st.u[k][new_b] - r_orig.st.u[k][orig_b]).abs().max().item())
+            if d > max_diff:
+                max_diff = d
+        d_men = float((r_clone.st.u["men"][new_b] - r_orig.st.u["men"][orig_b]).abs().max().item())
+        max_diff = max(max_diff, d_men)
+    return max_diff

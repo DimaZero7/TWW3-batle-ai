@@ -230,7 +230,8 @@ HEADS = ("keep", "comp", "form", "target", "turn", "cell", "verb", "pace")
 
 
 def choose(enc, inp, ctx, heads, act=None, greedy=False, labels=None,
-           verbs_open=None, max_changes=None, g_order=None, collect_kl=False):
+           verbs_open=None, max_changes=None, g_order=None, collect_kl=False,
+           force_keep=None, collect_group_steps=False):
     """The walk (module doc). Returns {act: {keep [B, G], comp [B, K], form, target, turn, cell, verb, pace [B, G]},
     lp [B], ent {head: [B]}, n_choices [B], new: the groups after (groups.Groups), task [B, G] (a new parcel),
     moved [B, G] (the same members: the tactician's tiles may stay), reformed [B, G] (the members changed by the
@@ -249,6 +250,7 @@ def choose(enc, inp, ctx, heads, act=None, greedy=False, labels=None,
     n_head = {h: torch.zeros(B, device=dev) for h in HEADS}
     ent = {h: torch.zeros(B, device=dev) for h in HEADS}
     kl_steps = [] if collect_kl else None
+    group_steps = [] if collect_group_steps else None
     teach = {"term": torch.zeros((), device=dev), "keep_term": torch.zeros((), device=dev), "n": 0.0, **{f"{h}_ok": 0.0 for h in HEADS},
              **{f"{h}_n": 0.0 for h in HEADS}}
     A = {k: (act[k] if act is not None else None) for k in HEADS}
@@ -257,7 +259,7 @@ def choose(enc, inp, ctx, heads, act=None, greedy=False, labels=None,
            **{k: torch.zeros((B, G), dtype=torch.long, device=dev) for k in ("form", "target", "turn", "cell", "verb",
                                                                               "pace")}}
 
-    def score(name, lg, x, use, q=None, hard=None):
+    def score(name, lg, x, use, q=None, hard=None, group_id=-1):
         nonlocal lp, n_choices
         l, e = _lp_ent(lg, x)
         lp = lp + l * use
@@ -267,6 +269,9 @@ def choose(enc, inp, ctx, heads, act=None, greedy=False, labels=None,
         ent[name] = ent[name] + e * use
         if kl_steps is not None and bool(use.any()):
             kl_steps.append((name, lg, use))
+        if group_steps is not None and bool(use.any()):
+            chosen_ok = lg.gather(1, x.clamp(0, lg.shape[-1] - 1)[:, None])[:, 0] > (NEG * 0.5)
+            group_steps.append((name, int(group_id), l, use, chosen_ok))
         if labels is not None and bool(use.any()):
             if q is None:
                 q = F.one_hot(hard.clamp(min=0), lg.shape[-1]).float()
@@ -316,6 +321,10 @@ def choose(enc, inp, ctx, heads, act=None, greedy=False, labels=None,
                 continue
             can_move = first_b | (used_ch < int(max_changes))
             can_ref = first_b | (used_ch + 2 <= int(max_changes))
+            if force_keep is not None:
+                fk_g = force_keep[:, g]
+                can_move = can_move & ~fk_g
+                can_ref = can_ref & ~fk_g
             lk_g = lk[:, g].clone()
             if not bool(can_move.all()):
                 lk_g[:, GR.MOVE] = torch.where(can_move, lk_g[:, GR.MOVE], torch.full_like(lk_g[:, GR.MOVE], NEG))
@@ -330,7 +339,7 @@ def choose(enc, inp, ctx, heads, act=None, greedy=False, labels=None,
             kg = torch.where(act_g, kg, torch.full_like(kg, GR.REFORM))
             k[:, g] = kg
             use_g = act_g & can_move
-            score("keep", lk_g, kg, use_g, hard=None if labels is None else labels["keep"][:, g])
+            score("keep", lk_g, kg, use_g, hard=None if labels is None else labels["keep"][:, g], group_id=g)
             cost_g = torch.where(use_g & (kg == GR.MOVE), torch.ones_like(used_ch),
                                  torch.where(use_g & (kg == GR.REFORM), torch.full_like(used_ch, 2), torch.zeros_like(used_ch)))
             used_ch = used_ch + cost_g
@@ -403,7 +412,7 @@ def choose(enc, inp, ctx, heads, act=None, greedy=False, labels=None,
         h = tok[:, g] + heads.mix(_mean(units, sel[:, None])[:, 0]) + cmd
         lf = heads.form(h)
         fo = _pick(lf, None if A["form"] is None else A["form"][:, g], greedy)
-        score("form", lf, fo, a, hard=None if L is None else L["form"])
+        score("form", lf, fo, a, hard=None if L is None else L["form"], group_id=g)
         line = fo == LINE
         h = h + heads.form_emb(fo)
         n_al = n_new[:, g].clamp(min=1)
@@ -420,7 +429,7 @@ def choose(enc, inp, ctx, heads, act=None, greedy=False, labels=None,
         lt = lt - heads.tnear_w * td / 100.0 + heads.tkeep_b * held.float()
         lt = torch.cat([lt.masked_fill(~ctx.enemy, NEG), heads.tnone(h)], 1)
         tt = _pick(lt, None if A["target"] is None else A["target"][:, g], greedy)
-        score("target", lt, tt, a, q=None if L is None else L["target"])
+        score("target", lt, tt, a, q=None if L is None else L["target"], group_id=g)
         seed = torch.where(tt < K, ctx.slot.gather(1, tt.clamp(max=K - 1)[:, None])[:, 0], torch.full_like(tt, -1))
         seed = torch.where(a, seed, torch.full_like(seed, -1))
         tgt = TG.grow(raw, idx, seed, ctx.cand, gx, gz, near_m)
@@ -451,7 +460,7 @@ def choose(enc, inp, ctx, heads, act=None, greedy=False, labels=None,
             dd = torch.minimum(dd, S - dd).float()
             qt = torch.exp(-dd ** 2 / (2 * sg * sg)) * ok.float()
             qt = qt / qt.sum(1, keepdim=True).clamp(min=1e-12)
-        score("turn", lr, tr, a, q=qt)
+        score("turn", lr, tr, a, q=qt, group_id=g)
         heading = torch.remainder(base + tr.float() * (360.0 / S), 360.0)
         h = h + heads.turn_emb(tr)
         # the cell: the goal; the zone's size - the tiles kept on a move of the same form, else the members now
@@ -485,7 +494,7 @@ def choose(enc, inp, ctx, heads, act=None, greedy=False, labels=None,
             d2 = (torch.div(ar, C, rounding_mode="floor")[None] - r0[:, None]) ** 2 + ((ar % C)[None] - c0[:, None]) ** 2
             qc = torch.exp(-d2.float().view(B, -1) / (2 * sg * sg)) * fok.float()
             qc = qc / qc.sum(1, keepdim=True).clamp(min=1e-12)
-        score("cell", lw, cl, a, q=qc)
+        score("cell", lw, cl, a, q=qc, group_id=g)
         qx, qz = cx_.gather(1, cl[:, None])[:, 0], cz_.gather(1, cl[:, None])[:, 0]
         zx, zz = SP.clamp(gx, gz, qx, qz, near_m, front, depth, heading, axes.field)
         # the same zone again (the same members and form, the cell of the zone in force, the turn within half a sector):
@@ -506,10 +515,10 @@ def choose(enc, inp, ctx, heads, act=None, greedy=False, labels=None,
             heading = torch.where(exact & ok_old, ohd, heading)
         lv = heads.verb(h).masked_fill(~vopen, NEG)
         vb = _pick(lv, None if A["verb"] is None else A["verb"][:, g], greedy)
-        score("verb", lv, vb, a & (vopen.sum(1) > 1), hard=None if L is None else L["verb"])
+        score("verb", lv, vb, a & (vopen.sum(1) > 1), hard=None if L is None else L["verb"], group_id=g)
         lpc = heads.pace(h).masked_fill(~popen, NEG)
         pc = _pick(lpc, None if A["pace"] is None else A["pace"][:, g], greedy)
-        score("pace", lpc, pc, a & (popen.sum(1) > 1), hard=None if L is None else L["pace"])
+        score("pace", lpc, pc, a & (popen.sum(1) > 1), hard=None if L is None else L["pace"], group_id=g)
         for name, v in (("form", fo), ("target", tt), ("turn", tr), ("cell", cl), ("verb", vb), ("pace", pc)):
             out[name][:, g] = torch.where(a, v, out[name][:, g])
         new.target[:, g] = torch.where(a[:, None], tgt, new.target[:, g])
@@ -530,6 +539,8 @@ def choose(enc, inp, ctx, heads, act=None, greedy=False, labels=None,
            "new": new, "task": task, "moved": moved, "reformed": reformed, "goal_x": goal_x, "goal_z": goal_z, "teach": teach}
     if kl_steps is not None:
         ret["kl_steps"] = kl_steps
+    if group_steps is not None:
+        ret["group_steps"] = group_steps
     return ret
 
 
@@ -640,10 +651,13 @@ class OperativeNet(nn.Module):
         self.heads = Heads()
 
     def forward(self, inp, ctx, act=None, greedy=False, labels=None,
-                verbs_open=None, max_changes=None, g_order=None, collect_kl=False):
+                verbs_open=None, max_changes=None, g_order=None, collect_kl=False,
+                force_keep=None, collect_group_steps=False):
         enc = self.enc(inp)
         return choose(enc, inp, ctx, self.heads, act, greedy, labels,
-                      verbs_open=verbs_open, max_changes=max_changes, g_order=g_order, collect_kl=collect_kl), enc
+                      verbs_open=verbs_open, max_changes=max_changes, g_order=g_order,
+                      collect_kl=collect_kl, force_keep=force_keep,
+                      collect_group_steps=collect_group_steps), enc
 
 
 class OperativeCritic(nn.Module):
