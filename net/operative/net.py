@@ -251,6 +251,7 @@ def choose(enc, inp, ctx, heads, act=None, greedy=False, labels=None,
     ent = {h: torch.zeros(B, device=dev) for h in HEADS}
     kl_steps = [] if collect_kl else None
     group_steps = [] if collect_group_steps else None
+    cell_steps = {} if collect_group_steps else None
     teach = {"term": torch.zeros((), device=dev), "keep_term": torch.zeros((), device=dev), "n": 0.0, **{f"{h}_ok": 0.0 for h in HEADS},
              **{f"{h}_n": 0.0 for h in HEADS}}
     A = {k: (act[k] if act is not None else None) for k in HEADS}
@@ -272,6 +273,8 @@ def choose(enc, inp, ctx, heads, act=None, greedy=False, labels=None,
         if group_steps is not None and bool(use.any()):
             chosen_ok = lg.gather(1, x.clamp(0, lg.shape[-1] - 1)[:, None])[:, 0] > (NEG * 0.5)
             group_steps.append((name, int(group_id), l, use, chosen_ok))
+            if name == "cell" and cell_steps is not None:
+                cell_steps[int(group_id)] = (lg, x, use, chosen_ok)
         if labels is not None and bool(use.any()):
             if q is None:
                 q = F.one_hot(hard.clamp(min=0), lg.shape[-1]).float()
@@ -541,6 +544,8 @@ def choose(enc, inp, ctx, heads, act=None, greedy=False, labels=None,
         ret["kl_steps"] = kl_steps
     if group_steps is not None:
         ret["group_steps"] = group_steps
+    if cell_steps is not None:
+        ret["cell_steps"] = cell_steps
     return ret
 
 
