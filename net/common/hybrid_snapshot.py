@@ -72,7 +72,7 @@ def _slice_tacticians(t_src: LW.Tacticians, idx: torch.Tensor, idx_list: Sequenc
     t.gi = torch.arange(G, device=dev).repeat(B_dst)
 
     for name in (
-        "skill", "tgt", "side", "approach", "born", "pace", "mt", "active", "mine", "target",
+        "skill", "tgt", "side", "approach", "born", "pace", "mt", "active", "mine", "dead_pending", "target",
         "seed", "cx", "cz", "heading", "line", "rows", "cols", "tmask", "order",
         "fr_on", "out", "last", "tile", "anchor", "lord_ok", "ranged_row", "lm_breakout",
         "chase", "chase_cd_until", "hunt_lock", "hunt_tgt",

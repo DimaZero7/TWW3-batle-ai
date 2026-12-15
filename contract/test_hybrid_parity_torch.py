@@ -570,13 +570,26 @@ def test_stop_fire_o_fields_gate_and_blast_bypass_closed():
     assert torch.equal(out2.hold_fire, torch.tensor([[False, True]]))
     assert torch.equal(reissue.differs(o2.clone(), out2), torch.tensor([[False, False]]))
 
-    # Guard: run flag in Gate.differs remains untouched (A-risk!)
+    # Q05.1b: run flag change triggers Gate.differs on ATTACK/MOVE/WITHDRAW, NOT on HOLD
     att_w = O.hold(1, 2, "cpu")
     att_w.kind[0, 0] = O.ATTACK
     att_w.target[0, 0] = 1
     att_r = att_w.clone()
     att_r.run[0, 0] = True
-    assert not bool(reissue.differs(att_r, att_w)[0, 0])
+    assert bool(reissue.differs(att_r, att_w)[0, 0])
+    assert not bool(reissue.differs(att_r.clone(), att_r)[0, 0])
+
+    mv_w = O.hold(1, 2, "cpu")
+    mv_w.kind[0, 0] = O.MOVE
+    mv_w.x[0, 0], mv_w.z[0, 0] = 10.0, 20.0
+    mv_r = mv_w.clone()
+    mv_r.run[0, 0] = True
+    assert bool(reissue.differs(mv_r, mv_w)[0, 0])
+
+    hold_w = O.hold(1, 2, "cpu")
+    hold_r = hold_w.clone()
+    hold_r.run[0, 0] = True
+    assert not bool(reissue.differs(hold_r, hold_w)[0, 0])
 
     # Compatibility with hybrid_snapshot._slice_orders_full
     sliced = HS._slice_orders_full(out2, torch.tensor([0]))
@@ -888,3 +901,202 @@ def test_basket_c_shield_e_cadence_15_5_1():
     assert op_secs == [0, 15, 30, 45]
     assert tac_secs == list(range(0, 60, 5))
     assert unit_secs == list(range(60))
+
+
+def test_q07_tactician_memory_and_group_slots():
+    """Q07.1..Q07.5: stationary MOVE preserves memory, KEEP prunes dead shooters in tac.mine,
+    drop_shd rolls back HOLD/tgt/PACE_FAST, shooter_tac_rows returns -1, and choose leaves 0 orphans."""
+    from net.operative import cfg as ocfg
+    from net.operative import env as OEN
+    from net.operative import groups as GR
+    from net.operative import lower as LW
+    from net.operative import step as SP
+    from net.unit import net as Nt
+
+    op_net, tac_net, rel_bb = _fresh_hybrid_nets(37)
+    G = int(ocfg()["groups"])
+
+    # Q07.4: shooter_tac_rows / _shooter_tac_row return -1 for unowned slot without aliasing g=2
+    tac4 = LW.Tacticians(2, 6, G, "cpu")
+    tac4.active[2] = True; tac4.mine[2, 0:2] = True
+    tac4.active[G + 7] = True; tac4.mine[G + 7, 3] = True
+    r2 = SG.shooter_tac_rows(tac4, 2, 6)
+    assert int(r2[0, 4].item()) == -1 and SG._shooter_tac_row(tac4, 0, 4) == -1
+    assert int(r2[1, 3].item()) == G + 7 and SG._shooter_tac_row(tac4, 1, 3) == G + 7
+
+    # Q07.2: KEEP clears dead unit from tac.mine so pure shooter row keeps ranged_row=True
+    st2 = scenario.build([TP.skirmish(gap=140.0, generals=False)], P)
+    card2 = UT.cards(st2, "cpu").float()
+    raw2 = TR.Seer(P).raw(st2)
+    B2, N2 = st2.B, st2.N
+    g2 = GR.Groups.empty(B2, N2, G, "cpu")
+    own2 = ((raw2[0, :, TR.I["side"]].round().long() == 1) & (raw2[0, :, TR.I["alive"]] > 0)).nonzero()[:, 0]
+    g2.on[0, 0] = True; g2.member[0, own2] = 0; g2.n0[0, 0] = int(own2.numel())
+    g2.target[0, 0, raw2[0, :, TR.I["side"]].round().long() == 2] = True
+    eng2 = HR.HybridTacticEngine(B2, N2, G, "cpu", tac_net, greedy=True, own_side=1)
+    eng2.apply_operative(g2, g2.on.clone(), torch.zeros_like(g2.on), raw2, card=card2)
+    dead_sl = int(own2[-1].item())
+    st2.u["men"][0, dead_sl] = 0; st2.u["hp"][0, dead_sl] = 0.0
+    raw2d = TR.Seer(P).raw(st2)
+    g2.drop_dead(raw2d)
+    eng2.apply_operative(g2, torch.zeros((B2, G), dtype=torch.bool), torch.zeros((B2, G), dtype=torch.bool), raw2d, card=card2)
+    assert bool(eng2.tac.mine[0, dead_sl].item()) is False
+
+    # Q07.1 + Q07.5: stationary MOVE keeps tiles/memory (moved=True) & spread > 600m leaves 0 orphans
+    st5 = scenario.build([TP.skirmish(gap=200.0, generals=True)], P)
+    card5 = UT.cards(st5, "cpu").float()
+    raw5 = TR.Seer(P).raw(st5)
+    B5, N5 = st5.B, st5.N
+    K5 = OEN.rows_of(N5)
+    axes5 = FR.Axes.of(raw5, torch.ones(B5, dtype=torch.long), st5.bounds)
+    cmd5 = HR.command_vec(torch.tensor([False]), "cpu")
+    g5 = GR.Groups.empty(B5, N5, G, "cpu")
+    own5 = ((raw5[0, :, TR.I["side"]].round().long() == 1) & (raw5[0, :, TR.I["alive"]] > 0)).nonzero()[:, 0]
+    for g_k in range(G - 1):
+        sl_u = int(own5[g_k % own5.numel()].item())
+        g5.on[0, g_k] = True
+        g5.cx[0, g_k] = float(raw5[0, sl_u, TR.I["x"]].item())
+        g5.cz[0, g_k] = float(raw5[0, sl_u, TR.I["z"]].item())
+        g5.n0[0, g_k] = 1
+        g5.target[0, g_k, raw5[0, :, TR.I["side"]].round().long() == 2] = True
+    for idx_k, sl_u in enumerate(own5[:-2].tolist()):
+        g5.member[0, sl_u] = idx_k
+    raw5[0, own5[-1], TR.I["x"]] = 450.0; raw5[0, own5[-1], TR.I["z"]] = 450.0
+    raw5[0, own5[-2], TR.I["x"]] = -450.0; raw5[0, own5[-2], TR.I["z"]] = -450.0
+    inp5 = OIN.build(raw5, card5, torch.ones(B5, dtype=torch.long), axes5, g5, cmd5, bounds=st5.bounds, K=K5)
+    ctx5 = ONN.ctx_of(inp5, raw5, axes5, g5)
+    o0_5, _ = op_net(inp5, ctx5, greedy=True, verbs_open=HR.HYBRID_VERBS_OPEN)
+    act_k5 = {k: None for k in o0_5["act"]}
+    act_k5["keep"] = o0_5["act"]["keep"].clone()
+    act_k5["keep"][0, :G - 1] = GR.KEEP
+    o5, _ = op_net(inp5, ctx5, act=act_k5, greedy=True, verbs_open=HR.HYBRID_VERBS_OPEN)
+    own_alive5 = (raw5[0, :, TR.I["side"]].round().long() == 1) & (raw5[0, :, TR.I["alive"]] > 0)
+    assert int((own_alive5 & (o5["new"].member[0] < 0)).sum().item()) == 0
+    # Stationary MOVE (exact cell + exact heading + same form) keeps moved=True & Tacticians memory intact (Q07.1 / P2.6)
+    from net.operative import target as TG
+    S5 = int(ONN.cfg()["sectors"])
+    en5_mask = g5.target[0, 0]
+    cx_cells5, cz_cells5 = SP.cells(axes5)
+    c_ex5 = int(SP.cell_of(axes5, g5.cx[:, 0], g5.cz[:, 0])[0].item())
+    qx_ex5, qz_ex5 = float(cx_cells5[0, c_ex5].item()), float(cz_cells5[0, c_ex5].item())
+    if (float(g5.cx[0, 0].item()) - qx_ex5) ** 2 + (float(g5.cz[0, 0].item()) - qz_ex5) ** 2 < 4.0:
+        g5.cx[0, 0] = float(g5.cx[0, 0].item()) + 2.5
+    c_ex5 = int(SP.cell_of(axes5, g5.cx[:, 0], g5.cz[:, 0])[0].item())
+    assert (float(g5.cx[0, 0].item()) - float(cx_cells5[0, c_ex5].item())) ** 2 + (float(g5.cz[0, 0].item()) - float(cz_cells5[0, c_ex5].item())) ** 2 > 1.0
+    base5 = float(TG.base_heading(raw5, torch.zeros(1, dtype=torch.long), en5_mask[None], g5.cx[:, 0], g5.cz[:, 0], axes5.heading)[0].item())
+    g5.heading[0, 0] = base5 % 360.0
+    inp5_ex = OIN.build(raw5, card5, torch.ones(B5, dtype=torch.long), axes5, g5, cmd5, bounds=st5.bounds, K=K5)
+    ctx5_ex = ONN.ctx_of(inp5_ex, raw5, axes5, g5)
+    act_ex = {k: v.clone() for k, v in o0_5["act"].items()}
+    act_ex["keep"][0, :] = GR.KEEP
+    act_ex["keep"][0, 0] = GR.MOVE
+    act_ex["form"][0, 0] = ONN.LINE if bool(g5.line[0, 0].item()) else ONN.SQUARE
+    act_ex["cell"][0, 0] = c_ex5
+    act_ex["turn"][0, 0] = 0
+    o_ex, _ = op_net(inp5_ex, ctx5_ex, act=act_ex, greedy=True, verbs_open=HR.HYBRID_VERBS_OPEN)
+    assert bool(o_ex["task"][0, 0].item()) and bool(o_ex["moved"][0, 0].item())
+    assert abs(float(o_ex["new"].cx[0, 0].item()) - float(g5.cx[0, 0].item())) <= 1e-4
+    assert abs(float(o_ex["new"].cz[0, 0].item()) - float(g5.cz[0, 0].item())) <= 1e-4
+    assert abs(((float(o_ex["new"].heading[0, 0].item()) - float(g5.heading[0, 0].item()) + 180.0) % 360.0) - 180.0) <= 1e-3
+    assert S5 >= 1
+    tac_ex = LW.Tacticians(B5, N5, G, "cpu")
+    tac_ex.active[0] = True
+    tac_ex.mine[0] = g5.members()[0, 0]
+    tac_ex.cx[0], tac_ex.cz[0], tac_ex.heading[0] = g5.cx[0, 0], g5.cz[0, 0], g5.heading[0, 0]
+    tac_ex.line[0] = g5.line[0, 0]
+    tac_ex.skill[0, 0], tac_ex.tgt[0, 0], tac_ex.born[0, 0] = SC.ATTACK, 5, 25.0
+    tac_ex.fr_on[0, 0], tac_ex.reposition_on[0, 0] = True, True
+    tac_ex.apply(o_ex["new"], o_ex["task"], o_ex["moved"], raw5)
+    assert int(tac_ex.skill[0, 0].item()) == SC.ATTACK and int(tac_ex.tgt[0, 0].item()) == 5
+    assert float(tac_ex.born[0, 0].item()) == 25.0 and bool(tac_ex.fr_on[0, 0].item()) and bool(tac_ex.reposition_on[0, 0].item())
+
+    # Q07.3 + P2.2: real drop_shd -> rollback_pos clears PACE_FAST, unit buffers, counters & view
+    import copy
+    spec3 = {
+        "attacker": 1,
+        "sides": {
+            1: {"faction": "wh_main_emp_empire", "units": [
+                {"key": "wh_main_emp_inf_swordsmen", "x": -100.0, "z": -30.0, "b": 90.0, "width": 28.0},
+                {"key": "wh_main_emp_inf_spearmen_1", "x": -100.0, "z": 30.0, "b": 90.0, "width": 28.0},
+                {"key": "wh_main_emp_inf_crossbowmen", "x": -100.0, "z": 0.0, "b": 90.0, "width": 32.0},
+            ]},
+            2: {"faction": "wh3_dlc25_emp_inf_hochland_long_rifles" if False else "wh_main_emp_empire", "units": [
+                {"key": "wh3_dlc25_emp_inf_hochland_long_rifles", "x": 120.0, "z": 0.0, "b": 270.0, "width": 24.0},
+                {"key": "wh_main_emp_inf_swordsmen", "x": 150.0, "z": -30.0, "b": 270.0, "width": 28.0},
+                {"key": "wh_main_emp_inf_swordsmen", "x": 150.0, "z": 30.0, "b": 270.0, "width": 28.0},
+            ]},
+        },
+    }
+    st3 = scenario.build([spec3], P, device="cpu", per_side=3)
+    raw3 = TR.Seer(P).raw(st3)
+    card3 = UT.cards(st3, "cpu").float()
+    g3 = GR.Groups.empty(1, st3.N, G, "cpu")
+    for gi, sl, zz in ((0, 0, -30.0), (1, 1, 30.0), (2, 2, 0.0)):
+        g3.on[0, gi] = True; g3.member[0, sl] = gi
+        g3.cx[0, gi], g3.cz[0, gi], g3.heading[0, gi] = -100.0, zz, 90.0
+        g3.line[0, gi] = True; g3.n0[0, gi] = 1
+        g3.verb[0, gi] = DC.VERBS.index("hold"); g3.pace[0, gi] = DC.PACES.index("any")
+        g3.target[0, gi, 3:6] = True
+
+    def _mk_pos(force_g1_zero: bool):
+        tn = copy.deepcopy(tac_net)
+        with torch.no_grad():
+            tn.ptr.pos_mlp_out.bias.zero_()
+            tn.ptr.pos_mlp_out.bias[4] = 50.0
+        eng = HR.HybridTacticEngine(1, st3.N, G, "cpu", tn, greedy=True, own_side=1, widen_shooter_lord_targets=False)
+        eng.apply_operative(g3, g3.on.clone(), torch.zeros_like(g3.on), raw3, card=card3)
+        orig_p = eng.player
+
+        def _wp(v):
+            res = orig_p(v)
+            if force_g1_zero:
+                rl = v.row.tolist()
+                if 1 in rl:
+                    res["pos_action"][rl.index(1), :] = 0
+            return res
+
+        _wp.needs_input = True
+        _wp.allow = orig_p.allow
+        eng.player = _wp
+        eng.tac.player = _wp
+        return eng
+
+    eng_both = _mk_pos(False)
+    eng_ctrl = _mk_pos(True)
+    eng_both.tick_tactic(raw3, card3, st3.bounds, now=10.0, sim=st3)
+    eng_ctrl.tick_tactic(raw3, card3, st3.bounds, now=10.0, sim=st3)
+    assert bool(eng_both.tac.reposition_on[0, 0].item()) is True and int(eng_both.tac.pace[0, 0].item()) == Nt.PACE_FAST
+    assert bool(eng_both.tac.reposition_on[1, 1].item()) is False and int(eng_both.tac.pace[1, 1].item()) == int(eng_ctrl.tac.pace[1, 1].item())
+    assert float(eng_both.tac.cnt["changes"][1].item()) == float(eng_ctrl.tac.cnt["changes"][1].item())
+    assert int(eng_both.tac.view["pos_action"][1, 0].item()) == 0
+
+
+def test_q03_3d_pick_guards_masked_given_action():
+    """P1.2 / Q03.3d: _pick strict replay keeps given (masked_given=True), inference strict=False repairs cleanly."""
+    lg = torch.tensor([[1.0, ONN.NEG, 2.5, float("-inf")]])
+    assert int(ONN._pick(lg, torch.tensor([1]), True).item()) == 1
+    assert int(ONN._pick(lg, torch.tensor([3]), True).item()) == 3
+    assert int(ONN._pick(lg, torch.tensor([1]), True, strict=False).item()) == 2
+    assert int(ONN._pick(lg, torch.tensor([3]), True, strict=False).item()) == 2
+    assert int(ONN._pick(lg, torch.tensor([0]), True, strict=False).item()) == 0
+
+    from net.operative import env as OEN
+    from net.operative import groups as GR
+    op_net, _, _ = _fresh_hybrid_nets(19)
+    st = scenario.build([TP.skirmish(gap=180.0, generals=True)], P)
+    card = UT.cards(st, "cpu").float()
+    raw = TR.Seer(P).raw(st)
+    axes = FR.Axes.of(raw, torch.ones(st.B, dtype=torch.long), st.bounds)
+    cmd = HR.command_vec(torch.tensor([False]), "cpu")
+    g = HR.strategist_to_groups(raw, card, int(ONN.cfg()["groups"]), 1, torch.tensor([False]))
+    inp = OIN.build(raw, card, torch.ones(st.B, dtype=torch.long), axes, g, cmd, bounds=st.bounds, K=OEN.rows_of(st.N))
+    ctx = ONN.ctx_of(inp, raw, axes, g)
+    o0, _ = op_net(inp, ctx, greedy=True, verbs_open=HR.HYBRID_VERBS_OPEN)
+    act_bad = {k: v.clone() for k, v in o0["act"].items()}
+    act_bad["keep"][0, :] = GR.KEEP
+    act_bad["keep"][0, 0] = GR.MOVE
+    # Slot 0 is own side (never ctx.enemy), so target=0 is strictly masked on MOVE -> triggers masked_given!
+    act_bad["target"][0, 0] = 0
+    o_strict, _ = op_net(inp, ctx, act=act_bad, greedy=True, verbs_open=HR.HYBRID_VERBS_OPEN, strict_given=True)
+    assert bool(o_strict["masked_given"][0].item()) is True
+    assert float(o_strict["lp"][0].item()) < -1e6

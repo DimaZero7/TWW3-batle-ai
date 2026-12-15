@@ -125,7 +125,8 @@ function M.start(opts)
     local faw_off = {} -- tracks units whose fire_at_will was turned off via stop_fire
     local sf_halted = {} -- attack stopped by stop_fire while target was in range or unit was firing
     local seen, seen_rows = {}, {}   -- the rows of the last decision, by unit name and as a list
-    local fired = {}   -- the last move whose state showed the unit firing
+    local fired = {}   -- the last move whose state showed the unit genuinely firing
+    local aim_stall, aim_stalled = {}, {}  -- Q06.2: per-unit da==0 tracker when fire==true and a>0
     local used, own_by_name, unit_by_name = {}, {}, {}   -- used[name][key] = battle ms of the last use
     local counted = {}                                   -- counted[name][key] = how many times the bridge used it
     for _, it in ipairs(opts.enemies) do enemy_by_name[it.name], unit_by_name[it.name] = it, it.unit end
@@ -201,7 +202,7 @@ function M.start(opts)
 
     -- Is the shooter firing at `target` already (services.on_target)?
     local function on_target(it, target)
-        return services.on_target(seen[it.name], seen[target], recent(it.name))
+        return services.on_target(seen[it.name], seen[target], recent(it.name), aim_stalled[it.name])
     end
 
     local function target_in_range(it, target)
@@ -249,7 +250,7 @@ function M.start(opts)
         local range = read(function() return it.unit:missile_range() end)
         if not handle.chain and services.fire_freely(seen[it.name], seen[target], range) then
             local d = duty[it.name]
-            if not d.free and services.firing(seen[it.name], recent(it.name)) then
+            if not d.free and services.firing(seen[it.name], recent(it.name), aim_stalled[it.name]) then
                 -- shooting standing already: fire at will is what it does (a halt would restart its aim)
                 if faw_off[it.name] then set_faw(it, true) end
                 d.free, d.free_for, d.idle = true, 0, 0
@@ -313,6 +314,7 @@ function M.start(opts)
         if order.kind ~= 'attack' then duty[it.name] = nil end
         guard[it.name] = nil
         stall[it.name] = nil
+        aim_stall[it.name], aim_stalled[it.name] = nil, nil
         -- Guard against 180-deg backward spin on HOLD(face=...) without width:
         -- calling move_formation(u:position(), face) on a moving unit (which already stepped past u:position())
         -- spins it 180 deg backwards to walk back 3m; calling it when already facing within +-25 deg is churn.
@@ -328,9 +330,9 @@ function M.start(opts)
             if value.finite(order.face) and value.finite(cur_b) then
                 diff = math.abs((order.face - cur_b + 180) % 360 - 180)
             end
-            if (diff and diff <= 25) or moving then
+            if (diff and diff < 22.5) or moving then
                 skip_hold_form = true
-                if moving and (not diff or diff > 25) then
+                if moving and (not diff or diff >= 22.5) then
                     defer_hold_face = true
                 end
             end
@@ -558,14 +560,17 @@ function M.start(opts)
             -- (the chain: an attack's recovery is its own target, a hold's only within the shooter's arc)
             limit = order.kind == 'attack' and {only = true} or {arc = services.REAIM_ARC_DEG}
         end
+        local base_after = handle.chain and services.REAIM_AFTER_CHAIN or services.REAIM_AFTER
+        local eff_after = aim_stalled[it.name] and math.min(base_after, services.REAIM_AFTER) or base_after
         local target = services.reaim_target(reaim[it.name], seen[it.name], rows,
             read(function() return it.unit:missile_range() end), order.target, recent(it.name),
-            handle.chain and services.REAIM_AFTER_CHAIN or services.REAIM_AFTER, limit)
+            eff_after, limit, aim_stalled[it.name] == true)
         local enemy = target and enemy_by_name[target]
         if not enemy then return false end
         -- Deliberately bypass aim/fire_freely: halt + free fire can leave no engine target
         -- indefinitely. attack_unit supplies a target for the engine to turn toward and shoot.
         orders.attack_ranged(it.uc, enemy.unit, order.kind == 'attack' and order.run, true)
+        aim_stall[it.name], aim_stalled[it.name] = nil, nil
         faw_off[it.name] = false
         duty[it.name] = {}
         if order.kind == 'hold' then
@@ -580,7 +585,20 @@ function M.start(opts)
         seen, seen_rows = {}, rows
         for _, row in ipairs(rows) do
             seen[row.n] = row
-            if row.fire == true then fired[row.n] = handle.written end
+            if own_by_name[row.n] then
+                aim_stall[row.n] = aim_stall[row.n] or {}
+                local u_it = own_by_name[row.n]
+                local rng_m = read(function() return u_it.unit:missile_range() end)
+                local stalled = services.fire_stalled(aim_stall[row.n], row, rng_m)
+                aim_stalled[row.n] = stalled
+                if row.fire == true and not stalled then
+                    fired[row.n] = handle.written
+                elseif stalled then
+                    fired[row.n] = nil
+                end
+            elseif row.fire == true then
+                fired[row.n] = handle.written
+            end
         end
         for _, it in ipairs(opts.own) do
             local order, d, g = current[it.name], duty[it.name], guard[it.name]
@@ -604,7 +622,7 @@ function M.start(opts)
             elseif not is_stop_fire(order) and not faw_off[it.name] and d and order and order.kind == 'attack' and drifted(it, d, order.target) then
                 give(it, order)
             elseif not is_stop_fire(order) and not faw_off[it.name] and d and order and order.kind == 'attack' then
-                local action = services.missile_duty(d, seen[it.name], seen[order.target], release_after())
+                local action = services.missile_duty(d, seen[it.name], seen[order.target], release_after(), aim_stalled[it.name])
                 if action == 'release' then
                     free_fire(it, order.target, 'release')
                 elseif action == 'resume' then
@@ -693,6 +711,7 @@ function M.start(opts)
                 current[it.name], duty[it.name], guard[it.name], stall[it.name] = nil, nil, nil, nil
                 stall_retries[it.name] = nil
                 reaim[it.name] = nil
+                aim_stall[it.name], aim_stalled[it.name] = nil, nil
                 sf_halted[it.name] = nil
             elseif lost[it.name] and not current[it.name] then
                 rally(it)

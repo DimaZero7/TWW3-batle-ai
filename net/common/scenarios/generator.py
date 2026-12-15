@@ -234,6 +234,25 @@ def load_filtered_templates(
 # BattlePlan builder (100% compatible with `train_hybrid_ppo.build_stage4_batch`)
 # ---------------------------------------------------------------------------
 
+def _apply_strategist_places(
+    own_units: Sequence[Dict[str, Any]],
+    places: Optional[Mapping[str, Sequence[float]]],
+) -> None:
+    """Apply Strategist deployment coordinates `(x, z, b, width)` onto Side-1 units in-place."""
+    if not places:
+        return
+    for j, u in enumerate(own_units):
+        if not isinstance(u, dict):
+            continue
+        nm = "own_lord" if j == 0 else f"own_u_{j:02d}"
+        if nm in places:
+            px, pz, pb, pw = places[nm][:4]
+            u["x"] = round(float(px), 2)
+            u["z"] = round(float(pz), 2)
+            u["b"] = round(float(pb), 2)
+            u["width"] = round(float(pw), 2)
+
+
 def _make_battle_plan(
     attacker: int,
     own_units: Sequence[Mapping[str, Any]],
@@ -288,6 +307,7 @@ def _make_battle_plan(
             "units": own_doc + en_doc,
         }
         _, rec = strategist.decide(doc)
+        _apply_strategist_places(own_units, rec.get("places"))
         plan_dict = dict(rec["battle_plan"])
         plan_name = str(rec.get("plan_name") or plan_dict.get("plan_name") or plan_dict.get("doctrine") or "")
         return plan_dict, plan_name
@@ -370,8 +390,15 @@ class BudgetMarket:
         max_snipers: Optional[int],
         min_snipers: int,
         mask_tuple: Optional[Tuple[bool, ...]],
+        req_tuple: Optional[Tuple[bool, ...]] = None,
     ) -> np.ndarray:
-        if max_per_unit is None and max_snipers is None and min_snipers <= 0 and mask_tuple is None:
+        if (
+            max_per_unit is None
+            and max_snipers is None
+            and min_snipers <= 0
+            and mask_tuple is None
+            and req_tuple is None
+        ):
             idx = np.nonzero(self.A_unconstrained[n_non_lord])[0]
             return self.lord.cost + self.q * idx
 
@@ -381,10 +408,44 @@ class BudgetMarket:
         if min_sn > cap_sn:
             return np.empty(0, dtype=np.int64)
 
-        s_max = n_non_lord * self.max_c + 1
-        dp = np.zeros((n_non_lord + 1, cap_sn + 1, s_max), dtype=bool)
-        dp[0, 0, 0] = True
+        has_req = req_tuple is not None
+        if has_req:
+            eff_req = [
+                bool(req_tuple[u]) and (mask_tuple is None or bool(mask_tuple[u]))
+                for u in range(self.n_types)
+            ]
+            if n_non_lord <= 0 or cap_u <= 0 or not any(eff_req):
+                return np.empty(0, dtype=np.int64)
 
+        s_max = n_non_lord * self.max_c + 1
+        if not has_req:
+            dp = np.zeros((n_non_lord + 1, cap_sn + 1, s_max), dtype=bool)
+            dp[0, 0, 0] = True
+
+            for u in range(self.n_types):
+                if mask_tuple is not None and not mask_tuple[u]:
+                    continue
+                cu = int(self.c[u])
+                snu = int(self.is_sniper[u])
+                m_lim = min(cap_u, n_non_lord)
+                if snu and cap_sn == 0:
+                    continue
+                nxt = dp.copy()
+                for m in range(1, m_lim + 1):
+                    ds = m * cu
+                    dsn = m * snu
+                    if dsn > cap_sn or ds >= s_max:
+                        break
+                    src = dp[: n_non_lord + 1 - m, : cap_sn + 1 - dsn, : s_max - ds]
+                    nxt[m:, dsn:, ds:] |= src
+                dp = nxt
+
+            valid_s = dp[n_non_lord, min_sn : cap_sn + 1, :].any(axis=0)
+            idx = np.nonzero(valid_s)[0]
+            return self.lord.cost + self.q * idx
+
+        dp = np.zeros((2, n_non_lord + 1, cap_sn + 1, s_max), dtype=bool)
+        dp[0, 0, 0, 0] = True
         for u in range(self.n_types):
             if mask_tuple is not None and not mask_tuple[u]:
                 continue
@@ -394,16 +455,22 @@ class BudgetMarket:
             if snu and cap_sn == 0:
                 continue
             nxt = dp.copy()
+            is_r = bool(req_tuple[u])
             for m in range(1, m_lim + 1):
                 ds = m * cu
                 dsn = m * snu
                 if dsn > cap_sn or ds >= s_max:
                     break
-                src = dp[: n_non_lord + 1 - m, : cap_sn + 1 - dsn, : s_max - ds]
-                nxt[m:, dsn:, ds:] |= src
+                src0 = dp[0, : n_non_lord + 1 - m, : cap_sn + 1 - dsn, : s_max - ds]
+                src1 = dp[1, : n_non_lord + 1 - m, : cap_sn + 1 - dsn, : s_max - ds]
+                if is_r:
+                    nxt[1, m:, dsn:, ds:] |= src0 | src1
+                else:
+                    nxt[0, m:, dsn:, ds:] |= src0
+                    nxt[1, m:, dsn:, ds:] |= src1
             dp = nxt
 
-        valid_s = dp[n_non_lord, min_sn : cap_sn + 1, :].any(axis=0)
+        valid_s = dp[1, n_non_lord, min_sn : cap_sn + 1, :].any(axis=0)
         idx = np.nonzero(valid_s)[0]
         return self.lord.cost + self.q * idx
 
@@ -415,14 +482,16 @@ class BudgetMarket:
         max_snipers: Optional[int] = None,
         min_snipers: int = 0,
         allowed_mask: Optional[np.ndarray] = None,
+        required_mask: Optional[np.ndarray] = None,
     ) -> np.ndarray:
         """Sorted reachable total army costs (lord + `n_non_lord` units) under exact hard constraints."""
         n_nl = int(n_non_lord)
         mt = _mask_key(allowed_mask)
-        key = (n_nl, max_per_unit, max_snipers, int(min_snipers), mt)
+        rt = _mask_key(required_mask)
+        key = (n_nl, max_per_unit, max_snipers, int(min_snipers), mt, rt)
         if key not in self._totals_cache:
             self._totals_cache[key] = self._compute_constrained_totals(
-                n_nl, max_per_unit, max_snipers, int(min_snipers), mt
+                n_nl, max_per_unit, max_snipers, int(min_snipers), mt, rt
             )
         return self._totals_cache[key]
 
@@ -438,6 +507,7 @@ class BudgetMarket:
         max_snipers: Optional[int] = None,
         min_snipers: int = 0,
         allowed_mask: Optional[np.ndarray] = None,
+        required_mask: Optional[np.ndarray] = None,
     ) -> Optional[List[int]]:
         """Sample exact `n_non_lord` unit indices via bounded-copy multinomial DP.
 
@@ -473,78 +543,185 @@ class BudgetMarket:
             return None
 
         s_dim = hi_s + 1
-        layers = np.zeros((self.n_types + 1, n_nl + 1, cap_sn + 1, s_dim), dtype=np.float64)
-        layers[0, 0, 0, 0] = 1.0
-        fact = [math.factorial(m) for m in range(cap_u + 1)]
-
-        for u in range(self.n_types):
-            prev = layers[u]
-            wu = float(w[u])
-            if wu <= 0.0:
-                layers[u + 1] = prev
-                continue
-            cu = int(self.c[u])
-            snu = int(self.is_sniper[u])
-            m_lim = min(cap_u, n_nl)
-            if snu and cap_sn == 0:
-                layers[u + 1] = prev
-                continue
-            cur = prev.copy()
-            w_pow = 1.0
-            for m in range(1, m_lim + 1):
-                w_pow *= wu
-                coeff = w_pow / fact[m]
-                ds = m * cu
-                dsn = m * snu
-                if dsn > cap_sn or ds >= s_dim:
-                    break
-                cur[m:, dsn:, ds:] += coeff * prev[: n_nl + 1 - m, : cap_sn + 1 - dsn, : s_dim - ds]
-            mx = float(cur.max())
-            if mx > 1e100 or (0.0 < mx < 1e-100):
-                cur /= mx
-            layers[u + 1] = cur
-
-        final_slice = layers[self.n_types, n_nl, min_sn : cap_sn + 1, lo_s : hi_s + 1]
-        total_mass = float(final_slice.sum())
-        if total_mass <= 0.0 or not math.isfinite(total_mass):
-            return None
-
-        flat = final_slice.ravel()
-        probs = flat / float(flat.sum())
-        flat_idx = int(rng.choice(len(probs), p=probs))
-        n_s_win = hi_s - lo_s + 1
-        sn_cur = min_sn + (flat_idx // n_s_win)
-        s_cur = lo_s + (flat_idx % n_s_win)
-        k_cur = n_nl
-
-        chosen: List[int] = []
-        for u in range(self.n_types - 1, -1, -1):
-            wu = float(w[u])
-            if wu <= 0.0:
-                continue
-            cu = int(self.c[u])
-            snu = int(self.is_sniper[u])
-            m_lim = min(cap_u, k_cur)
-            if snu:
-                m_lim = min(m_lim, sn_cur)
-            if cu > 0:
-                m_lim = min(m_lim, s_cur // cu)
-            cand_w = np.zeros(m_lim + 1, dtype=np.float64)
-            w_pow = 1.0
-            for m in range(m_lim + 1):
-                if m > 0:
-                    w_pow *= wu
-                coeff = w_pow / fact[m]
-                cand_w[m] = coeff * layers[u, k_cur - m, sn_cur - m * snu, s_cur - m * cu]
-            cw_sum = float(cand_w.sum())
-            if cw_sum <= 0.0:
+        req_b = np.asarray(required_mask, dtype=bool) if required_mask is not None else None
+        if req_b is not None:
+            if req_b.shape != (self.n_types,) or not np.any(req_b & pos):
                 return None
-            m_pick = int(rng.choice(m_lim + 1, p=cand_w / cw_sum))
-            if m_pick > 0:
-                chosen.extend([u] * m_pick)
-                k_cur -= m_pick
-                sn_cur -= m_pick * snu
-                s_cur -= m_pick * cu
+
+        fact = [math.factorial(m) for m in range(cap_u + 1)]
+        if req_b is None:
+            layers = np.zeros((self.n_types + 1, n_nl + 1, cap_sn + 1, s_dim), dtype=np.float64)
+            layers[0, 0, 0, 0] = 1.0
+
+            for u in range(self.n_types):
+                prev = layers[u]
+                wu = float(w[u])
+                if wu <= 0.0:
+                    layers[u + 1] = prev
+                    continue
+                cu = int(self.c[u])
+                snu = int(self.is_sniper[u])
+                m_lim = min(cap_u, n_nl)
+                if snu and cap_sn == 0:
+                    layers[u + 1] = prev
+                    continue
+                cur = prev.copy()
+                w_pow = 1.0
+                for m in range(1, m_lim + 1):
+                    w_pow *= wu
+                    coeff = w_pow / fact[m]
+                    ds = m * cu
+                    dsn = m * snu
+                    if dsn > cap_sn or ds >= s_dim:
+                        break
+                    cur[m:, dsn:, ds:] += coeff * prev[: n_nl + 1 - m, : cap_sn + 1 - dsn, : s_dim - ds]
+                mx = float(cur.max())
+                if mx > 1e100 or (0.0 < mx < 1e-100):
+                    cur /= mx
+                layers[u + 1] = cur
+
+            final_slice = layers[self.n_types, n_nl, min_sn : cap_sn + 1, lo_s : hi_s + 1]
+            total_mass = float(final_slice.sum())
+            if total_mass <= 0.0 or not math.isfinite(total_mass):
+                return None
+
+            flat = final_slice.ravel()
+            probs = flat / float(flat.sum())
+            flat_idx = int(rng.choice(len(probs), p=probs))
+            n_s_win = hi_s - lo_s + 1
+            sn_cur = min_sn + (flat_idx // n_s_win)
+            s_cur = lo_s + (flat_idx % n_s_win)
+            k_cur = n_nl
+
+            chosen: List[int] = []
+            for u in range(self.n_types - 1, -1, -1):
+                wu = float(w[u])
+                if wu <= 0.0:
+                    continue
+                cu = int(self.c[u])
+                snu = int(self.is_sniper[u])
+                m_lim = min(cap_u, k_cur)
+                if snu:
+                    m_lim = min(m_lim, sn_cur)
+                if cu > 0:
+                    m_lim = min(m_lim, s_cur // cu)
+                cand_w = np.zeros(m_lim + 1, dtype=np.float64)
+                w_pow = 1.0
+                for m in range(m_lim + 1):
+                    if m > 0:
+                        w_pow *= wu
+                    coeff = w_pow / fact[m]
+                    cand_w[m] = coeff * layers[u, k_cur - m, sn_cur - m * snu, s_cur - m * cu]
+                cw_sum = float(cand_w.sum())
+                if cw_sum <= 0.0:
+                    return None
+                m_pick = int(rng.choice(m_lim + 1, p=cand_w / cw_sum))
+                if m_pick > 0:
+                    chosen.extend([u] * m_pick)
+                    k_cur -= m_pick
+                    sn_cur -= m_pick * snu
+                    s_cur -= m_pick * cu
+        else:
+            layers = np.zeros((self.n_types + 1, 2, n_nl + 1, cap_sn + 1, s_dim), dtype=np.float64)
+            layers[0, 0, 0, 0, 0] = 1.0
+
+            for u in range(self.n_types):
+                prev = layers[u]
+                wu = float(w[u])
+                if wu <= 0.0:
+                    layers[u + 1] = prev
+                    continue
+                cu = int(self.c[u])
+                snu = int(self.is_sniper[u])
+                m_lim = min(cap_u, n_nl)
+                if snu and cap_sn == 0:
+                    layers[u + 1] = prev
+                    continue
+                cur = prev.copy()
+                is_r = bool(req_b[u])
+                w_pow = 1.0
+                for m in range(1, m_lim + 1):
+                    w_pow *= wu
+                    coeff = w_pow / fact[m]
+                    ds = m * cu
+                    dsn = m * snu
+                    if dsn > cap_sn or ds >= s_dim:
+                        break
+                    src0 = prev[0, : n_nl + 1 - m, : cap_sn + 1 - dsn, : s_dim - ds]
+                    src1 = prev[1, : n_nl + 1 - m, : cap_sn + 1 - dsn, : s_dim - ds]
+                    if is_r:
+                        cur[1, m:, dsn:, ds:] += coeff * (src0 + src1)
+                    else:
+                        cur[0, m:, dsn:, ds:] += coeff * src0
+                        cur[1, m:, dsn:, ds:] += coeff * src1
+                mx = float(cur.max())
+                if mx > 1e100 or (0.0 < mx < 1e-100):
+                    cur /= mx
+                layers[u + 1] = cur
+
+            final_slice = layers[self.n_types, 1, n_nl, min_sn : cap_sn + 1, lo_s : hi_s + 1]
+            total_mass = float(final_slice.sum())
+            if total_mass <= 0.0 or not math.isfinite(total_mass):
+                return None
+
+            flat = final_slice.ravel()
+            probs = flat / float(flat.sum())
+            flat_idx = int(rng.choice(len(probs), p=probs))
+            n_s_win = hi_s - lo_s + 1
+            sn_cur = min_sn + (flat_idx // n_s_win)
+            s_cur = lo_s + (flat_idx % n_s_win)
+            k_cur = n_nl
+            req_cur = 1
+
+            chosen = []
+            for u in range(self.n_types - 1, -1, -1):
+                wu = float(w[u])
+                if wu <= 0.0:
+                    continue
+                cu = int(self.c[u])
+                snu = int(self.is_sniper[u])
+                m_lim = min(cap_u, k_cur)
+                if snu:
+                    m_lim = min(m_lim, sn_cur)
+                if cu > 0:
+                    m_lim = min(m_lim, s_cur // cu)
+                if req_cur == 1 and bool(req_b[u]):
+                    cand_opts: List[Tuple[int, int, float]] = []
+                    w_pow = 1.0
+                    for m in range(m_lim + 1):
+                        if m > 0:
+                            w_pow *= wu
+                        coeff = w_pow / fact[m]
+                        if m == 0:
+                            cand_opts.append((0, 1, coeff * float(layers[u, 1, k_cur, sn_cur, s_cur])))
+                        else:
+                            cand_opts.append((m, 1, coeff * float(layers[u, 1, k_cur - m, sn_cur - m * snu, s_cur - m * cu])))
+                            cand_opts.append((m, 0, coeff * float(layers[u, 0, k_cur - m, sn_cur - m * snu, s_cur - m * cu])))
+                    cw = np.asarray([c[2] for c in cand_opts], dtype=np.float64)
+                    cw_sum = float(cw.sum())
+                    if cw_sum <= 0.0:
+                        return None
+                    opt_i = int(rng.choice(len(cand_opts), p=cw / cw_sum))
+                    m_pick, req_cur, _ = cand_opts[opt_i]
+                elif req_cur == 0 and bool(req_b[u]):
+                    m_pick = 0
+                else:
+                    cand_w = np.zeros(m_lim + 1, dtype=np.float64)
+                    w_pow = 1.0
+                    for m in range(m_lim + 1):
+                        if m > 0:
+                            w_pow *= wu
+                        coeff = w_pow / fact[m]
+                        cand_w[m] = coeff * layers[u, req_cur, k_cur - m, sn_cur - m * snu, s_cur - m * cu]
+                    cw_sum = float(cand_w.sum())
+                    if cw_sum <= 0.0:
+                        return None
+                    m_pick = int(rng.choice(m_lim + 1, p=cand_w / cw_sum))
+                if m_pick > 0:
+                    chosen.extend([u] * m_pick)
+                    k_cur -= m_pick
+                    sn_cur -= m_pick * snu
+                    s_cur -= m_pick * cu
 
         assert k_cur == 0 and s_cur == 0 and len(chosen) == n_nl
         rng.shuffle(chosen)
@@ -605,42 +782,89 @@ def _snap_units_passable(
         fwd = (nx - zx) * fx + (nz - zz) * fz
         return abs(lat) <= hf and abs(fwd) <= hd
 
+    def clamp_zone(nx: float, nz: float) -> Tuple[float, float]:
+        lat = (nx - zx) * rx + (nz - zz) * rz
+        fwd = (nx - zx) * fx + (nz - zz) * fz
+        clat = max(-hf, min(hf, lat))
+        cfwd = max(-hd, min(hd, fwd))
+        return zx + clat * rx + cfwd * fx, zz + clat * rz + cfwd * fz
+
+    def _valid_rounded(nx: float, nz: float) -> Optional[Tuple[float, float]]:
+        rx_w, rz_w = round(nx, 1), round(nz, 1)
+        if not in_zone(rx_w, rz_w):
+            return None
+        if has_terr and nav_map.is_blocked_pt(rx_w, rz_w, r_m=2.0, margin=6.0):
+            return None
+        return rx_w, rz_w
+
     offsets = sorted(
         (
             (dx * dx + dz * dz, dx, dz)
-            for dx in range(-140, 141, 8)
-            for dz in range(-140, 141, 8)
-            if not (dx == 0 and dz == 0)
+            for dx in range(-140, 141, 4)
+            for dz in range(-140, 141, 4)
         ),
         key=lambda t: t[0],
     )
+
+    def _build_zone_grid(step_m: float) -> List[Tuple[float, float]]:
+        pts: List[Tuple[float, float]] = []
+        n_lat = max(1, int(math.floor((2.0 * hf) / step_m)) + 1)
+        n_fwd = max(1, int(math.floor((2.0 * hd) / step_m)) + 1)
+        for il in range(n_lat):
+            lat = -hf + min(2.0 * hf, il * step_m) if n_lat > 1 else 0.0
+            for ifw in range(n_fwd):
+                fwd = -hd + min(2.0 * hd, ifw * step_m) if n_fwd > 1 else 0.0
+                pts.append((zx + lat * rx + fwd * fx, zz + lat * rz + fwd * fz))
+        return pts
+
+    zone_pts = _build_zone_grid(4.0)
+    zone_pts_fine = _build_zone_grid(2.0)
 
     for _ in range(3):
         moved_any = False
         for idx_u, u in enumerate(units):
             ux, uz = float(u["x"]), float(u["z"])
+            out_zone = not in_zone(ux, uz)
             is_blk = has_terr and nav_map.is_blocked_pt(ux, uz, r_m=2.0, margin=6.0)
             has_ov = any(j != idx_u and _units_overlap(u, o) for j, o in enumerate(units))
-            if not is_blk and not has_ov:
+            if not out_zone and not is_blk and not has_ov:
                 continue
+            ax, az = clamp_zone(ux, uz) if out_zone else (ux, uz)
+            found = False
             for pad_l, min_d in ((2.5, 13.0), (1.0, 11.0), (0.0, 9.0)):
-                found = False
                 for _, dx, dz in offsets:
-                    nx, nz = ux + dx, uz + dz
-                    if not in_zone(nx, nz):
+                    vp = _valid_rounded(ax + dx, az + dz)
+                    if vp is None:
                         continue
-                    if has_terr and nav_map.is_blocked_pt(nx, nz, r_m=2.0, margin=6.0):
-                        continue
-                    cand = {"x": nx, "z": nz, "b": u.get("b", 90.0), "width": u.get("width", 28.0)}
+                    rx_w, rz_w = vp
+                    cand = {"x": rx_w, "z": rz_w, "b": u.get("b", 90.0), "width": u.get("width", 28.0)}
                     if any(j != idx_u and _units_overlap(cand, o, pad_lat=pad_l, min_depth=min_d) for j, o in enumerate(units)):
                         continue
-                    u["x"] = round(nx, 1)
-                    u["z"] = round(nz, 1)
+                    u["x"], u["z"] = rx_w, rz_w
                     found = True
                     moved_any = True
                     break
                 if found:
                     break
+            if not found:
+                # Full-zone 4m then 2m scan (checks rounded coordinates); rejects any candidate with ov_cnt > 0.
+                for grid_pts in (zone_pts, zone_pts_fine):
+                    zone_sorted = sorted(grid_pts, key=lambda p: (p[0] - ax) ** 2 + (p[1] - az) ** 2)
+                    for nx, nz in zone_sorted:
+                        vp = _valid_rounded(nx, nz)
+                        if vp is None:
+                            continue
+                        rx_w, rz_w = vp
+                        cand = {"x": rx_w, "z": rz_w, "b": u.get("b", 90.0), "width": u.get("width", 28.0)}
+                        if not any(j != idx_u and _units_overlap(cand, o, pad_lat=0.0, min_depth=9.0) for j, o in enumerate(units)):
+                            u["x"], u["z"] = rx_w, rz_w
+                            found = True
+                            moved_any = True
+                            break
+                    if found:
+                        break
+                if not found:
+                    raise RuntimeError(f"No non-overlapping passable point inside deployment zone for unit idx={idx_u}")
         if not moved_any:
             break
 
@@ -970,6 +1194,8 @@ class ScenarioGenerator:
         constrained: bool = True,
         side1_caps: Optional[Tuple[Optional[int], Optional[int], int, Optional[np.ndarray]]] = None,
         side2_caps: Optional[Tuple[Optional[int], Optional[int], int, Optional[np.ndarray]]] = None,
+        side1_req_mask: Optional[np.ndarray] = None,
+        side2_req_mask: Optional[np.ndarray] = None,
         ood: bool = False,
     ) -> Tuple[np.ndarray, np.ndarray]:
         """Return `(g1_valid, g2_valid)` arrays of achievable `(G1, G2)` pairs with `G1 / G2` in
@@ -991,8 +1217,14 @@ class ScenarioGenerator:
             c2_u, c2_sn = _default_copy_caps(n2) if constrained else (None, None)
             c2_min_sn, c2_mask = 0, None
 
-        t1 = m1.totals_of(n1 - 1, max_per_unit=c1_u, max_snipers=c1_sn, min_snipers=c1_min_sn, allowed_mask=c1_mask)
-        t2 = m2.totals_of(n2 - 1, max_per_unit=c2_u, max_snipers=c2_sn, min_snipers=c2_min_sn, allowed_mask=c2_mask)
+        t1 = m1.totals_of(
+            n1 - 1, max_per_unit=c1_u, max_snipers=c1_sn, min_snipers=c1_min_sn,
+            allowed_mask=c1_mask, required_mask=side1_req_mask,
+        )
+        t2 = m2.totals_of(
+            n2 - 1, max_per_unit=c2_u, max_snipers=c2_sn, min_snipers=c2_min_sn,
+            allowed_mask=c2_mask, required_mask=side2_req_mask,
+        )
         if len(t1) == 0 or len(t2) == 0:
             return np.empty(0, dtype=np.int64), np.empty(0, dtype=np.int64)
 
@@ -1345,6 +1577,7 @@ class ScenarioGenerator:
         hard_caps: Tuple[Optional[int], Optional[int], int, Optional[np.ndarray]],
         *,
         ood: bool = False,
+        required_mask: Optional[np.ndarray] = None,
     ) -> Optional[Tuple[List[UnitCapability], int]]:
         """Sample strictly respecting ALL hard constraints (`cap_u, cap_sn, min_sn, allowed_mask`).
 
@@ -1357,14 +1590,16 @@ class ScenarioGenerator:
 
         picked = mkt.sample_exact(
             rng, n_nl, lo_gold, hi_gold, weights,
-            max_per_unit=cap_u, max_snipers=cap_sn, min_snipers=min_sn, allowed_mask=allowed,
+            max_per_unit=cap_u, max_snipers=cap_sn, min_snipers=min_sn,
+            allowed_mask=allowed, required_mask=required_mask,
         )
         if picked is None:
             # Soften zero preferences ONLY on legal units (still strictly enforcing allowed, cap_u, cap_sn, min_sn!)
             w_soft = np.maximum(weights, 0.02)
             picked = mkt.sample_exact(
                 rng, n_nl, lo_gold, hi_gold, w_soft,
-                max_per_unit=cap_u, max_snipers=cap_sn, min_snipers=min_sn, allowed_mask=allowed,
+                max_per_unit=cap_u, max_snipers=cap_sn, min_snipers=min_sn,
+                allowed_mask=allowed, required_mask=required_mask,
             )
         if picked is None:
             return None
@@ -1422,13 +1657,38 @@ class ScenarioGenerator:
             # Allow equal_1x to span full N=5..20 proportionally to physical reachability
             n_range = (5, 20) if mode in ("equal_1x", "campaign") else (10, 20)
 
-        fac1 = own_faction if own_faction in facs else str(facs[int(rng.integers(len(facs)))])
-        fac2 = en_faction if en_faction in facs else str(facs[int(rng.integers(len(facs)))])
+        pin_fac1 = own_faction in facs
+        pin_fac2 = en_faction in facs
+        held_facs: List[str] = []
+        if require_held_out and self.catalog.held_out_units:
+            held_facs = [
+                f for f in facs if any(u.key in self.catalog.held_out_units for u in cat.roster(f).units)
+            ]
+            if not held_facs:
+                raise ValueError("require_held_out=True but no unlocked faction contains any held_out_units")
+            if pin_fac1 and pin_fac2 and (own_faction not in held_facs) and (en_faction not in held_facs):
+                raise ValueError(
+                    f"require_held_out=True with pinned factions ({own_faction}, {en_faction}) "
+                    f"that contain none of held_out_units"
+                )
 
         fixed_all = (n1 is not None) and (n2 is not None) and (r_target is not None)
 
         solved: Optional[Tuple[Any, ...]] = None
         for _ in range(160):
+            fac1 = str(own_faction) if pin_fac1 else str(facs[int(rng.integers(len(facs)))])
+            fac2 = str(en_faction) if pin_fac2 else str(facs[int(rng.integers(len(facs)))])
+            if held_facs and (fac1 not in held_facs) and (fac2 not in held_facs):
+                hf_pick = str(held_facs[int(rng.integers(len(held_facs)))])
+                if not pin_fac1 and not pin_fac2:
+                    if rng.random() < 0.5:
+                        fac1 = hf_pick
+                    else:
+                        fac2 = hf_pick
+                elif not pin_fac1:
+                    fac1 = hf_pick
+                else:
+                    fac2 = hf_pick
             if r_target is not None:
                 rt = float(r_target)
                 g_bucket = "equal" if (EQUAL_1X_LO <= rt <= EQUAL_1X_HI and abs(rt - 1.0) <= 1e-6) else "custom"
@@ -1474,12 +1734,31 @@ class ScenarioGenerator:
             w2, caps2, lbl2 = self._prepare_side_spec(
                 rng, fac2, c_n2, src2, threat_override=th2, ood=is_ood, require_held_out=require_held_out
             )
+            req1: Optional[np.ndarray] = None
+            req2: Optional[np.ndarray] = None
+            if require_held_out and self.catalog.held_out_units:
+                r1_hm = np.asarray([u.key in self.catalog.held_out_units for u in cat.roster(fac1).units], dtype=bool)
+                r2_hm = np.asarray([u.key in self.catalog.held_out_units for u in cat.roster(fac2).units], dtype=bool)
+                eff1 = r1_hm & (caps1[3] if caps1[3] is not None else True)
+                eff2 = r2_hm & (caps2[3] if caps2[3] is not None else True)
+                if not np.any(eff1) and not np.any(eff2):
+                    if fixed_all and pin_fac1 and pin_fac2 and (source_own is not None or threat_own is not None) and (source_en is not None or threat_en is not None):
+                        raise ValueError(
+                            f"No held_out_units permitted by constraints for {fac1} ({lbl1}) vs {fac2} ({lbl2})"
+                        )
+                    continue
+                if np.any(eff1):
+                    req1 = eff1
+                if np.any(eff2):
+                    req2 = eff2
 
             g1s, g2s = self.reachable_budget_pairs(
                 fac1, fac2, c_n1, c_n2, rt,
                 r_bounds=r_bounds,
                 side1_caps=caps1,
                 side2_caps=caps2,
+                side1_req_mask=req1,
+                side2_req_mask=req2,
                 ood=is_ood,
             )
             if len(g1s) == 0:
@@ -1495,13 +1774,17 @@ class ScenarioGenerator:
             r_lo, r_hi = r_bounds
 
             # Sample Side 1 at EXACT target_g1 (guaranteed reachable under caps1) -> Side 2 strictly in [c1/r_hi, c1/r_lo]
-            res1 = self._sample_side_strict(rng, fac1, c_n1, target_g1, target_g1, w1, caps1, ood=is_ood)
+            res1 = self._sample_side_strict(
+                rng, fac1, c_n1, target_g1, target_g1, w1, caps1, ood=is_ood, required_mask=req1
+            )
             if res1 is None:
                 continue
             u1_caps, c1 = res1
             g2_lo = c1 / r_hi
             g2_hi = c1 / r_lo
-            res2 = self._sample_side_strict(rng, fac2, c_n2, g2_lo, g2_hi, w2, caps2, ood=is_ood)
+            res2 = self._sample_side_strict(
+                rng, fac2, c_n2, g2_lo, g2_hi, w2, caps2, ood=is_ood, required_mask=req2
+            )
             if res2 is None:
                 continue
             u2_caps, c2 = res2
@@ -1509,16 +1792,16 @@ class ScenarioGenerator:
             if not (r_lo - 1e-6 <= actual_r <= r_hi + 1e-6):
                 continue
 
-            solved = (c_n1, c_n2, rt, g_bucket, src1, src2, lbl1, lbl2, u1_caps, c1, u2_caps, c2)
+            solved = (fac1, fac2, c_n1, c_n2, rt, g_bucket, src1, src2, lbl1, lbl2, u1_caps, c1, u2_caps, c2)
             break
 
         if solved is None:
             raise ValueError(
-                f"Physically unreachable or over-constrained scenario for {fac1} vs {fac2} "
+                f"Physically unreachable or over-constrained scenario for {own_faction or facs} vs {en_faction or facs} "
                 f"(mode={mode}, n1={n1}, n2={n2}, r_target={r_target}, n_range={n_range})"
             )
 
-        c_n1, c_n2, rt, g_bucket, src1, src2, lbl1, lbl2, u1_caps, c1, u2_caps, c2 = solved
+        fac1, fac2, c_n1, c_n2, rt, g_bucket, src1, src2, lbl1, lbl2, u1_caps, c1, u2_caps, c2 = solved
 
         # Deployment zones, formations, contact distance strictly inside 200..400m
         z_west, z_east = load_map_zones(map_name)
@@ -1575,6 +1858,9 @@ class ScenarioGenerator:
             ez=ez,
             batch_id=sid,
         )
+        if self.strategist is not None:
+            _snap_units_passable(u1_dep, nav_m, oz)
+            dist_m = _army_centroid_dist(u1_dep, u2_dep)
 
         return {
             "id": sid,
@@ -1669,6 +1955,9 @@ class ScenarioGenerator:
             ez=ez_new,
             batch_id=f"{entry['id']}_swap",
         )
+        if self.strategist is not None:
+            _snap_units_passable(u1_new, self._nav_map(m_name), oz_new)
+        dist_m_new = _army_centroid_dist(u1_new, u2_new)
 
         return {
             "id": f"{entry['id']}_swap",
@@ -1692,7 +1981,7 @@ class ScenarioGenerator:
             "en_label": new_lbl2,
             "own_formation": new_own_form,
             "enemy_formation": new_en_form,
-            "contact_dist_m": entry.get("contact_dist_m", 300.0),
+            "contact_dist_m": round(dist_m_new, 1),
             "attacker": att_new,
             "swap_z": new_swap_z,
             "seed": int(entry["seed"]),

@@ -107,8 +107,10 @@ M.WIDTH_SAME_M = 1
 function M.changed(old, new, shooter)
     if not old then return true end
     if (old.stop_fire == true) ~= (new.stop_fire == true) then return true end
-    if shooter and old.kind == 'attack' and new.kind == 'attack' and old.target == new.target then return false end
-    if old.kind ~= new.kind or old.run ~= new.run or old.target ~= new.target then return true end
+    if shooter and old.kind == 'attack' and new.kind == 'attack' and old.target == new.target and (old.run == true) == (new.run == true) then
+        return false
+    end
+    if old.kind ~= new.kind or (old.run == true) ~= (new.run == true) or old.target ~= new.target then return true end
     if (old.face == nil) ~= (new.face == nil) then return true end
     if new.face and math.abs((new.face - old.face + 180) % 360 - 180) > M.FACE_SAME_DEG then return true end
     if new.width and (old.width == nil or math.abs(new.width - old.width) > M.WIDTH_SAME_M) then return true end
@@ -152,9 +154,63 @@ local function present(row)
     return row ~= nil and (row.men or 0) > 0 and row.s ~= true
 end
 
--- Standing, not moving, not in melee, not shooting, with ammunition.
-function M.shooter_idle(row)
-    return up(row) and row.m ~= true and row.mv ~= true and row.fire ~= true and (row.a or 0) > 0
+M.FIRE_STALE_AFTER = 20
+M.FIRE_STALE_ARTILLERY = 33
+M.ARTILLERY_RANGE_M = 280
+
+function M.fire_stale_after(me, range)
+    if type(me) == 'table' and type(me.reload) == 'number' and me.reload > 0 then
+        return math.max(M.FIRE_STALE_AFTER, math.ceil(me.reload + 6))
+    end
+    if type(range) == 'number' and range > M.ARTILLERY_RANGE_M then
+        return M.FIRE_STALE_ARTILLERY
+    end
+    return M.FIRE_STALE_AFTER
+end
+
+local function is_fire_stalled(fire_stall, me, range)
+    if fire_stall == true then return true end
+    if type(fire_stall) == 'table' then
+        local thr = fire_stall.thr or M.fire_stale_after(me, range)
+        return (fire_stall.n or 0) >= thr
+    end
+    return false
+end
+
+-- Update per-unit aim-stall tracker: when a shooter reports `fire == true` with `a > 0` for
+-- threshold consecutive transitions with `da == 0` (>= 20s infantry, >= 33s artillery, or reload+6s),
+-- treat `fire` as stalled. Resets immediately on actual shot (`da < 0`), melee, moving, or stop firing.
+function M.fire_stalled(state, me, range)
+    if state then
+        state.thr = M.fire_stale_after(me, range)
+    end
+    if not (state and up(me) and me.m ~= true and me.mv ~= true and me.fire == true) then
+        if state then
+            state.n = 0
+            state.a = me and me.a or state.a
+        end
+        return false
+    end
+    local a = me.a
+    if type(a) ~= 'number' or a <= 0 then
+        state.n = 0
+        state.a = a
+        return false
+    end
+    if type(state.a) == 'number' and a < state.a then
+        state.n = 0
+    elseif type(state.a) == 'number' and a == state.a then
+        state.n = (state.n or 0) + 1
+    else
+        state.n = 0
+    end
+    state.a = a
+    return state.n >= state.thr
+end
+
+-- Standing, not moving, not in melee, not genuinely shooting, with ammunition.
+function M.shooter_idle(row, fire_stall)
+    return up(row) and row.m ~= true and row.mv ~= true and (row.fire ~= true or is_fire_stalled(fire_stall, row)) and (row.a or 0) > 0
 end
 
 -- Give this attack order as fire at will: the target stands in melee within range
@@ -169,7 +225,7 @@ end
 
 -- duty = {idle, free, free_for} (kept per unit between calls; {} to start).
 -- Returns 'release', 'resume' or nil.
-function M.missile_duty(duty, me, target, release_after)
+function M.missile_duty(duty, me, target, release_after, fire_stall)
     if release_after == nil then release_after = M.RELEASE_AFTER end
     duty.idle, duty.free_for = duty.idle or 0, duty.free_for or 0
     if duty.free then
@@ -180,7 +236,7 @@ function M.missile_duty(duty, me, target, release_after)
         end
         return nil
     end
-    duty.idle = M.shooter_idle(me) and duty.idle + 1 or 0
+    duty.idle = M.shooter_idle(me, fire_stall) and duty.idle + 1 or 0
     if release_after ~= false and duty.idle >= release_after then
         duty.free, duty.free_for, duty.idle = true, 0, 0
         return 'release'
@@ -197,15 +253,16 @@ end
 -- decisions (the fire flag is off 1-3 s between volleys: 104 of 116 gaps, gate 20261004-071805).
 M.FIRE_RECENT = 3
 
--- Shooting standing: up, not moving, not in melee, firing now or within FIRE_RECENT decisions
+-- Shooting standing: up, not moving, not in melee, genuinely firing now or within FIRE_RECENT decisions
 -- (recent). Such a shooter is already doing what fire at will asks: it is not halted for it.
-function M.firing(me, recent)
-    return up(me) and me.m ~= true and me.mv ~= true and (me.fire == true or recent == true)
+function M.firing(me, recent, fire_stall)
+    local stalled = is_fire_stalled(fire_stall, me)
+    return up(me) and me.m ~= true and me.mv ~= true and ((me.fire == true and not stalled) or recent == true)
 end
 
 -- me: the shooter's row; target: the target's row; recent: it fired within FIRE_RECENT decisions.
-function M.on_target(me, target, recent)
-    if not (M.firing(me, recent) and present(target)) then return false end
+function M.on_target(me, target, recent, fire_stall)
+    if not (M.firing(me, recent, fire_stall) and present(target)) then return false end
     return type(target.n) == 'string' and me.t == target.n
 end
 
@@ -300,10 +357,17 @@ local function within_arc(me, row, arc)
     return math.abs((brg - me.b + 180) % 360 - 180) <= arc
 end
 
-function M.reaim_target(watch, me, rows, range, preferred, recent, after, limit)
+function M.reaim_target(watch, me, rows, range, preferred, recent, after, limit, fire_stall)
     after = after or M.REAIM_AFTER
     limit = limit or {}
-    if not (up(me) and me.m ~= true and me.fire ~= true and (me.a or 0) > 0 and (range or 0) > 0
+    local stalled
+    if fire_stall == nil and watch then
+        watch._aim = watch._aim or {}
+        stalled = M.fire_stalled(watch._aim, me, range)
+    else
+        stalled = is_fire_stalled(fire_stall, me, range)
+    end
+    if not (up(me) and me.m ~= true and (me.fire ~= true or stalled) and (me.a or 0) > 0 and (range or 0) > 0
         and value.finite(me.x) and value.finite(me.z)) or approaching(me, rows, range, preferred) then
         watch.n = 0
         return nil
@@ -315,7 +379,7 @@ function M.reaim_target(watch, me, rows, range, preferred, recent, after, limit)
             and (not limit.arc or within_arc(me, row, limit.arc))
         if not allowed then d = nil end
         -- Keep a real target between volleys (only if permitted by limit), including the engine's edge-to-edge range.
-        if allowed and row.n == me.t and (d or M.on_target(me, row, recent)) then keep = row end
+        if not stalled and allowed and row.n == me.t and (d or M.on_target(me, row, recent, stalled)) then keep = row end
         if d then
             if row.n == preferred then wanted = row.n end
             if row.r ~= true then
@@ -333,6 +397,7 @@ function M.reaim_target(watch, me, rows, range, preferred, recent, after, limit)
     watch.n = pick and (watch.n or 0) + 1 or 0
     if watch.n >= after then
         watch.n = 0
+        if watch._aim then watch._aim = {} end
         return pick
     end
     return nil

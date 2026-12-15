@@ -758,43 +758,40 @@ def _calm_target_scores_batch(raw, card, dist=None):
 def shooter_tac_rows(tac, B, N):
     """[B, N] long: active Tacticians row index `b * G + g` owning slot `i` (exact 1:1 parity with `_shooter_tac_row`,
     zero CPU<->GPU syncs): prefers `g=2` when `G >= 3 and active[b*G+2] & mine[b*G+2, i]`, else first active `g` where
-    `active & mine`, else `b*G + 2` when `G >= 3` or `-1` when `G < 3`."""
+    `active & mine`, else `-1` (never aliases foreign row `b*G + 2`!)."""
     B = int(B)
     N = int(N)
     G = int(tac.G)
     dev = tac.skill.device
-    r_base = torch.arange(B, device=dev, dtype=torch.long)[:, None] * G  # [B, 1]
+    neg1 = torch.full((B, N), -1, dtype=torch.long, device=dev)
     active = getattr(tac, "active", None)
     mine = getattr(tac, "mine", None)
-    if active is None or mine is None:
-        if G >= 3:
-            return (r_base + 2).expand(B, N).contiguous()
-        return torch.full((B, N), -1, dtype=torch.long, device=dev)
+    if active is None or mine is None or N == 0 or G == 0:
+        return neg1
+    r_base = torch.arange(B, device=dev, dtype=torch.long)[:, None] * G  # [B, 1]
     act_mine = (active[:B * G, None] & mine[:B * G, :N]).view(B, G, N)   # [B, G, N]
     g_idx = torch.arange(G, device=dev, dtype=torch.long)[None, :, None]  # [1, G, 1]
     first_g = torch.where(act_mine, g_idx, G).amin(dim=1)                # [B, N]
-    has_any = first_g < G                                                # [B, N]
+    row = torch.where(first_g < G, r_base + first_g, neg1)
     if G >= 3:
-        fallback = r_base + 2
-        g2_hit = act_mine[:, 2, :]
-        return torch.where(g2_hit, fallback, torch.where(has_any, r_base + first_g, fallback))
-    return torch.where(has_any, r_base + first_g, torch.full((B, N), -1, dtype=torch.long, device=dev))
+        row = torch.where(act_mine[:, 2, :], r_base + 2, row)
+    return row
 
 
 def _shooter_tac_row(tac, b, i):
-    """Find the active Tacticians row index `b * G + g` owning shooter slot `i` (works for both legacy G=3 g=2 and dynamic G=40)."""
+    """Find the active Tacticians row index `b * G + g` owning shooter slot `i`, or `-1` if unowned."""
     G = tac.G
     r_base = b * G
     active = getattr(tac, "active", None)
     mine = getattr(tac, "mine", None)
-    if active is None or mine is None:
-        return (r_base + 2) if G >= 3 else -1
+    if active is None or mine is None or G == 0:
+        return -1
     if G >= 3 and bool(active[r_base + 2].item()) and bool(mine[r_base + 2, i].item()):
         return r_base + 2
     col = active[r_base:r_base + G] & mine[r_base:r_base + G, i]
     if bool(col.any()):
         return r_base + int(col.nonzero()[0, 0].item())
-    return (r_base + 2) if G >= 3 else -1
+    return -1
 
 
 class LosBlkState:

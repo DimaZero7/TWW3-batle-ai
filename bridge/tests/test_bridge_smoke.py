@@ -373,7 +373,7 @@ def _make_adapter_harness(lua):
                 return real_orders.move_formation(uc, pos, face, width, run)
             end
             spy.attack_melee = function(uc, enemy, walk) rec('attack_melee', uc.u.name, {tg = enemy.name}); return real_orders.attack_melee(uc, enemy, walk) end
-            spy.attack_ranged = function(uc, enemy, run, ff) rec('attack_ranged', uc.u.name, {tg = enemy.name, ff = ff == true}); return real_orders.attack_ranged(uc, enemy, run, ff) end
+            spy.attack_ranged = function(uc, enemy, run, ff) rec('attack_ranged', uc.u.name, {tg = enemy.name, run = run == true, ff = ff == true}); return real_orders.attack_ranged(uc, enemy, run, ff) end
             spy.set_guard = function(uc, unit, en) return real_orders.set_guard(uc, unit, en) end
             spy.skirmish_active = function(unit) return real_orders.skirmish_active(unit) end
             spy.set_skirmish = function(uc, unit, en) return real_orders.set_skirmish(uc, unit, en) end
@@ -860,6 +860,124 @@ def test_lua_p01_p11_p12_p13_stop_fire_transitions_and_routing_reaim():
             end
         end
         assert(q3.faw['sh'] == false and ar3 == 1, "P1.15 t3 must resume approach via attack_ranged(ff=false)")
+
+        -- Q06.2 / P1.1: reload-safe aim-stall threshold (>= 20s infantry, >= 33s artillery):
+        -- 15s of silence (fire=true, a=20, da==0) MUST NOT stall or reaim; 24s triggers firing=false & reaim;
+        -- control with da=-1 stays firing=true and reaim=nil; artillery stays firing=true past 25s.
+        local services = require('apps.bridge.services')
+        local aim_st = {}
+        local reaim_w = {}
+        local sh_q6 = {n='sh', side=1, men=60, mv=false, m=false, fire=true, a=20, t='en', x=0, z=0, b=0}
+        local rows_q6 = {sh_q6, {n='en', side=2, men=60, r=false, s=false, v=true, x=0, z=100}}
+        local pick_24 = nil
+        for tk = 1, 24 do
+            local st_f = services.fire_stalled(aim_st, sh_q6, 160)
+            local is_f = services.firing(sh_q6, false, aim_st)
+            local p = services.reaim_target(reaim_w, sh_q6, rows_q6, 160, 'en', false, services.REAIM_AFTER, nil, st_f)
+            if tk <= 16 then
+                assert(st_f == false and is_f == true and p == nil,
+                    "P1.1 expected NO stall/reaim during 15s reload window at tk=" .. tk)
+            end
+            if p then
+                assert(tk > 16, "P1.1 reaim triggered too early at tk=" .. tk)
+                if not pick_24 then pick_24 = p end
+            end
+        end
+        assert(pick_24 == 'en', "Q06.2 expected reaim pick='en' by 24s, got " .. tostring(pick_24))
+
+        -- Artillery range (> 280m) needs >= 33s; 25s silence stays firing=true
+        local aim_art = {}
+        for tk = 1, 26 do
+            local st_a = services.fire_stalled(aim_art, sh_q6, 420)
+            assert(st_a == false and services.firing(sh_q6, false, aim_art) == true,
+                "P1.1 artillery must NOT stall at tk=" .. tk)
+        end
+
+        -- Control: da=-1 each tick -> firing=true and reaim=nil across 24 ticks
+        local aim_ctrl = {}
+        local reaim_ctrl = {}
+        for tk = 1, 24 do
+            local r_ok = {n='sh', side=1, men=60, mv=false, m=false, fire=true, a=30 - tk, t='en', x=0, z=0, b=0}
+            local st_ok = services.fire_stalled(aim_ctrl, r_ok, 160)
+            assert(services.firing(r_ok, false, aim_ctrl) == true, "Q06.2 control da=-1 expected firing=true")
+            assert(services.reaim_target(reaim_ctrl, r_ok, rows_q6, 160, 'en', false, services.REAIM_AFTER, nil, st_ok) == nil,
+                "Q06.2 control da=-1 expected reaim=nil")
+        end
+
+        -- Full adapter Q06.2 / P1.1 test: 15s under hold does NOT spuriously reaim; 24s triggers attack_ranged
+        local sh_a6 = {name='sh', men=60, routing=false, shattered=false, ammo=20, range=160, melee=false, bearing=0, moving=false, x=0, z=0, width=24}
+        local e_a6 = {name='en', men=60, routing=false, shattered=false, ammo=0, range=0, melee=false, bearing=180, moving=false, x=0, z=100, width=24}
+        local r_sha6 = {n='sh', side=1, men=60, mv=false, m=false, fire=true, a=20, t='en', x=0, z=0, b=0}
+        local r_ea6 = {n='en', side=2, men=60, r=false, s=false, v=true, x=0, z=100}
+        local env62 = H.new_env({
+            own_units = {{name='sh', unit=H.make_unit(sh_a6)}},
+            enemy_units = {{name='en', unit=H.make_unit(e_a6)}},
+            rows_fn = function() return {r_sha6, r_ea6} end,
+            batch = 'q062',
+        })
+        env62.tick(doc('q062', 1, "unit sh hold"))
+        local ar_q6 = nil
+        for mv = 2, 24 do
+            local r = env62.tick(doc('q062', mv, "unit sh keep"))
+            for _, c in ipairs(r.calls) do
+                if c.op == 'attack_ranged' then
+                    assert(mv > 16, "P1.1 adapter spuriously triggered attack_ranged during 15s reload at mv=" .. mv)
+                    if not ar_q6 then ar_q6 = mv end
+                end
+            end
+        end
+        assert(ar_q6 ~= nil and ar_q6 == 24, "Q06.2 adapter expected reaim at mv=24, got mv=" .. tostring(ar_q6))
+
+        -- Q05.8b: shooter attack walk -> run NOT swallowed by services.changed or adapter
+        assert(services.changed({kind='attack', target='en', run=false}, {kind='attack', target='en', run=true}, true) == true,
+            "Q05.8b shooter walk->run must return changed=true")
+        assert(services.changed({kind='attack', target='en', run=true}, {kind='attack', target='en', run=true}, true) == false,
+            "Q05.8b same attack+run must return changed=false")
+        local sh_b = {name='sh', men=60, routing=false, shattered=false, ammo=20, range=80, melee=false, bearing=0, moving=false, x=0, z=0, width=24}
+        local e_b = {name='en', men=60, routing=false, shattered=false, ammo=0, range=0, melee=false, bearing=180, moving=false, x=0, z=200, width=24}
+        local r_shb = {n='sh', side=1, men=60, mv=false, m=false, fire=false, a=20, t='', x=0, z=0, b=0}
+        local r_eb = {n='en', side=2, men=60, r=false, s=false, v=true, x=0, z=200}
+        local env58b = H.new_env({
+            own_units = {{name='sh', unit=H.make_unit(sh_b)}},
+            enemy_units = {{name='en', unit=H.make_unit(e_b)}},
+            rows_fn = function() return {r_shb, r_eb} end,
+            batch = 'q058b',
+        })
+        env58b.tick(doc('q058b', 1, "unit sh attack en 0"))
+        local r_run = env58b.tick(doc('q058b', 2, "unit sh attack en 1"))
+        local ran_b = false
+        for _, c in ipairs(r_run.calls) do if c.op == 'attack_ranged' and c.run == true then ran_b = true end end
+        assert(ran_b == true, "Q05.8b adapter expected attack_ranged(run=true) on walk->run")
+
+        -- Q05.8c / P2.5: exact 22.5 deg (>= 22.5) executes move_formation while 22.4 deg (< 22.5) halts
+        local inf_c = {name='inf', men=100, routing=false, shattered=false, ammo=0, range=0, melee=false, bearing=93.0, moving=false, x=0, z=0, width=24}
+        local r_infc = {n='inf', side=1, men=100, mv=false, m=false, fire=false, a=0, x=0, z=0, b=93.0}
+        local env58c = H.new_env({
+            own_units = {{name='inf', unit=H.make_unit(inf_c)}},
+            enemy_units = {},
+            rows_fn = function() return {r_infc} end,
+            batch = 'q058c',
+        })
+        local rc_sub = env58c.tick(doc('q058c', 1, "unit inf hold face 115.40"))
+        local halted_sub, formed_sub = false, false
+        for _, c in ipairs(rc_sub.calls) do
+            if c.op == 'halt' then halted_sub = true end
+            if c.op == 'move_formation' then formed_sub = true end
+        end
+        assert(halted_sub and not formed_sub, "P2.5 22.4 deg hold face change (< 22.5) must halt without move_formation")
+        local env58c_eq = H.new_env({
+            own_units = {{name='inf', unit=H.make_unit(inf_c)}},
+            enemy_units = {},
+            rows_fn = function() return {r_infc} end,
+            batch = 'q058ceq',
+        })
+        local rc = env58c_eq.tick(doc('q058ceq', 1, "unit inf hold face 115.50"))
+        local formed_c = false
+        for _, c in ipairs(rc.calls) do
+            if c.op == 'move_formation' and math.abs(c.face - 115.5) < 0.01 then formed_c = true end
+        end
+        assert(formed_c == true, "P2.5 exact 22.5 deg hold face change (>= 22.5) must call move_formation")
+
         return true
     end
     """)

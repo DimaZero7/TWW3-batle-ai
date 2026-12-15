@@ -49,7 +49,8 @@ def differs(new, old, move_m=MOVE_M, face_deg=FACE_DEG, width_m=WIDTH_M):
     w, w0 = new.width, old.width
     wide = (k != O.ATTACK) & (w >= 0) & ((w0 < 0) | ((w - w0).abs() >= width_m))
     fire = _field(new, "hold_fire").bool() != _field(old, "hold_fire").bool()
-    return (k != O.KEEP) & ((k0 == O.KEEP) | (k != k0) | target | moved | turned | wide | fire)
+    run_chg = (point | (k == O.ATTACK)) & (new.run.bool() != old.run.bool())
+    return (k != O.KEEP) & ((k0 == O.KEEP) | (k != k0) | target | moved | turned | wide | fire | run_chg)
 
 
 class Gate:
