@@ -99,7 +99,7 @@ def parity(sim, game, st, place=None, bounds=None):
             b = IN.build(rg, card, sd, b_ax, groups_of(rs, place), cmd, bounds=bounds)
             assert torch.equal(a["slot"], b["slot"]) and torch.equal(a["who"], b["who"])
             assert torch.allclose(a["rows"][..., keep], b["rows"][..., keep], atol=2e-3)
-            for k in ("place", "prev", "cover", "tokens", "numbers"):
+            for k in ("place", "prev", "cover", "tokens", "numbers", "group_combat"):
                 assert torch.allclose(a[k], b[k], atol=2e-3), k
             dd = (a["map"] - b["map"]).abs().amax((0, 2, 3))
             assert float(dd.max()) < 2e-3, (IN.LAYERS[int(dd.argmax())], float(dd.max()))

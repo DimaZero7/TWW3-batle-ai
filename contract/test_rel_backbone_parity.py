@@ -101,26 +101,30 @@ def test_rel_backbone_sim_bridge_parity_rotated_map(tmp_path):
 
 
 def test_rel_backbone_hidden_enemy_zero_leak():
-    """Moving or modifying a hidden enemy (`vis == 0`) changes ZERO bits in node, E_ij, and backbone outputs."""
+    """Moving or modifying a hidden enemy (`vis == 0`) BEFORE `seer.raw(st)` changes ZERO bits in node, E_ij, and backbone outputs."""
     torch.manual_seed(13)
-    st = scenario.build([TP.skirmish(gap=120.0, generals=True)], P)
-    seer = TR.Seer(P)
-    raw_a = seer.raw(st)[:1].clone()
-    card = UT.cards(st, "cpu")[:1].float()
-    sd = torch.ones(1, dtype=torch.long)
-    I = TR.I
+    st_a = scenario.build([TP.skirmish(gap=120.0, generals=True)], P)
+    st_b = scenario.build([TP.skirmish(gap=120.0, generals=True)], P)
+    en_mask = (st_a.u["side"][0] == 2) & (st_a.u["men"][0] > 0) & ~st_a.u["lord"][0]
+    en_idx = int(en_mask.nonzero()[0, 0])
+    for st_i in (st_a, st_b):
+        st_i.u["hid"][0, en_idx] = True
+        st_i.u["vis"][0, en_idx] = False
+    # Mutate hidden enemy state BEFORE seer.raw() so any Seer/raw leak is exposed too.
+    # (Hidden enemy lord aura `lord_near` is tracked separately under A-risk Q11.1c_i.)
+    st_b.u["x"][0, en_idx] += 450.0
+    st_b.u["z"][0, en_idx] -= 300.0
+    st_b.u["hp"][0, en_idx] = 0.1
 
-    en_idx = int(((raw_a[0, :, I["side"]] == 2) & (raw_a[0, :, I["alive"]] > 0)).nonzero()[0, 0])
-    raw_a[0, en_idx, I["vis"]] = 0.0
-    raw_b = raw_a.clone()
-    raw_b[0, en_idx, I["x"]] += 450.0
-    raw_b[0, en_idx, I["z"]] -= 300.0
-    raw_b[0, en_idx, I["hp"]] = 0.1
+    raw_a = TR.Seer(P).raw(st_a)[:1]
+    raw_b = TR.Seer(P).raw(st_b)[:1]
+    card = UT.cards(st_a, "cpu")[:1].float()
+    sd = torch.ones(1, dtype=torch.long)
 
     bb = RB.RelEntityBackbone().eval()
     with torch.no_grad():
-        oa = bb(raw_a, card, sd, bounds=st.bounds)
-        ob = bb(raw_b, card, sd, bounds=st.bounds)
+        oa = bb(raw_a, card, sd, bounds=st_a.bounds)
+        ob = bb(raw_b, card, sd, bounds=st_b.bounds)
     assert torch.equal(oa["mask"], ob["mask"])
     assert not bool(oa["mask"][0, en_idx])
     assert float((oa["node"] - ob["node"]).abs().max()) == 0.0

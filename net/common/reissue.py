@@ -30,6 +30,13 @@ def _angle(a, b):
     return (torch.remainder(a - b + 180.0, 360.0) - 180.0).abs()
 
 
+def _field(order, name):
+    v = getattr(order, name)
+    if v is None and name == "hold_fire":
+        return torch.zeros_like(order.run, dtype=torch.bool)
+    return v
+
+
 def differs(new, old, move_m=MOVE_M, face_deg=FACE_DEG, width_m=WIDTH_M):
     """[B, N] bool: the order new is another order to the game than old (module doc); new KEEP: False; old KEEP (none
     sent yet): any order is new."""
@@ -41,7 +48,8 @@ def differs(new, old, move_m=MOVE_M, face_deg=FACE_DEG, width_m=WIDTH_M):
     turned = (k != O.ATTACK) & (f >= 0) & ((f0 < 0) | (_angle(f, f0) >= face_deg))
     w, w0 = new.width, old.width
     wide = (k != O.ATTACK) & (w >= 0) & ((w0 < 0) | ((w - w0).abs() >= width_m))
-    return (k != O.KEEP) & ((k0 == O.KEEP) | (k != k0) | target | moved | turned | wide)
+    fire = _field(new, "hold_fire").bool() != _field(old, "hold_fire").bool()
+    return (k != O.KEEP) & ((k0 == O.KEEP) | (k != k0) | target | moved | turned | wide | fire)
 
 
 class Gate:
@@ -61,11 +69,11 @@ class Gate:
         self.raw += (differs(intended, self.prev, *th) & live).float()
         self.prev = intended.clone()
         keep = intended.kind == O.KEEP
-        out = O.Orders(*(torch.where(new | keep, getattr(intended, f), getattr(self.last, f)) for f in O.FIELDS))
+        out = O.Orders(*(torch.where(new | keep, _field(intended, f), _field(self.last, f)) for f in O.FIELDS))
         # the gate caches motion only: a press (ability, cast_target) is the decision's own - an unchanged order does
         # not swallow it, a stored one is never repeated (no network sets one yet: -1 everywhere, as before)
         out.ability, out.cast_target = intended.ability.clone(), intended.cast_target.clone()
-        self.last = O.Orders(*(torch.where(new, getattr(intended, f), getattr(self.last, f)) for f in O.FIELDS))
+        self.last = O.Orders(*(torch.where(new, _field(intended, f), _field(self.last, f)) for f in O.FIELDS))
         self.last.ability.fill_(-1)
         self.last.cast_target.fill_(-1)
         self.sent += (new & live).float()

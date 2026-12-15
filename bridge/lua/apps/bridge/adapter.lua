@@ -99,6 +99,10 @@ local function in_melee(u, row)
     return row ~= nil and row.m == true
 end
 
+local function is_stop_fire(order)
+    return order ~= nil and (order.stop_fire == true or order.stop_fire == 1)
+end
+
 -- opts: army (our engine army), own / enemies = {{name, unit}}, vector(x, z) -> engine
 -- vector, rows() -> every unit's row, meta (put into every state: batch...), emit(event,
 -- fields), now_ms() (battle time since the start), model_ms() (engine time); optional
@@ -118,6 +122,8 @@ function M.start(opts)
     local stall_retries = {}
     local down_at = {}
     local reaim = {}   -- targetless decisions, independent of network target changes / ranged duty
+    local faw_off = {} -- tracks units whose fire_at_will was turned off via stop_fire
+    local sf_halted = {} -- attack stopped by stop_fire while target was in range or unit was firing
     local seen, seen_rows = {}, {}   -- the rows of the last decision, by unit name and as a list
     local fired = {}   -- the last move whose state showed the unit firing
     local used, own_by_name, unit_by_name = {}, {}, {}   -- used[name][key] = battle ms of the last use
@@ -135,9 +141,19 @@ function M.start(opts)
     end
     exchange.remove(state_file)
     exchange.remove(orders_file)
+    local function set_faw(it, enabled)
+        faw_off[it.name] = not enabled
+        if enabled then sf_halted[it.name] = nil end
+        orders.set_fire_at_will(it.uc, enabled)
+    end
+    local function stop_fire(it)
+        faw_off[it.name] = true
+        sf_halted[it.name] = true
+        orders.stop_firing(it.uc)
+    end
     for _, it in ipairs(opts.own) do
         it.uc = orders.take_control(opts.army, it.unit)
-        orders.set_fire_at_will(it.uc, true)
+        set_faw(it, true)
     end
     local skirmish_off = opts.skirmish == 'off'
     handle.skirmish_again = 0
@@ -173,7 +189,7 @@ function M.start(opts)
     local function free_fire(it, target, action)
         local d = duty[it.name]
         orders.halt(it.uc)
-        orders.set_fire_at_will(it.uc, true)
+        set_faw(it, true)
         d.free, d.free_for, d.idle = true, 0, 0
         handle.released = handle.released + 1
         opts.emit('nn_duty', {t = opts.now_ms(), u = it.name, action = action, tg = target})
@@ -188,14 +204,41 @@ function M.start(opts)
         return services.on_target(seen[it.name], seen[target], recent(it.name))
     end
 
+    local function target_in_range(it, target)
+        local me, tg_row = seen[it.name], target and seen[target]
+        local range = read(function() return it.unit:missile_range() end) or 0
+        return me ~= nil and tg_row ~= nil and tg_row.v ~= false and range > 0
+            and value.finite(me.x) and value.finite(me.z)
+            and value.finite(tg_row.x) and value.finite(tg_row.z)
+            and math.sqrt((me.x - tg_row.x) ^ 2 + (me.z - tg_row.z) ^ 2) <= range
+    end
+
+    local function shooter_must_halt(it, target)
+        local me = seen[it.name]
+        return (me ~= nil and me.fire == true)
+            or (target ~= nil and (on_target(it, target) or target_in_range(it, target)))
+    end
+
     -- A shooter takes `target` (an enemy's name): nothing when it is firing at it already (the
     -- engine's aim stands for the order: duty.engine), as fire at will when it stands in melee within
     -- range (services.fire_freely), else as an explicit target. Its duty table goes on.
-    local function aim(it, target, run)
+    local function aim(it, target, run, sf)
         local enemy = enemy_by_name[target]
         if not enemy then return 'unknown_target' end
+        if sf then
+            duty[it.name] = nil
+            if shooter_must_halt(it, target) then
+                stop_fire(it)
+            else
+                sf_halted[it.name] = nil
+                orders.attack_ranged(it.uc, enemy.unit, run, false)
+                faw_off[it.name] = true
+            end
+            return 'given'
+        end
         duty[it.name] = duty[it.name] or {}
         if on_target(it, target) then
+            if faw_off[it.name] then set_faw(it, true) end
             local d = duty[it.name]
             d.free, d.free_for, d.engine = false, 0, target
             handle.aims_kept = handle.aims_kept + 1
@@ -208,6 +251,7 @@ function M.start(opts)
             local d = duty[it.name]
             if not d.free and services.firing(seen[it.name], recent(it.name)) then
                 -- shooting standing already: fire at will is what it does (a halt would restart its aim)
+                if faw_off[it.name] then set_faw(it, true) end
                 d.free, d.free_for, d.idle = true, 0, 0
                 handle.aims_kept = handle.aims_kept + 1
                 opts.emit('nn_duty', {t = opts.now_ms(), u = it.name, action = 'free_kept', tg = target})
@@ -216,6 +260,7 @@ function M.start(opts)
             if not d.free then free_fire(it, target, 'free') end
         else
             orders.attack_ranged(it.uc, enemy.unit, run, true)
+            faw_off[it.name] = false
             duty[it.name].free, duty[it.name].free_for = false, 0
         end
         return 'given'
@@ -253,7 +298,7 @@ function M.start(opts)
         end
         width = width or read(function() return u:ordered_width() end)
         if not (value.finite(face) and value.finite(width)) then return false end
-        orders.set_fire_at_will(it.uc, true)
+        set_faw(it, not is_stop_fire(order))
         orders.move_formation(it.uc, pos, face, width, order.kind == 'withdraw' or order.run)
         opts.emit('nn_formation', {t = opts.now_ms(), u = it.name, k = order.kind, face = order.face,
             width = order.width})
@@ -262,14 +307,12 @@ function M.start(opts)
 
     local function give(it, order, plain_move)
         local uc = it.uc
-        if order.kind ~= 'attack' and order.kind ~= 'hold' then reaim[it.name] = nil end
+        local sf = is_stop_fire(order)
+        sf_halted[it.name] = nil
+        if sf or (order.kind ~= 'attack' and order.kind ~= 'hold') then reaim[it.name] = nil end
         if order.kind ~= 'attack' then duty[it.name] = nil end
         guard[it.name] = nil
         stall[it.name] = nil
-        if order.kind == 'hold' and order.stop_fire then
-            orders.stop_firing(uc)
-            return 'given'
-        end
         -- Guard against 180-deg backward spin on HOLD(face=...) without width:
         -- calling move_formation(u:position(), face) on a moving unit (which already stepped past u:position())
         -- spins it 180 deg backwards to walk back 3m; calling it when already facing within +-25 deg is churn.
@@ -293,9 +336,14 @@ function M.start(opts)
             end
         end
         if not plain_move and not skip_hold_form and (order.face or order.width) and order.kind ~= 'attack' and formation(it, order) then
-            -- a held shooter is aimed as under any hold (not under the chain: the companion aims it)
-            if order.kind == 'hold' and not handle.chain then guard[it.name] = {} end
+            -- a held shooter is aimed as under any hold (not under the chain or stop_fire)
+            if order.kind == 'hold' and not handle.chain and not sf then guard[it.name] = {} end
             return 'given'
+        end
+        if order.kind == 'hold' and sf then
+            stop_fire(it)
+            local deferred_sf = defer_hold_face and {kind = 'hold', run = false, stop_fire = true} or nil
+            return 'given', deferred_sf
         end
         local deferred = defer_hold_face and {kind = 'hold', run = false} or nil
         if order.kind == 'hold' and handle.chain then
@@ -311,17 +359,18 @@ function M.start(opts)
             local on_down = (tg_row ~= nil and services.down(tg_row))
                 or (prev_row ~= nil and services.down(prev_row))
             if shooter(it.unit) and not on_down and services.firing(me, recent(it.name)) then
-                orders.set_fire_at_will(uc, true)
+                set_faw(it, true)
                 return 'kept', deferred
             end
             orders.halt(uc)
-            orders.set_fire_at_will(uc, true)
+            set_faw(it, true)
         elseif order.kind == 'hold' then
             -- A shooter firing at the unit it would be aimed at under hold goes on (no halt).
             local me = seen[it.name]
             local tg = me and me.t
             if shooter(it.unit) and type(tg) == 'string' and on_target(it, tg)
                 and services.hold_target(me, seen_rows, read(function() return it.unit:missile_range() end), tg) == tg then
+                if faw_off[it.name] then set_faw(it, true) end
                 guard[it.name] = {pick = tg}
                 duty[it.name] = {engine = tg}
                 handle.aims_kept = handle.aims_kept + 1
@@ -329,24 +378,23 @@ function M.start(opts)
                 return 'kept', deferred
             end
             orders.halt(uc)
-            orders.set_fire_at_will(uc, true)
+            set_faw(it, true)
             guard[it.name] = {}       -- a held shooter is aimed by watch_shooters (services.hold_target)
         elseif order.kind == 'move' or order.kind == 'withdraw' then
-            orders.set_fire_at_will(uc, not order.stop_fire)
+            set_faw(it, not sf)
             orders.move(uc, opts.vector(order.x, order.z), order.kind == 'withdraw' or order.run)
         else
             local enemy = enemy_by_name[order.target]
             if not enemy then return 'unknown_target' end
             if shooter(it.unit) then
-                return aim(it, order.target, order.run)
+                return aim(it, order.target, order.run, sf)
             else
                 duty[it.name] = nil
                 if handle.chain and empty_shooter(it.unit) and not in_melee(it.unit, seen[it.name]) then
                     orders.halt(uc)
-                    orders.set_fire_at_will(uc, true)
+                    set_faw(it, not sf)
                 else
-                    -- at a run or a walk as the order says (the simulator's attack keeps its run flag; before, always
-                    -- at a run - unseen while neither the network nor ai_like gave a walking attack, sim/evidence/audit_orders)
+                    if sf or faw_off[it.name] then set_faw(it, not sf) end
                     orders.attack_melee(uc, enemy.unit, order.run ~= true)
                     if empty_shooter(it.unit) then
                         handle.empty_melees = handle.empty_melees + 1
@@ -404,7 +452,9 @@ function M.start(opts)
     local function stand_free(it)
         duty[it.name] = nil
         orders.halt(it.uc)
-        orders.set_fire_at_will(it.uc, true)
+        if not faw_off[it.name] and not is_stop_fire(current[it.name]) then
+            set_faw(it, true)
+        end
     end
 
     -- A held shooter: aimed at the simulator's target (services.hold_target, event nn_hold), under
@@ -416,6 +466,7 @@ function M.start(opts)
                 g.pick = nil
                 stand_free(it)
             end
+            if g.reaim_only then guard[it.name] = nil end
             return
         end
         local check = services.hold_guard(g, me, g.pick ~= nil)
@@ -425,6 +476,42 @@ function M.start(opts)
             g.pick = nil
             stand_free(it)
             handle.hold_halts = handle.hold_halts + 1
+            if g.reaim_only then guard[it.name] = nil end
+            return
+        end
+        if g.reaim_only then
+            -- Chain-mode recovery guard: stop walking/dead/shattered/hidden reaim target without auto-picking new hold targets.
+            local tg_row = g.pick and seen[g.pick]
+            local gone = not tg_row
+                or (type(tg_row.men) == 'number' and tg_row.men <= 0)
+                or tg_row.s == true
+                or tg_row.v == false
+            local drop_rout = false
+            if not gone and tg_row.r == true and me then
+                -- Match services.reaim_target: keep a live routing target unless a standing enemy is in range & arc.
+                local range = read(function() return it.unit:missile_range() end) or 0
+                if range > 0 and value.finite(me.x) and value.finite(me.z) and value.finite(me.b) then
+                    local rad_b = me.b
+                    for _, row in ipairs(rows or {}) do
+                        if row.side ~= me.side and (row.men or 0) > 0 and row.s ~= true and row.r ~= true and row.v ~= false
+                            and value.finite(row.x) and value.finite(row.z) then
+                            local d = math.sqrt((me.x - row.x) ^ 2 + (me.z - row.z) ^ 2)
+                            if d <= range then
+                                local brg = math.deg((math.atan2 or math.atan)(row.x - me.x, row.z - me.z)) % 360
+                                if math.abs((brg - rad_b + 180) % 360 - 180) <= services.REAIM_ARC_DEG then
+                                    drop_rout = true
+                                    break
+                                end
+                            end
+                        end
+                    end
+                end
+            end
+            if gone or drop_rout then
+                g.pick = nil
+                stand_free(it)
+                guard[it.name] = nil
+            end
             return
         end
         local range = read(function() return it.unit:missile_range() end)
@@ -461,7 +548,7 @@ function M.start(opts)
             reaim[it.name] = nil
             return false
         end
-        if order.stop_fire then
+        if is_stop_fire(order) then
             reaim[it.name] = nil
             return false
         end
@@ -479,8 +566,11 @@ function M.start(opts)
         -- Deliberately bypass aim/fire_freely: halt + free fire can leave no engine target
         -- indefinitely. attack_unit supplies a target for the engine to turn toward and shoot.
         orders.attack_ranged(it.uc, enemy.unit, order.kind == 'attack' and order.run, true)
+        faw_off[it.name] = false
         duty[it.name] = {}
-        if order.kind == 'hold' and not handle.chain then guard[it.name] = {pick = target} end
+        if order.kind == 'hold' then
+            guard[it.name] = handle.chain and {pick = target, reaim_only = true} or {pick = target}
+        end
         handle.reaims = handle.reaims + 1
         opts.emit('nn_reaim', {t = opts.now_ms(), u = it.name, k = order.kind, tg = target})
         return true
@@ -502,9 +592,18 @@ function M.start(opts)
                 end
             elseif recover_target(it, order, rows) then
                 -- Recovery takes precedence over free-fire duty and the held walk cooldown.
-            elseif d and order and order.kind == 'attack' and drifted(it, d, order.target) then
+            elseif order and is_stop_fire(order) and shooter(it.unit) then
+                if order.kind == 'attack' and shooter_must_halt(it, order.target) then
+                    stop_fire(it)
+                    duty[it.name] = nil
+                elseif order.kind ~= 'move' and order.kind ~= 'withdraw' and (seen[it.name] and seen[it.name].fire == true) then
+                    stop_fire(it)
+                    duty[it.name] = nil
+                    guard[it.name] = nil
+                end
+            elseif not is_stop_fire(order) and not faw_off[it.name] and d and order and order.kind == 'attack' and drifted(it, d, order.target) then
                 give(it, order)
-            elseif d and order and order.kind == 'attack' then
+            elseif not is_stop_fire(order) and not faw_off[it.name] and d and order and order.kind == 'attack' then
                 local action = services.missile_duty(d, seen[it.name], seen[order.target], release_after())
                 if action == 'release' then
                     free_fire(it, order.target, 'release')
@@ -513,7 +612,7 @@ function M.start(opts)
                     opts.emit('nn_duty', {t = opts.now_ms(), u = it.name, action = action, tg = order.target})
                     give(it, order)
                 end
-            elseif g and order and order.kind == 'hold' then
+            elseif not is_stop_fire(order) and not faw_off[it.name] and g and order and order.kind == 'hold' then
                 watch_hold(it, g, rows)
             end
             -- An attack (not a shooter's: its duty above) or a move the engine dropped: given again
@@ -561,13 +660,20 @@ function M.start(opts)
     end
 
     -- A unit that rallied goes on with the order it had when it broke, as in the simulator (an
-    -- attack on a target that is gone holds: the simulator turns it to HOLD).
+    -- attack on a target that is gone, shattered, or hidden holds: the simulator turns it to HOLD).
     local function rally(it)
         local order = lost[it.name]
         lost[it.name] = nil
         if order.kind == 'attack' then
             local enemy = enemy_by_name[order.target]
-            if not enemy or (read(function() return enemy.unit:number_of_men_alive() end) or 0) <= 0 then
+            local tg_row = seen[order.target]
+            local dead = not enemy
+                or (read(function() return enemy.unit:number_of_men_alive() end) or 0) <= 0
+                or read(function() return enemy.unit:is_shattered() end) == true
+                or (tg_row ~= nil and ((type(tg_row.men) == 'number' and tg_row.men <= 0) or tg_row.s == true))
+            local hidden = (tg_row ~= nil and tg_row.v == false)
+                or read(function() return enemy.unit:is_hidden() end) == true
+            if dead or hidden then
                 order = {kind = 'hold', run = false}
             end
         end
@@ -587,6 +693,7 @@ function M.start(opts)
                 current[it.name], duty[it.name], guard[it.name], stall[it.name] = nil, nil, nil, nil
                 stall_retries[it.name] = nil
                 reaim[it.name] = nil
+                sf_halted[it.name] = nil
             elseif lost[it.name] and not current[it.name] then
                 rally(it)
             end
@@ -649,7 +756,38 @@ function M.start(opts)
             -- down in the state answered (the network's HOLD is a filler), or down now: no order
             local up = standing(it.unit) and not (down_at[it.name] and doc.move <= down_at[it.name])
             if order and order.kind == 'keep' then
-                -- The order in force goes on; a unit without one stands as it was taken.
+                -- The order in force goes on; sync FAW with this step's stop_fire (1-step hold_fire parity with sim).
+                if up then
+                    local want_off = is_stop_fire(order)
+                    local cur = current[it.name]
+                    local cur_off = (faw_off[it.name] == true) or is_stop_fire(cur)
+                    if want_off then
+                        duty[it.name] = nil
+                        guard[it.name] = nil
+                        reaim[it.name] = nil
+                    end
+                    if want_off and not cur_off then
+                        if cur and (cur.kind == 'move' or cur.kind == 'withdraw') then
+                            set_faw(it, false)
+                        else
+                            stop_fire(it)
+                        end
+                        if cur then cur.stop_fire = true end
+                    elseif want_off and cur_off then
+                        local cur_tg = cur and cur.kind == 'attack' and cur.target or nil
+                        if (not cur or (cur.kind ~= 'move' and cur.kind ~= 'withdraw')) and shooter_must_halt(it, cur_tg) then
+                            stop_fire(it)
+                        elseif cur and cur.kind == 'attack' and sf_halted[it.name] then
+                            give(it, cur)
+                        end
+                    elseif not want_off and cur_off then
+                        set_faw(it, true)
+                        if cur then cur.stop_fire = false end
+                        if cur and cur.kind == 'hold' and not handle.chain and not guard[it.name] then
+                            guard[it.name] = {}
+                        end
+                    end
+                end
                 row.keeps = row.keeps + 1
             elseif order and not up then
                 row.skipped = row.skipped + 1
@@ -661,6 +799,29 @@ function M.start(opts)
                 row.orders[#row.orders + 1] = {u = it.name, k = order.kind, x = order.x, z = order.z,
                     tg = order.target, run = order.run, status = status}
             elseif order then
+                if up and is_stop_fire(order) then
+                    if order.kind == 'attack' then
+                        if shooter_must_halt(it, order.target) then
+                            stop_fire(it)
+                            duty[it.name] = nil
+                            reaim[it.name] = nil
+                        elseif sf_halted[it.name] then
+                            local status, stored = give(it, order)
+                            if status ~= 'unknown_target' then current[it.name], lost[it.name] = stored or order, nil end
+                            if status ~= 'kept' then handle.given = handle.given + 1 end
+                            row.orders[#row.orders + 1] = {u = it.name, k = order.kind, x = order.x, z = order.z,
+                                tg = order.target, run = order.run, status = status}
+                        end
+                    elseif order.kind ~= 'move' and order.kind ~= 'withdraw' and (seen[it.name] and seen[it.name].fire == true) then
+                        stop_fire(it)
+                        duty[it.name] = nil
+                        guard[it.name] = nil
+                        reaim[it.name] = nil
+                    end
+                elseif up and not is_stop_fire(order) and faw_off[it.name] then
+                    set_faw(it, true)
+                    if current[it.name] then current[it.name].stop_fire = false end
+                end
                 row.kept = row.kept + 1
             end
         end

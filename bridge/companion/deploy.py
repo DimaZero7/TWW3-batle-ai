@@ -1136,12 +1136,13 @@ class StrategistS3:
                     # Compute actual per-unit depth via geometry.dims (matching sim) instead of hardcoded 6m!
                     depth_by_name = {}
                     try:
-                        st_d, _, _ = state_with(laid, places, self.P, self.device)
+                        st_d, _, index_d = state_with(laid, places, self.P, self.device)
                         sp_d = self.P.sim["formation"]["spacing_m"]
                         _, dep_d = geometry.dims(st_d.u, sp_d)
                         for idx_u, u_d in enumerate(laid["units"]):
-                            if idx_u < dep_d.shape[1]:
-                                depth_by_name[u_d["n"]] = float(dep_d[0, idx_u].item())
+                            slot_u = index_d[idx_u]
+                            if slot_u < dep_d.shape[1]:
+                                depth_by_name[u_d["n"]] = float(dep_d[0, slot_u].item())
                     except Exception:
                         pass
                     for nm, (px, pz, pb, pw) in places.items():

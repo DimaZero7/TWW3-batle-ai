@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import os
 import time
+import warnings
 from typing import Any, Dict, List, Optional
 
 import torch
@@ -18,7 +19,7 @@ from bridge.companion import exchange
 from bridge.companion import tactic_input as TI
 from bridge.companion import unit_input as UI
 from bridge.companion.chain import GameUnits
-from bridge.companion.tactic_chain import _frame0
+from bridge.companion.tactic_chain import DOC_EVERY_S, DOC_MAX_S, DUMP_TICKS, _frame0
 from net.operative import cfg as ocfg
 from net.operative import env as OEN
 from net.operative import frame as FR
@@ -28,6 +29,7 @@ from net.operative import inputs as OIN
 from net.operative import nav as NAV
 from net.operative import net as ONN
 from net.tactic import cfg as tcfg
+from net.tactic import decide as DC
 from net.tactic import parcel as PC
 from net.tactic import raw as TR
 from net.tactic import side as TS
@@ -62,8 +64,20 @@ class HybridChain:
         rel_backbone=None,
         rel_mix: float = 0.0,
         widen_shooter_lord_targets: bool = True,
+        dump_ticks: int = DUMP_TICKS,
     ):
         assert own == 1, "HybridChain commands side 1"
+        lord_script_env = os.environ.get("BAI_LORD_SCRIPT")
+        if lord_script_env:
+            warnings.warn(
+                f"HybridChain ignores BAI_LORD_SCRIPT={lord_script_env!r}: LordScript is not wired into HybridChain.",
+                RuntimeWarning,
+                stacklevel=2,
+            )
+            print(
+                f"[HYBRID_CHAIN][WARN] BAI_LORD_SCRIPT={lord_script_env!r} is set but ignored by HybridChain",
+                flush=True,
+            )
         self.seer = TI.TacticSeer(map_root, device, own, params, allow_flat)
         self.P = self.seer.P
         self.bounds = self.P.map_half
@@ -72,6 +86,7 @@ class HybridChain:
         self.rel_backbone = rel_backbone
         self.rel_mix = float(rel_mix)
         self.widen_shooter_lord_targets = bool(widen_shooter_lord_targets)
+        self.dump_ticks = int(dump_ticks)
         self.op_greedy = bool(op_greedy)
         self.tac_greedy = bool(tac_greedy)
         self.plans = plans if plans is not None else {}
@@ -84,6 +99,8 @@ class HybridChain:
         self.t_every = int(tcfg()["decide_s"])
         self.G = int(ocfg()["groups"])
         self.batch = None
+        self.parked = False
+        self.lords = None
         self.times: Dict[str, float] = {}
         self.stats: Dict[str, Any] = {}
         self.last_extra: Optional[Dict[str, Any]] = None
@@ -147,9 +164,13 @@ class HybridChain:
         self.engine.apply_operative(
             self.groups, self.groups.on.clone(), torch.zeros_like(self.groups.on), r, card=self.card,
         )
+        if self.check:
+            self.engine.record_audit(r, OEN.field_dict(self.axes, None), is_t0=True)
         side_n = r[..., TR.I["side"]].round().long() == self.own
         by_name = torch.tensor([[n.endswith("_lord") for n in self.names]], device=dev) & side_n
         lords = (side_n & (self.card[..., TS.LORD_CARD] > 0.5)) | by_name
+        self.lords = lords
+        self.parked = (doc.get("lords") == "park")
 
         self.units = GameUnits(
             r[..., :TR.BASE], self.keys, self.card, self.P,
@@ -161,8 +182,11 @@ class HybridChain:
 
         self.next_op: Optional[float] = None
         self.next_tac: Optional[float] = None
+        self.audit_errors: int = int(self.engine.audit_errors)
+        self.audit_issues: List[Dict[str, Any]] = list(self.engine.audit_issues)
         self.stats = {
             "parcels": 0, "parcel_errors": 0, "errors": [],
+            "audit_errors": self.audit_errors, "audit_issues": list(self.audit_issues),
             "op_decisions": 0, "op_reforms": 0.0, "op_moves": 0.0,
             "tactic_ticks": 0, "unit_seconds": 0,
         }
@@ -172,6 +196,8 @@ class HybridChain:
         for k in range(g.G):
             if not bool(g.on[0, k]):
                 continue
+            vi = int(g.verb[0, k])
+            verb_name = DC.VERBS[vi] if 0 <= vi < len(DC.VERBS) else str(vi)
             out.append({
                 "g": k,
                 "units": [n for i, n in enumerate(self.names) if int(g.member[0, i]) == k],
@@ -180,7 +206,8 @@ class HybridChain:
                 "cz": round(float(g.cz[0, k]), 1),
                 "heading": round(float(g.heading[0, k]), 1),
                 "line": bool(g.line[0, k]),
-                "verb": int(g.verb[0, k]),
+                "verb": verb_name,
+                "verb_id": vi,
                 "task": bool(task[0, k]),
                 "moved": bool(moved[0, k]),
                 "reformed": bool(reformed[0, k]),
@@ -197,9 +224,13 @@ class HybridChain:
             self.start(doc, r)
 
         sec = round(float(doc.get("t", 0.0)) / 1000.0)
+        if self.next_op is None:
+            self.next_op = float(sec)
+        if self.next_tac is None:
+            self.next_tac = float(sec)
         op_desc = None
         op_ms = 0.0
-        if self.next_op is None or sec >= self.next_op:
+        if sec >= self.next_op:
             t0 = time.perf_counter()
             # Live autonomy: if we are the battle attacker and started in `hold` (e.g. ranged poke),
             # automatically switch to `destroy` if enemy refuses to advance and stays undamaged past 45s!
@@ -248,27 +279,66 @@ class HybridChain:
                 self.stats["parcel_errors"] += len(bad)
                 if bad and len(self.stats["errors"]) < 5:
                     self.stats["errors"].append(bad[0])
+            if self.check:
+                self.engine.record_audit(r, OEN.field_dict(self.axes, None), is_t0=False)
+                self.audit_errors = int(self.engine.audit_errors)
+                self.audit_issues = list(self.engine.audit_issues)
+                self.stats["audit_errors"] = self.audit_errors
+                self.stats["audit_issues"] = self.audit_issues
             self.groups = new
             self.stats["op_decisions"] += int(live.sum())
             self.stats["op_reforms"] += float((o["reformed"] & live[:, None]).sum())
             self.stats["op_moves"] += float((task & o["moved"]).sum())
             op_desc = self._describe_groups(new, task, o["moved"], o["reformed"])
-            self.next_op = float(sec + self.every)
+            while self.next_op <= sec:
+                self.next_op += float(self.every)
             op_ms = (time.perf_counter() - t0) * 1000.0
 
         tac_ms = 0.0
-        if self.next_tac is None or sec >= self.next_tac:
+        tac_dump = None
+        if sec >= self.next_tac:
             t0 = time.perf_counter()
+            prev_view = self.engine.tac.view
+            prev_view_ranged = self.engine.tac.view_ranged
+            prev_view_lord = getattr(self.engine.tac, "view_lord", None)
             self.engine.tick_tactic(r, self.card, self.bounds, now=float(sec))
             self.units.write(self.engine.tac)
             self.stats["tactic_ticks"] += 1
-            self.next_tac = float(sec + self.t_every)
+            while self.next_tac <= sec:
+                self.next_tac += float(self.t_every)
+            if self.stats["tactic_ticks"] <= self.dump_ticks:
+                cur_view = self.engine.tac.view
+                cur_view_ranged = self.engine.tac.view_ranged
+                cur_view_lord = getattr(self.engine.tac, "view_lord", None)
+                if cur_view is not prev_view:
+                    v_rec = cur_view
+                elif cur_view_ranged is not prev_view_ranged:
+                    v_rec = cur_view_ranged
+                elif cur_view_lord is not prev_view_lord:
+                    v_rec = cur_view_lord
+                else:
+                    v_rec = None
+                v_obj = v_rec.get("view") if isinstance(v_rec, dict) else None
+                rr = getattr(v_obj, "rr", None)
+                if not (isinstance(rr, dict) and "rows" in rr):
+                    rr = getattr(v_obj, "inp", None)
+                if isinstance(rr, dict) and "rows" in rr:
+                    tac_dump = {"rows": rr["rows"].detach().cpu().tolist()}
+                    if rr.get("mask") is not None:
+                        tac_dump["mask"] = rr["mask"].detach().cpu().bool().tolist()
             tac_ms = (time.perf_counter() - t0) * 1000.0
 
         t0 = time.perf_counter()
         raw_u = r[..., :TR.BASE].clone()
         raw_u[..., V.I["leash"]] = 0.0
         u = self.units
+        slot_idx = {n: i for i, n in enumerate(self.names)}
+        aim_t = torch.tensor(
+            [[slot_idx.get(u_row.get("t"), -1) if u_row.get("t") else -1 for u_row in doc["units"]]],
+            dtype=torch.long,
+            device=self.device,
+        )
+        u.refresh(raw_u, aim_tgt=aim_t)
         own = u.setup.own
         ar = {k: u.area[k] for k in ("x", "z", "b", "front", "depth")}
         inside = Dc.signed_dist(raw_u[..., V.I["x"]], raw_u[..., V.I["z"]], ar) >= 0
@@ -285,13 +355,27 @@ class HybridChain:
         given = own & (out.kind != O.KEEP)
         u.order_kind = torch.where(given, out.kind, u.order_kind)
         u.order_target = torch.where(given, out.target, u.order_target)
+        u.setup.st.u["order_kind"], u.setup.st.u["order_target"] = u.order_kind, u.order_target
         col = lambda f: getattr(out, f)[0].cpu().numpy()  # noqa: E731
-        side_l = [int(u["side"]) for u in doc["units"]]
+        side_l = [int(u_row["side"]) for u_row in doc["units"]]
         hf = None if out.hold_fire is None else out.hold_fire[0].cpu().numpy()
         orders = exchange.orders_list(
             self.names, side_l, col("kind"), col("x"), col("z"), col("target"), col("run"),
             own=self.own, face=col("face"), width=col("width"), hold_fire=hf,
         )
+        I = V.I
+        shattered = [bool(u_row.get("s")) for u_row in doc["units"]]
+        ctrl = {
+            n for i, n in enumerate(self.names)
+            if side_l[i] == self.own
+            and float(raw_u[0, i, I["alive"]]) > 0
+            and not float(raw_u[0, i, I["r"]]) > 0
+            and not shattered[i]
+            and not (self.parked and self.lords is not None and bool(self.lords[0, i]))
+        }
+        for x in orders:
+            if x["unit"] not in ctrl:
+                x["out"] = True
         self.stats["unit_seconds"] += 1
         unit_ms = (time.perf_counter() - t0) * 1000.0
 
@@ -302,14 +386,28 @@ class HybridChain:
             "tac_ms": round(tac_ms, 2),
             "unit_ms": round(unit_ms, 2),
         }
-        ins_map = {n: bool(inside[0, i]) for i, n in enumerate(self.names) if bool(self.units.setup.own[0, i])}
-        self.last_extra = {
+        own0 = self.units.setup.own[0]
+        a_u = self.units.area
+        areas_map = {
+            n: [round(float(a_u[k][0, i]), 1) for k in ("x", "z", "b", "front", "depth")]
+            for i, n in enumerate(self.names) if bool(own0[i])
+        }
+        ins_map = {n: bool(inside[0, i]) for i, n in enumerate(self.names) if bool(own0[i])}
+        extra: Dict[str, Any] = {
             "sec": int(sec),
             "ms": self.times,
+            "areas": areas_map,
             "inside": ins_map,
             "operative": op_desc,
             "n_groups": int(self.groups.on[0].sum().item()),
         }
+        if self.stats["tactic_ticks"] <= self.dump_ticks or (
+            self.dump_ticks > 0 and sec <= DOC_MAX_S and sec % DOC_EVERY_S == 0
+        ):
+            extra["doc"] = doc
+        if tac_dump is not None:
+            extra["dump"] = tac_dump
+        self.last_extra = extra
         return orders, think_ms, []
 
     def log_extra(self):

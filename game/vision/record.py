@@ -135,37 +135,73 @@ def load(run):
     if "units" not in m and "lanes" in m:
         return _probe(R, m)
     keys = {u["script_name"]: u["key"] for s in ("own", "enemy") for u in m["units"][s]}
-    frames, ts, winner = [], [], None
+    frames, ts, winner, ev_batch = [], [], None, None
+    ev_rows = []
     for line in (R / "events.jsonl").open(encoding="utf-8", errors="ignore"):
         if '"nn_sample"' not in line and '"nn_final"' not in line and '"result"' not in line:
             continue
         d = json.loads(line)
-        if d.get("event") == "result":
-            winner = d.get("winner")
+        if d.get("event") not in ("nn_sample", "nn_final", "result"):
             continue
-        if d.get("event") not in ("nn_sample", "nn_final"):
-            continue
-        sec = round(d["t"] / 1000)
-        if ts and sec <= ts[-1]:
-            if d["event"] == "nn_final":                 # the last state replaces the same second's sample
-                frames[-1] = {u["n"]: u for u in d["units"]}
-            continue
-        frames.append({u["n"]: u for u in d["units"]})
-        ts.append(sec)
+        ev_rows.append(d)
+        if d.get("event") in ("nn_sample", "nn_final") and d.get("batch") is not None:
+            ev_batch = d.get("batch")
     groups, inside, orders_sent, op_notes, plan = [], {}, [], [], None
+    comp_rows, target_batch = [], ev_batch
     comp = R / "companion.jsonl"
     if comp.exists():
         for line in comp.open(encoding="utf-8", errors="ignore"):
             if '"chain"' not in line and '"deploy"' not in line:
                 continue
-            row = json.loads(line)
+            comp_rows.append(json.loads(line))
+        if target_batch is None:
+            chain_batches = [r.get("batch") for r in comp_rows if isinstance(r.get("chain"), dict) and r.get("batch") is not None]
+            if chain_batches:
+                target_batch = chain_batches[-1]
+            else:
+                all_batches = [r.get("batch") for r in comp_rows if r.get("batch") is not None]
+                if all_batches:
+                    target_batch = all_batches[-1]
+    distinct_ev_batches = {d.get("batch") for d in ev_rows if d.get("batch") is not None}
+    cur_ev_batch = None
+    for d in ev_rows:
+        ev_t = d.get("event")
+        if ev_t in ("nn_sample", "nn_final") and d.get("batch") is not None:
+            cur_ev_batch = d.get("batch")
+        if ev_t == "result":
+            rb = d.get("batch") if d.get("batch") is not None else cur_ev_batch
+            if target_batch is not None and rb is not None and rb != target_batch:
+                continue
+            winner = d.get("winner")
+            continue
+        db = d.get("batch")
+        if target_batch is not None:
+            if db is not None and db != target_batch:
+                continue
+            if db is None and len(distinct_ev_batches) > 1:
+                continue
+        sec = round(d["t"] / 1000)
+        if ts and sec <= ts[-1]:
+            if ev_t == "nn_final":                 # the last state replaces the same second's sample
+                frames[-1] = {u["n"]: u for u in d["units"]}
+            continue
+        frames.append({u["n"]: u for u in d["units"]})
+        ts.append(sec)
+    if comp_rows:
+        distinct_batches = {r.get("batch") for r in comp_rows if r.get("batch") is not None}
+        for row in comp_rows:
+            rb = row.get("batch")
+            if target_batch is not None:
+                if rb is not None and rb != target_batch:
+                    continue
+                if rb is None and (ev_batch is not None or len(distinct_batches) > 1):
+                    continue
             if row.get("event") == "deploy":
-                if plan is None:
-                    bp = row.get("battle_plan")
-                    if isinstance(bp, dict):
-                        plan = bp
-                    elif row.get("plan_name"):
-                        plan = {"plan_name": row.get("plan_name"), "crest_xy": row.get("crest_xy")}
+                bp = row.get("battle_plan")
+                if isinstance(bp, dict):
+                    plan = bp
+                elif row.get("plan_name"):
+                    plan = {"plan_name": row.get("plan_name"), "crest_xy": row.get("crest_xy")}
                 continue
             c = row.get("chain")
             if not isinstance(c, dict):      # a companion row that only names the chain (a string)
@@ -176,7 +212,7 @@ def load(run):
             if c.get("inside"):
                 inside[sec] = c["inside"]
             if sec is not None and row.get("orders"):
-                orders_sent.extend((sec, o) for o in row["orders"])
+                orders_sent.extend((sec, o) for o in row["orders"] if isinstance(o, dict) and not o.get("out"))
             if c.get("op"):
                 op_notes.extend(c["op"])
             st = c.get("start")

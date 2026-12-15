@@ -151,7 +151,18 @@ def strategist_to_groups(
             fn = max(math.hypot(fx, fz), 1e-6)
             fx, fz = fx / fn, fz / fn
         else:
-            fx, fz = (1.0, 0.0) if own_side == 1 else (-1.0, 0.0)
+            # No visible enemies (vis == 0): derive forward axis from own deployed bearings (sin(b), cos(b)),
+            # falling back to direction toward map center before default E-W so N-S deployments keep intact wings.
+            bx = sum(math.sin(math.radians(float(bs[b, i]))) for i in own_sl)
+            bz = sum(math.cos(math.radians(float(bs[b, i]))) for i in own_sl)
+            bn = math.hypot(bx, bz)
+            if bn > 1e-3:
+                fx, fz = bx / bn, bz / bn
+            elif math.hypot(ox, oz) > 10.0:
+                on = math.hypot(ox, oz)
+                fx, fz = -ox / on, -oz / on
+            else:
+                fx, fz = (1.0, 0.0) if own_side == 1 else (-1.0, 0.0)
         rx, rz = fz, -fx  # right lateral axis
 
         def _lat(i: int) -> float:
@@ -330,6 +341,8 @@ class HybridTacticEngine:
         self._has_blast_card: bool = False
         self._has_direct_sh_card: bool = False
         self._blast_r_card: Optional[torch.Tensor] = None
+        self.audit_errors: int = 0
+        self.audit_issues: List[Dict[str, Any]] = []
 
     def _ensure_card_cache(self, card: torch.Tensor):
         """Cache static passport flags from `card` via strong identity ref + version (inference-mode safe)."""
@@ -364,6 +377,7 @@ class HybridTacticEngine:
         on pure-shooter & lord rows always sees all standing visible enemies to apply its trained target priority
         (enemy weapon teams / snipers and enemy lord)."""
         parcels, idx = self.tac.apply(groups, task, moved, raw)
+        self._last_pre_widen_parcels = parcels
         if card is not None:
             I = TR.I
             alive = raw[..., I["alive"]] > 0
@@ -386,6 +400,40 @@ class HybridTacticEngine:
                 fallback_r = widen & empty_or_dead & en_vis_r.any(dim=1)
                 self.tac.target[:] = torch.where(fallback_r[:, None], en_vis_r, self.tac.target)
         return parcels, idx
+
+    def audit_parcels(self, raw: torch.Tensor, field=None, *, is_t0: bool = False, pre_widen_parcels=None, near_rule: bool = True):
+        """Read-only strict diagnostic audit of ALL active tactician parcels (covers t=0, post-widen targets,
+        member==-1 orphans, and dead slots in KEEP tac.mine without mutating combat state)."""
+        pre = getattr(self, "_last_pre_widen_parcels", None) if pre_widen_parcels is None else pre_widen_parcels
+        return self.tac.audit_active(
+            raw,
+            field=field,
+            own_side=self.own_side_val,
+            pre_widen_parcel=pre,
+            is_t0=is_t0,
+            near_rule=near_rule,
+        )
+
+    def record_audit(self, raw: torch.Tensor, field=None, *, is_t0: bool = False, pre_widen_parcels=None, near_rule: bool = True):
+        """Run read-only `audit_parcels()` and accumulate diagnostic counters (`audit_errors`, `audit_issues`)
+        without mutating combat state or `parcel_errors`."""
+        if not hasattr(self, "audit_errors"):
+            self.audit_errors = 0
+        if not hasattr(self, "audit_issues"):
+            self.audit_issues = []
+        aud = self.audit_parcels(
+            raw, field=field, is_t0=is_t0, pre_widen_parcels=pre_widen_parcels, near_rule=near_rule,
+        )
+        if not aud["ok"]:
+            n_iss = int(aud["total_defects"]) + int(aud["n_dead_in_mine"]) + int(aud["n_widen_errors"])
+            self.audit_errors += max(1, n_iss)
+            if len(self.audit_issues) < 16:
+                self.audit_issues.append({
+                    k: aud[k]
+                    for k in ("is_t0", "n_parcel_error_rows", "n_orphans", "n_dead_in_mine", "n_widen_errors")
+                    if aud.get(k)
+                })
+        return aud
 
     def tick_tactic(self, raw: torch.Tensor, card: torch.Tensor, bounds, now: float, sim=None):
         """Run one 5-second tactic tick across ALL active dynamic groups with full `s4_rl_p3` role semantics."""

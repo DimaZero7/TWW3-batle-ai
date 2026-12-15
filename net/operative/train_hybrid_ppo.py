@@ -812,7 +812,7 @@ def play_hybrid_batch(
 
     stats = {
         "decisions": 0, "reforms": 0.0, "moves": 0.0, "moves_far": 0.0, "pingpongs": 0.0, "keeps": 0.0,
-        "groups_on": 0.0, "parcels": 0, "parcel_errors": 0,
+        "groups_on": 0.0, "parcels": 0, "parcel_errors": 0, "audit_errors": 0,
         "destroy_groups": 0.0, "hold_groups": 0.0, "orders_given": 0,
         "sh_overlap": 0.0, "melee_blob": 0.0, "zone_ov": 0.0,
         "grp_hist": {"1": 0, "2_3": 0, "4_6": 0, "7p": 0},
@@ -862,6 +862,9 @@ def play_hybrid_batch(
             # (identical 1:1 to WH3 HybridChain.start(), zero t=0 scramble!)
             groups = HR.strategist_to_groups(raw_t, card, G, 1, destroy, plan_dicts=batch_spec.get("plans"))
             engine.apply_operative(groups, groups.on.clone(), torch.zeros_like(groups.on), raw_t, card=card)
+            if check_parcels:
+                engine.record_audit(raw_t, OEN.field_dict(axes, None), is_t0=True)
+                stats["audit_errors"] = int(engine.audit_errors)
             if use_sp:
                 axes_en = FR.Axes.of(raw_t, side2_t, st.bounds)
                 groups_en = HR.strategist_to_groups(raw_t, card, G, 2, ~destroy)
@@ -1050,6 +1053,9 @@ def play_hybrid_batch(
                 errs = PC.check(raw_t, parcels, OEN.field_dict(axes, None))
                 stats["parcels"] += len(errs)
                 stats["parcel_errors"] += sum(1 for e in errs if e)
+            if check_parcels:
+                engine.record_audit(raw_t, OEN.field_dict(axes, None), is_t0=False)
+                stats["audit_errors"] = int(engine.audit_errors)
             groups = new
 
             if use_sp:
@@ -1266,6 +1272,7 @@ def play_hybrid_batch(
         "zone_ov": round(stats["zone_ov"] / max(n_dec, 1), 3),
         "orders_per_unit_min": round(float(units.gate.per_minute(own_mask).mean().item()), 2),
         "parcel_errors": stats["parcel_errors"],
+        "audit_errors": int(engine.audit_errors),
         "reward_mean": round(float(rew[:D].sum().item()) / B, 4),
         "ent_per_choice": round(sum(stats["ent"].values()) / max(stats["n_choices"], 1.0), 4),
         "by_opp": by_opp,
@@ -1471,6 +1478,8 @@ def update_ppo(
             opt_c.zero_grad(set_to_none=True)
             opt_a.zero_grad(set_to_none=True)
             a_did = False
+            c_did = False
+            c_bad = False
             chunk_kl_pc: List[float] = []
             chunk_kl_jt: List[float] = []
             for dv in ch_ticks:
@@ -1481,10 +1490,16 @@ def update_ppo(
                 # Critic update (sample-weighted across accumulation window)
                 v = critic(inp_d).float()
                 vl = F.mse_loss(v, ret_d)
-                (vl * w_tick).backward()
-                v_ls.append(float(vl.detach()))
-                preds.append(v.detach())
-                rets.append(ret_d)
+                if not bool(torch.isfinite(vl)):
+                    opt_c.zero_grad(set_to_none=True)
+                    c_did = False
+                    c_bad = True
+                elif not c_bad:
+                    (vl * w_tick).backward()
+                    c_did = True
+                    v_ls.append(float(vl.detach()))
+                    preds.append(v.detach())
+                    rets.append(ret_d)
 
                 if critic_only or stop_actor:
                     continue
@@ -1557,7 +1572,10 @@ def update_ppo(
                 ent_norm = (ent_sum / n_ch).mean()
 
                 loss_a = pi_loss + float(beta_kl) * kl_sch - float(ent_coef) * ent_norm
-                if not torch.isfinite(loss_a):
+                if not bool(torch.isfinite(loss_a)):
+                    opt_a.zero_grad(set_to_none=True)
+                    a_did = False
+                    stop_actor = True
                     continue
                 (loss_a * w_tick).backward()
                 a_did = True
@@ -1569,14 +1587,33 @@ def update_ppo(
                 chunk_kl_pc.append(kl_old_pc_pre)
                 chunk_kl_jt.append(kl_old_joint_true)
 
-            torch.nn.utils.clip_grad_norm_(pc, 1.0)
-            opt_c.step()
+            if c_did and not c_bad:
+                c_grads_ok = all((p.grad is None) or bool(torch.isfinite(p.grad).all()) for p in pc)
+                if c_grads_ok:
+                    c_gn = torch.nn.utils.clip_grad_norm_(pc, 1.0)
+                    if bool(torch.isfinite(c_gn)):
+                        opt_c.step()
+                    else:
+                        opt_c.zero_grad(set_to_none=True)
+                else:
+                    opt_c.zero_grad(set_to_none=True)
             if a_did and not stop_actor:
-                torch.nn.utils.clip_grad_norm_(pa, 0.8)
-                opt_a.step()
-                opt_steps += 1
-                if (chunk_kl_pc and max(chunk_kl_pc) > float(target_kl)) or (chunk_kl_jt and max(chunk_kl_jt) > 0.25):
+                a_grads_ok = all((p.grad is None) or bool(torch.isfinite(p.grad).all()) for p in pa)
+                if not a_grads_ok:
+                    opt_a.zero_grad(set_to_none=True)
+                    a_did = False
                     stop_actor = True
+                else:
+                    a_gn = torch.nn.utils.clip_grad_norm_(pa, 0.8)
+                    if not bool(torch.isfinite(a_gn)):
+                        opt_a.zero_grad(set_to_none=True)
+                        a_did = False
+                        stop_actor = True
+                    else:
+                        opt_a.step()
+                        opt_steps += 1
+                        if (chunk_kl_pc and max(chunk_kl_pc) > float(target_kl)) or (chunk_kl_jt and max(chunk_kl_jt) > 0.25):
+                            stop_actor = True
 
     ev = float(ppo.explained_variance(torch.cat(preds), torch.cat(rets))) if preds else 0.0
     _m = lambda xs: round(float(np.mean(xs)), 4) if xs else 0.0  # noqa: E731
@@ -1594,11 +1631,24 @@ def update_ppo(
     }
 
 
-def save_hybrid_ckpt(path: Path, net: ONN.OperativeNet, critic: ONN.OperativeCritic, opt_state: dict, updates: int, meta: dict):
+def save_hybrid_ckpt(
+    path: Path,
+    net: ONN.OperativeNet,
+    critic: ONN.OperativeCritic,
+    opt_state: dict,
+    updates: int,
+    meta: dict,
+    *,
+    source_ck: Optional[dict] = None,
+    rel_backbone: Any = None,
+    rel_mix: Optional[float] = None,
+    widen_shooter_lord_targets: Optional[bool] = None,
+    exported_from: Optional[Any] = None,
+):
     if "weights" in path.parts and path.parent.name in PROTECTED_OP_DIRS:
         raise ValueError(f"Refusing to overwrite protected operative weights: {path}")
     path.parent.mkdir(parents=True, exist_ok=True)
-    torch.save({
+    payload: Dict[str, Any] = {
         "kind": OC.KIND,
         "groups": int(ocfg()["groups"]),
         "net": net.state_dict(),
@@ -1606,7 +1656,197 @@ def save_hybrid_ckpt(path: Path, net: ONN.OperativeNet, critic: ONN.OperativeCri
         "opt": opt_state,
         "updates": int(updates),
         "hybrid_meta": meta,
-    }, path)
+    }
+    explicit = {
+        "rel_backbone": rel_backbone,
+        "rel_mix": rel_mix,
+        "widen_shooter_lord_targets": widen_shooter_lord_targets,
+        "exported_from": exported_from,
+    }
+    net_extra = getattr(net, "_ckpt_extra", None)
+    for k in OC.CHAMPION_EXTRA_KEYS:
+        val = explicit[k]
+        if val is None and isinstance(meta, dict) and k in meta and meta[k] is not None:
+            val = meta[k]
+        if val is None and isinstance(source_ck, dict) and k in source_ck and source_ck[k] is not None:
+            val = source_ck[k]
+        if val is None and hasattr(net, k) and getattr(net, k) is not None:
+            val = getattr(net, k)
+        if val is None and isinstance(net_extra, dict) and k in net_extra and net_extra[k] is not None:
+            val = net_extra[k]
+        if val is not None:
+            if k == "rel_backbone" and isinstance(val, torch.nn.Module):
+                val = val.state_dict()
+            payload[k] = val
+    torch.save(payload, path)
+
+
+def _raw_sim_orders_for_compare(
+    out_s,
+    names: Sequence[str],
+    side_l: Sequence[int],
+    ctrl: Optional[set] = None,
+    own: int = 1,
+) -> List[Dict[str, Any]]:
+    """Extract raw simulator `O.Orders` fields directly without `EX.orders_list()` normalization
+    (preserves `ATTACK(target=-1)` so parity mismatches cannot be masked)."""
+    from bridge.companion import exchange as EX
+    kind = out_s.kind[0].detach().cpu().numpy()
+    xs = out_s.x[0].detach().cpu().numpy()
+    zs = out_s.z[0].detach().cpu().numpy()
+    tgt = out_s.target[0].detach().cpu().numpy()
+    run = out_s.run[0].detach().cpu().numpy()
+    face = out_s.face[0].detach().cpu().numpy()
+    width = out_s.width[0].detach().cpu().numpy()
+    hf = None if out_s.hold_fire is None else out_s.hold_fire[0].detach().cpu().numpy()
+    res: List[Dict[str, Any]] = []
+    for i, nm in enumerate(names):
+        if int(side_l[i]) != own:
+            continue
+        k_str = EX.KINDS[int(kind[i])]
+        o: Dict[str, Any] = {"unit": nm, "kind": k_str}
+        if k_str in ("hold", "move", "withdraw"):
+            if float(face[i]) >= 0:
+                o["face"] = round(float(face[i]), 2)
+            if float(width[i]) >= 0:
+                o["width"] = round(float(width[i]), 1)
+        if k_str in ("move", "withdraw"):
+            o.update(x=round(float(xs[i]), 1), z=round(float(zs[i]), 1), run=bool(run[i]) or k_str == "withdraw")
+        elif k_str == "attack":
+            ti = int(tgt[i])
+            o["target"] = names[ti] if (0 <= ti < len(names)) else None
+            o["run"] = bool(run[i])
+        if hf is not None and bool(hf[i]):
+            o["stop_fire"] = True
+        if ctrl is not None and nm not in ctrl:
+            o["out"] = True
+        res.append(o)
+    return res
+
+
+def _decode_bridge_orders_for_compare(batch: str, move: int, orders: Sequence[Dict[str, Any]], mode: Optional[str] = None) -> List[Dict[str, Any]]:
+    """Round-trip bridge orders through wire text (`orders_text -> parse_orders`), preserving `out=True` markers."""
+    from bridge.companion import exchange as EX
+    txt = EX.orders_text(batch, move, orders, mode=mode)
+    parsed = EX.parse_orders(txt)
+    assert parsed is not None, f"Failed to parse bridge orders_text for move={move}"
+    wire = parsed["orders"]
+    out: List[Dict[str, Any]] = []
+    for o in orders:
+        nm = str(o["unit"])
+        if o.get("out"):
+            assert nm not in wire, f"out=True unit {nm} leaked into orders_text!"
+            out.append(dict(o))
+        else:
+            assert nm in wire, f"live unit {nm} missing from orders_text!"
+            out.append({"unit": nm, **wire[nm]})
+    return out
+
+
+def _compare_preflight_orders(
+    bridge_orders: Sequence[Dict[str, Any]],
+    sim_orders: Any,
+    *,
+    names: Optional[Sequence[str]] = None,
+    side_l: Optional[Sequence[int]] = None,
+    ctrl: Optional[set] = None,
+) -> List[str]:
+    """Compare decoded bridge orders against raw simulator `O.Orders` (or order dicts) unit-by-unit."""
+    if not isinstance(sim_orders, (list, tuple)):
+        assert names is not None and side_l is not None, "names and side_l required when passing O.Orders"
+        sim_orders = _raw_sim_orders_for_compare(sim_orders, names, side_l, ctrl=ctrl)
+    b_map = {str(o["unit"]): o for o in bridge_orders}
+    s_map = {str(o["unit"]): o for o in sim_orders}
+    mism: List[str] = []
+    if set(b_map.keys()) != set(s_map.keys()):
+        mism.append(f"unit_keys_mismatch: bridge={sorted(b_map)} sim={sorted(s_map)}")
+        return mism
+    for nm in sorted(b_map):
+        bo, so = b_map[nm], s_map[nm]
+        if bool(bo.get("out", False)) != bool(so.get("out", False)):
+            mism.append(f"{nm}: out {bool(bo.get('out', False))} != {bool(so.get('out', False))}")
+        if bo.get("kind") != so.get("kind"):
+            mism.append(f"{nm}: kind {bo.get('kind')} != {so.get('kind')}")
+            continue
+        if ("target" in bo) != ("target" in so) or bo.get("target") != so.get("target"):
+            mism.append(f"{nm}: target {bo.get('target')} != {so.get('target')}")
+        if bool(bo.get("run", False)) != bool(so.get("run", False)):
+            mism.append(f"{nm}: run {bo.get('run')} != {so.get('run')}")
+        if bool(bo.get("stop_fire", False)) != bool(so.get("stop_fire", False)):
+            mism.append(f"{nm}: stop_fire {bo.get('stop_fire')} != {so.get('stop_fire')}")
+        if bo.get("kind") in ("move", "withdraw"):
+            dx = abs(float(bo.get("x", 0.0)) - float(so.get("x", 0.0)))
+            dz = abs(float(bo.get("z", 0.0)) - float(so.get("z", 0.0)))
+            if dx > 0.25 or dz > 0.25:
+                mism.append(f"{nm}: xy ({bo.get('x')},{bo.get('z')}) != ({so.get('x')},{so.get('z')})")
+        if ("face" in bo) != ("face" in so):
+            mism.append(f"{nm}: face presence {('face' in bo)} != {('face' in so)}")
+        elif "face" in bo:
+            df = abs(((float(bo["face"]) - float(so["face"]) + 180.0) % 360.0) - 180.0)
+            if df > 0.5:
+                mism.append(f"{nm}: face {bo['face']} != {so['face']}")
+        if ("width" in bo) != ("width" in so):
+            mism.append(f"{nm}: width presence {('width' in bo)} != {('width' in so)}")
+        elif "width" in bo and abs(float(bo["width"]) - float(so["width"])) > 0.25:
+            mism.append(f"{nm}: width {bo['width']} != {so['width']}")
+    return mism
+
+
+def _build_preflight_doc(st20, *, batch: str = "battle_plan_test", move: int = 1, t_ms: int = 0, map_name: str = "brt_hills_01") -> Dict[str, Any]:
+    """Build a valid WH3 bridge state doc from `st20` matching `bridge/companion/exchange.py` + `unit_input.py`."""
+    from bridge.companion import exchange as EX
+    u20 = st20.u
+    N = int(st20.N)
+    own_i = en_i = 0
+    units_doc = []
+    for sl in range(N):
+        side_i = int(u20["side"][0, sl])
+        if side_i == 0:
+            continue
+        k_str = str(st20.keys[0][sl])
+        if side_i == 1:
+            nm = "own_lord" if own_i == 0 else f"own_u_{own_i:02d}"
+            own_i += 1
+        else:
+            nm = "enemy_lord" if en_i == 0 else f"enemy_u_{en_i:02d}"
+            en_i += 1
+        fat_idx = int(u20["fat"][0, sl]) if "fat" in u20 else 0
+        fat_idx = max(0, min(fat_idx, len(EX.FATIGUE_LEVELS) - 1))
+        units_doc.append({
+            "n": nm,
+            "key": k_str,
+            "side": side_i,
+            "x": float(u20["x"][0, sl]),
+            "z": float(u20["z"][0, sl]),
+            "b": float(u20["b"][0, sl]),
+            "men": int(u20["men"][0, sl]),
+            "hp": float(u20["hp"][0, sl]),
+            "mp": float(u20["mp"][0, sl]),
+            "ms": float(u20["ms"][0, sl]),
+            "r": bool(u20["r"][0, sl]),
+            "s": bool(u20["s"][0, sl]),
+            "w": bool(u20["w"][0, sl]),
+            "m": bool(u20["m"][0, sl]),
+            "mv": bool(u20["mv"][0, sl]),
+            "f": bool(u20["f"][0, sl]),
+            "fire": bool(u20["fire"][0, sl]),
+            "a": float(u20["a"][0, sl]),
+            "fat": EX.FATIGUE_LEVELS[fat_idx],
+            "v": bool(u20["vis"][0, sl]),
+            "ow": float(u20["width"][0, sl]),
+            "fx": [],
+            "tr": False,
+            "hid": False,
+            "t": "",
+        })
+    return {
+        "batch": batch,
+        "move": int(move),
+        "t": int(t_ms),
+        "map": map_name,
+        "attacker": int(st20.attacker[0].item()),
+        "units": units_doc,
+    }
 
 
 def run_preflight(tac_ckpt: str, device: str = "cpu") -> Dict[str, Any]:
@@ -1614,7 +1854,11 @@ def run_preflight(tac_ckpt: str, device: str = "cpu") -> Dict[str, Any]:
       1. `choose(act=act)` replay exactness (`Δlp < 1e-4`, `ratio == 1.0`, `self_kl == 0.0`, `max_changes <= 3`).
       2. Teacher 20v20 smoke on `destroy` & `hold` (`parcel_errors == 0`, 5-10 live groups, real contact).
       3. `sim == HybridChain (WH3)` exact parity + `s2_positional_v2` `BattlePlan` handoff (no `KeyError: 'on'`)."""
+    from types import SimpleNamespace
+    from bridge.companion import exchange as EX
     from bridge.companion.hybrid_chain import HybridChain
+    from net.unit import decode as Dc
+    from net.unit import view as V
 
     t0 = time.time()
     P = load_params()
@@ -1657,26 +1901,12 @@ def run_preflight(tac_ckpt: str, device: str = "cpu") -> Dict[str, Any]:
         assert max_self_kl < 1e-6, f"Self-KL non-zero: {max_self_kl}"
         print(f"  2. Replay exactness & cap: max_dlp={max_dlp:.2e} self_kl={max_self_kl:.2e} cap<=3 OK", flush=True)
 
-        # 3. WH3 Bridge `HybridChain` + `s2_positional_v2` BattlePlan handoff + 1:1 parity!
+        # 3. WH3 Bridge `HybridChain` + `s2_positional_v2` BattlePlan handoff + 1:1 raw & order parity!
         fake_plan = {"battle_plan_test": {"doctrine": "HOLD_CREST", "task": "hold", "initial_op_ptr": "KEEP", "groups": []}}
         hc = HybridChain(op_net, tac_net, op_greedy=True, tac_greedy=True, plans=fake_plan, task="destroy", device=device)
         spec20 = build_stage4_batch(1, 20, "brt_hills_01", P, device, seed=903, fixed_destroy=False)
         st20 = spec20["st"]
-        u20 = st20.u
-        units_doc = []
-        for side_i in (1, 2):
-            for j in range(20):
-                sl = (side_i - 1) * 20 + j
-                k_str = spec20["armies"][0]["sides"][side_i]["units"][j]["key"]
-                nm = ("own_" if side_i == 1 else "enemy_") + ("lord" if j == 0 else f"u_{j:02d}")
-                units_doc.append({
-                    "n": nm, "key": k_str, "side": side_i,
-                    "x": float(u20["x"][0, sl]), "z": float(u20["z"][0, sl]), "b": float(u20["b"][0, sl]),
-                    "m": 0, "r": 0, "s": 0, "a": 1, "v": 1, "hp": 1.0, "mp": 1.0,
-                    "men": int(u20["men"][0, sl]), "ammo": float(u20["ammo_cur"][0, sl]) if "ammo_cur" in u20 else 1.0,
-                    "w": float(u20["width"][0, sl]), "vx": 0.0, "vz": 0.0, "t": None,
-                })
-        doc0 = {"batch": "battle_plan_test", "move": 1, "t": 0, "map": "brt_hills_01", "units": units_doc}
+        doc0 = _build_preflight_doc(st20, batch="battle_plan_test", move=1, t_ms=0, map_name="brt_hills_01")
         orders0, ms0, _ = hc.decide(doc0)
         assert hc.verb == "hold", f"BattlePlan task not picked up: {hc.verb}"
         assert hc.stats["parcel_errors"] == 0, f"HybridChain parcel errors: {hc.stats['parcel_errors']}"
@@ -1685,7 +1915,106 @@ def run_preflight(tac_ckpt: str, device: str = "cpu") -> Dict[str, Any]:
         doc15 = dict(doc0, move=16, t=15000)
         orders15, ms15, _ = hc.decide(doc15)
         assert hc.stats["parcel_errors"] == 0
-        print(f"  3. WH3 HybridChain + BattlePlan handoff: n_groups={hc.last_extra['n_groups']} t0={ms0:.1f}ms t15={ms15:.1f}ms parcel_err=0 OK", flush=True)
+
+        # Independent simulator-side raw + order parity check at t=0 and t=15 on the exact same st20 & plan
+        raw_sim = TR.Seer(P).raw(st20)
+        raw_br = hc.seer.raw(doc0)
+        max_front_diff = float((raw_br[0, :, V.I["front"]] - raw_sim[0, :, V.I["front"]]).abs().max().item())
+        max_w_diff = float((raw_br[0, :, V.I["w"]] - raw_sim[0, :, V.I["w"]]).abs().max().item())
+        max_ammo_diff = float((raw_br[0, :, V.I["ammo"]] - raw_sim[0, :, V.I["ammo"]]).abs().max().item())
+        assert max_front_diff < 1e-3, f"Preflight raw front mismatch (bridge vs sim): {max_front_diff}"
+        assert max_w_diff == 0.0, f"Preflight raw wavering mismatch (bridge vs sim): {max_w_diff}"
+        assert max_ammo_diff < 1e-5, f"Preflight raw ammo mismatch (bridge vs sim): {max_ammo_diff}"
+
+        G = int(ocfg()["groups"])
+        N_p = int(raw_sim.shape[1])
+        K_p = OEN.rows_of(N_p)
+        card_sim = UT.cards(st20, device).float()
+        side_sim = torch.ones(1, dtype=torch.long, device=device)
+        bounds_sim = st20.bounds
+        axes_sim = FR.Axes.of(raw_sim, side_sim, bounds_sim)
+        destroy_sim = torch.tensor([False], dtype=torch.bool, device=device)
+        cmd_sim = HR.command_vec(destroy_sim, device)
+        plan_b = fake_plan["battle_plan_test"]
+        groups_sim = HR.strategist_to_groups(raw_sim, card_sim, G, 1, destroy_sim, plan_dicts=[plan_b])
+        nav_sim = _get_nav_map("brt_hills_01")
+        eng_sim = HR.HybridTacticEngine(
+            1, N_p, G, device, tac_net, greedy=True, nav_list=[nav_sim], unit_height=st20.u["height"],
+        )
+        eng_sim.apply_operative(groups_sim, groups_sim.on.clone(), torch.zeros_like(groups_sim.on), raw_sim, card=card_sim)
+        names_p = [u["n"] for u in doc0["units"]]
+        side_l_p = [int(u["side"]) for u in doc0["units"]]
+        side_n_p = raw_sim[..., TR.I["side"]].round().long() == 1
+        setup_sim = SimpleNamespace(
+            st=st20, P=P, device=device, own=side_n_p,
+            shooter=(st20.u["range"] > 0) & side_n_p, card=card_sim,
+        )
+        units_sim = LW.Units(
+            setup_sim, SC.Unit(idle_face_infantry=True, no_shooter_stack=True, shooter_calm=True),
+            False, targets=False, still=True, aim=True,
+        )
+        units_sim.gate = reissue.Gate(1, N_p, device)
+        _ar_sim = units_sim.area
+        _ar_sim["x"] = st20.u["x"].clone()
+        _ar_sim["z"] = st20.u["z"].clone()
+        _ar_sim["b"] = st20.u["b"].clone()
+        _ar_sim["front"] = torch.full((1, N_p), 40.0, device=device)
+        _ar_sim["depth"] = torch.full((1, N_p), 40.0, device=device)
+        _ar_sim["on"] = side_n_p.clone()
+
+        def _sim_parity_tick(sec_val: int, step_idx: int):
+            nonlocal groups_sim
+            groups_sim.drop_dead(raw_sim)
+            inp_s = OIN.build(raw_sim, card_sim, side_sim, axes_sim, groups_sim, cmd_sim, bounds=bounds_sim, K=K_p)
+            ctx_s = ONN.ctx_of(inp_s, raw_sim, axes_sim, groups_sim)
+            o_s, _ = op_net(
+                inp_s, ctx_s, greedy=True,
+                verbs_open=HR.HYBRID_VERBS_OPEN, max_changes=HR.HYBRID_MAX_CHANGES,
+                g_order=HR.cyclic_g_order(step_idx, G),
+            )
+            new_s = o_s["new"]
+            new_s.age = torch.where(new_s.on, new_s.age + int(ocfg()["decide_s"]), new_s.age)
+            task_s = o_s["task"] & ctx_s.own.any(1)[:, None]
+            eng_sim.apply_operative(new_s, task_s, o_s["moved"], raw_sim, card=card_sim, prev_groups=groups_sim, bounds=bounds_sim, is_first=(step_idx == 0))
+            groups_sim = new_s
+            eng_sim.tick_tactic(raw_sim, card_sim, bounds_sim, now=float(sec_val), sim=st20)
+            units_sim.write(eng_sim.tac)
+            raw_u_s = raw_sim[..., :TR.BASE]
+            own_s = units_sim.setup.own
+            ar_s = {k: units_sim.area[k] for k in ("x", "z", "b", "front", "depth")}
+            inside_s = Dc.signed_dist(raw_u_s[..., V.I["x"]], raw_u_s[..., V.I["z"]], ar_s) >= 0
+            units_sim.arrived = units_sim.arrived | (inside_s & own_s)
+            live_s = own_s & (raw_u_s[..., V.I["alive"]] > 0) & ~(raw_u_s[..., V.I["r"]] > 0)
+            now_s = torch.full_like(units_sim.born, float(sec_val))
+            ord_s = units_sim.script_order(raw_u_s, ar_s, now_s)
+            int_s = units_sim.net.intend(raw_u_s, ord_s, live_s)
+            int_s = HR.snap_passable_orders(int_s, raw_u_s, live_s, ar_s, eng_sim.tac._pos_nav)
+            units_sim.note_sent(int_s, live_s, now_s)
+            out_s = units_sim.gate.apply(int_s, live_s)
+            out_s = eng_sim.apply_blast_safety(out_s, raw_sim, card_sim)
+            units_sim.intended = out_s
+            ctrl_s = {
+                names_p[i] for i in range(N_p)
+                if side_l_p[i] == 1 and float(raw_u_s[0, i, V.I["alive"]]) > 0
+                and not float(raw_u_s[0, i, V.I["r"]]) > 0 and not bool(st20.u["s"][0, i])
+            }
+            return out_s, ctrl_s
+
+        sim_out0, sim_ctrl0 = _sim_parity_tick(0, 0)
+        sim_out15, sim_ctrl15 = _sim_parity_tick(15, 1)
+        br_dec0 = _decode_bridge_orders_for_compare("battle_plan_test", 1, orders0, mode=hc.MODE)
+        br_dec15 = _decode_bridge_orders_for_compare("battle_plan_test", 16, orders15, mode=hc.MODE)
+        mism0 = _compare_preflight_orders(br_dec0, sim_out0, names=names_p, side_l=side_l_p, ctrl=sim_ctrl0)
+        mism15 = _compare_preflight_orders(br_dec15, sim_out15, names=names_p, side_l=side_l_p, ctrl=sim_ctrl15)
+        assert not mism0, f"Preflight t=0 bridge vs sim order mismatches: {mism0}"
+        assert not mism15, f"Preflight t=15 bridge vs sim order mismatches: {mism15}"
+        orders_checked = len(orders0) + len(orders15)
+        print(
+            f"  3. WH3 HybridChain + BattlePlan handoff: n_groups={hc.last_extra['n_groups']} "
+            f"t0={ms0:.1f}ms t15={ms15:.1f}ms parcel_err=0 orders_parity={orders_checked}/{orders_checked} "
+            f"(d_front={max_front_diff:.2e}, d_w={max_w_diff:.1f}, d_ammo={max_ammo_diff:.2e}) OK",
+            flush=True,
+        )
 
         # 3b. Verify O.merge side assignment & Side-2 Self-Play (both sides MUST move and differ from HOLD!)
         spec_sp = build_stage4_batch(2, 10, "ksl_plains_01", P, device, seed=904, destroy_prob=-1.0, enemy_scripts_pool=("nearest",))
@@ -1723,7 +2052,17 @@ def run_preflight(tac_ckpt: str, device: str = "cpu") -> Dict[str, Any]:
     assert all(bool(torch.isfinite(p).all()) for p in critic.parameters()), "Non-finite critic parameter after preflight PPO"
     print(f"  4. Grad smoke: school={us} | ppo={up}", flush=True)
     print(f"=== PREFLIGHT PASSED ({time.time() - t0:.1f}s) ===", flush=True)
-    return {"teacher": st_t, "max_dlp": max_dlp, "self_kl": max_self_kl, "bridge_groups": hc.last_extra["n_groups"]}
+    return {
+        "teacher": st_t,
+        "max_dlp": max_dlp,
+        "self_kl": max_self_kl,
+        "bridge_groups": hc.last_extra["n_groups"],
+        "orders_checked": orders_checked,
+        "order_mismatches": 0,
+        "max_front_diff": max_front_diff,
+        "max_w_diff": max_w_diff,
+        "max_ammo_diff": max_ammo_diff,
+    }
 
 
 @torch.no_grad()
@@ -1796,6 +2135,7 @@ def eval_suite(op_net, tac_net, P, device: str, *, n_battles: int = 8, per_side:
         "zone_ov": round(float(np.mean([r.get("zone_ov", 0.0) for r in res_all])), 3),
         "orders_per_unit_min": round(float(np.mean([r.get("orders_per_unit_min", 0.0) for r in res_all])), 2),
         "parcel_errors": sum(r["parcel_errors"] for r in res_all),
+        "audit_errors": sum(r.get("audit_errors", 0) for r in res_all),
         "by_opp": opp_agg,
         "by_map": {mname: res_all[i] for i, mname in enumerate(maps_use)},
     }
@@ -1856,8 +2196,9 @@ def run_school(args):
     tac_net = TK.restore(args.tactic, device=dev)[0].eval()
     op_net = ONN.OperativeNet().to(dev)
     critic = ONN.OperativeCritic().to(dev)
+    init_ck = None
     if args.init:
-        op_net, critic, _ = OC.restore(args.init, dev)
+        op_net, critic, init_ck = OC.restore(args.init, dev)
     strat_pool = _load_strat_pool(args.strat_pool)
 
     params = [p for p in op_net.parameters() if p.requires_grad] + [p for p in critic.parameters() if p.requires_grad]
@@ -1919,19 +2260,19 @@ def run_school(args):
             ev20 = eval_suite(op_net, tac_net, P, dev, n_battles=args.eval_battles, per_side=20, horizon_s=240, sim_step=sim_step, compiled_b=args.battles, strat_pool=strat_pool)
             print(f"  [SCH EVAL 20v20 upd={upd}] {json.dumps({k: v for k, v in ev20.items() if k != 'by_map'})}", flush=True)
             sc = ev20["trade_mean"] + 0.3 * ev20["win_rate"] - 0.05 * ev20["sh_overlap"] - 0.1 * ev20["parcel_errors"]
-            save_hybrid_ckpt(work_dir / "latest_school.pt", op_net, critic, opt.state_dict(), upd, {"phase": "school", "eval": ev20})
+            save_hybrid_ckpt(work_dir / "latest_school.pt", op_net, critic, opt.state_dict(), upd, {"phase": "school", "eval": ev20}, source_ck=init_ck)
             if sc > best_score and ev20["parcel_errors"] == 0:
                 best_score = sc
-                save_hybrid_ckpt(out_dir / "final.pt", op_net, critic, opt.state_dict(), upd, {"phase": "school", "eval": ev20})
+                save_hybrid_ckpt(out_dir / "final.pt", op_net, critic, opt.state_dict(), upd, {"phase": "school", "eval": ev20}, source_ck=init_ck)
                 print(f"  -> NEW BEST SCHOOL saved to {out_dir / 'final.pt'} (score={sc:+.4f})", flush=True)
     if last_upd > 0 and (last_upd % args.eval_every != 0):
         ev20 = eval_suite(op_net, tac_net, P, dev, n_battles=args.eval_battles, per_side=20, horizon_s=240, sim_step=sim_step, compiled_b=args.battles, strat_pool=strat_pool)
         print(f"  [SCH ROUND-END EVAL 20v20 upd={last_upd}] {json.dumps({k: v for k, v in ev20.items() if k != 'by_map'})}", flush=True)
-        save_hybrid_ckpt(work_dir / "latest_school.pt", op_net, critic, opt.state_dict(), last_upd, {"phase": "school", "eval": ev20})
+        save_hybrid_ckpt(work_dir / "latest_school.pt", op_net, critic, opt.state_dict(), last_upd, {"phase": "school", "eval": ev20}, source_ck=init_ck)
         sc = ev20["trade_mean"] + 0.3 * ev20["win_rate"] - 0.05 * ev20["sh_overlap"] - 0.1 * ev20["parcel_errors"]
         if sc > best_score and ev20["parcel_errors"] == 0:
             best_score = sc
-            save_hybrid_ckpt(out_dir / "final.pt", op_net, critic, opt.state_dict(), last_upd, {"phase": "school", "eval": ev20})
+            save_hybrid_ckpt(out_dir / "final.pt", op_net, critic, opt.state_dict(), last_upd, {"phase": "school", "eval": ev20}, source_ck=init_ck)
             print(f"  -> NEW BEST SCHOOL saved to {out_dir / 'final.pt'} (score={sc:+.4f})", flush=True)
     print(f"=== PHASE 1 SCHOOL DONE in {(time.time() - t0)/60:.1f} min ===", flush=True)
 
@@ -2030,13 +2371,13 @@ def run_ppo(args):
             - 0.10 * evd.get("parcel_errors", 0)
         )
 
-    def _audit_parcels() -> int:
+    def _audit_parcels() -> Dict[str, int]:
         aud = eval_suite(
             op_net, tac_net, P, dev, n_battles=8 * len(eval_maps), per_side=20, horizon_s=180,
             seed=88504, sim_step=None, compiled_b=0, strat_pool=eval_pool, opponents=ev_opps,
             eval_maps=eval_maps,
         )
-        return int(aud.get("parcel_errors", 0))
+        return {"parcel_errors": int(aud.get("parcel_errors", 0)), "audit_errors": int(aud.get("audit_errors", 0))}
 
     t0 = time.time()
     print(f"=== PHASE 2: FREE PPO (B={args.battles}, H={args.horizon_s}s/eval={eval_h}s, maps={active_maps}, eval_maps={eval_maps}({eval_per_map}/map), warmup={args.critic_warmup}, max {args.updates} upd / {args.minutes:.0f}m, lr={args.lr}, beta_kl={args.beta_kl}, gamma={args.gamma}, lam={args.lam}, clip={args.clip_eps}, win_bonus={args.win_bonus}, opps={opp_pool}, sp={sp_frac:.2f} pool={[x[0] for x in sp_pool]}, strat_pool={len(strat_pool) if strat_pool else 0}) ===", flush=True)
@@ -2107,7 +2448,7 @@ def run_ppo(args):
         del traj
         if (not critic_only) and int(up.get("actor_steps", 0)) > 0:
             actor_updates += 1
-            save_hybrid_ckpt(work_dir / "latest_ppo.pt", op_net, critic, {"a": opt_a.state_dict(), "c": opt_c.state_dict()}, upd, {"phase": "ppo", "upd": upd})
+            save_hybrid_ckpt(work_dir / "latest_ppo.pt", op_net, critic, {"a": opt_a.state_dict(), "c": opt_c.state_dict()}, upd, {"phase": "ppo", "upd": upd}, source_ck=init_ck)
         if torch.device(dev).type == "cuda":
             torch.cuda.empty_cache()
         row = {
@@ -2129,10 +2470,12 @@ def run_ppo(args):
         if actor_updates > 0 and (upd % args.eval_every == 0 or upd == args.updates):
             ev20 = eval_suite(op_net, tac_net, P, dev, n_battles=args.eval_battles, per_side=20, horizon_s=eval_h, seed=88000, sim_step=eval_sim_step, compiled_b=eval_per_map, strat_pool=eval_pool, opponents=ev_opps, fair_timeout=bool(args.fair_timeout), eval_maps=eval_maps)
             if eval_per_map > 16:
-                ev20["audit_parcel_errors"] = _audit_parcels()
+                aud_r = _audit_parcels()
+                ev20["audit_parcel_errors"] = aud_r["parcel_errors"]
+                ev20["audit_errors"] = aud_r["audit_errors"]
             last_eval_upd = upd
             print(f"  [PPO EVAL 20v20 {eval_h}s upd={upd}] {json.dumps({k: v for k, v in ev20.items() if k != 'by_map'})}", flush=True)
-            save_hybrid_ckpt(work_dir / "latest_ppo.pt", op_net, critic, {"a": opt_a.state_dict(), "c": opt_c.state_dict()}, upd, {"phase": "ppo", "eval": ev20})
+            save_hybrid_ckpt(work_dir / "latest_ppo.pt", op_net, critic, {"a": opt_a.state_dict(), "c": opt_c.state_dict()}, upd, {"phase": "ppo", "eval": ev20}, source_ck=init_ck)
             if sp_frac > 0.0:
                 m_snap = copy.deepcopy(op_net).eval()
                 for p in m_snap.parameters():
@@ -2144,18 +2487,20 @@ def run_ppo(args):
             sc = _op_eval_score(ev20)
             if sc > best_score and ev20["parcel_errors"] == 0 and ev20.get("audit_parcel_errors", 0) == 0 and ev20["contact_rate"] >= 0.50:
                 best_score = sc
-                save_hybrid_ckpt(out_dir / "final.pt", op_net, critic, {"a": opt_a.state_dict(), "c": opt_c.state_dict()}, upd, {"phase": "ppo", "eval": ev20})
+                save_hybrid_ckpt(out_dir / "final.pt", op_net, critic, {"a": opt_a.state_dict(), "c": opt_c.state_dict()}, upd, {"phase": "ppo", "eval": ev20}, source_ck=init_ck)
                 print(f"  -> NEW BEST HYBRID PPO saved to {out_dir / 'final.pt'} (score={sc:+.4f})", flush=True)
     if actor_updates > 0 and last_upd > 0 and last_eval_upd != last_upd:
         ev20 = eval_suite(op_net, tac_net, P, dev, n_battles=args.eval_battles, per_side=20, horizon_s=eval_h, seed=88000, sim_step=eval_sim_step, compiled_b=eval_per_map, strat_pool=eval_pool, opponents=ev_opps, fair_timeout=bool(args.fair_timeout), eval_maps=eval_maps)
         if eval_per_map > 16:
-            ev20["audit_parcel_errors"] = _audit_parcels()
+            aud_r = _audit_parcels()
+            ev20["audit_parcel_errors"] = aud_r["parcel_errors"]
+            ev20["audit_errors"] = aud_r["audit_errors"]
         print(f"  [PPO ROUND-END EVAL 20v20 {eval_h}s upd={last_upd}] {json.dumps({k: v for k, v in ev20.items() if k != 'by_map'})}", flush=True)
-        save_hybrid_ckpt(work_dir / "latest_ppo.pt", op_net, critic, {"a": opt_a.state_dict(), "c": opt_c.state_dict()}, last_upd, {"phase": "ppo", "eval": ev20})
+        save_hybrid_ckpt(work_dir / "latest_ppo.pt", op_net, critic, {"a": opt_a.state_dict(), "c": opt_c.state_dict()}, last_upd, {"phase": "ppo", "eval": ev20}, source_ck=init_ck)
         sc = _op_eval_score(ev20)
         if sc > best_score and ev20["parcel_errors"] == 0 and ev20.get("audit_parcel_errors", 0) == 0 and ev20["contact_rate"] >= 0.50:
             best_score = sc
-            save_hybrid_ckpt(out_dir / "final.pt", op_net, critic, {"a": opt_a.state_dict(), "c": opt_c.state_dict()}, last_upd, {"phase": "ppo", "eval": ev20})
+            save_hybrid_ckpt(out_dir / "final.pt", op_net, critic, {"a": opt_a.state_dict(), "c": opt_c.state_dict()}, last_upd, {"phase": "ppo", "eval": ev20}, source_ck=init_ck)
             print(f"  -> NEW BEST HYBRID PPO saved to {out_dir / 'final.pt'} (score={sc:+.4f})", flush=True)
     print(f"=== PHASE 2 FREE PPO ROUND DONE in {(time.time() - t0)/60:.1f} min ===", flush=True)
 
