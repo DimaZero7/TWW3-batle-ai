@@ -109,19 +109,24 @@ def doc_of_sim(st, b, t_ms, own=1, place=None, terrain_path="flat"):
             "map": terrain_path}
 
 
-def run_both(st, seconds, seers, place=None, terrain_path="flat"):
-    """([D, 1, N, RAW] the simulator's, {side: [D, 1, N, RAW]} the game's by each side's bridge: seers {side:
-    TacticSeer(own=side)} - a side's own buttons are known to its own bridge only)."""
-    sim_seer = TR.Seer(P)
-    sim, game = [], {s: [] for s in seers}
+def run_both(st, seconds, seers, place=None, terrain_path="flat", by_side=False):
+    """([D, 1, N, RAW] or {side: [D, 1, N, RAW]} the simulator's, {side: [D, 1, N, RAW]} the game's by each side's
+    bridge: seers {side: TacticSeer(own=side)})."""
+    sim_seers = {s: TR.Seer(P, own=s) for s in seers}
+    sim, game = {s: [] for s in seers}, {s: [] for s in seers}
     for s in range(seconds):
         for _ in range(round(1.0 / P.dt)):
             battle.step(st, opponents.nearest(st), P)
-        sim.append(sim_seer.raw(st)[:1])
+        for side, sr in sim_seers.items():
+            sim[side].append(sr.raw(st)[:1])
         for side, seer in seers.items():
             game[side].append(seer.raw(doc_of_sim(st, 0, 1000 * (s + 1), own=side, place=place,
                                                   terrain_path=terrain_path)))
-    return torch.stack(sim), {k: torch.stack(v) for k, v in game.items()}
+    sim_t = {k: torch.stack(v) for k, v in sim.items()}
+    game_t = {k: torch.stack(v) for k, v in game.items()}
+    if by_side:
+        return sim_t, game_t
+    return sim_t[1 if 1 in sim_t else next(iter(sim_t))], game_t
 
 
 FRAME = ("x", "z", "b", "vx", "vz", "terr", "tpx", "tpz", "tpr")    # the battle's frame / the map's: compared through the input
@@ -133,11 +138,12 @@ def raw_parity(sim, game, st, frame=True):
     nothing more)."""
     side = st.u["side"][0]
     for own, g_all in game.items():
+        s_all = sim[own] if isinstance(sim, dict) else sim
         for k in TR.RAW:
             if k in NOT_YET or (not frame and k in FRAME):
                 continue
             i = TR.I[k]
-            a, g = sim[..., i], g_all[..., i]
+            a, g = s_all[..., i], g_all[..., i]
             if k.startswith(("a_on", "a_cd")):
                 a, g = a[..., side == own], g[..., side == own]
             assert torch.allclose(a, g, atol=2e-3), (own, k, float((a - g).abs().max()))
@@ -160,10 +166,12 @@ def to_game_parcel(p, place):
 def input_parity(sim, game, st, place=None, bounds=None):
     card = T.cards(st, "cpu")[:1]
     side = st.u["side"][0]
-    for d in (5, len(sim) // 2, len(sim) - 1):
-        rs = sim[d]
-        for p in parcels(rs, seed=d):
-            rg = game[int(side[p.mine[0]].max())][d]            # the group's side's own bridge
+    sim0 = sim[1] if isinstance(sim, dict) else sim
+    for d in (5, len(sim0) // 2, len(sim0) - 1):
+        for p in parcels(sim0[d], seed=d):
+            own_s = int(side[p.mine[0]].max())
+            rs = sim[own_s][d] if isinstance(sim, dict) else sim[d]
+            rg = game[own_s][d]            # the group's side's own bridge
             q = to_game_parcel(p, place)
             a = IN.build(rs, card, p, ZN.Tiles.of(p), bounds=bounds)
             b = IN.build(rg, card, q, ZN.Tiles.of(q), bounds=bounds)
@@ -229,7 +237,7 @@ def test_the_bridge_gives_the_simulators_input_on_a_map_in_the_games_coordinates
     place = (150.0, 380.0, 35.0)            # near the field's top edge (z 500), half in the forest (z > 380)
     terrain.set_map(st, mid, place=tuple(torch.tensor([v]) for v in place))
     seers = {k: TI.TacticSeer(map_root=tmp_path, params=P, own=k) for k in (1, 2)}
-    sim, game = run_both(st, 25, seers, place=place, terrain_path="testmap")
+    sim, game = run_both(st, 25, seers, place=place, terrain_path="testmap", by_side=True)
     raw_parity(sim, game, st, frame=False)
     seen = list(input_parity(sim, game, st, place=place))
     assert seen

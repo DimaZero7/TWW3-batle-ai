@@ -111,12 +111,17 @@ def set_map(st, map_id, battles=None, place=None):
         # the ways round 'cannot stand' ground (detour.py, terrain.passable.detour): read by the step only with the switch on
         from sim import detour
         detour.add_state(u)
-    if place is not None:
-        for k, v in zip(PLACE, place):
-            if k not in u:
-                u[k] = torch.zeros_like(u["x"])
-            v = torch.as_tensor(v, dtype=u["x"].dtype, device=st.device).expand(st.B)
-            u[k] = torch.where(sel[:, None], v[:, None].expand_as(u[k]), u[k])
+    pl = (0.0, 0.0, 0.0) if place is None else place
+    for k, v in zip(PLACE, pl):
+        if k not in u:
+            if mid < 0 and place is None:
+                continue
+            u[k] = torch.zeros_like(u["x"])
+        v = torch.as_tensor(v, dtype=u["x"].dtype, device=st.device).expand(st.B)
+        u[k] = torch.where(sel[:, None], v[:, None].expand_as(u[k]), u[k])
+    if bool((sel & (st.t == 0)).any()):
+        from sim import stealth
+        stealth.refresh_start(u, getattr(st, "cfg", None) or {}, battles=sel & (st.t == 0))
 
 
 PLACE = ("tpx", "tpz", "tpr")          # a battle's frame on its map (set_map place; the same on every slot)

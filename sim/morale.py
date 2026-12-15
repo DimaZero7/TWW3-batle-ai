@@ -476,8 +476,8 @@ def step(u, ctx, params, dt):
         u["ter_s"] = (u["ter_s"] - dt).clamp(min=0)
         u["ter_imm"] = (u["ter_imm"] - dt).clamp(min=0)
         # its 14 s over: it stops running, in the morale state it had (the game's program changes neither the state nor
-        # the rout count); routing for its own morale it can start right after (below)
-        u["r"] = u["r"] & ~(fleeing & (u["ter_s"] <= 0))
+        # the rout count); shattered units (u["s"]) stay routing (s => r invariant, Q11.3a)
+        u["r"] = u["r"] & ~(fleeing & (u["ter_s"] <= 0) & ~u["s"])
     u["r"] = u["r"] & ~rally
     u["rally_s"] = torch.where(rally, torch.zeros_like(u["rally_s"]), u["rally_s"])
 

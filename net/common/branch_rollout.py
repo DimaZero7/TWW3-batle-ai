@@ -159,10 +159,10 @@ def _slice_state(
         keys=[list(st.keys[i]) for i in idx_list],
         cfg=copy.deepcopy(st.cfg),
     )
-    # Preserve dynamic velocity-reference cache attached by net/unit/view.py (st._vref)!
-    vref = getattr(st, "_vref", None)
-    if isinstance(vref, dict):
-        out._vref = {k: v[idx].clone() if torch.is_tensor(v) else copy.deepcopy(v) for k, v in vref.items()}
+    # Preserve dynamic velocity-reference caches attached by net/unit/view.py (st._vref*)!
+    for attr, vref in list(vars(st).items()):
+        if attr.startswith("_vref") and isinstance(vref, dict):
+            setattr(out, attr, {k: v[idx].clone() if torch.is_tensor(v) else copy.deepcopy(v) for k, v in vref.items()})
     return out
 
 
@@ -315,7 +315,7 @@ class StackController:
             from net.unit import lord as LD
             from net.unit import view as V
             P = self.setup.P
-            ru = V.raw(st, self.units.spacing, leash=self.units.leash.on, missile=P.sim["missile"])
+            ru = V.raw(st, self.units.spacing, leash=self.units.leash.on, missile=P.sim["missile"], own=self.units.own_side)
             r_, tg_, on_, cd_ = LD.lord_inputs_sim(st, P, ru)
             px, pz, h, ok = self.lexe.peek_post(
                 r_, tg_, on_, cd_, st.t.float(), ~st.done & self.has_lord,

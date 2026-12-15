@@ -86,9 +86,9 @@ def static_game(keys, device="cpu"):
     return st, known
 
 
-def game_raw(doc, battle, static, prev=None, ground=None, leash=None, params=None, device="cpu"):
+def game_raw(doc, battle, static, prev=None, ground=None, leash=None, params=None, device="cpu", own=1):
     """([1, N, len(view.RAW)], the reference for the next call): the raw state of the document (battle: exchange.Battle;
-    prev: (x, z, mv, m, t) of the previous call or None; ground: {terr, tpx, tpz, tpr} [1, N] of the captured map or
+    prev: (x, z, mv, m, t, obs) of the previous call or None; ground: {terr, tpx, tpz, tpr} [1, N] of the captured map or
     None: flat; leash [1, N] bool: the unit's order replaced by the leash - the companion's decoder's)."""
     from sim import geometry, terrain
     from net.unit import view as V
@@ -105,6 +105,9 @@ def game_raw(doc, battle, static, prev=None, ground=None, leash=None, params=Non
     width = torch.tensor([[float(rows.get(n, {}).get("ow") or 0.0) for n in names]], device=device)
     side = torch.tensor(np.asarray(battle.side, np.float32)[None], device=device)
     mv, m = b(a["mv"]), b(a["m"])
+    vis = b(a["vis"])
+    own_t = 1 if own is None else int(own)
+    obs = (side == own_t) | vis
     alive = (side > 0) & (men > 0)
     # the formation: view.raw's zmap.rects_of - geometry.dims of the width and the men (melee_depth 0, as view.raw's)
     g = {"men": men, "width": width, **{k: static[k] for k in ("men0", "sp_h", "sp_v", "radius", "body_ratio", "eng0")}}
@@ -115,12 +118,13 @@ def game_raw(doc, battle, static, prev=None, ground=None, leash=None, params=Non
     places = (front / h).round() * (depth / v_).round()
     fill = (men.clamp(min=0) / places.clamp(min=1)).clamp(max=1)
     fill = torch.where(static["men0"] <= 1, (men > 0).float(), fill)
-    # the velocity: the centre's shift since the previous document (module doc)
+    # the velocity: the centre's shift since the previous document (module doc); hidden enemy history never leaks (Q11.1c_ii)
     t = float(doc.get("t", 0)) / 1000.0
     vx, vz = torch.zeros_like(x), torch.zeros_like(x)
     if prev is not None and t > prev[4]:
         dt = t - prev[4]
-        still = (~mv & ~prev[2]) | (m & prev[3]) | ~alive
+        prev_obs = prev[5] if len(prev) > 5 else torch.ones_like(obs)
+        still = (~mv & ~prev[2]) | (m & prev[3]) | ~alive | ~obs | ~prev_obs
         vx = torch.where(still, vx, (x - prev[0]) / dt)
         vz = torch.where(still, vz, (z - prev[1]) / dt)
     run = mv & (torch.sqrt(vx * vx + vz * vz) > static["walk"] + RUN_MARGIN)
@@ -130,7 +134,7 @@ def game_raw(doc, battle, static, prev=None, ground=None, leash=None, params=Non
             "men": men / static["men0"].clamp(min=1), "hp": f(a["hp"]), "mp": f(a["mp"], 1.0), "ms": f(a["ms"]),
             "r": b(a["r"]), "s": b(a["s"]), "w": b(a["w"]), "m": m, "mv": mv, "f": run, "fire": b(a["fire"]),
             "fat": f(a["fat"]), "ammo": torch.where(ammo0 > 0, a_ / ammo0.clamp(min=1), torch.zeros_like(a_)),
-            "alive": alive, "vis": b(a["vis"]), "side": side, "range": static["range"], "run": static["run"],
+            "alive": alive, "vis": vis, "side": side, "range": static["range"], "run": static["run"],
             "leash": leash if leash is not None else torch.zeros_like(alive),
             "arc": V.fire_arc({"x": x, "range": static["range"], "arc": static["arc"], "fire_move": static["fire_move"],
                                "mv": mv}, params.sim["missile"])}
@@ -144,17 +148,17 @@ def game_raw(doc, battle, static, prev=None, ground=None, leash=None, params=Non
         for k in terrain.PLACE:
             cols[k] = torch.zeros_like(x)
     raw = torch.stack([cols[k].float() for k in V.RAW], -1)
-    return raw, (x, z, mv, m, t)
+    return raw, (x, z, mv, m, t, obs)
 
 
 class UnitSeer:
     """The raw state of every unit of a battle, one call a decision (module doc)."""
 
-    def __init__(self, map_root=MAPS, device="cpu", params=None, allow_flat=False):
+    def __init__(self, map_root=MAPS, device="cpu", params=None, allow_flat=False, own=1):
         """allow_flat: a battle whose map is not captured runs flat (tests only: in the game the unit network needs its
         map - its heights and its field)."""
         from sim.params import load
-        self.map_root, self.device, self.allow_flat = map_root, device, allow_flat
+        self.map_root, self.device, self.allow_flat, self.own = map_root, device, allow_flat, int(own)
         self.P = params or load()
         self.batch = self.prev = self.battle = self.static = self.known = self.ground = None
 
@@ -179,5 +183,5 @@ class UnitSeer:
         """[1, N, len(view.RAW)] of this document (the battle's units in the document's order)."""
         if doc["batch"] != self.batch:
             self.start(doc)
-        raw, self.prev = game_raw(doc, self.battle, self.static, self.prev, self.ground, leash, self.P, self.device)
+        raw, self.prev = game_raw(doc, self.battle, self.static, self.prev, self.ground, leash, self.P, self.device, own=self.own)
         return raw

@@ -173,6 +173,20 @@ def _sim_terrain_los_cfg():
     return _TERR_LOS_CFG
 
 
+def target_height_of(card, bi, ji, ref, unit_height=None):
+    """[K] float target height (m) from explicit `unit_height`, passport size fallback, or 1.8m default."""
+    if unit_height is not None:
+        return unit_height[bi, ji].float()
+    if card is None:
+        return torch.full((bi.shape[0],), 1.8, dtype=torch.float32, device=ref.device)
+    c_t = card[bi, ji]
+    h_unit_t = torch.full((bi.shape[0],), 1.8, dtype=torch.float32, device=ref.device)
+    h_unit_t = torch.where(c_t[:, 49] > 0.5, torch.full_like(h_unit_t, 1.5), h_unit_t)   # SIZES[0] small
+    h_unit_t = torch.where(c_t[:, 51] > 0.5, torch.full_like(h_unit_t, 2.8), h_unit_t)   # SIZES[2] large
+    h_unit_t = torch.where(c_t[:, 52] > 0.5, torch.full_like(h_unit_t, 4.0), h_unit_t)   # SIZES[3] very_large
+    return h_unit_t
+
+
 def terrain_closed_raw(raw, card, cand_mask, nav_list=None, samples=None, rays=(-0.5, 0.0, 0.5), unit_height=None):
     """[B, N, N] bool: physical intermediate-terrain LOS check for direct-fire `(i, j)` pairs in `cand_mask`.
     Uses the exact 3-ray low-arc geometry of `sim/terrain.py:288-329` + `sim/geometry.py:half_extent` +
@@ -213,15 +227,7 @@ def terrain_closed_raw(raw, card, cand_mask, nav_list=None, samples=None, rays=(
 
     v_raw = card[bi, ii, MUZZLE_VEL_COL].float() * 100.0
     v = torch.where(v_raw > 0.0, v_raw, torch.full_like(v_raw, 100.0)).clamp(min=1.0)
-    if unit_height is not None:
-        h_unit_t = unit_height[bi, ji].float()
-    else:
-        # Passport-size fallback (small=1.5, medium=1.8, large=2.8, very_large=4.0) when unit_height not supplied
-        c_t = card[bi, ji]
-        h_unit_t = torch.full_like(x_s, 1.8)
-        h_unit_t = torch.where(c_t[:, 49] > 0.5, torch.full_like(x_s, 1.5), h_unit_t)   # SIZES[0] small
-        h_unit_t = torch.where(c_t[:, 51] > 0.5, torch.full_like(x_s, 2.8), h_unit_t)   # SIZES[2] large
-        h_unit_t = torch.where(c_t[:, 52] > 0.5, torch.full_like(x_s, 4.0), h_unit_t)   # SIZES[3] very_large
+    h_unit_t = target_height_of(card, bi, ji, x_s, unit_height=unit_height)
     ha = aim_frac * h_unit_t
 
     dx = x_t - x_s
@@ -581,6 +587,29 @@ def legal_ranged(
     else:
         _, unsafe, gap_bl = blast_unsafe_targets(raw, card, shooters, own_all, blast_r=blast_r, return_gap=True)
     ok = ok & ~unsafe
+    min_rng = raw[..., I["min_range"]].float()
+    min_range_ok = None
+    if bool((min_rng > 0).any()):
+        from sim import geometry as _GEO
+        b_ang = raw[..., I["b"]].float()
+        front = raw[..., I["front"]].float()
+        depth = raw[..., I["depth"]].float()
+        edge_gap = gap_bl if gap_bl is not None else _GEO.rect_gap(x, z, b_ang, front, depth)
+        single = card[..., 0].float() < 0.16  # passport col 0: _log(men, 200), 0.1307 for men==1 vs >=0.2072 for men>=2
+        if bool(single.any()):
+            dx_g = x[:, None, :] - x[:, :, None]
+            dz_g = z[:, None, :] - z[:, :, None]
+            dist_g = torch.sqrt(dx_g * dx_g + dz_g * dz_g + 1e-9)
+            th_g = torch.atan2(dx_g, dz_g)
+            b_rad = b_ang * (math.pi / 180.0)
+            rel_i = _GEO.wrap(th_g - b_rad[:, :, None])
+            rel_j = _GEO.wrap(th_g + math.pi - b_rad[:, None, :])
+            ext_g = _GEO.half_extent(front[:, :, None], depth[:, :, None], rel_i) + _GEO.half_extent(front[:, None, :], depth[:, None, :], rel_j)
+            lone_gap = dist_g - ext_g
+            lone = single[:, :, None] | single[:, None, :]
+            edge_gap = torch.where(lone, lone_gap, edge_gap)
+        min_range_ok = (min_rng[:, :, None] <= 0) | (edge_gap >= min_rng[:, :, None])
+        ok = ok & min_range_ok
 
     is_exp = is_hp = small_lord = shld = melee_ff = None
     if cap_expendable:
@@ -652,6 +681,7 @@ def legal_ranged(
             "small_lord": small_lord,
             "shld": shld,
             "melee_ff": melee_ff,
+            "min_range_ok": min_range_ok,
         }
         return ok, ok.any(1), cache
     return ok, ok.any(1)
@@ -990,7 +1020,9 @@ def apply_los_hysteresis(
         terr_cur = direct & terr_closed.gather(2, tc[..., None])[..., 0]
     else:
         terr_cur = torch.zeros_like(unsafe_cur)
-    t_valid = stand.gather(1, tc) & vis.gather(1, tc) & ~unsafe_cur & ~terr_cur
+    mr_ok = cache.get("min_range_ok") if isinstance(cache, dict) else None
+    mr_cur = True if mr_ok is None else mr_ok.gather(2, tc[..., None])[..., 0]
+    t_valid = stand.gather(1, tc) & vis.gather(1, tc) & ~unsafe_cur & ~terr_cur & mr_cur
     ok_base = cand & sh_base_ok & t_valid
 
     # Match legacy Python `math.hypot` double precision at the exact `rng + 12.0` hysteresis boundary

@@ -595,6 +595,10 @@ class HybridTacticEngine:
         self.tac._own_lord_raw = raw if self.lr_open else None
         self.tac._pos_reposition_open = self.pos_open
         self.tac._pos_full_raw = raw if self.pos_open else None
+        uh_pos = self.unit_height
+        if uh_pos is None and sim is not None and hasattr(sim, "u") and "height" in sim.u:
+            uh_pos = sim.u["height"]
+        self.tac._pos_unit_height = uh_pos if self.pos_open else None
         self.tac._ctx_open = self.ctx_open
         self.tac._shooter_screen_open = self.screen_open
         self.tac._hybrid_destroy_leash_m = 160.0
@@ -606,6 +610,7 @@ class HybridTacticEngine:
             self.tac._own_lord_raw = None
             self.tac._pos_reposition_open = False
             self.tac._pos_full_raw = None
+            self.tac._pos_unit_height = None
             self.tac._ctx_open = False
             self.tac._shooter_screen_open = False
             self.tac._hybrid_destroy_leash_m = None

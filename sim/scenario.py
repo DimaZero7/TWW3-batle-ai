@@ -72,7 +72,7 @@ def build(armies, params=None, device="cpu", per_side=None):
     u["men"] = torch.where(present, u["men"], torch.zeros_like(u["men"]))
     u["hp_abs"] = u["hp0"] * u["men"] / u["men0"].clamp(min=1)
     artillery.start(u)              # an artillery unit's guns and their health (artillery.py; nothing for the others)
-    u["hp"] = torch.where(present, torch.ones_like(u["hp"]), torch.zeros_like(u["hp"]))
+    u["hp"] = torch.where(present, (u["hp_abs"] / u["hp0"].clamp(min=1e-9)).clamp(0.0, 1.0), torch.zeros_like(u["hp"]))
     u["morale"] = u["leadership"].clone()
     u["mp"] = torch.where(present, torch.ones_like(u["mp"]), torch.zeros_like(u["mp"]))
     u["ms"] = torch.where(present, torch.full_like(u["ms"], 2.0), torch.zeros_like(u["ms"]))

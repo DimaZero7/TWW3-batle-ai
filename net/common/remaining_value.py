@@ -136,33 +136,38 @@ def rollout_outcome_kind(
     rollout: Any,
     *,
     timeout_on_horizon: bool = False,
+    own_side: int = 1,
 ) -> torch.Tensor:
     """Map `HybridRollout` battle state to canonical `CR.OutcomeKind` tensor `[B]`."""
     st = rollout.st
     B = int(st.B)
     dev = st.device
-    is_att = st.attacker == 1
+    own_s = int(own_side)
+    is_att = st.attacker == own_s
 
     # Check frozen terminal status first, then current physical battle end
     u = st.u
     alive_stand = (u["men"] > 0) & ~u["gone"] & ~u["r"]
-    own_up = (alive_stand & (u["side"] == 1)).any(dim=1)
-    en_up = (alive_stand & (u["side"] == 2)).any(dim=1)
+    own_up = (alive_stand & (u["side"] == own_s)).any(dim=1)
+    en_up = (alive_stand & (u["side"] != own_s) & (u["side"] > 0)).any(dim=1)
     phys_fin = (~own_up) | (~en_up) | st.done
     phys_win = phys_fin & own_up & (~en_up)
     phys_loss = phys_fin & (~own_up) & en_up
     phys_mutual = phys_fin & (~own_up) & (~en_up)
+    phys_to = phys_fin & own_up & en_up
 
     term_paid = rollout.term_paid
     stalled = rollout.stalled
+    r_win = rollout.term_win if own_s == 1 else rollout.term_loss
+    r_loss = rollout.term_loss if own_s == 1 else rollout.term_win
 
     out = torch.full((B,), int(CR.OutcomeKind.ONGOING), dtype=torch.long, device=dev)
 
     # Frozen outcomes recorded at exact first terminal second
-    paid_win = term_paid & rollout.term_win & (~rollout.term_stall)
+    paid_win = term_paid & r_win & (~rollout.term_stall)
     paid_stall_att = term_paid & rollout.term_stall & is_att
     paid_stall_def = term_paid & rollout.term_stall & (~is_att)
-    paid_loss = term_paid & rollout.term_loss & (~rollout.term_stall)
+    paid_loss = term_paid & r_loss & (~rollout.term_stall)
     paid_mutual = term_paid & (~paid_win) & (~paid_loss) & (~rollout.term_stall)
 
     out = torch.where(paid_win, torch.full_like(out, int(CR.OutcomeKind.ROUT_WIN)), out)
@@ -176,6 +181,8 @@ def rollout_outcome_kind(
     out = torch.where(unpaid & phys_win, torch.full_like(out, int(CR.OutcomeKind.ROUT_WIN)), out)
     out = torch.where(unpaid & phys_loss, torch.full_like(out, int(CR.OutcomeKind.ROUT_LOSS)), out)
     out = torch.where(unpaid & phys_mutual, torch.full_like(out, int(CR.OutcomeKind.MUTUAL_DESTRUCTION)), out)
+    out = torch.where(unpaid & phys_to & is_att, torch.full_like(out, int(CR.OutcomeKind.TIMEOUT_ATT)), out)
+    out = torch.where(unpaid & phys_to & (~is_att), torch.full_like(out, int(CR.OutcomeKind.TIMEOUT_DEF)), out)
     out = torch.where(unpaid & (~phys_fin) & stalled & is_att, torch.full_like(out, int(CR.OutcomeKind.STALL_ATT)), out)
     out = torch.where(unpaid & (~phys_fin) & stalled & (~is_att), torch.full_like(out, int(CR.OutcomeKind.STALL_DEF)), out)
 
@@ -213,7 +220,7 @@ class CampaignTracker:
         return CR.state_potential(st, r0=self.r0, phi0=self.phi0, own_side=self.own_side, cfg=self.cfg)
 
     def update(self, rollout: Any, *, timeout_on_horizon: bool = False) -> None:
-        oc = rollout_outcome_kind(rollout, timeout_on_horizon=timeout_on_horizon)
+        oc = rollout_outcome_kind(rollout, timeout_on_horizon=timeout_on_horizon, own_side=self.own_side)
         is_term = oc != int(CR.OutcomeKind.ONGOING)
         just_now = is_term & (~self.frozen)
         if bool(just_now.any()):
@@ -221,7 +228,7 @@ class CampaignTracker:
                 rollout.st,
                 oc,
                 r0=self.r0,
-                is_attacker=(rollout.st.attacker == 1),
+                is_attacker=(rollout.st.attacker == self.own_side),
                 allow_non_terminal=True,
                 own_side=self.own_side,
                 cfg=self.cfg,

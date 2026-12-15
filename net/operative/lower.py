@@ -880,11 +880,13 @@ class Tacticians:
                     nav_r = [nav_all[0]] * r
                 else:
                     nav_r = [nav_all[int(b_i)] if int(b_i) < len(nav_all) else None for b_i in bi_idx.tolist()]
+            uh_pos = getattr(self, "_pos_unit_height", None)
             pf_pos, pl_pos, pxy_pos = _HD.pos_reposition_feats(
                 S_pos, card[bi_idx], rr["rows"], fx.g_row, my, fx.able, fx.g_m, fx.striking,
                 self.heading[idx], bounds, self._cur_dhp[bi_idx],
                 in_transit_g, cd_active_g, already_adv_b, has_open_tgt,
                 mask=rr["mask"], nav_list=nav_r,
+                unit_height=uh_pos[bi_idx] if uh_pos is not None else None,
             )
             fx.pos_feats = pf_pos
             fx.pos_legal = pl_pos
@@ -1129,13 +1131,22 @@ class Tacticians:
 class Units:
     """The frozen unit network's second for my units (as tactic/env.play)."""
 
-    def __init__(self, setup, unit_net, unit_greedy=False, targets=False, still=False, aim=False, gate=False):
+    def __init__(self, setup, unit_net, unit_greedy=False, targets=False, still=False, aim=False, gate=False, own=None):
         st, P, dev = setup.st, setup.P, setup.device
         B, N = st.B, st.N
         # unit_net: the network, or the unit's script (net/unit/scripts.py: intend(raw, order, own) - its orders in the
         # network's place, none of the rules below; order: the skill self.skill, the frame, the main target self.prio,
         # the pace); gate: the orders to the game re-issued only when they change (net/common/reissue.py; self.gate)
         self.setup, self.net, self.greedy = setup, unit_net, unit_greedy
+        if own is not None:
+            self.own_side = int(own)
+        elif getattr(setup, "own_side", None) is not None:
+            self.own_side = int(setup.own_side)
+        elif "side" in st.u:
+            sides = st.u["side"][setup.own]
+            self.own_side = int(sides[0].item()) if sides.numel() > 0 else 1
+        else:
+            self.own_side = 1
         from net.common import reissue
         self.gate = reissue.Gate(B, N, dev) if gate else None
         # the group's target to its units (07.11, sim/evidence/diag_m1/night.md): each unit's main target - the order's
@@ -1429,10 +1440,11 @@ class Units:
         band = (along > 10.0) & (along < L[:, :, None] - 10.0) & (across < front[:, None, :] / 2)
         return (band & mine & ~eye).any(2) & (t >= 0)
 
-    def second(self, st):
+    def second(self, st, own=None):
         """The units' decision of this second -> intended orders; returns them (the latency: cadence)."""
         P = self.setup.P
-        raw_u = V.raw(st, self.spacing, leash=self.leash.on, missile=P.sim["missile"])
+        own_s = int(own) if own is not None else int(getattr(self, "own_side", 1))
+        raw_u = V.raw(st, self.spacing, leash=self.leash.on, missile=P.sim["missile"], own=own_s)
         self.ubuf = torch.cat([self.ubuf[1:], raw_u[None]])
         u = st.u
         own = self.setup.own

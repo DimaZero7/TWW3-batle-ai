@@ -570,21 +570,20 @@ def test_stop_fire_o_fields_gate_and_blast_bypass_closed():
     assert torch.equal(out2.hold_fire, torch.tensor([[False, True]]))
     assert torch.equal(reissue.differs(o2.clone(), out2), torch.tensor([[False, False]]))
 
-    # Q05.1b: run flag change triggers Gate.differs on ATTACK/MOVE/WITHDRAW, NOT on HOLD
+    # Q05.1b deferred to Stage 2: pure walk<->run flip must not bypass Shield-C reissue gate before retraining
     att_w = O.hold(1, 2, "cpu")
     att_w.kind[0, 0] = O.ATTACK
     att_w.target[0, 0] = 1
     att_r = att_w.clone()
     att_r.run[0, 0] = True
-    assert bool(reissue.differs(att_r, att_w)[0, 0])
-    assert not bool(reissue.differs(att_r.clone(), att_r)[0, 0])
+    assert not bool(reissue.differs(att_r, att_w)[0, 0])
 
     mv_w = O.hold(1, 2, "cpu")
     mv_w.kind[0, 0] = O.MOVE
     mv_w.x[0, 0], mv_w.z[0, 0] = 10.0, 20.0
     mv_r = mv_w.clone()
     mv_r.run[0, 0] = True
-    assert bool(reissue.differs(mv_r, mv_w)[0, 0])
+    assert not bool(reissue.differs(mv_r, mv_w)[0, 0])
 
     hold_w = O.hold(1, 2, "cpu")
     hold_r = hold_w.clone()
@@ -1100,3 +1099,100 @@ def test_q03_3d_pick_guards_masked_given_action():
     o_strict, _ = op_net(inp, ctx, act=act_bad, greedy=True, verbs_open=HR.HYBRID_VERBS_OPEN, strict_given=True)
     assert bool(o_strict["masked_given"][0].item()) is True
     assert float(o_strict["lp"][0].item()) < -1e6
+
+
+def test_q11_morale_clone_and_remaining_value():
+    """Q11.3a (s => r), Q11.3e (State.clone preserves _vref), Q11.3h (freeze lord_hp & remaining_value own_side=2)."""
+    from net.common import campaign_reward as CR
+    from net.common import remaining_value as RV
+    from sim import orders as O
+
+    # 1. Q11.3a: shattered unit whose ter_s expires MUST keep r == True (s => r)
+    st_m = scenario.build([TP.skirmish(gap=300.0, generals=False)], P)
+    st_m.u["s"][0, 0] = True
+    st_m.u["r"][0, 0] = True
+    st_m.u["rout_count"][0, 0] = 3.0
+    st_m.u["ter_s"][0, 0] = P.dt
+    SB.step(st_m, O.hold(st_m.B, st_m.N), P)
+    assert bool(st_m.u["s"][0, 0].item()) is True and bool(st_m.u["r"][0, 0].item()) is True
+
+    # 2. Q11.3e: State.clone() preserves _vref so view.shift_velocity matches exact
+    st_c = scenario.build([TP.skirmish(gap=200.0, generals=False)], P)
+    sp = P.sim["formation"]["spacing_m"]
+    V.raw(st_c, sp, missile=P.sim["missile"])
+    st_c.t.fill_(1.0)
+    st_c.u["x"][0, 0] += 4.0
+    st_c.u["mv"][0, 0] = True
+    st_c2 = st_c.clone()
+    assert hasattr(st_c2, "_vref")
+    r1 = V.raw(st_c, sp, missile=P.sim["missile"])
+    r2 = V.raw(st_c2, sp, missile=P.sim["missile"])
+    assert float((r1 - r2).abs().max().item()) == 0.0 and abs(float(r2[0, 0, V.I["vx"]].item()) - 4.0) <= 1e-4
+
+    # 3. Q11.3h: finalize_outcome freezes lord_hp at term_paid & remaining_value works for own_side=2
+    op_net, tac_net, _ = _fresh_hybrid_nets(31)
+    st_h = scenario.build([TP.skirmish(gap=300.0, generals=True)], P)
+    spec_h = {
+        "st": st_h, "card": UT.cards(st_h, "cpu").float(),
+        "destroy": torch.tensor([True]), "enemy_scripts": ["hold_shoot"],
+        "nav_list": [None], "plans": None,
+    }
+    roll_h = HS.HybridRollout(spec_h, op_net, tac_net, P, "cpu", widen_shooter_lord_targets=False)
+    sim_step = SB.stepper("cpu", compile=False)
+    roll_h.step_second(sim_step)
+    roll_h.stalled[0] = True
+    roll_h.step_second(sim_step)
+    out0 = roll_h.finalize_outcome(fair_timeout=True)
+    own_lord = ((st_h.u["side"][0] == 1) & st_h.u["lord"][0]).nonzero()[0, 0].item()
+    roll_h.st.u["hp"][0, own_lord] = 0.25
+    out1 = roll_h.finalize_outcome(fair_timeout=True)
+    assert abs(float(out0["lord_hp"][0].item()) - float(out1["lord_hp"][0].item())) <= 1e-6
+
+    st_rv = scenario.build([TP.skirmish(gap=300.0, generals=True)], P)
+    spec_rv = {
+        "st": st_rv, "card": UT.cards(st_rv, "cpu").float(),
+        "destroy": torch.tensor([True]), "enemy_scripts": ["hold_shoot"],
+        "nav_list": [None], "plans": None,
+    }
+    roll_rv = HS.HybridRollout(spec_rv, op_net, tac_net, P, "cpu", widen_shooter_lord_targets=False)
+    trk_s2 = RV.CampaignTracker(roll_rv, own_side=2)
+    roll_rv.st.u["r"][0, roll_rv.st.u["side"][0] == 1] = True
+    assert int(RV.rollout_outcome_kind(roll_rv, own_side=2)[0].item()) == int(CR.OutcomeKind.ROUT_WIN)
+    trk_s2.update(roll_rv)
+    assert int(trk_s2.outcome[0].item()) == int(CR.OutcomeKind.ROUT_WIN) and float(trk_s2.u_term[0].item()) > 1.0
+
+    # P2-6: physical timeout (st.done=True with own_up & en_up both True) maps to TIMEOUT_ATT / TIMEOUT_DEF
+    st_to = scenario.build([TP.skirmish(gap=300.0, generals=True)], P)
+    st_to.done[0] = True
+    roll_to = HS.HybridRollout({
+        "st": st_to, "card": UT.cards(st_to, "cpu").float(),
+        "destroy": torch.tensor([True]), "enemy_scripts": ["hold_shoot"],
+        "nav_list": [None], "plans": None,
+    }, op_net, tac_net, P, "cpu", widen_shooter_lord_targets=False)
+    exp_s1 = int(CR.OutcomeKind.TIMEOUT_ATT) if int(st_to.attacker[0].item()) == 1 else int(CR.OutcomeKind.TIMEOUT_DEF)
+    exp_s2 = int(CR.OutcomeKind.TIMEOUT_DEF) if int(st_to.attacker[0].item()) == 1 else int(CR.OutcomeKind.TIMEOUT_ATT)
+    assert int(RV.rollout_outcome_kind(roll_to, own_side=1)[0].item()) == exp_s1
+    assert int(RV.rollout_outcome_kind(roll_to, own_side=2)[0].item()) == exp_s2
+
+    # 4. P1-1 Side-2 Units.second parity: own hidden stalk unit on side 2 keeps vx/vz/f
+    from net.operative import lower as LW
+    sp2 = TP.skirmish(gap=200.0, generals=False)
+    sp2["sides"][2]["units"][0]["key"] = "wh2_main_skv_inf_gutter_runners_0"
+    sp2["sides"][2]["faction"] = "wh2_main_skv_skaven"
+    st_s2 = scenario.build([sp2], P)
+    s2_idx = (st_s2.u["side"][0] == 2).nonzero()[0, 0].item()
+    st_s2.u["hid"][0, s2_idx] = True
+    st_s2.u["vis"][0, s2_idx] = False
+    st_s2.u["mv"][0, s2_idx] = True
+    setup_s2 = DU._SideSetup(st_s2, P, "cpu", 2, UT.cards(st_s2, "cpu").float())
+    units_s2 = LW.Units(setup_s2, SC.Unit(), targets=False, still=True, aim=True)
+    assert units_s2.own_side == 2
+    units_s2.second(st_s2)
+    st_s2.t.fill_(1.0)
+    st_s2.u["x"][0, s2_idx] += 4.5
+    st_s2.u["z"][0, s2_idx] -= 2.0
+    units_s2.second(st_s2)
+    last_s2 = units_s2.ubuf[-1, 0, s2_idx]
+    assert abs(float(last_s2[V.I["vx"]].item()) - 4.5) <= 1e-4
+    assert abs(float(last_s2[V.I["vz"]].item()) + 2.0) <= 1e-4
+    assert float(last_s2[V.I["f"]].item()) > 0.5
