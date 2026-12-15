@@ -37,12 +37,13 @@ local function unit_order(w)
         if not (value.finite(order.x) and value.finite(order.z)) then return nil, 'bad point for ' .. name end
         order.run = w[6] == '1'
         rest = 7
-    elseif kind == 'hold' then
+    elseif kind == 'hold' or kind == 'keep' then
         rest = 4
     elseif kind == 'attack' then
         order.target = w[4]
         if not order.target then return nil, 'attack without a target for ' .. name end
         order.run = w[5] == '1'
+        rest = 6
     end
     while rest and w[rest] do
         local field, v = w[rest], tonumber(w[rest + 1])
@@ -105,9 +106,9 @@ M.FACE_SAME_DEG = 1
 M.WIDTH_SAME_M = 1
 function M.changed(old, new, shooter)
     if not old then return true end
+    if (old.stop_fire == true) ~= (new.stop_fire == true) then return true end
     if shooter and old.kind == 'attack' and new.kind == 'attack' and old.target == new.target then return false end
     if old.kind ~= new.kind or old.run ~= new.run or old.target ~= new.target then return true end
-    if (old.stop_fire == true) ~= (new.stop_fire == true) then return true end
     if (old.face == nil) ~= (new.face == nil) then return true end
     if new.face and math.abs((new.face - old.face + 180) % 360 - 180) > M.FACE_SAME_DEG then return true end
     if new.width and (old.width == nil or math.abs(new.width - old.width) > M.WIDTH_SAME_M) then return true end
@@ -310,10 +311,11 @@ function M.reaim_target(watch, me, rows, range, preferred, recent, after, limit)
     local keep, best, best_d, routing, routing_d, wanted
     for _, row in ipairs(rows or {}) do
         local d = in_reach(me, row, range, 0)
-        -- Keep a real target between volleys, including the engine's edge-to-edge range.
-        if row.n == me.t and (d or M.on_target(me, row, recent)) then keep = row end
-        if d and limit.only and row.n ~= preferred then d = nil end
-        if d and limit.arc and not within_arc(me, row, limit.arc) then d = nil end
+        local allowed = (not limit.only or row.n == preferred)
+            and (not limit.arc or within_arc(me, row, limit.arc))
+        if not allowed then d = nil end
+        -- Keep a real target between volleys (only if permitted by limit), including the engine's edge-to-edge range.
+        if allowed and row.n == me.t and (d or M.on_target(me, row, recent)) then keep = row end
         if d then
             if row.n == preferred then wanted = row.n end
             if row.r ~= true then

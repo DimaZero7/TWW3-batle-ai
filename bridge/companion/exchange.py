@@ -241,7 +241,7 @@ def orders_list(names, side, kind, x, z, target, run, own=1, face=None, width=No
                 o = {"unit": name, "kind": "hold"}
             else:
                 o.update(target=names[t], run=bool(run[i]))
-        if hold_fire is not None and o["kind"] in ("hold", "move", "withdraw") and bool(hold_fire[i]):
+        if hold_fire is not None and o["kind"] in ("hold", "move", "withdraw", "attack", "keep") and bool(hold_fire[i]):
             o["stop_fire"] = True
         out.append(o)
     return out
@@ -282,8 +282,8 @@ def orders_text(batch, move, orders, think_ms=None, abilities=(), mode=None):
                     if not (math.isfinite(o[f]) and o[f] >= 0):
                         raise ValueError(f"order {f} not finite or negative: {o}")
                     line += f" {f} " + fmt.format(o[f])
-            if o.get("stop_fire"):
-                line += " stop_fire 1"
+        if o.get("stop_fire"):
+            line += " stop_fire 1"
         lines.append(line)
     for a in abilities:
         target = a.get("target") or ""
@@ -317,7 +317,8 @@ def parse_orders(text):
                 rest = w[6:]
             elif w[2] == "attack":
                 o.update(target=w[3], run=w[4] == "1")
-            elif w[2] == "hold":
+                rest = w[5:]
+            elif w[2] in ("hold", "keep"):
                 rest = w[3:]
             for f, v in zip(rest[::2], rest[1::2]):
                 if f in ("face", "width"):

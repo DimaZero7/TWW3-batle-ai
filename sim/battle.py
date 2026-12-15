@@ -1055,20 +1055,17 @@ def step(st, orders, params=None, dt=None):
     scale = torch.where(taken > u["hp_abs"], u["hp_abs"] / taken.clamp(min=1e-9), torch.ones_like(taken))
     dmg = dmg * scale[:, None, :]
     taken = dmg.sum(1)
-    # bookkeeping (no effect on the battle): the gold of enemy health each unit destroyed (dmg [B, striker, struck])
-    u["gold_out"] = u["gold_out"] + (dmg * pw["enemy"] * (u["cost"] / u["hp0"].clamp(min=1e-6))[:, None, :]).sum(2)
     share = melee.kill_share(u["hp_man"][:, None, :], hit, cal["kills"]["exponent"])
-    db = hp_bomb * scale[:, None, :] if hp_bomb is not None else torch.zeros_like(dmg)    # (the bombardments' own kills)
-    if hp_art is not None:
-        db = db + hp_art * scale[:, None, :]           # (the shells' own kills, as the bombardments': artillery.land)
+    db_bomb = hp_bomb * scale[:, None, :] if hp_bomb is not None else torch.zeros_like(dmg)    # (the bombardments' own kills)
+    db = db_bomb if hp_art is None else db_bomb + hp_art * scale[:, None, :]                   # (the shells' own kills, as the bombardments': artillery.land)
     if hp_bomb is not None and "bm_hit" in u:
         # bookkeeping (no effect on the battle): who spell projectiles struck (the network's spell_strike) and each
         # caster's gold of enemy and own health and the enemy men knocked down so far (the spell price's bricks)
         per_hp = (u["cost"] / u["hp0"].clamp(min=1e-6))[:, None, :]
         friend = same_side & ~eye & present[:, None, :]
         u["bm_hit"] = hits_bomb.sum(1) > 0
-        u["bm_gold_e"] = u["bm_gold_e"] + (db * pw["enemy"] * per_hp).sum(2)
-        u["bm_gold_f"] = u["bm_gold_f"] + (db * friend * per_hp).sum(2)
+        u["bm_gold_e"] = u["bm_gold_e"] + (db_bomb * pw["enemy"] * per_hp).sum(2)
+        u["bm_gold_f"] = u["bm_gold_f"] + (db_bomb * friend * per_hp).sum(2)
         u["bm_knock"] = u["bm_knock"] + (bomb_extra["knock"] * pw["enemy"]).sum(2)
     # (the direct damage's and the vortices' HP have their own kills, as the bombardments': direct.py, vortex.py)
     db_k = db if hp_fx is None else db + hp_fx * scale[:, None, :]
@@ -1139,6 +1136,8 @@ def step(st, orders, params=None, dt=None):
         kills = kills + torch.where((u["men0"] > 1)[:, None, :], kills_fx * scale[:, None, :], torch.zeros_like(kills))
     if kills_art is not None:
         kills = kills + torch.where((u["men0"] > 1)[:, None, :], kills_art * scale[:, None, :], torch.zeros_like(kills))
+    # bookkeeping (no effect on the battle): the gold of enemy health each unit destroyed AFTER front-rank overkill cut
+    u["gold_out"] = u["gold_out"] + (dmg * pw["enemy"] * (u["cost"] / u["hp0"].clamp(min=1e-6))[:, None, :]).sum(2)
     hp_new = (u["hp_abs"] - taken).clamp(min=0)
     floor = torch.ceil(hp_new / u["hp_man"].clamp(min=1e-6) - 1e-6)
     men_new = torch.maximum(u["men"] - kills.sum(1), floor)

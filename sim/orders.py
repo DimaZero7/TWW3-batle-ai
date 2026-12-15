@@ -68,6 +68,7 @@ FIELDS = {
     "cast_target": ("i", "a spell's target slot, -1 none"),
     "face": ("f", "the facing to stand at, degrees 0..360, < 0 none (snapped to the game's 64 sectors)"),
     "width": ("f", "the frontage to re-form to, m, < 0 none (snapped to whole files within the unit's limits)"),
+    "hold_fire": ("b", "forbid shooting on this step (False = free)"),
 }
 # The game keeps a unit's facing in 64 sectors of 5.625 deg and stands at the sector's middle (measured 28.09.2026:
 # src/apps/orders/facing.lua engine / command).
@@ -75,7 +76,14 @@ FACE_SECTORS = 64
 FACE_SECTOR_DEG = 360.0 / FACE_SECTORS
 
 
-@dataclass
+def _field(order, name):
+    v = getattr(order, name)
+    if v is None and name == "hold_fire":
+        return torch.zeros_like(order.run, dtype=torch.bool)
+    return v
+
+
+@dataclass(init=False)
 class Orders:
     kind: "torch.Tensor"
     x: "torch.Tensor"
@@ -88,15 +96,18 @@ class Orders:
     width: "torch.Tensor" = None
     hold_fire: "torch.Tensor" = None
 
-    def __post_init__(self):
-        if self.ability is None:
-            self.ability = torch.full_like(self.kind, -1)
-        if self.cast_target is None:
-            self.cast_target = torch.full_like(self.kind, -1)
-        if self.face is None:
-            self.face = torch.full_like(self.x, -1.0)
-        if self.width is None:
-            self.width = torch.full_like(self.x, -1.0)
+    def __init__(self, kind, x, z, target, run, ability=None, cast_target=None, face=None, width=None,
+                 hold_fire=None):
+        self.kind = kind
+        self.x = x
+        self.z = z
+        self.target = target
+        self.run = run
+        self.ability = torch.full_like(kind, -1) if ability is None else ability
+        self.cast_target = torch.full_like(kind, -1) if cast_target is None else cast_target
+        self.face = torch.full_like(x, -1.0) if face is None else face
+        self.width = torch.full_like(x, -1.0) if width is None else width
+        self.hold_fire = torch.zeros_like(run, dtype=torch.bool) if hold_fire is None else hold_fire
 
     def spell(self):
         """[B, N] the spell slot ordered (0..SPELLS-1), -1 none."""
@@ -104,16 +115,10 @@ class Orders:
         return torch.where((k >= 0) & (k < SPELLS), k, torch.full_like(k, -1))
 
     def to(self, device):
-        out = Orders(*(getattr(self, k).to(device) for k in FIELDS))
-        if self.hold_fire is not None:
-            out.hold_fire = self.hold_fire.to(device)
-        return out
+        return Orders(*(_field(self, k).to(device) for k in FIELDS))
 
     def clone(self):
-        out = Orders(*(getattr(self, k).clone() for k in FIELDS))
-        if self.hold_fire is not None:
-            out.hold_fire = self.hold_fire.clone()
-        return out
+        return Orders(*(_field(self, k).clone() for k in FIELDS))
 
 
 def hold(B, N, device="cpu"):
@@ -125,7 +130,8 @@ def hold(B, N, device="cpu"):
                   ability=torch.full((B, N), -1, dtype=torch.int64, device=device),
                   cast_target=torch.full((B, N), -1, dtype=torch.int64, device=device),
                   face=torch.full((B, N), -1.0, device=device),
-                  width=torch.full((B, N), -1.0, device=device))
+                  width=torch.full((B, N), -1.0, device=device),
+                  hold_fire=torch.zeros((B, N), dtype=torch.bool, device=device))
 
 
 def press_on_landing(orders, intended, lands, j):
@@ -149,13 +155,7 @@ def snap_face(face):
 def merge(first, second, use_second):
     """Orders from `second` where use_second [B, N] is true, else from `first` (e.g. two sides'
     policies into one batch)."""
-    out = Orders(*(torch.where(use_second, getattr(second, k), getattr(first, k)) for k in FIELDS))
-    if first.hold_fire is not None or second.hold_fire is not None:
-        z = torch.zeros_like(use_second, dtype=torch.bool)
-        hf1 = z if first.hold_fire is None else first.hold_fire
-        hf2 = z if second.hold_fire is None else second.hold_fire
-        out.hold_fire = torch.where(use_second, hf2, hf1)
-    return out
+    return Orders(*(torch.where(use_second, _field(second, k), _field(first, k)) for k in FIELDS))
 
 
 def check(orders, N):

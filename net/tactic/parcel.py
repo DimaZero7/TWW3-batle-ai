@@ -136,13 +136,132 @@ def frame_size(s, f, hs, hf, on):
     return torch.where(any_, hi_s - lo_s, torch.zeros_like(lo_s)), torch.where(any_, hi_f - lo_f, torch.zeros_like(lo_f))
 
 
-def check(raw, parcel, field=None, groups_of_battle=True, near_rule=True):
+def find_orphans(raw, parcel, own_side=None):
+    """Find live own-side units not assigned to any row in `parcel.mine`: returns `{battle_idx: [slot, ...]}`.
+
+    `own_side`: int, `[B]` tensor of side ids, or None (inferred per battle from `parcel.mine` when non-empty).
+    """
+    from net.tactic import raw as TR
+    B, N = int(raw.shape[0]), int(raw.shape[1])
+    alive = raw[..., TR.I["alive"]] > 0
+    side = raw[..., TR.I["side"]].round().long()
+    cnt = torch.zeros((B, N), dtype=torch.long, device=raw.device)
+    if parcel is not None and parcel.bi.shape[0] > 0:
+        cnt.index_add_(0, parcel.bi, parcel.mine.long())
+
+    if own_side is not None:
+        if torch.is_tensor(own_side):
+            own_s = own_side.to(device=raw.device, dtype=torch.long).view(B)
+        else:
+            own_s = torch.full((B,), int(own_side), dtype=torch.long, device=raw.device)
+    else:
+        own_s = torch.zeros((B,), dtype=torch.long, device=raw.device)
+        if parcel is not None and parcel.bi.shape[0] > 0:
+            row_s = torch.where(parcel.mine, side[parcel.bi], torch.zeros_like(side[parcel.bi])).amax(1)
+            own_s.scatter_reduce_(0, parcel.bi, row_s, reduce="amax", include_self=True)
+
+    orphans = {}
+    for b in range(B):
+        sb = int(own_s[b].item())
+        if sb <= 0:
+            continue
+        miss = (alive[b] & (side[b] == sb) & (cnt[b] == 0)).nonzero()[:, 0].tolist()
+        if miss:
+            orphans[b] = miss
+    return orphans
+
+
+def audit(
+    raw,
+    parcel,
+    field=None,
+    groups_of_battle=True,
+    near_rule=True,
+    *,
+    own_side=None,
+    pre_widen_parcel=None,
+    is_t0=False,
+):
+    """Comprehensive diagnostic audit of active parcels covering all 4 Q07.6 blind spots:
+      1. `is_t0=True`: initial t=0 strategist/start parcels;
+      2. `pre_widen_parcel`: post-apply `widen=True` target mutations breaking connectivity/compactness;
+      3. `orphans`: live own units with `member == -1` (absent from every active `mine` row);
+      4. `dead_in_mine`: dead slots remaining True in active `mine` rows (e.g. `task=False` KEEP rows).
+    Read-only: never mutates `raw` or `parcel`."""
+    from net.tactic import raw as TR
+    R = int(parcel.bi.shape[0]) if parcel is not None else 0
+    errs = check(raw, parcel, field=field, groups_of_battle=groups_of_battle, near_rule=near_rule) if R > 0 else []
+
+    dead_in_mine = {}
+    if R > 0:
+        S = raw[parcel.bi]
+        alive = S[..., TR.I["alive"]] > 0
+        dead_m = parcel.mine & ~alive
+        for r in dead_m.any(1).nonzero()[:, 0].tolist():
+            dead_in_mine[int(r)] = dead_m[r].nonzero()[:, 0].tolist()
+
+    orphans = find_orphans(raw, parcel, own_side=own_side)
+
+    widen_errors = []
+    if pre_widen_parcel is not None and R > 0 and pre_widen_parcel.bi.shape[0] > 0:
+        pre_errs = check(raw, pre_widen_parcel, field=field, groups_of_battle=False, near_rule=near_rule)
+        pre_map = {}
+        for rp in range(int(pre_widen_parcel.bi.shape[0])):
+            key = (int(pre_widen_parcel.bi[rp].item()), int(pre_widen_parcel.group[rp].item()))
+            pre_map[key] = (pre_widen_parcel.target[rp], set(pre_errs[rp]))
+        for r in range(R):
+            key = (int(parcel.bi[r].item()), int(parcel.group[r].item()))
+            if key not in pre_map:
+                continue
+            pre_tgt, pre_e = pre_map[key]
+            if not torch.equal(parcel.target[r], pre_tgt):
+                new_e = [msg for msg in errs[r] if msg not in pre_e]
+                if new_e:
+                    widen_errors.append({
+                        "row": r,
+                        "bi": key[0],
+                        "group": key[1],
+                        "errors": new_e,
+                    })
+
+    t0_errors = [list(e) for e in errs] if is_t0 else []
+    n_err_rows = sum(1 for e in errs if e)
+    n_orphans = sum(len(v) for v in orphans.values())
+    n_dead_in_mine = sum(len(v) for v in dead_in_mine.values())
+    total_defects = n_err_rows + n_orphans
+    return {
+        "ok": total_defects == 0 and n_dead_in_mine == 0 and len(widen_errors) == 0,
+        "total_defects": total_defects,
+        "n_parcels": R,
+        "parcel_errors": errs,
+        "n_parcel_error_rows": n_err_rows,
+        "is_t0": bool(is_t0),
+        "t0_errors": t0_errors,
+        "n_t0_error_rows": sum(1 for e in t0_errors if e),
+        "widen_errors": widen_errors,
+        "n_widen_errors": len(widen_errors),
+        "orphans": orphans,
+        "n_orphans": n_orphans,
+        "dead_in_mine": dead_in_mine,
+        "n_dead_in_mine": n_dead_in_mine,
+        "keep_dead_rows": sorted(dead_in_mine.keys()),
+    }
+
+
+def check(raw, parcel, field=None, groups_of_battle=True, near_rule=True, *,
+          strict_audit=False, own_side=None, pre_widen_parcel=None, is_t0=False):
     """The parcel's errors: a list per group of the rules it breaks (empty: correct). raw [B, N, len(tactic.raw.RAW)];
     field: {cx, cz, b, front, depth} [B] the playable field of each battle as a turned rectangle (None: not checked);
     groups_of_battle: also 'a unit in one group only' across the parcel's groups of a battle; near_rule: the new zone not
     farther than half the near window's side from the group's actual centre. Every rule is read for all the groups at
     once and brought to the host once (a group's own reading a GPU round trip each made the general battles crawl);
-    the texts are written only for the groups that break one."""
+    the texts are written only for the groups that break one.
+    With `strict_audit=True`, returns the structured `audit(...)` dict covering t=0, widen, orphans, and dead-in-mine."""
+    if strict_audit:
+        return audit(
+            raw, parcel, field=field, groups_of_battle=groups_of_battle, near_rule=near_rule,
+            own_side=own_side, pre_widen_parcel=pre_widen_parcel, is_t0=is_t0,
+        )
     from net.tactic import raw as TR
     from net.tactic import zone as ZN
     c = cfg()

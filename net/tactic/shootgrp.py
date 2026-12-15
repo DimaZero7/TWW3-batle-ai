@@ -342,11 +342,11 @@ def apply_blast_stop(out, raw, card, shooters, own_all, tac=None, has_blast=None
     z = raw[..., I["z"]].float()
     side = raw[..., I["side"]].round().long()
     alive = raw[..., I["alive"]] > 0
-    stand = alive & ~(raw[..., I["r"]] > 0) & ~(raw[..., I["s"]] > 0)
     vis = raw[..., I["vis"]] > 0
     rng = raw[..., I["range"]].float()
     own_side = torch.where(shooters, side, torch.zeros_like(side)).amax(1)
-    foe = (side != own_side[:, None]) & (side > 0) & stand & vis
+    # Include routing/shattered living visible enemies too: sim/missile.py choose_target fires at routers.
+    foe = (side != own_side[:, None]) & (side > 0) & alive & vis
     dist = torch.sqrt((x[:, :, None] - x[:, None, :]) ** 2 + (z[:, :, None] - z[:, None, :]) ** 2)
     in_rng = foe[:, None, :] & (dist <= rng[:, :, None])
 
@@ -368,19 +368,26 @@ def apply_blast_stop(out, raw, card, shooters, own_all, tac=None, has_blast=None
     has_att = is_blast & (eff_kind == O.ATTACK) & (eff_tgt >= 0)
     tc = eff_tgt.clamp(min=0)
     att_unsafe = has_att & unsafe.gather(2, tc[..., None])[..., 0]
-    faw_unsafe = is_blast & ~has_att & (in_rng & unsafe).any(2)
-    stop = att_unsafe | faw_unsafe
-    if not bool(stop.any()):
+    att_in_rng = has_att & in_rng.gather(2, tc[..., None])[..., 0]
+    any_unsafe_in_rng = (in_rng & unsafe).any(2)
+    faw_unsafe = is_blast & ~has_att & any_unsafe_in_rng
+    # ATTACK on a safe target outside range (or hidden/dead) while another blast-unsafe enemy is in range:
+    # hold fire to block choose_target fallback onto the unsafe enemy without cancelling movement toward the target.
+    oor_fallback_unsafe = has_att & ~att_unsafe & ~att_in_rng & any_unsafe_in_rng
+    stop_hard = att_unsafe | faw_unsafe
+    stop_hf = stop_hard | oor_fallback_unsafe
+    if not bool(stop_hf.any()):
         return out
 
     out = out.clone()
     # Preserve MOVE/WITHDRAW when blast safety fires: hold fire while moving instead of freezing a retreating shooter in place!
+    # Also preserve ATTACK on oor_fallback_unsafe so shooter keeps approaching its safe out-of-range target.
     moving = (out.kind == O.MOVE) | (out.kind == O.WITHDRAW)
-    stop_kind = stop & ~moving
+    stop_kind = stop_hard & ~moving
     out.kind = torch.where(stop_kind, torch.full_like(out.kind, O.HOLD), out.kind)
     out.target = torch.where(stop_kind, torch.full_like(out.target, -1), out.target)
-    hf = torch.zeros_like(stop) if out.hold_fire is None else out.hold_fire.clone()
-    out.hold_fire = hf | stop
+    hf = torch.zeros_like(stop_hf) if out.hold_fire is None else out.hold_fire.clone()
+    out.hold_fire = hf | stop_hf
     if tac is not None and bool(att_unsafe.any()):
         # Clear stale active attack order in Tacticians store across whichever active group owns each unsafe shooter
         B, G, N = tac.B, tac.G, tac.N

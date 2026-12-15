@@ -299,5 +299,10 @@ def test_one_press_sim_equals_bridge(case, tmp_path):
         if not ran:
             pytest.skip("neither lupa nor torch")
         return
+    from bridge.config import resolve as _path
+    if not _path("weights/tactic/attack1/final.pt").exists():
+        if not ran:
+            pytest.skip("weights/tactic/attack1/final.pt not present")
+        return
     for d in delays():
         assert sim_trace(case, d) == want, d

@@ -105,8 +105,7 @@ def _slice_tacticians(t_src: LW.Tacticians, idx: torch.Tensor, idx_list: Sequenc
 
 
 def _slice_orders_full(o: O.Orders, idx: torch.Tensor) -> O.Orders:
-    hf = None if getattr(o, "hold_fire", None) is None else o.hold_fire[idx].clone()
-    return O.Orders(*(getattr(o, f)[idx].clone() for f in O.FIELDS), hold_fire=hf)
+    return O.Orders(*(O._field(o, f)[idx].clone() for f in O.FIELDS))
 
 
 def _clone_unit_script(u_net: Any) -> Any:
@@ -193,6 +192,8 @@ def _slice_engine(
     dst._card_ref, dst._card_ver = None, -1
     dst._has_sh_card = dst._has_blast_card = dst._has_direct_sh_card = False
     dst._blast_r_card = None
+    dst.audit_errors = 0
+    dst.audit_issues = []
 
     # No truthiness check or items() on LosBlkState: both synchronize the GPU.
     src = e_src._sh_los_blk
@@ -237,7 +238,8 @@ class HybridRollout:
         self.greedy_op = bool(greedy_op)
         self.greedy_tac = bool(greedy_tac)
         self.check_parcels = bool(check_parcels)
-        self.parcels = self.parcel_errors = 0
+        self.parcels = self.parcel_errors = self.audit_errors = 0
+        self.audit_issues: List[Dict[str, Any]] = []
 
         self.st: S.State = batch_spec["st"]
         self.st_root: S.State = BR._slice_state(self.st, list(range(self.st.B)))
@@ -334,7 +336,8 @@ class HybridRollout:
         dst.greedy_tac = self.greedy_tac if greedy_tac is None else bool(greedy_tac)
         dst.check_parcels = self.check_parcels
         # Audit counts cover this continuation only. Gathering must not recount the prefix.
-        dst.parcels = dst.parcel_errors = 0
+        dst.parcels = dst.parcel_errors = dst.audit_errors = 0
+        dst.audit_issues = []
 
         dst.st = BR._slice_state(self.st, idx_list, battle_id_offsets=battle_id_offsets)
         dst.st_root = BR._slice_state(self.st_root, idx_list, battle_id_offsets=battle_id_offsets)
@@ -389,6 +392,10 @@ class HybridRollout:
             errs = PC.check(raw, parcels, OEN.field_dict(self.axes, None))
             self.parcels += len(errs)
             self.parcel_errors += sum(bool(e) for e in errs)
+        if self.check_parcels:
+            self.engine.record_audit(raw, OEN.field_dict(self.axes, None), is_t0=False)
+            self.audit_errors = int(self.engine.audit_errors)
+            self.audit_issues = list(self.engine.audit_issues)
         self.groups = new
         return parcels, idx
 
@@ -454,6 +461,10 @@ class HybridRollout:
             self.engine.apply_operative(
                 self.groups, self.groups.on.clone(), torch.zeros_like(self.groups.on), raw_t, card=self.card,
             )
+            if self.check_parcels:
+                self.engine.record_audit(raw_t, OEN.field_dict(self.axes, None), is_t0=True)
+                self.audit_errors = int(self.engine.audit_errors)
+                self.audit_issues = list(self.engine.audit_issues)
 
         own_m = (raw_t[..., TR.I["side"]].round().long() == 1) & (raw_t[..., TR.I["alive"]] > 0) & (raw_t[..., TR.I["m"]] > 0)
         self.had_contact = self.had_contact | own_m.any(dim=1)
@@ -613,7 +624,7 @@ def _parity_fields(r: HybridRollout, issued: Sequence[O.Orders], full: bool):
     orders = {"gate.last": u.gate.last, "gate.prev": u.gate.prev, "intended": u.intended, "in_force": u.in_force}
     orders.update({f"sim[{i}]": o for i, o in enumerate(issued)})
     for label, order in orders.items():
-        for k in (*O.FIELDS, "hold_fire"):
+        for k in O.FIELDS:
             fields[f"{label}.{k}"] = getattr(order, k)
     if full:
         fields.update({f"outcome.{k}": v for k, v in r.finalize_outcome(fair_timeout=True).items()})

@@ -107,17 +107,13 @@ class Facts:
         for n in units:
             by = {}
             for lim in (60, 150, T[-1]):
-                i = B.at(min(lim, T[-1]))
-                by[lim] = a0[n] - ((F[i].get(n) or {}).get("a") or 0) if B.alive(F[i].get(n)) or lim == T[-1] else None
+                i_lim = B.at(min(lim, T[-1]))
+                last = None
+                for j in range(i_lim + 1):
+                    if B.alive(F[j].get(n)):
+                        last = F[j][n].get("a") or 0
+                by[lim] = max(0, a0[n] - last) if last is not None else None
             self.shots[n] = by
-        # the shots of a unit gone: its last alive ammunition
-        for n in units:
-            last = None
-            for i in range(len(T)):
-                if B.alive(F[i].get(n)):
-                    last = F[i][n].get("a") or 0
-            if last is not None:
-                self.shots[n][T[-1]] = a0[n] - last
 
     def churn(self, side=None):
         """New orders a unit a minute (alive units' seconds), all and by role."""
@@ -231,7 +227,7 @@ class Facts:
             return self._new_orders
         out, prev = [], {}
         for sec, o in self.B.orders_sent:
-            if not isinstance(o, dict):
+            if not isinstance(o, dict) or o.get("out"):
                 continue
             k, u = o.get("kind"), o.get("unit")
             if not u or k == "keep":
@@ -383,7 +379,8 @@ class Facts:
                             t_rng = s
                             break
                 if t_rng is not None and t_fire is None:
-                    if u.get("fire") or (u.get("a") or 0) < a0[n]:
+                    cur_a = u.get("a")
+                    if cur_a is not None and (a0[n] - cur_a) > 0:
                         t_fire = s
                         break
             if t_rng is None:

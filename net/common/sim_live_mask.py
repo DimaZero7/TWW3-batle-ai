@@ -338,6 +338,20 @@ def sim_live_gate(
     shares_live = [float(np.mean(pred_live == k)) for k in range(n_classes)]
 
     failures: List[str] = []
+    # Check 0: per-row logit guard — reject any NaN, any +inf, any abnormally huge positive logit (>= 1e5),
+    # and any row without at least one valid finite logit (abs < 1e5), while preserving legal negative masks (-inf / <= -1e5).
+    for tag, arr in (("sim", logits_sim), ("live", logits_live)):
+        a2 = np.atleast_2d(arr)
+        n_nan = int(np.isnan(a2).sum())
+        n_posinf = int(np.isposinf(a2).sum())
+        n_huge_pos = int((np.isfinite(a2) & (a2 >= 1e5)).sum())
+        valid_row = np.isfinite(a2) & (np.abs(a2) < 1e5)
+        dead_rows = int(a2.shape[0] == 0 or (~valid_row.any(axis=-1)).sum())
+        if n_nan > 0 or n_posinf > 0 or n_huge_pos > 0 or dead_rows > 0:
+            failures.append(
+                f"nonfinite_logits:{tag}(nan={n_nan},posinf={n_posinf},huge_pos={n_huge_pos},no_finite_rows={dead_rows})"
+            )
+
     # Check 1: per-column flip_live & KS
     offending_cols: List[Dict[str, Any]] = []
     alive_idx = np.nonzero(m)[0]
@@ -474,13 +488,16 @@ def extract_live_tactic_rows(
             if not isinstance(dmp, dict) or "rows" not in dmp:
                 continue
             arr = np.asarray(dmp["rows"], dtype=np.float32)
-            msk = np.asarray(dmp.get("mask"), dtype=bool) if "mask" in dmp else None
+            msk = np.asarray(dmp.get("mask"), dtype=bool) if dmp.get("mask") is not None else None
             if arr.ndim == 3:
-                arr = arr[0]
-                if msk is not None and msk.ndim == 2:
-                    msk = msk[0]
-            if arr.ndim == 2:
-                if msk is not None and msk.shape[0] == arr.shape[0]:
+                if msk is not None and msk.shape == arr.shape[:2]:
+                    arr = arr[msk]
+                else:
+                    arr = arr.reshape(-1, arr.shape[-1])
+                if arr.shape[0] > 0:
+                    rows_b.append(arr)
+            elif arr.ndim == 2:
+                if msk is not None and msk.ndim == 1 and msk.shape[0] == arr.shape[0]:
                     arr = arr[msk]
                 if arr.shape[0] > 0:
                     rows_b.append(arr)

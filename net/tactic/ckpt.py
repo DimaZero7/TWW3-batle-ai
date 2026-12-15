@@ -21,6 +21,7 @@ pin.NetPlayer in lower.Tacticians(player=) (its input: the same inputs.build + h
 import copy
 import hashlib
 import os
+import warnings
 from pathlib import Path
 
 import torch
@@ -33,6 +34,149 @@ from net.unit import ckpt as UT
 KIND = "tactic_v1"
 KIND2 = "tactic_v2"
 KIND3 = "tactic_v3"
+
+# Documented optional 0-init bypass submodules that may be absent as a complete group in older checkpoints
+# (e.g. s4_rl_p13 and s4_rl_p6 lack enc.rel_proj.proj.{weight,bias}). Any core working head key or
+# partial/flag-enabled submodule missing from ck["net"] raises RuntimeError.
+_OPT_GROUPS = {
+    "enc.rel_proj": frozenset({"enc.rel_proj.proj.weight", "enc.rel_proj.proj.bias"}),
+    "enc.subtype": frozenset({"enc.subtype.weight", "enc.subtype.bias"}),
+    "enc.chase_row_lin": frozenset({"enc.chase_row_lin.weight"}),
+    "ptr.l1_front": frozenset({"ptr.l1_front.weight"}),
+    "ptr.l1_chase": frozenset({"ptr.l1_chase.weight"}),
+    "ptr.chase_bias": frozenset({"ptr.chase_bias"}),
+    "ptr.chase_mlp": frozenset({
+        "ptr.chase_mlp1.weight", "ptr.chase_mlp1.bias",
+        "ptr.chase_mlp2.weight", "ptr.chase_mlp2.bias",
+        "ptr.chase_mlp_out.weight", "ptr.chase_mlp_out.bias",
+    }),
+    "ptr.cb_mlp": frozenset({
+        "ptr.cb_mlp1.weight", "ptr.cb_mlp1.bias",
+        "ptr.cb_mlp2.weight", "ptr.cb_mlp2.bias",
+        "ptr.cb_mlp_out.weight", "ptr.cb_mlp_out.bias",
+    }),
+    "ptr.ctx_mlp": frozenset({
+        "ptr.ctx_mlp1.weight", "ptr.ctx_mlp1.bias",
+        "ptr.ctx_mlp2.weight", "ptr.ctx_mlp2.bias",
+        "ptr.ctx_mlp_out.weight", "ptr.ctx_mlp_out.bias",
+    }),
+    "ptr.lord_mlp": frozenset({
+        "ptr.lord_mlp1.weight", "ptr.lord_mlp1.bias",
+        "ptr.lord_mlp2.weight", "ptr.lord_mlp2.bias",
+        "ptr.lord_mlp_out.weight", "ptr.lord_mlp_out.bias",
+    }),
+    "ptr.screen_mlp": frozenset({
+        "ptr.screen_mlp1.weight", "ptr.screen_mlp1.bias",
+        "ptr.screen_mlp2.weight", "ptr.screen_mlp2.bias",
+        "ptr.screen_mlp_out.weight", "ptr.screen_mlp_out.bias",
+    }),
+    "ptr.pos_mlp": frozenset({
+        "ptr.pos_mlp1.weight", "ptr.pos_mlp1.bias",
+        "ptr.pos_mlp2.weight", "ptr.pos_mlp2.bias",
+        "ptr.pos_mlp_out.weight", "ptr.pos_mlp_out.bias",
+    }),
+}
+_FLAG_REQUIRED_GROUPS = (
+    ("contextual_open", "ptr.ctx_mlp"),
+    ("lord_rescue_open", "ptr.lord_mlp"),
+    ("pos_reposition_open", "ptr.pos_mlp"),
+    ("shooter_screen_open", "ptr.screen_mlp"),
+)
+_EXPANDABLE_2D_WIDTHS = {
+    "enc.subtype.weight": frozenset({10, 12}),
+    "ptr.cb_mlp1.weight": frozenset({14}),
+}
+_EXPANDABLE_2D_KEYS = frozenset(_EXPANDABLE_2D_WIDTHS)
+
+
+def ckpt_sha256(path) -> str:
+    """Compute SHA-256 hex digest of a checkpoint file (or BytesIO buffer)."""
+    h = hashlib.sha256()
+    if isinstance(path, (str, os.PathLike)):
+        with open(path, "rb") as f:
+            for chunk in iter(lambda: f.read(1 << 20), b""):
+                h.update(chunk)
+        return h.hexdigest()
+    if hasattr(path, "getvalue"):
+        h.update(path.getvalue())
+        return h.hexdigest()
+    raise TypeError(f"Unsupported checkpoint path type for SHA-256: {type(path).__name__}")
+
+
+def _validate_tactic_state(net, ck, path):
+    """Explicitly audit raw ck['net'] keys & shapes before pad_subtype_state fills legacy 0-init bypasses.
+
+    Allows missing keys ONLY for complete documented 0-init optional groups whose feature flag is not enabled
+    (e.g. enc.rel_proj.proj.{weight,bias} in s4_rl_p13 / s4_rl_p6), emitting a UserWarning; raises RuntimeError
+    on any missing core working head, partial optional group, flag-required missing group, unexpected key, or
+    unsupported shape mismatch.
+    """
+    own = net.state_dict()
+    sd = ck["net"]
+    raw_missing = sorted(k for k in own if k not in sd)
+    raw_unexpected = sorted(k for k in sd if k not in own)
+
+    allowed_missing = set()
+    partial_bad = []
+    flag_bad = []
+    flag_blocked_groups = {grp for flag, grp in _FLAG_REQUIRED_GROUPS if bool(ck.get(flag, False))}
+    has_cb_or_ctx = (
+        any(bool(ck.get(flag, False)) for flag, _ in _FLAG_REQUIRED_GROUPS)
+        or ck.get("phase") == "tactic_ppo"
+        or any(str(d).startswith(("CB-", "RL-")) for d in (ck.get("drills") or ()))
+    )
+    if has_cb_or_ctx:
+        flag_blocked_groups.add("ptr.cb_mlp")
+    missing_set = set(raw_missing)
+
+    for grp_name, grp_keys in _OPT_GROUPS.items():
+        present_in_model = grp_keys & own.keys()
+        if not present_in_model:
+            continue
+        grp_missing = present_in_model & missing_set
+        if not grp_missing:
+            continue
+        if grp_name in flag_blocked_groups:
+            flag_bad.extend(sorted(grp_missing))
+        elif grp_missing == present_in_model:
+            allowed_missing.update(grp_missing)
+        else:
+            partial_bad.extend(sorted(grp_missing))
+
+    bad_missing = sorted((missing_set - allowed_missing) | set(partial_bad) | set(flag_bad))
+
+    shape_bad = []
+    padded_shapes = []
+    for k, p in own.items():
+        if k not in sd or sd[k].shape == p.shape:
+            continue
+        if (k in _EXPANDABLE_2D_KEYS and sd[k].ndim == 2 and p.ndim == 2
+                and sd[k].shape[0] == p.shape[0]
+                and sd[k].shape[1] in _EXPANDABLE_2D_WIDTHS[k]
+                and sd[k].shape[1] < p.shape[1]):
+            padded_shapes.append(f"{k}:{tuple(sd[k].shape)}->{tuple(p.shape)}")
+        else:
+            shape_bad.append((k, tuple(sd[k].shape), tuple(p.shape)))
+
+    if raw_unexpected or bad_missing or shape_bad:
+        raise RuntimeError(
+            f"{path}: incompatible tactic checkpoint state_dict "
+            f"(missing={bad_missing}, unexpected={raw_unexpected}, shape_mismatch={shape_bad})"
+        )
+
+    if allowed_missing or padded_shapes:
+        warnings.warn(
+            f"{path}: tactic checkpoint loaded with documented 0-init compatibility "
+            f"(missing_optional={sorted(allowed_missing)}, padded_shapes={padded_shapes})",
+            UserWarning,
+            stacklevel=4,
+        )
+
+    ck["missing_keys"] = raw_missing
+    ck["unexpected_keys"] = raw_unexpected
+    ck["padded_shapes"] = padded_shapes
+    if isinstance(path, (str, os.PathLike)) or hasattr(path, "getvalue"):
+        ck["ckpt_sha256"] = ckpt_sha256(path)
 
 
 def _atomic_save(obj, path):
@@ -88,7 +232,8 @@ def _restore_v2(ck, path, device):
         raise ValueError(f"{path}: trained on rows of {ck.get('row_width')} and extra columns {ck.get('cols')}; this code "
                          f"has {width} and {cols}")
     net = HD.TacticNet2(card=False).to(device)
-    net.load_state_dict(ck["net"])
+    _validate_tactic_state(net, ck, path)
+    net.load_state_dict(ck["net"], strict=True)
     net.contextual_open = bool(ck.get("contextual_open", False))
     net.lord_rescue_open = bool(ck.get("lord_rescue_open", False))
     net.pos_reposition_open = bool(ck.get("pos_reposition_open", False))
@@ -122,7 +267,8 @@ def _restore_v3(ck, path, device):
         raise ValueError(f"{path}: trained on rows of {ck.get('row_width')}, extra columns {ck.get('cols')}, side "
                          f"columns {ck.get('side_cols')}; this code has {width}, {cols}, {_side_cols()}")
     net = HD.TacticNet3(card=False).to(device)
-    net.load_state_dict(ck["net"])
+    _validate_tactic_state(net, ck, path)
+    net.load_state_dict(ck["net"], strict=True)
     net.contextual_open = bool(ck.get("contextual_open", False))
     net.lord_rescue_open = bool(ck.get("lord_rescue_open", False))
     net.pos_reposition_open = bool(ck.get("pos_reposition_open", False))
@@ -145,7 +291,28 @@ def from_v2(path, device="cpu"):
     return net, ck
 
 
-def restore(path, device="cpu"):
+def _sidecar_sha256(path) -> str | None:
+    if not isinstance(path, (str, os.PathLike)):
+        return None
+    sc = Path(str(path) + ".sha256")
+    if not sc.is_file():
+        return None
+    parts = sc.read_text(encoding="utf-8", errors="ignore").strip().split()
+    return parts[0].lower() if parts else ""
+
+
+def restore(path, device="cpu", expected_sha256: str | None = None):
+    sidecar_sha = _sidecar_sha256(path)
+    if expected_sha256 is not None or sidecar_sha is not None:
+        actual_sha = ckpt_sha256(path).lower()
+        if expected_sha256 is not None and actual_sha != str(expected_sha256).strip().lower():
+            raise RuntimeError(
+                f"{path}: checkpoint SHA-256 mismatch (expected={expected_sha256}, actual={actual_sha})"
+            )
+        if sidecar_sha is not None and actual_sha != sidecar_sha:
+            raise RuntimeError(
+                f"{path}: checkpoint sidecar .sha256 mismatch (sidecar={sidecar_sha}, actual={actual_sha})"
+            )
     ck = torch.load(path, map_location=device, weights_only=False)
     if ck.get("kind") == KIND2:
         return _restore_v2(ck, path, device)

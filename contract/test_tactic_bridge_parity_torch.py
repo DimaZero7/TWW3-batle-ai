@@ -453,11 +453,18 @@ def run_companion(st, seconds, net, comp, place=None, terrain_path="flat", bound
     from bridge.companion import tactic_chain as TCH
     from net.stage0 import battle as SB
     from net.tactic import pin as PN
+    from net.unit import scripts as SC
     from sim import orders as O
     sim_seer = TR.Seer(P)
     card = T.cards(st, "cpu")[:1]
-    me = SB.TacticSide(PN.NetPlayer(net, greedy=True))
+    # Align simulator side config with TacticChain (bridge/companion/tactic_chain.py:213,221) so parity tests equal configs.
+    me = SB.TacticSide(
+        PN.NetPlayer(net, greedy=True),
+        unit_level=SC.Unit(idle_face_infantry=True, no_shooter_stack=True, shooter_calm=True),
+    )
     me.start(st, P, "cpu", card, None)
+    me.wrap.shooter_reeval = True
+    me.wrap.shooter_calm = True
     if bounds is None:
         me.bounds = None
     names = [f"u{i}" for i in range(st.N)]

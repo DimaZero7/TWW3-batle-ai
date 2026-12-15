@@ -52,7 +52,7 @@ def header(fx):
     T, F = B.t[-1], B.frames
     men = [round(100 * sum((F[-1].get(n) or {}).get("men", 0) for n in S_) / max(1, sum(F[0][n]["men"] for n in S_)))
            for S_ in (fx.own, fx.en)]
-    win = {B.own: "OURS", None: "none"}.get(B.winner, "ENEMY")
+    win = {B.own: "OURS", 0: "DRAW", None: "none"}.get(B.winner, "ENEMY")
     ro = [sum(1 for n in S_ if _rout(fx, n) is not None) for S_ in (fx.own, fx.en)]
     return [f"BATTLE {B.name} ({B.kind}, map {B.map or 'flat'}): end {T}s, winner {win}; men left ours {men[0]}% "
             f"enemy {men[1]}%; routed/dead ours {ro[0]}/{len(fx.own)}, enemy {ro[1]}/{len(fx.en)}",
@@ -86,10 +86,12 @@ def seen(fx, u, v=100.0, muzzle=1.5, aim=0.8):
     if not B.map:
         return 1.0
     _ground(B.map)
-    h = _G[B.map][2]
+    _, _, h, x0, z0, step = _G[B.map]
 
     def hh(x, z):
-        return h[np.clip(np.round(z + 512).astype(int), 0, h.shape[0] - 1), np.clip(np.round(x + 512).astype(int), 0, h.shape[1] - 1)]
+        iz = np.clip(np.round((z - z0) / step).astype(int), 0, h.shape[0] - 1)
+        ix = np.clip(np.round((x - x0) / step).astype(int), 0, h.shape[1] - 1)
+        return h[iz, ix]
     ok = n = 0
     g = 9.81
     for ahead in (120, 180, 240):
@@ -265,6 +267,7 @@ def _plan_sig(fx, h_item, zm):
     C = fx.contact
     t_lim = C if C is not None else T[-1]
     passed = [rollup_ok]
+    profile_checked = False
 
     if pname.startswith("OBLIQUE"):
         r0 = fx.row(0)
@@ -289,32 +292,42 @@ def _plan_sig(fx, h_item, zm):
                     gap_sr = round(float(np.median(s_f) - np.median(r_f)), 1)
                     checks["refused_back"] = gap_sr
                     passed.append(gap_sr >= 30.0)
+                    profile_checked = True
                 w_melee = [n for n in fx.own if n in fx.melee and C <= fx.melee[n] <= C + 30]
                 if w_melee:
                     sh_s = sum(1 for n in w_melee
                                if n in F[B.at(fx.melee[n])] and on_s(fx.rel(F[B.at(fx.melee[n])][n])[0])) / len(w_melee)
                     checks["strike_contact"] = round(sh_s, 2)
                     passed.append(sh_s >= 0.7)
+                    profile_checked = True
             s_en_routs = [s for n in fx.en if (s := _rout(fx, n)) is not None
                           and n in F[B.at(s)] and on_s(fx.rel(F[B.at(s)][n])[0])]
             t_s_rout = min(s_en_routs) if s_en_routs else None
             ru_wing = (zm["rollups"] <= 3) and ((not ru_secs) or (t_s_rout is not None and min(ru_secs) >= t_s_rout))
             checks["oblique_rollup"] = ru_wing
             passed.append(ru_wing)
+            profile_checked = True
     elif pname.startswith("REVERSE_SLOPE"):
         cxy = bp.get("crest_xy")
         if cxy is not None and len(cxy) >= 2:
             cf = fx.rel({"x": cxy[0], "z": cxy[1]})[1]
             ok_c = tot_c = 0
-            t_e40 = t_up = None
+            t_e40 = t_up = prev_lf = None
+            was_behind = False
             for i, s in enumerate(T):
                 lf = fx.line_fwd(i)
                 f = F[i]
                 en_f = [fx.rel(f[m])[1] for m in fx.en if fx.live(f.get(m))]
                 if t_e40 is None and any(ef <= cf + 40.0 for ef in en_f):
                     t_e40 = s
-                if t_up is None and lf is not None and lf >= cf - 5.0 and (t_e40 is None or s >= t_e40):
+                if t_e40 is None and lf is not None and lf < cf - 5.0:
+                    was_behind = True
+                if (t_up is None and t_e40 is not None and was_behind and s >= t_e40
+                        and prev_lf is not None and prev_lf < cf - 5.0
+                        and lf is not None and lf >= cf - 5.0):
                     t_up = s
+                if lf is not None:
+                    prev_lf = lf
                 if s <= t_lim and lf is not None and en_f:
                     own_p = [f[n] for n in fx.own if B.role[n] == "inf" and fx.live(f.get(n))]
                     en_p = [f[m] for m in fx.en if fx.live(f.get(m))]
@@ -327,14 +340,17 @@ def _plan_sig(fx, h_item, zm):
                 sh = round(ok_c / tot_c, 2)
                 checks["behind_crest"] = sh
                 passed.append(sh >= 0.8)
+                profile_checked = True
             if t_e40 is not None:
-                push_ok = t_up is not None and (t_up - t_e40) <= 15
+                push_ok = t_up is not None and 0 <= (t_up - t_e40) <= 15
                 checks["crest_push"] = push_ok
                 passed.append(push_ok)
+                profile_checked = True
         if h_item and h_item.get("dh") is not None:
             dh_ok = h_item["dh"] >= 2.0
             checks["dh_plus2"] = dh_ok
             passed.append(dh_ok)
+            profile_checked = True
     elif pname in ("ADVANCE_RIDGE", "CLOSE_TO_MIDRANGE", "ASSAULT"):
         grps = bp.get("groups") or {}
         g0 = set(grps.get("infantry") or [n for n in fx.own if B.role[n] == "inf"])
@@ -354,6 +370,7 @@ def _plan_sig(fx, h_item, zm):
         coh = round(ok_c / tot_c, 2) if tot_c else 1.0
         checks["cohesion"] = coh
         passed.append(coh >= 0.9)
+        profile_checked = True
         if h_item and h_item.get("pit") is not None:
             pit8 = h_item["pit"] >= -8.0
             checks["pit8"] = pit8
@@ -374,12 +391,21 @@ def _plan_sig(fx, h_item, zm):
                 sh = round(ok_c / tot_c, 2)
                 checks["hold_crest"] = sh
                 passed.append(sh >= 0.8)
+                profile_checked = True
     elif pname.startswith("KILLZONE"):
         checks["corridors_18m"] = bool(corridors)
         passed.append(bool(corridors))
+        profile_checked = True
 
     checks["rollup_after_rout"] = rollup_ok
-    return {"ok": all(passed), "plan_name": pname, "corridors_18m": corridors, "checks": checks}
+    if not all(passed):
+        plan_ok = False
+    elif not profile_checked:
+        checks["profile_checked"] = False
+        plan_ok = None
+    else:
+        plan_ok = True
+    return {"ok": plan_ok, "plan_name": pname, "corridors_18m": corridors, "checks": checks}
 
 
 def scorecard(fx):
@@ -458,7 +484,9 @@ def scorecard(fx):
         na.append("plan")
     else:
         it_plan = ps
-        if not ps["plan_name"].startswith("KILLZONE"):
+        if ps.get("ok") is None:
+            na.append("plan")
+        elif not ps["plan_name"].startswith("KILLZONE"):
             na.append("plan.corridors")
 
     # 9 lord
@@ -550,7 +578,7 @@ def score_text(sc):
     # line 5: 8 plan
     pl = it["plan"]
     if pl["ok"] is None:
-        l5 = "8 plan n/a"
+        l5 = f"8 plan {pl['plan_name']} n/a (unchecked)" if pl.get("plan_name") else "8 plan n/a"
     else:
         parts = []
         for k, v in pl["checks"].items():
@@ -585,6 +613,9 @@ def _forest(fx, n, u):
     g, names = _ground(B.map)
     if "forest" not in names:
         return 0
+    _, _, h, x0, z0, step = _G[B.map]
+    if g.shape != h.shape:
+        return 0
     code = names.index("forest")
     fr, dp = B.dims(n, u)
     b = math.radians(u.get("b") or 0)
@@ -593,12 +624,19 @@ def _forest(fx, n, u):
         for c in np.linspace(-dp / 2, dp / 2, 4):
             x = u["x"] + a * math.cos(b) + c * math.sin(b)
             z = u["z"] - a * math.sin(b) + c * math.cos(b)
-            k += g[min(max(int(round(z + 512)), 0), g.shape[0] - 1), min(max(int(round(x + 512)), 0), g.shape[1] - 1)] == code
+            iz, ix = _grid_idx(x, z, g.shape, x0, z0, step)
+            k += g[iz, ix] == code
             tot += 1
     return round(100 * k / tot)
 
 
 _G = {}
+
+
+def _grid_idx(x, z, shape, x0, z0, step):
+    iz = min(max(int(round((z - z0) / step)), 0), shape[0] - 1)
+    ix = min(max(int(round((x - x0) / step)), 0), shape[1] - 1)
+    return iz, ix
 
 
 def _ground(name):
@@ -608,7 +646,12 @@ def _ground(name):
         from sim.maps import MAPS
         d = np.load(MAPS / name / "heights.npz")
         names = json.loads((MAPS / name / "meta.json").read_text(encoding="utf-8")).get("ground_names") or []
-        _G[name] = (d["ground"] if "ground" in d.files else np.zeros((1, 1), int), names, d["height"])
+        h = d["height"]
+        g = d["ground"] if "ground" in d.files else np.zeros((1, 1), int)
+        x0 = float(d["x0"]) if "x0" in d.files else -512.0
+        z0 = float(d["z0"]) if "z0" in d.files else -512.0
+        step = float(d["step"]) if "step" in d.files else 1.0
+        _G[name] = (g, names, h, x0, z0, step)
     return _G[name][:2]
 
 
@@ -618,9 +661,9 @@ def _h(fx, x, z):
     if not B.map:
         return 0.0
     _ground(B.map)
-    h = _G[B.map][2]
-    return float(h[min(max(int(round(z + 512)), 0), h.shape[0] - 1),
-                   min(max(int(round(x + 512)), 0), h.shape[1] - 1)])
+    _, _, h, x0, z0, step = _G[B.map]
+    iz, ix = _grid_idx(x, z, h.shape, x0, z0, step)
+    return float(h[iz, ix])
 
 
 def _heights(fx):
@@ -644,15 +687,17 @@ def ascii_frames(fx, frames, cols=48, rows=18):
     base = [["."] * cols for _ in range(rows)]
     if B.map:
         g, names = _ground(B.map)
-        h = _G[B.map][2]
+        _, _, h, x0, z0, step = _G[B.map]
+        forest_code = names.index("forest") if "forest" in names else None
+        has_ground = (g.shape == h.shape)
         hs = np.zeros((rows, cols))
         for r in range(rows):
             for c in range(cols):
                 la, fw = l0 + (c + 0.5) * cw, f1 - (r + 0.5) * rh
                 x, z = la * B.rgt[0] + fw * B.fwd[0], la * B.rgt[1] + fw * B.fwd[1]
-                iz, ix = min(max(int(round(z + 512)), 0), 1024), min(max(int(round(x + 512)), 0), 1024)
+                iz, ix = _grid_idx(x, z, h.shape, x0, z0, step)
                 hs[r, c] = h[iz, ix]
-                if names and g[iz, ix] == names.index("forest"):
+                if forest_code is not None and has_ground and g[iz, ix] == forest_code:
                     base[r][c] = "T"
         q1, q3 = np.percentile(hs, 25), np.percentile(hs, 75)
         for r in range(rows):

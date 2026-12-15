@@ -176,6 +176,20 @@ class Tacticians:
         return PC.Parcel(self.bi[idx], self.mine[idx], self.target[idx], self.cx[idx], self.cz[idx], torch.sin(h),
                          torch.cos(h), self.line[idx], self.gi[idx])
 
+    def audit_active(self, raw, field=None, *, own_side=None, pre_widen_parcel=None, is_t0=False, near_rule=True):
+        """Read-only diagnostic audit of ALL currently active tactician rows (including KEEP rows with task=False)."""
+        act_idx = self.active.nonzero()[:, 0]
+        return PC.audit(
+            raw,
+            self.parcel(act_idx),
+            field=field,
+            groups_of_battle=True,
+            near_rule=near_rule,
+            own_side=own_side,
+            pre_widen_parcel=pre_widen_parcel,
+            is_t0=is_t0,
+        )
+
     def tiles(self, idx):
         return ZN.Tiles(self.cx[idx], self.cz[idx], self.heading[idx], self.rows[idx], self.cols[idx], self.tmask[idx])
 

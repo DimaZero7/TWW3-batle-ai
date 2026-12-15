@@ -1616,8 +1616,19 @@ class ScenarioGenerator:
     def make_swap_partner(self, entry: Dict[str, Any]) -> Dict[str, Any]:
         """Create the exact Side-1 <-> Side-2 mirror-swap partner sharing `family_id` & `stage_split`,
         with inverted `gold_ratio`, `gold_bucket`, `archetype`, `enemy_formation`, and recomputed `plan`."""
-        s1 = entry["army"]["sides"][1]
-        s2 = entry["army"]["sides"][2]
+        sides = entry["army"]["sides"]
+        if 1 in sides:
+            s1 = sides[1]
+        elif "1" in sides:
+            s1 = sides["1"]
+        else:
+            raise KeyError(1)
+        if 2 in sides:
+            s2 = sides[2]
+        elif "2" in sides:
+            s2 = sides["2"]
+        else:
+            raise KeyError(2)
         u1_new = [dict(u) for u in s2["units"]]
         u2_new = [dict(u) for u in s1["units"]]
         c1_new, c2_new = int(entry["c2"]), int(entry["c1"])

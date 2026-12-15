@@ -1149,9 +1149,29 @@ def clear_shot(u, pw, target, can_shoot, order_target, order_attack, params, wit
                 lob = lob | ((u["fix_el"] > 0) & (tg >= 0))
             return lob, closed & ~lob
         lob, bad = judge(target)
+        # Blast-FF infantry shooters (rd=True, ex_allies=True) rerouting via clear_shot exclude ONLY blast-unsafe
+        # backup targets (standing non-expendable ally within ex_r + 4.0m rect_gap, matching apply_blast_stop);
+        # safe backup targets remain eligible for rerouting.
+        is_blast_ff = (
+            (u["ex_r"] > 0) & u["ex_allies"] & (u["rd"] if "rd" in u else True)
+            if ("ex_r" in u and "ex_allies" in u)
+            else torch.zeros_like(bad)
+        )
         exclude = torch.zeros_like(pw["enemy"]).scatter_(2, target.clamp(min=0)[:, :, None], True) & bad[:, :, None]
-        again = choose_target(u, pw, can_shoot & bad, order_target, order_attack, exclude=exclude, per_man=per_man,
-                              reach=reach)
+        if bool((can_shoot & bad & is_blast_ff).any()):
+            gap = geometry.rect_gap(u["x"], u["z"], u["b"], pw["front"], pw["depth"])
+            ally_val = (u["men"] > 0) & ~u["gone"] & ~u["r"] & (~u["expendable"] if "expendable" in u else True)
+            inf = torch.full_like(gap, float("inf"))
+            min_s1 = torch.where((ally_val & (u["side"] == 1))[:, :, None], gap, inf).amin(1)
+            min_s2 = torch.where((ally_val & (u["side"] == 2))[:, :, None], gap, inf).amin(1)
+            min_ally_gap = torch.where(
+                (u["side"] == 1)[:, :, None], min_s1[:, None, :],
+                torch.where((u["side"] == 2)[:, :, None], min_s2[:, None, :], inf),
+            )
+            blast_unsafe = is_blast_ff[:, :, None] & (min_ally_gap <= (u["ex_r"][:, :, None] + 4.0))
+            exclude = exclude | (blast_unsafe & bad[:, :, None])
+        again = choose_target(u, pw, can_shoot & bad, order_target, order_attack, exclude=exclude,
+                              per_man=per_man, reach=reach)
         target = torch.where(bad, again, target)
         lob2, bad2 = judge(target)
         lob = torch.where(bad, lob2, lob)
