@@ -64,7 +64,7 @@
 ---
 
 ## 3. Команда моделей и правила вызова GPT-6.3 Astra
-*(Сверяйся также с `reference-agents-roster.md` и `orchestrator-playbook.md` в `.claude/projects/...TWW3-batle-ai/memory/`.)*
+*(Сверяйся также с `reference-agents-roster.md` и `orchestrator-playbook.md` в `C:\Users\dima\.gemini\tww3-memory\`.)*
 - **Вычеркнуты навсегда:** все модели **Claude** (`Opus`, `Sonnet`, `Fable`, `Haiku`), `GPT-6.2 Astra`, `Sol 6.2` — не предлагать и не запускать никогда.
 - **Gemini 4 Neon (`XHigh` в Фазе 1, `High` в Фазах 2–3):** оркестрация (текущая сессия — не кодит), субагенты-исследователи (Фаза 1), доказатели (Фаза 2), кодеры/тренеры (Фаза 3).
 - **Gemini 4 Hydrogen (`Extra High` в Фазе 1):** обобщённые исследователи, низкоуровневый код/реверс (34/34), быстрая сверка таблиц и кода.
