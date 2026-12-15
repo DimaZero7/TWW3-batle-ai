@@ -123,13 +123,17 @@ def run_packed_crn_pack(
     if not sel_snaps:
         return {"branch_groups": [], "unique_rates": [], "parcel_errors": 0, "max_changes_violations": 0}
 
-    raw_t = roll.last_raw
-    inp = OIN.build(raw_t, roll.card, roll.side_t, roll.axes, roll.groups, roll.cmd_t,
+    raw_t = roll.seer.peek(roll.st)
+    destroy_t, esc_t = HR.maybe_escalate_attacker(roll.st.attacker, raw_t, roll.destroy, int(roll.sec), own_side=1)
+    cmd_t = HR.command_vec(destroy_t, roll.device) if esc_t else roll.cmd_t
+    groups_t = roll.groups.clone()
+    groups_t.drop_dead(raw_t)
+    inp = OIN.build(raw_t, roll.card, roll.side_t, roll.axes, groups_t, cmd_t,
                     bounds=roll.st.bounds, K=roll.K)
     if roll.rel_backbone is not None:
         inp["rel_h"] = roll.rel_backbone(raw_t, roll.card, roll.side_t, axes=roll.axes, bounds=roll.st.bounds)["h"]
         inp["rel_mix"] = float(roll.rel_mix)
-    ctx = ONN.ctx_of(inp, raw_t, roll.axes, roll.groups)
+    ctx = ONN.ctx_of(inp, raw_t, roll.axes, groups_t)
     g_ord = HR.cyclic_g_order(roll.op_step_idx, roll.G)
     enc_all = op_net.enc(inp)
     phi_fork = trk.potential(roll.st)
@@ -187,6 +191,7 @@ def run_packed_crn_pack(
     r_br = roll.gather(gather_idx)
     t_br = trk.gather(gather_idx)
     did_fork = [False]
+    fork_masked = [torch.zeros(B_sim, dtype=torch.bool, device=roll.device)]
 
     def _fork_override(r_obj: HS.HybridRollout, rw: torch.Tensor, de: torch.Tensor) -> bool:
         if did_fork[0]:
@@ -202,10 +207,19 @@ def run_packed_crn_pack(
         r_obj.op_step_idx += 1
         o_f, _ = r_obj.op_net(
             inp_f, ctx_f, act=act_packed, greedy=True, verbs_open=HR.HYBRID_VERBS_OPEN,
-            max_changes=HR.HYBRID_MAX_CHANGES, g_order=go,
+            max_changes=HR.HYBRID_MAX_CHANGES, g_order=go, strict_given=True,
         )
         new_f = o_f["new"]
         live_f = ~de & ctx_f.own.any(1)
+        mg_f = o_f.get("masked_given")
+        if mg_f is not None:
+            fork_masked[0] = fork_masked[0] | mg_f.detach()
+            bad_mg = mg_f & live_f
+            if bool(bad_mg.any()):
+                raise RuntimeError(
+                    f"Incompatible masked_given action during CRN fork override: "
+                    f"n_masked_live={int(bad_mg.sum().item())}"
+                )
         new_f.age = torch.where(new_f.on, new_f.age + r_obj.op_every, new_f.age)
         r_obj.engine.apply_operative(
             new_f, o_f["task"] & live_f[:, None], o_f["moved"], rw,
@@ -219,7 +233,7 @@ def run_packed_crn_pack(
         t_br.update(r_br, timeout_on_horizon=False)
 
     phi_end = t_br.potential(r_br.st)
-    raw_end = r_br.last_raw
+    raw_end = r_br.seer.peek(r_br.st)
     inp_end = OIN.build(raw_end, r_br.card, r_br.side_t, r_br.axes, r_br.groups, r_br.cmd_t,
                         bounds=r_br.st.bounds, K=r_br.K)
     if r_br.rel_backbone is not None:
@@ -267,6 +281,7 @@ def run_packed_crn_pack(
         "unique_rates": uniq_rates,
         "parcel_errors": tot_parcel_errs,
         "max_changes_violations": tot_mc_viols,
+        "masked_given_count": int(fork_masked[0].sum().item()),
     }
 
 
@@ -287,61 +302,123 @@ def eval_val_fixed_batch(
     rel_mix: float = 0.0,
     widen_shooter_lord_targets: bool = True,
 ) -> Dict[str, Any]:
-    """Run a fixed-batch (`B = sim_batch_size`) val check reusing the compiled `sim_step` (0 recompiles!)."""
+    """Run a fixed-batch (`B = sim_batch_size`) val check across ALL maps reusing `sim_step` (0 recompiles!)."""
     by_map: Dict[str, List[Dict[str, Any]]] = {}
     for e in val_pool:
         by_map.setdefault(str(e["map"]), []).append(e)
-    mname = sorted(by_map.keys())[0]
-    ents = by_map[mname][: int(sim_batch_size)]
-    spec = OP_T.build_stage4_batch(
-        int(sim_batch_size), 20, mname, P, dev, seed=seed,
-        destroy_prob=-1.0, enemy_scripts_pool=opponents,
-        strat_pool=ents, pad_per_side=20, explicit_order=True, fixed_destroy=None,
-    )
-    roll = HS.HybridRollout(
-        spec, op_net.eval(), tac_net, P, dev, greedy_op=True, greedy_tac=True,
-        widen_shooter_lord_targets=widen_shooter_lord_targets,
-        rel_backbone=rel_backbone, rel_mix=rel_mix,
-    )
+    B_sim = int(sim_batch_size)
+    all_trade: List[float] = []
+    all_win: List[float] = []
+    all_loss: List[float] = []
+    all_stall: List[float] = []
     parcel_errors = 0
+    by_map_stats: Dict[str, Dict[str, Any]] = {}
 
-    def _chk_op(r_obj: HS.HybridRollout, rw: torch.Tensor, de: torch.Tensor) -> bool:
-        nonlocal parcel_errors
-        inp = OIN.build(rw, r_obj.card, r_obj.side_t, r_obj.axes, r_obj.groups, r_obj.cmd_t,
-                        bounds=r_obj.st.bounds, K=r_obj.K)
-        if r_obj.rel_backbone is not None:
-            inp["rel_h"] = r_obj.rel_backbone(rw, r_obj.card, r_obj.side_t, axes=r_obj.axes, bounds=r_obj.st.bounds)["h"]
-            inp["rel_mix"] = float(r_obj.rel_mix)
-        ctx = ONN.ctx_of(inp, rw, r_obj.axes, r_obj.groups)
-        go = HR.cyclic_g_order(r_obj.op_step_idx, r_obj.G)
-        r_obj.op_step_idx += 1
-        o, _ = r_obj.op_net(
-            inp, ctx, greedy=True, verbs_open=HR.HYBRID_VERBS_OPEN,
-            max_changes=HR.HYBRID_MAX_CHANGES, g_order=go,
-        )
-        new = o["new"]
-        live = ~de & ctx.own.any(1)
-        new.age = torch.where(new.on, new.age + r_obj.op_every, new.age)
-        parcels, idx_p = r_obj.engine.apply_operative(
-            new, o["task"] & live[:, None], o["moved"], rw,
-            card=r_obj.card, prev_groups=r_obj.groups, bounds=r_obj.st.bounds,
-        )
-        if idx_p.numel():
-            errs = PC.check(rw, parcels, OEN.field_dict(r_obj.axes, None))
-            parcel_errors += sum(1 for e in errs if e)
-        r_obj.groups = new
-        return True
+    for mname in sorted(by_map.keys()):
+        raw_ents = by_map[mname]
+        m_trade: List[float] = []
+        m_win: List[float] = []
+        m_loss: List[float] = []
+        m_stall: List[float] = []
+        m_pe = 0
+        for off in range(0, len(raw_ents), B_sim):
+            chunk = raw_ents[off : off + B_sim]
+            n_real = len(chunk)
+            ents = chunk if n_real == B_sim else [chunk[i % n_real] for i in range(B_sim)]
+            spec = OP_T.build_stage4_batch(
+                B_sim, 20, mname, P, dev, seed=seed + off,
+                destroy_prob=-1.0, enemy_scripts_pool=opponents,
+                strat_pool=ents, pad_per_side=20, explicit_order=True, fixed_destroy=None,
+            )
+            roll = HS.HybridRollout(
+                spec, op_net.eval(), tac_net, P, dev, greedy_op=True, greedy_tac=True,
+                widen_shooter_lord_targets=widen_shooter_lord_targets,
+                rel_backbone=rel_backbone, rel_mix=rel_mix,
+            )
 
-    for _ in range(int(horizon_s)):
-        roll.step_second(sim_step, op_override=_chk_op)
-    fin = roll.finalize_outcome(timeout_on_horizon=True, fair_timeout=True)
-    tr = float(fin["trade"].mean().item())
-    wr = float(fin["win"].float().mean().item())
-    lr = float(fin["loss"].float().mean().item())
-    sr = float(fin["stall"].float().mean().item())
+            def _chk_op(r_obj: HS.HybridRollout, rw: torch.Tensor, de: torch.Tensor) -> bool:
+                nonlocal m_pe
+                inp = OIN.build(rw, r_obj.card, r_obj.side_t, r_obj.axes, r_obj.groups, r_obj.cmd_t,
+                                bounds=r_obj.st.bounds, K=r_obj.K)
+                if r_obj.rel_backbone is not None:
+                    inp["rel_h"] = r_obj.rel_backbone(rw, r_obj.card, r_obj.side_t, axes=r_obj.axes, bounds=r_obj.st.bounds)["h"]
+                    inp["rel_mix"] = float(r_obj.rel_mix)
+                ctx = ONN.ctx_of(inp, rw, r_obj.axes, r_obj.groups)
+                go = HR.cyclic_g_order(r_obj.op_step_idx, r_obj.G)
+                r_obj.op_step_idx += 1
+                o, _ = r_obj.op_net(
+                    inp, ctx, greedy=True, verbs_open=HR.HYBRID_VERBS_OPEN,
+                    max_changes=HR.HYBRID_MAX_CHANGES, g_order=go,
+                )
+                new = o["new"]
+                live = ~de & ctx.own.any(1)
+                new.age = torch.where(new.on, new.age + r_obj.op_every, new.age)
+                parcels, idx_p = r_obj.engine.apply_operative(
+                    new, o["task"] & live[:, None], o["moved"], rw,
+                    card=r_obj.card, prev_groups=r_obj.groups, bounds=r_obj.st.bounds,
+                )
+                if idx_p.numel():
+                    errs = PC.check(rw, parcels, OEN.field_dict(r_obj.axes, None))
+                    bi_rows = parcels.bi.tolist() if hasattr(parcels, "bi") else []
+                    if len(errs) == len(bi_rows):
+                        m_pe += sum(1 for bi_e, e in zip(bi_rows, errs) if e and int(bi_e) < n_real)
+                    else:
+                        m_pe += sum(1 for e in errs if e)
+                r_obj.groups = new
+                return True
+
+            for _ in range(int(horizon_s)):
+                roll.step_second(sim_step, op_override=_chk_op)
+            fin = roll.finalize_outcome(timeout_on_horizon=True, fair_timeout=True)
+            m_trade.extend(fin["trade"][:n_real].detach().cpu().tolist())
+            m_win.extend(fin["win"][:n_real].float().detach().cpu().tolist())
+            m_loss.extend(fin["loss"][:n_real].float().detach().cpu().tolist())
+            m_stall.extend(fin["stall"][:n_real].float().detach().cpu().tolist())
+
+        mt = float(np.mean(m_trade)) if m_trade else 0.0
+        mw = float(np.mean(m_win)) if m_win else 0.0
+        ml = float(np.mean(m_loss)) if m_loss else 0.0
+        ms = float(np.mean(m_stall)) if m_stall else 0.0
+        by_map_stats[mname] = {
+            "n_battles": len(m_trade),
+            "score": round(mt + 0.5 * (mw - ml), 4),
+            "trade": round(mt, 4),
+            "win_rate": round(mw, 4),
+            "loss_rate": round(ml, 4),
+            "stall_rate": round(ms, 4),
+            "parcel_errors": int(m_pe),
+        }
+        all_trade.extend(m_trade)
+        all_win.extend(m_win)
+        all_loss.extend(m_loss)
+        all_stall.extend(m_stall)
+        parcel_errors += m_pe
+
+    if len(all_trade) == 0:
+        return {
+            "ok": False,
+            "map": "none",
+            "maps": [],
+            "by_map": {},
+            "n_battles": 0,
+            "score": float("-inf"),
+            "trade": 0.0,
+            "win_rate": 0.0,
+            "loss_rate": 0.0,
+            "stall_rate": 0.0,
+            "parcel_errors": 0,
+        }
+    tr = float(np.mean(all_trade))
+    wr = float(np.mean(all_win))
+    lr = float(np.mean(all_loss))
+    sr = float(np.mean(all_stall))
+    maps_eval = sorted(by_map.keys())
     return {
-        "map": mname,
-        "n_battles": int(sim_batch_size),
+        "ok": True,
+        "map": maps_eval[0] if len(maps_eval) == 1 else "all",
+        "maps": maps_eval,
+        "by_map": by_map_stats,
+        "n_battles": len(all_trade),
         "score": round(tr + 0.5 * (wr - lr), 4),
         "trade": round(tr, 4),
         "win_rate": round(wr, 4),
@@ -515,12 +592,12 @@ def build_branch_action_features(
     task_mask: torch.Tensor,
     axes: Any,
     *,
-    max_groups: int = 8,
+    max_groups: Optional[int] = None,
 ) -> Dict[str, torch.Tensor]:
     """Build per-group action descriptors `[B, M_g, 14]`, active mask `[B, M_g]`,
     aggressiveness count `k_act [B]`, and pairwise geometry `[B, M_g, M_g, 8]`."""
     B = old_groups.on.shape[0]
-    G = min(int(max_groups), int(old_groups.G))
+    G = int(old_groups.G) if max_groups is None else min(int(max_groups), int(old_groups.G))
     dev = old_groups.on.device
 
     on = new_groups.on[:, :G]
@@ -602,7 +679,7 @@ class CoordinationHead(nn.Module):
         act_dim: int = ACTION_DESC_DIM,
         pair_dim: int = PAIR_GEOM_DIM,
         hidden: int = 64,
-        max_groups: int = 8,
+        max_groups: int = 40,
     ):
         super().__init__()
         self.max_groups = int(max_groups)
@@ -639,6 +716,35 @@ class CoordinationHead(nn.Module):
         nn.init.zeros_(self.u_net[-1].bias)
         nn.init.zeros_(self.pair_net[-1].weight)
         nn.init.zeros_(self.pair_net[-1].bias)
+
+    def _load_from_state_dict(
+        self, state_dict, prefix, local_metadata, strict, missing_keys, unexpected_keys, error_msgs
+    ):
+        kw_k = prefix + "k_net.2.weight"
+        kb_k = prefix + "k_net.2.bias"
+        if kw_k in state_dict:
+            w_old = state_dict[kw_k]
+            w_tgt = self.k_net[2].weight
+            if w_old.shape[0] != w_tgt.shape[0] and w_old.shape[1:] == w_tgt.shape[1:]:
+                w_new = w_tgt.detach().clone()
+                nc = min(w_old.shape[0], w_tgt.shape[0])
+                w_new[:nc].copy_(w_old[:nc])
+                if w_tgt.shape[0] > nc and nc > 0:
+                    w_new[nc:].copy_(w_old[nc - 1 : nc].expand(w_tgt.shape[0] - nc, -1))
+                state_dict[kw_k] = w_new
+        if kb_k in state_dict:
+            b_old = state_dict[kb_k]
+            b_tgt = self.k_net[2].bias
+            if b_old.shape[0] != b_tgt.shape[0]:
+                b_new = b_tgt.detach().clone()
+                nc = min(b_old.shape[0], b_tgt.shape[0])
+                b_new[:nc].copy_(b_old[:nc])
+                if b_tgt.shape[0] > nc and nc > 0:
+                    b_new[nc:].copy_(b_old[nc - 1 : nc].expand(b_tgt.shape[0] - nc))
+                state_dict[kb_k] = b_new
+        super()._load_from_state_dict(
+            state_dict, prefix, local_metadata, strict, missing_keys, unexpected_keys, error_msgs
+        )
 
     def forward(
         self,
@@ -1396,7 +1502,7 @@ def listwise_awr_update(
             o_ref = ONN.choose(
                 enc_refK, inp_refK, ctxK, ref_net.heads, act=act_k, greedy=True,
                 verbs_open=verbs_open, max_changes=max_changes, g_order=bg.get("g_order"),
-                collect_kl=True,
+                collect_kl=True, strict_given=True,
             )
             rets = bg["returns"].float().to(ctx1.raw.device)
             adv = rets - rets.mean()
@@ -1431,7 +1537,7 @@ def listwise_awr_update(
                 o_c = ONN.choose(
                     encK, rc["inpK"], rc["ctxK"], op_net.heads, act=rc["act_k"], greedy=True,
                     verbs_open=verbs_open, max_changes=max_changes, g_order=rc["g_order"],
-                    collect_kl=True,
+                    collect_kl=True, strict_given=True,
                 )
                 lp_n = o_c["lp"] / o_c["n_choices"].clamp(min=1.0)
                 best_lps.append(float(lp_n[rc["best_idx"]].item()))
@@ -1469,8 +1575,10 @@ def listwise_awr_update(
             o_c = ONN.choose(
                 encK, rc["inpK"], rc["ctxK"], op_net.heads, act=rc["act_k"], greedy=True,
                 verbs_open=verbs_open, max_changes=max_changes, g_order=rc["g_order"],
-                collect_kl=True,
+                collect_kl=True, strict_given=True,
             )
+            if bool(o_c["masked_given"].any()):
+                raise RuntimeError("Incompatible masked_given action during AWR strict replay")
             # Exact chosen-action log-prob normalized per choice (NO _soft_cell_3x3_nll!)
             lp_norm = o_c["lp"] / o_c["n_choices"].clamp(min=1.0)
             awr_l = -(rc["weights"] * lp_norm).sum()
@@ -1719,7 +1827,7 @@ def run_staged_training(args: argparse.Namespace) -> Dict[str, Any]:
     preloaded_maps = preload_all_pool_maps(ppo_pool, ood_pool)
 
     v_rem = RV.TwinRemainingValueHead(summary_dim=128, econ_dim=RV.ECON_FEAT_DIM, hidden=128, num_bins=51).to(dev)
-    coord = CoordinationHead(token_dim=128, summary_dim=128, hidden=64, max_groups=8).to(dev)
+    coord = CoordinationHead(token_dim=128, summary_dim=128, hidden=64, max_groups=40).to(dev)
     if getattr(args, "init_critics", ""):
         ck_c = torch.load(args.init_critics, map_location=dev, weights_only=False)
         if "v_rem" in ck_c:
@@ -1933,14 +2041,15 @@ def run_staged_training(args: argparse.Namespace) -> Dict[str, Any]:
             mkl_v = float(pi_stats.get("final_max_head_kl", 0.0))
             ev["max_head_kl"] = round(mkl_v, 5)
             rd_info["val"] = ev
-            if pe_v == 0 and mkl_v <= float(args.kl_cap) + 1e-6 and sc_v > best_val["score"]:
+            val_ok = bool(ev.get("ok", True)) and int(ev.get("n_battles", 0)) > 0
+            if val_ok and pe_v == 0 and mkl_v <= float(args.kl_cap) + 1e-6 and sc_v > best_val["score"]:
                 best_val = {"score": round(sc_v, 4), "parcel_errors": pe_v, "max_head_kl": round(mkl_v, 5), "round": rd}
                 best_op_state = {k: v.detach().clone() for k, v in op_net.state_dict().items()}
                 atomic_torch_save(
                     {"op_net": best_op_state, "v_rem": v_rem.state_dict(), "coord": coord.state_dict(), "val": best_val, **_extra_payload()},
                     out_dir / "best_val_ckpt.pt",
                 )
-            elif pe_v > 0 or (best_val["round"] >= 0 and sc_v < best_val["score"] - 0.025):
+            elif val_ok and (pe_v > 0 or (best_val["round"] >= 0 and sc_v < best_val["score"] - 0.025)):
                 op_net.load_state_dict(best_op_state)
                 for pg in opt_pi.param_groups:
                     pg["lr"] *= 0.5
@@ -1959,8 +2068,8 @@ def run_staged_training(args: argparse.Namespace) -> Dict[str, Any]:
             rel_backbone=rel_bb, rel_mix=rel_mix, widen_shooter_lord_targets=widen_sh,
         )
         mkl_v = float((history[-1].get("policy") or {}).get("final_max_head_kl", 0.0))
-        best_val = {"score": ev["score"], "parcel_errors": ev["parcel_errors"], "max_head_kl": round(mkl_v, 5), "round": history[-1]["round"]}
-        if ev["parcel_errors"] == 0 and mkl_v <= float(args.kl_cap) + 1e-6:
+        if bool(ev.get("ok", True)) and int(ev.get("n_battles", 0)) > 0 and ev["parcel_errors"] == 0 and mkl_v <= float(args.kl_cap) + 1e-6:
+            best_val = {"score": ev["score"], "parcel_errors": ev["parcel_errors"], "max_head_kl": round(mkl_v, 5), "round": history[-1]["round"]}
             atomic_torch_save(
                 {"op_net": op_net.state_dict(), "v_rem": v_rem.state_dict(), "coord": coord.state_dict(), "val": best_val, **_extra_payload()},
                 out_dir / "best_val_ckpt.pt",

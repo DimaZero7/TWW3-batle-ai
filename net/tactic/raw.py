@@ -315,10 +315,13 @@ class Seer:
         self.P = params or load()
         self.prev = None
 
-    def raw(self, st, dt=1.0):
+    def peek(self, st, dt=1.0):
         base = V.raw(st, self.P.sim["formation"]["spacing_m"], missile=self.P.sim["missile"])
         obs, static = observe_sim(st, self.P)
-        r = extend(base, obs, static, self.prev, dt, self.P)
+        return extend(base, obs, static, self.prev, dt, self.P)
+
+    def raw(self, st, dt=1.0):
+        r = self.peek(st, dt=dt)
         self.prev = r
         return r
 

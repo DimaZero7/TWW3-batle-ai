@@ -221,8 +221,8 @@ def filter_strat_pool(
         want_sp = str(stage_split)
         out = [e for e in out if str(e.get("stage_split", e.get("split", ""))) == want_sp]
     if family_ids is not None:
-        fam_set = set(family_ids)
-        out = [e for e in out if e.get("family_id") in fam_set]
+        fam_set = {str(f) for f in family_ids}
+        out = [e for e in out if e.get("family_id") is not None and str(e.get("family_id")) in fam_set]
     if scenario_ids is not None:
         by_id = {e.get("id"): e for e in out}
         out = [by_id[sid] for sid in scenario_ids if sid in by_id]
@@ -1501,7 +1501,13 @@ def update_ppo(
                     max_changes=max_changes,
                     g_order=dv_slices[int(dv)][5],
                     collect_kl=True,
+                    strict_given=True,
                 )
+                if res_sch.get("masked_given") is not None and bool(res_sch["masked_given"].any()):
+                    raise RuntimeError(
+                        f"Incompatible strict replay against school_net at dv={int(dv)}: "
+                        f"masked_given={int(res_sch['masked_given'].sum().item())}"
+                    )
                 kl_ref_cpu[int(dv)] = [(nm_r, lg_r.detach().cpu(), u_r.detach().cpu()) for nm_r, lg_r, u_r in res_sch["kl_steps"]]
                 del inp_d, ctx_d, act_d, res_sch
 
@@ -1553,7 +1559,20 @@ def update_ppo(
                     max_changes=max_changes,
                     g_order=g_ord,
                     collect_kl=need_kl,
+                    strict_given=True,
                 )
+
+                mg = res_cur.get("masked_given")
+                if (mg is not None and bool(mg.any())) or (not bool(torch.isfinite(res_cur["lp"]).all())):
+                    print(
+                        f"[ppo skip] incompatible strict replay at dv={int(dv)}: "
+                        f"masked_given={int(mg.sum().item()) if mg is not None else 0}",
+                        flush=True,
+                    )
+                    opt_a.zero_grad(set_to_none=True)
+                    a_did = False
+                    stop_actor = True
+                    continue
 
                 n_ch = res_cur["n_choices"].float().clamp(min=1.0)
                 # Independent true joint Schulman KL from UNCLIPPED saved joint `lp_d` (prevents silent joint drift!)
@@ -2123,11 +2142,15 @@ def eval_suite(op_net, tac_net, P, device: str, *, n_battles: int = 8, per_side:
     use_compiled = (sim_step is not None) and (compiled_b > 0) and (per_map == compiled_b)
     eval_step = sim_step if use_compiled else sim_battle.stepper(device, compile=False)
     res_all = []
+    ev_fam_ids = sorted({str(e["family_id"]) for e in strat_pool if e.get("family_id") is not None}) if strat_pool else None
+    if ev_fam_ids is not None and len(ev_fam_ids) == 0:
+        ev_fam_ids = None
     for mi, mname in enumerate(maps_use):
         spec = build_stage4_batch(
             per_map, per_side, mname, P, device, seed=seed + mi * 18,
             destroy_prob=-1.0, enemy_scripts_pool=eval_opps,
             pad_per_side=20, strat_pool=strat_pool, strict_pool=bool(strat_pool),
+            family_ids=ev_fam_ids,
         )
         _, st_m = play_hybrid_batch(
             spec, op_net, None, tac_net, P, device,
@@ -2223,13 +2246,30 @@ def _split_strat_pool(pool: Optional[List[Dict[str, Any]]]) -> Tuple[Optional[Li
         key = (str(e.get("map", "")), int(e.get("per_side", 0)), str(s1.get("faction", "")))
         buckets.setdefault(key, []).append(e)
     train_p, eval_p = [], []
+    has_any_fam = any(e.get("family_id") is not None for e in pool)
+    fam_split: Dict[str, str] = {}
     for k in sorted(buckets.keys()):
         items = buckets[k]
-        for i, it in enumerate(items):
-            if i % 2 == 0:
-                train_p.append(it)
-            else:
-                eval_p.append(it)
+        if has_any_fam:
+            fams_k = sorted({str(it.get("family_id", f"__nofam_{k}_{i}")) for i, it in enumerate(items)})
+            n_tr = sum(1 for f in fams_k if fam_split.get(f) == "train")
+            n_ev = sum(1 for f in fams_k if fam_split.get(f) == "eval")
+            for f in fams_k:
+                if f not in fam_split:
+                    if n_tr <= n_ev:
+                        fam_split[f] = "train"
+                        n_tr += 1
+                    else:
+                        fam_split[f] = "eval"
+                        n_ev += 1
+            for i, it in enumerate(items):
+                fk = str(it.get("family_id", f"__nofam_{k}_{i}"))
+                (train_p if fam_split[fk] == "train" else eval_p).append(it)
+        else:
+            for i, it in enumerate(items):
+                (train_p if i % 2 == 0 else eval_p).append(it)
+    if has_any_fam:
+        assert_disjoint_family_splits(train_p, eval_p, require_family_id=True)
     return train_p, eval_p
 
 
@@ -2246,6 +2286,12 @@ def run_school(args):
         op_net, critic, init_ck = bun["net"], bun["critic"], bun["ck"]
         rel_bb, rel_mix, widen_sh = bun["rel_backbone"], bun["rel_mix"], bun["widen_shooter_lord_targets"]
     strat_pool = _load_strat_pool(args.strat_pool)
+    train_pool, eval_pool = _split_strat_pool(strat_pool)
+    if train_pool and eval_pool and any(e.get("family_id") is not None for e in (train_pool + eval_pool)):
+        assert_disjoint_family_splits(train_pool, eval_pool, require_family_id=True)
+    train_fam_ids = sorted({str(e["family_id"]) for e in train_pool if e.get("family_id") is not None}) if train_pool else None
+    if train_fam_ids is not None and len(train_fam_ids) == 0:
+        train_fam_ids = None
 
     params = [p for p in op_net.parameters() if p.requires_grad] + [p for p in critic.parameters() if p.requires_grad]
     opt = torch.optim.AdamW(params, lr=args.lr, weight_decay=1e-4)
@@ -2274,7 +2320,8 @@ def run_school(args):
         t_prob = max(0.0, tp_max * (1.0 - (upd - 1) / max(args.updates * 0.45, 1.0)))
         spec = build_stage4_batch(
             args.battles, per_side, mname, P, dev,
-            seed=1000 + seed_off + upd * 13, destroy_prob=-1.0, pad_per_side=20, strat_pool=strat_pool,
+            seed=1000 + seed_off + upd * 13, destroy_prob=-1.0, pad_per_side=20,
+            strat_pool=train_pool, family_ids=train_fam_ids,
         )
         op_net.eval(); critic.eval()
         traj, rs = play_hybrid_batch(
@@ -2304,7 +2351,7 @@ def run_school(args):
             flush=True,
         )
         if upd % args.eval_every == 0 or upd == args.updates:
-            ev20 = eval_suite(op_net, tac_net, P, dev, n_battles=args.eval_battles, per_side=20, horizon_s=240, sim_step=sim_step, compiled_b=args.battles, strat_pool=strat_pool, rel_backbone=rel_bb, rel_mix=rel_mix, widen_shooter_lord_targets=widen_sh)
+            ev20 = eval_suite(op_net, tac_net, P, dev, n_battles=args.eval_battles, per_side=20, horizon_s=240, sim_step=sim_step, compiled_b=args.battles, strat_pool=eval_pool, rel_backbone=rel_bb, rel_mix=rel_mix, widen_shooter_lord_targets=widen_sh)
             print(f"  [SCH EVAL 20v20 upd={upd}] {json.dumps({k: v for k, v in ev20.items() if k != 'by_map'})}", flush=True)
             sc = ev20["trade_mean"] + 0.3 * ev20["win_rate"] - 0.05 * ev20["sh_overlap"] - 0.1 * ev20["parcel_errors"]
             save_hybrid_ckpt(work_dir / "latest_school.pt", op_net, critic, opt.state_dict(), upd, {"phase": "school", "eval": ev20}, source_ck=init_ck, rel_backbone=rel_bb, rel_mix=rel_mix, widen_shooter_lord_targets=widen_sh)
@@ -2313,7 +2360,7 @@ def run_school(args):
                 save_hybrid_ckpt(out_dir / "final.pt", op_net, critic, opt.state_dict(), upd, {"phase": "school", "eval": ev20}, source_ck=init_ck, rel_backbone=rel_bb, rel_mix=rel_mix, widen_shooter_lord_targets=widen_sh)
                 print(f"  -> NEW BEST SCHOOL saved to {out_dir / 'final.pt'} (score={sc:+.4f})", flush=True)
     if last_upd > 0 and (last_upd % args.eval_every != 0):
-        ev20 = eval_suite(op_net, tac_net, P, dev, n_battles=args.eval_battles, per_side=20, horizon_s=240, sim_step=sim_step, compiled_b=args.battles, strat_pool=strat_pool, rel_backbone=rel_bb, rel_mix=rel_mix, widen_shooter_lord_targets=widen_sh)
+        ev20 = eval_suite(op_net, tac_net, P, dev, n_battles=args.eval_battles, per_side=20, horizon_s=240, sim_step=sim_step, compiled_b=args.battles, strat_pool=eval_pool, rel_backbone=rel_bb, rel_mix=rel_mix, widen_shooter_lord_targets=widen_sh)
         print(f"  [SCH ROUND-END EVAL 20v20 upd={last_upd}] {json.dumps({k: v for k, v in ev20.items() if k != 'by_map'})}", flush=True)
         save_hybrid_ckpt(work_dir / "latest_school.pt", op_net, critic, opt.state_dict(), last_upd, {"phase": "school", "eval": ev20}, source_ck=init_ck, rel_backbone=rel_bb, rel_mix=rel_mix, widen_shooter_lord_targets=widen_sh)
         sc = ev20["trade_mean"] + 0.3 * ev20["win_rate"] - 0.05 * ev20["sh_overlap"] - 0.1 * ev20["parcel_errors"]
@@ -2384,6 +2431,11 @@ def run_ppo(args):
     log_p = work_dir / "ppo_log.jsonl"
     strat_pool = _load_strat_pool(args.strat_pool)
     train_pool, eval_pool = _split_strat_pool(strat_pool)
+    if train_pool and eval_pool and any(e.get("family_id") is not None for e in (train_pool + eval_pool)):
+        assert_disjoint_family_splits(train_pool, eval_pool, require_family_id=True)
+    train_fam_ids = sorted({str(e["family_id"]) for e in train_pool if e.get("family_id") is not None}) if train_pool else None
+    if train_fam_ids is not None and len(train_fam_ids) == 0:
+        train_fam_ids = None
     if args.pool_always and (not train_pool or not eval_pool):
         raise RuntimeError(f"--pool-always requires non-empty train_pool and eval_pool (got train={len(train_pool or [])}, eval={len(eval_pool or [])})")
     active_maps = (

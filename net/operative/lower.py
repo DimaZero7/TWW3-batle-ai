@@ -51,6 +51,26 @@ UNIT_CFG = {"cell_m": 8.0, "bounds": None}
 FR_KEYS = ("s", "f", "hw", "hd")
 
 
+def _resolve_order_followups(skill, tgt, order, S, now, chase_enabled):
+    """Compute (born, chase, hunt_lock, hunt_tgt) updates for a chosen (skill, tgt) decision."""
+    changed_ord = (skill != order["skill"]) | (tgt != order["tgt"])
+    born = torch.where(changed_ord, torch.full_like(order["born"], now), order["born"])
+    if chase_enabled:
+        is_att_now = (skill == 2) & (tgt >= 0)
+        tc_now = tgt.clamp(min=0)
+        tgt_rout_now = (S[..., TR.I["r"]].gather(1, tc_now) > 0) & ~(S[..., TR.I["s"]].gather(1, tc_now) > 0)
+        chase_new = torch.where(changed_ord, is_att_now & tgt_rout_now, order["chase"] & is_att_now)
+    else:
+        chase_new = torch.zeros_like(order["chase"])
+    hunt_new = torch.where(
+        changed_ord,
+        torch.zeros_like(order["hunt"]),
+        order["hunt"] & (skill == 2) & (tgt >= 0) & (tgt == order["hunt_tgt"]),
+    )
+    hunt_tgt_new = torch.where(hunt_new, order["hunt_tgt"], torch.full_like(order["hunt_tgt"], -1))
+    return born, chase_new, hunt_new, hunt_tgt_new
+
+
 class Tacticians:
     def __init__(self, B, N, G, device, net=None, greedy=False, player=None, hygiene=True):
         R = B * G
@@ -83,6 +103,7 @@ class Tacticians:
         self.gi = torch.arange(G, device=device).repeat(B)
         self.active = z(torch.bool)
         self.mine = torch.zeros((R, N), dtype=torch.bool, device=device)
+        self.dead_pending = torch.zeros((R, N), dtype=torch.bool, device=device)
         self.target = torch.zeros((R, N), dtype=torch.bool, device=device)
         self.seed = torch.full((R,), -1, dtype=torch.long, device=device)        # the target's seed slot (-1 none)
         self.cx, self.cz, self.heading = z(), z(), z()
@@ -207,7 +228,9 @@ class Tacticians:
         fresh = t & ~mv
         mem = groups.members().reshape(self.R, self.N) & alive[self.bi]
         self.active = groups.on.reshape(-1)
-        self.mine = torch.where(t[:, None], mem, self.mine & self.active[:, None])
+        keep_tiles_row = (~fresh)[:, None] & self.active[:, None]
+        lost_alive = keep_tiles_row & self.mine & (~alive[self.bi] | (t[:, None] & ~mem)) & (~self.out)
+        self.mine = torch.where(t[:, None], mem, self.mine & self.active[:, None] & alive[self.bi])
         self.target = torch.where(t[:, None], groups.target.reshape(self.R, self.N), self.target)
         self.seed = torch.where(t, groups.seed.reshape(-1), self.seed)
         self.anchor = torch.where(t, groups.anchor.reshape(-1), self.anchor)
@@ -232,6 +255,7 @@ class Tacticians:
         self.lm_breakout = torch.where(t, torch.zeros_like(self.lm_breakout), self.lm_breakout)
         self.fr_on = self.fr_on & ~fresh[:, None]
         self.out = self.out & ~fresh[:, None]
+        self.dead_pending = torch.where(fresh[:, None], torch.zeros_like(self.dead_pending), self.dead_pending | lost_alive)
         # (the orders in force start anew with the frames; a move of the same members keeps them)
         self.skill = torch.where(fresh[:, None], torch.zeros_like(self.skill), self.skill)
         self.tgt = torch.where(fresh[:, None], torch.full_like(self.tgt, -1), self.tgt)
@@ -265,15 +289,17 @@ class Tacticians:
         I = TR.I
         tiles = self.tiles(idx)
         S = raw[self.bi[idx]]
-        mine = self.mine[idx]
-        able = (S[..., I["alive"]] > 0) & ~(S[..., I["r"]] > 0) & mine
+        cur_mine = self.mine[idx]
+        pending = self.dead_pending[idx]
+        mine = cur_mine | pending
+        able = (S[..., I["alive"]] > 0) & ~(S[..., I["r"]] > 0) & cur_mine
         x, z = S[..., I["x"]], S[..., I["z"]]
         last = self.last[idx]
         last = torch.where(able[..., None], torch.stack([x, z], -1), last)
         out = self.out[idx]
         tile = self.tile[idx]
         new_all = mine & ~able & ~out
-        back_all = mine & able & out
+        back_all = cur_mine & able & out
         col_ev = (new_all | back_all).any(0)
         if bool(col_ev.any()):
             k_ar = torch.arange(idx.shape[0], device=self.dev)
@@ -291,6 +317,7 @@ class Tacticians:
                     m[k_ar[back], tile[back, j]] = True
                     tiles.mask = m
                     out[:, j] = out[:, j] & ~back
+        self.dead_pending[idx] = False
         self.last[idx], self.out[idx], self.tile[idx] = last, out, tile
         self.tmask[idx] = tiles.mask
         return tiles
@@ -303,6 +330,7 @@ class Tacticians:
         for ranged rows."""
         now = self.clock if now is None else float(now)
         self.clock = now + float(tcfg()["decide_s"])
+        self._pos_rollback = None
         on = self.active & self.mine.any(1)
         if rows is not None:
             on = on & rows.to(self.dev)
@@ -892,8 +920,15 @@ class Tacticians:
                                                            with_approach=True)
         # Wave 3 (MOVE_FRAME) application: new reposition action (1..4) or active transit sprint overrides skill -> HOLD,
         # tgt -> -1, pace -> PACE_FAST, and pins world anchor `(reposition_x, reposition_z)` cleanly across 5s ticks!
+        pace_prev = torch.where(on_my, self.pace[idx][k, s0], torch.full_like(s0, Nt.PACE_ANY))
         pos_act = out.get("pos_action")
         do_pos = torch.zeros_like(on_my)
+        pre_skill = skill.clone()
+        pre_tgt = tgt.clone()
+        pre_side = side.clone()
+        pre_approach = approach.clone()
+        pre_change = change.clone()
+        pre_new_att = pre_change & (pre_skill == 2) & (pre_tgt >= 0) & ((pre_tgt != order["tgt"]) | (order["skill"] != 2))
         if pos_act is not None and fx.pos_cand_xy is not None:
             pa = pos_act.to(self.dev).long()
             pa_leg = fx.pos_legal.gather(2, pa.clamp(0, fx.pos_legal.shape[2] - 1)[..., None])[..., 0]
@@ -902,6 +937,43 @@ class Tacticians:
             melee_atk_guard = (pa == 4) & (skill == 2) & (tgt >= 0)
             do_pos = (pa > 0) & pa_leg & (~melee_atk_guard) & on_my & fx.able & ~fx.g_m & ~in_transit_g
             if bool(do_pos.any()):
+                sel_rb = (k.expand_as(s0)[on_my], s0[on_my])
+                rb_has = torch.zeros((self.R, self.N), dtype=torch.bool, device=self.dev)
+                cur_h = rb_has[idx]
+                cur_h[sel_rb] = do_pos[on_my]
+                rb_has[idx] = cur_h
+                view_slot = (
+                    "view_ranged" if bool(ranged.all())
+                    else ("view_lord" if (bind is not None and bool(bind.all())) else "view")
+                )
+                born_pre, chase_pre, hunt_pre, hunt_tgt_pre = _resolve_order_followups(
+                    skill, tgt, order, S, now, chase_enabled,
+                )
+                pace_pre = torch.where(
+                    in_transit_g,
+                    torch.full_like(pace_prev, Nt.PACE_FAST),
+                    torch.where(rep_on_g & (pace_prev == Nt.PACE_FAST), torch.full_like(pace_prev, Nt.PACE_ANY), pace_prev),
+                )
+                rb = {
+                    "has": rb_has, "idx": idx, "k": k, "s0": s0, "on_my": on_my, "view_slot": view_slot,
+                    "pre_skill": pre_skill, "pre_tgt": pre_tgt, "pre_side": pre_side,
+                    "pre_approach": pre_approach, "pre_chase": chase_pre,
+                    "pre_change": pre_change, "pre_new_att": pre_new_att,
+                }
+                for name, v in (
+                    ("skill", skill), ("tgt", tgt), ("side", side), ("approach", approach),
+                    ("pace", pace_pre), ("born", born_pre), ("chase", chase_pre),
+                    ("hunt_lock", hunt_pre), ("hunt_tgt", hunt_tgt_pre),
+                    ("reposition_on", rep_on_g), ("reposition_x", rx_g), ("reposition_z", rz_g),
+                    ("reposition_until", rep_until_g), ("reposition_cd_until", rep_cd_g),
+                ):
+                    buf = getattr(self, name).clone()
+                    cur_b = buf[idx]
+                    cur_b[sel_rb] = v[on_my]
+                    buf[idx] = cur_b
+                    rb[name] = buf
+                self._pos_rollback = rb
+
                 pa_c = pa.clamp(0, fx.pos_cand_xy.shape[2] - 1)
                 tx_sel = fx.pos_cand_xy[..., 0].gather(2, pa_c[..., None])[..., 0]
                 tz_sel = fx.pos_cand_xy[..., 1].gather(2, pa_c[..., None])[..., 0]
@@ -917,7 +989,6 @@ class Tacticians:
             side = torch.where(moving_pos, torch.full_like(side, -1), side)
             approach = torch.where(moving_pos, torch.zeros_like(approach), approach)
             change = change | do_pos
-        pace_prev = torch.where(on_my, self.pace[idx][k, s0], torch.full_like(s0, Nt.PACE_ANY))
         pace_new = torch.where(
             moving_pos,
             torch.full_like(pace_prev, Nt.PACE_FAST),
@@ -935,6 +1006,9 @@ class Tacticians:
         self._count("changes", idx, change)
         new_att = change & (skill == 2) & (tgt >= 0) & ((tgt != order["tgt"]) | (order["skill"] != 2))
         self._count("attack_orders", idx, new_att)
+        if self._pos_rollback is not None:
+            self._pos_rollback["post_change"] = change
+            self._pos_rollback["post_new_att"] = new_att
         # the frames (as the formula's path) and the orders, per slot
         new = out["frames"]
         on = new["on"] & on_my
@@ -948,21 +1022,9 @@ class Tacticians:
         cur = self.fr_on[idx]
         cur[sel] = ((on | prev["on"]) & ~drop)[on_my]
         self.fr_on[idx] = cur
-        changed_ord = (skill != order["skill"]) | (tgt != order["tgt"])
-        born = torch.where(changed_ord, torch.full_like(order["born"], now), order["born"])
-        if chase_enabled:
-            is_att_now = (skill == 2) & (tgt >= 0)
-            tc_now = tgt.clamp(min=0)
-            tgt_rout_now = (S[..., TR.I["r"]].gather(1, tc_now) > 0) & ~(S[..., TR.I["s"]].gather(1, tc_now) > 0)
-            chase_new = torch.where(changed_ord, is_att_now & tgt_rout_now, order["chase"] & is_att_now)
-        else:
-            chase_new = torch.zeros_like(order["chase"])
-        hunt_new = torch.where(
-            changed_ord,
-            torch.zeros_like(order["hunt"]),
-            order["hunt"] & (skill == 2) & (tgt >= 0) & (tgt == order["hunt_tgt"]),
+        born, chase_new, hunt_new, hunt_tgt_new = _resolve_order_followups(
+            skill, tgt, order, S, now, chase_enabled,
         )
-        hunt_tgt_new = torch.where(hunt_new, order["hunt_tgt"], torch.full_like(order["hunt_tgt"], -1))
         for name, v in (("skill", skill), ("tgt", tgt), ("side", side), ("born", born), ("approach", approach),
                         ("pace", pace_new), ("chase", chase_new), ("hunt_lock", hunt_new), ("hunt_tgt", hunt_tgt_new),
                         ("reposition_on", rep_on_g), ("reposition_x", rx_g), ("reposition_z", rz_g),
@@ -978,6 +1040,51 @@ class Tacticians:
             self.view_lord = rec              # (a tick of anchored rows only: the infantry's view stays the last one)
         else:
             self.view = rec
+
+    def rollback_pos(self, drop_mask: torch.Tensor) -> None:
+        """Roll back losing arbitrated `pos_action` slots along with `changes`/`attack_orders` counters and `view`."""
+        rb = getattr(self, "_pos_rollback", None)
+        rb_m = (drop_mask & rb["has"]) if isinstance(rb, dict) and "has" in rb else torch.zeros_like(drop_mask)
+        if bool(rb_m.any()):
+            for nm in (
+                "skill", "tgt", "side", "approach", "pace", "born",
+                "chase", "hunt_lock", "hunt_tgt",
+                "reposition_on", "reposition_x", "reposition_z",
+                "reposition_until", "reposition_cd_until",
+            ):
+                t_arr = getattr(self, nm)
+                t_arr[:] = torch.where(rb_m, rb[nm], t_arr)
+            if "idx" in rb:
+                idx_rb, k_rb, s0_rb, on_rb = rb["idx"], rb["k"], rb["s0"], rb["on_my"]
+                rb_g = torch.zeros_like(on_rb)
+                sel_rb = (k_rb.expand_as(s0_rb)[on_rb], s0_rb[on_rb])
+                rb_g[on_rb] = rb_m[idx_rb][sel_rb]
+                if "changes" in self.cnt and "post_change" in rb:
+                    d_chg = (rb["post_change"] & rb_g).float().sum(1) - (rb["pre_change"] & rb_g).float().sum(1)
+                    self.cnt["changes"][idx_rb] = (self.cnt["changes"][idx_rb] - d_chg).clamp(min=0.0)
+                if "attack_orders" in self.cnt and "post_new_att" in rb:
+                    d_att = (rb["post_new_att"] & rb_g).float().sum(1) - (rb["pre_new_att"] & rb_g).float().sum(1)
+                    self.cnt["attack_orders"][idx_rb] = (self.cnt["attack_orders"][idx_rb] - d_att).clamp(min=0.0)
+                rec = getattr(self, rb.get("view_slot", "view"), None)
+                if isinstance(rec, dict):
+                    for r_k, rb_k in (
+                        ("skill", "pre_skill"), ("tgt", "pre_tgt"), ("side", "pre_side"),
+                        ("approach", "pre_approach"), ("chase", "pre_chase"),
+                        ("change", "pre_change"), ("new_attack", "pre_new_att"),
+                    ):
+                        if r_k in rec and rb_k in rb:
+                            rec[r_k] = torch.where(rb_g, rb[rb_k], rec[r_k])
+                    if torch.is_tensor(rec.get("pos_action")):
+                        rec["pos_action"] = torch.where(rb_g, torch.zeros_like(rec["pos_action"]), rec["pos_action"])
+        rem = drop_mask & ~rb_m
+        if bool(rem.any()):
+            self.reposition_on[:] = torch.where(rem, torch.zeros_like(self.reposition_on), self.reposition_on)
+            self.reposition_until[:] = torch.where(rem, torch.full_like(self.reposition_until, -1e9), self.reposition_until)
+            self.pace[:] = torch.where(
+                rem & (self.pace == Nt.PACE_FAST),
+                torch.full_like(self.pace, Nt.PACE_ANY),
+                self.pace,
+            )
 
     def counts(self):
         """{name: [B]} the level's counts (self.cnt) summed over each battle's rows; the lord's (lcnt, per battle)."""

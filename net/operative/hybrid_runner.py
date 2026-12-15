@@ -460,7 +460,9 @@ class HybridTacticEngine:
         is_lord = own_all & (card[..., TS.LORD_CARD] > 0.5)
 
         # 3. Assign per-row role semantics (`ranged_row` ONLY for pure shooter rows; `lord_ok` for lord rows)
-        mine_r = self.tac.mine & self.tac.active[:, None]                              # [B*G, N]
+        self.tac.dead_pending |= (self.tac.mine & self.tac.active[:, None] & (~alive[self.tac.bi]) & (~self.tac.out))
+        self.tac.mine[:] = self.tac.mine & self.tac.active[:, None] & alive[self.tac.bi]
+        mine_r = self.tac.mine                                                         # [B*G, N]
         sh_r = is_sh[self.tac.bi]                                                      # [B*G, N]
         lord_r = is_lord[self.tac.bi]                                                  # [B*G, N]
         has_sh = (mine_r & sh_r).any(dim=1)
@@ -616,9 +618,9 @@ class HybridTacticEngine:
             rep_after = self.tac.reposition_on & self.tac.mine & (~pure_ranged)[:, None]
             new_shd_flat = (rep_after & ~rep_before).view(B, G * N)
             drop_shd = (new_shd_flat & (new_shd_flat.long().cumsum(dim=1) > 1)).view(B * G, N)
-            self.tac.reposition_on[:] = torch.where(drop_shd, torch.zeros_like(self.tac.reposition_on), self.tac.reposition_on)
-            self.tac.reposition_until[:] = torch.where(drop_shd, torch.full_like(self.tac.reposition_until, -1e9), self.tac.reposition_until)
-            self.tac.reposition_cd_until[:] = torch.where(drop_shd, torch.full_like(self.tac.reposition_cd_until, -1e9), self.tac.reposition_cd_until)
+            if bool(drop_shd.any()):
+                self.tac.rollback_pos(drop_shd)
+            self.tac._pos_rollback = None
 
         # 8. Mixed-group shooter physical safety guard (if OperativeNet ever mixes melee + shooters in one group!)
         if u_leg is not None and N > 0:
