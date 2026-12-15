@@ -709,6 +709,12 @@ def play_hybrid_batch(
     early_lord_pen: float = 0.20,
     battle_limit_s: int = 900,
     fair_timeout: bool = False,
+    rel_backbone: Optional[Any] = None,
+    rel_mix: float = 0.0,
+    widen_shooter_lord_targets: bool = True,
+    sp_rel_backbone: Optional[Any] = None,
+    sp_rel_mix: float = 0.0,
+    sp_widen_shooter_lord_targets: bool = True,
 ) -> Tuple[Optional[Dict[str, Any]], Dict[str, Any]]:
     """Run one full multi-group hybrid battle batch in the simulator (1:1 with WH3 HybridChain!).
     Returns `(traj_batch, stats)` with proper `last_value` bootstrap on unfinished battles.
@@ -734,7 +740,10 @@ def play_hybrid_batch(
     cmd_t = HR.command_vec(destroy, device)
     groups = GR.Groups.empty(B, N, G, device)
 
-    engine = HR.HybridTacticEngine(B, N, G, device, tac_net, greedy=True, nav_list=nav_list, own_side=1)
+    engine = HR.HybridTacticEngine(
+        B, N, G, device, tac_net, greedy=True, nav_list=nav_list, own_side=1,
+        widen_shooter_lord_targets=widen_shooter_lord_targets,
+    )
     own_mask = st.u["side"] == 1
     en_mask = st.u["side"] == 2
     setup_u = SimpleNamespace(
@@ -761,7 +770,10 @@ def play_hybrid_batch(
         # Opposite stance to Side 1 so every self-play battle has an active attacker vs defender!
         cmd2_t = HR.command_vec(~destroy, device)
         groups_en = GR.Groups.empty(B, N, G, device)
-        engine_en = HR.HybridTacticEngine(B, N, G, device, tac_net, greedy=True, nav_list=nav_list, own_side=2)
+        engine_en = HR.HybridTacticEngine(
+            B, N, G, device, tac_net, greedy=True, nav_list=nav_list, own_side=2,
+            widen_shooter_lord_targets=sp_widen_shooter_lord_targets,
+        )
         setup_en = SimpleNamespace(
             st=st, P=P, device=device, own=en_mask,
             shooter=(st.u["range"] > 0) & en_mask, card=card,
@@ -933,6 +945,9 @@ def play_hybrid_batch(
                 cmd_t = HR.command_vec(destroy, device)
             groups.drop_dead(raw_t)
             inp = OIN.build(raw_t, card, side_t, axes, groups, cmd_t, bounds=st.bounds, K=K)
+            if rel_backbone is not None:
+                inp["rel_h"] = rel_backbone(raw_t, card, side_t, axes=axes, bounds=st.bounds)["h"]
+                inp["rel_mix"] = float(rel_mix)
             ctx = ONN.ctx_of(inp, raw_t, axes, groups)
             g_ord = HR.cyclic_g_order(op_step_idx, G)
             op_step_idx += 1
@@ -1063,6 +1078,9 @@ def play_hybrid_batch(
                     axes_en = FR.Axes.of(raw_t, side2_t, st.bounds)
                 groups_en.drop_dead(raw_t)
                 inp_en = OIN.build(raw_t, card, side2_t, axes_en, groups_en, cmd2_t, bounds=st.bounds, K=K)
+                if sp_rel_backbone is not None:
+                    inp_en["rel_h"] = sp_rel_backbone(raw_t, card, side2_t, axes=axes_en, bounds=st.bounds)["h"]
+                    inp_en["rel_mix"] = float(sp_rel_mix)
                 ctx_en = ONN.ctx_of(inp_en, raw_t, axes_en, groups_en)
                 o_en, _ = sp_op_net(
                     inp_en, ctx_en, greedy=False, verbs_open=HR.HYBRID_VERBS_OPEN,
@@ -1221,6 +1239,9 @@ def play_hybrid_batch(
             cmd_t = HR.command_vec(destroy, device)
         groups.drop_dead(raw_end)
         inp_end = OIN.build(raw_end, card, side_t, axes, groups, cmd_t, bounds=st.bounds, K=K)
+        if rel_backbone is not None:
+            inp_end["rel_h"] = rel_backbone(raw_end, card, side_t, axes=axes, bounds=st.bounds)["h"]
+            inp_end["rel_mix"] = float(rel_mix)
         lv = critic(inp_end)
         last_val = torch.where(~(done_end | timeout_end), lv, torch.zeros_like(lv))
 
@@ -1299,6 +1320,8 @@ def play_hybrid_batch(
             "axes": axes,
             "bounds": st.bounds,
             "K": K,
+            "rel_backbone": rel_backbone,
+            "rel_mix": float(rel_mix),
         }
     return traj, out_stats
 
@@ -1310,6 +1333,11 @@ def rebuild_minibatch(traj: Dict[str, Any], di: torch.Tensor, bi: torch.Tensor):
     cmd = traj["command"][di, bi] if traj["command"].dim() == 3 else traj["command"][bi]
     inp = OIN.build(raw, traj["card"][bi], traj["side"][bi], axes, g, cmd,
                     bounds=traj["bounds"], K=traj["K"])
+    rel_bb = traj.get("rel_backbone")
+    if rel_bb is not None:
+        with torch.no_grad():
+            inp["rel_h"] = rel_bb(raw, traj["card"][bi], traj["side"][bi], axes=axes, bounds=traj["bounds"])["h"]
+            inp["rel_mix"] = float(traj.get("rel_mix", 0.0))
     ctx = ONN.ctx_of(inp, raw, axes, g)
     act = {k: v[di, bi] for k, v in traj["act"].items()}
     return inp, ctx, act
@@ -1416,6 +1444,8 @@ def update_ppo(
     lam: float = 0.98,
     max_changes: int = HR.HYBRID_MAX_CHANGES,
     accum_ticks: int = 4,
+    school_rel_backbone: Optional[Any] = None,
+    school_rel_mix: float = 0.0,
 ) -> Dict[str, Any]:
     """Phase 2 ("Free PPO"):
       - Per-head clipped PPO surrogate + independent unclipped joint KL safety guard
@@ -1454,8 +1484,19 @@ def update_ppo(
             if not critic_only and float(beta_kl) > 0.0:
                 di_d, bi_d = dv_slices[int(dv)][0], dv_slices[int(dv)][1]
                 inp_d, ctx_d, act_d = rebuild_minibatch(traj, di_d, bi_d)
+                if school_rel_backbone is not None:
+                    inp_sch = dict(inp_d)
+                    inp_sch["rel_h"] = school_rel_backbone(
+                        traj["raw"][di_d, bi_d], traj["card"][bi_d], traj["side"][bi_d],
+                        axes=traj["axes"].take(bi_d), bounds=traj["bounds"],
+                    )["h"]
+                    inp_sch["rel_mix"] = float(school_rel_mix)
+                elif "rel_h" in inp_d or "rel_mix" in inp_d:
+                    inp_sch = {k: v for k, v in inp_d.items() if k not in ("rel_h", "rel_mix")}
+                else:
+                    inp_sch = inp_d
                 res_sch, _ = school_net(
-                    inp_d, ctx_d, act=act_d,
+                    inp_sch, ctx_d, act=act_d,
                     verbs_open=HR.HYBRID_VERBS_OPEN,
                     max_changes=max_changes,
                     g_order=dv_slices[int(dv)][5],
@@ -2066,7 +2107,7 @@ def run_preflight(tac_ckpt: str, device: str = "cpu") -> Dict[str, Any]:
 
 
 @torch.no_grad()
-def eval_suite(op_net, tac_net, P, device: str, *, n_battles: int = 8, per_side: int = 20, horizon_s: int = 240, seed: int = 88000, sim_step=None, compiled_b: int = 0, strat_pool=None, opponents: Optional[Sequence[str]] = None, fair_timeout: bool = False, eval_maps: Optional[Sequence[str]] = None) -> Dict[str, Any]:
+def eval_suite(op_net, tac_net, P, device: str, *, n_battles: int = 8, per_side: int = 20, horizon_s: int = 240, seed: int = 88000, sim_step=None, compiled_b: int = 0, strat_pool=None, opponents: Optional[Sequence[str]] = None, fair_timeout: bool = False, eval_maps: Optional[Sequence[str]] = None, rel_backbone: Optional[Any] = None, rel_mix: float = 0.0, widen_shooter_lord_targets: bool = True) -> Dict[str, Any]:
     """Evaluate policy on held-out 20v20 battles across `eval_maps` (auto-detected from `strat_pool` or default 2 maps).
     When `n_battles // len(eval_maps) == compiled_b` and `sim_step is not None`, reuses compiled `sim_step`."""
     if op_net is not None:
@@ -2093,6 +2134,8 @@ def eval_suite(op_net, tac_net, P, device: str, *, n_battles: int = 8, per_side:
             horizon_s=horizon_s, greedy=True, teacher_prob=(1.0 if op_net is None else 0.0),
             keep_traj=False, sim_step=eval_step, check_parcels=True,
             fair_timeout=fair_timeout,
+            rel_backbone=rel_backbone, rel_mix=rel_mix,
+            widen_shooter_lord_targets=widen_shooter_lord_targets,
         )
         res_all.append(st_m)
     # Aggregate per-opponent breakdown
@@ -2197,8 +2240,11 @@ def run_school(args):
     op_net = ONN.OperativeNet().to(dev)
     critic = ONN.OperativeCritic().to(dev)
     init_ck = None
+    rel_bb, rel_mix, widen_sh = None, 0.0, True
     if args.init:
-        op_net, critic, init_ck = OC.restore(args.init, dev)
+        bun = OC.restore_bundle(args.init, dev)
+        op_net, critic, init_ck = bun["net"], bun["critic"], bun["ck"]
+        rel_bb, rel_mix, widen_sh = bun["rel_backbone"], bun["rel_mix"], bun["widen_shooter_lord_targets"]
     strat_pool = _load_strat_pool(args.strat_pool)
 
     params = [p for p in op_net.parameters() if p.requires_grad] + [p for p in critic.parameters() if p.requires_grad]
@@ -2235,6 +2281,7 @@ def run_school(args):
             spec, op_net, critic, tac_net, P, dev,
             horizon_s=args.horizon_s, greedy=False, teacher_prob=t_prob,
             keep_traj=True, sim_step=sim_step, check_parcels=False,
+            rel_backbone=rel_bb, rel_mix=rel_mix, widen_shooter_lord_targets=widen_sh,
         )
         t_roll = time.time() - ts
         op_net.train(); critic.train()
@@ -2257,22 +2304,22 @@ def run_school(args):
             flush=True,
         )
         if upd % args.eval_every == 0 or upd == args.updates:
-            ev20 = eval_suite(op_net, tac_net, P, dev, n_battles=args.eval_battles, per_side=20, horizon_s=240, sim_step=sim_step, compiled_b=args.battles, strat_pool=strat_pool)
+            ev20 = eval_suite(op_net, tac_net, P, dev, n_battles=args.eval_battles, per_side=20, horizon_s=240, sim_step=sim_step, compiled_b=args.battles, strat_pool=strat_pool, rel_backbone=rel_bb, rel_mix=rel_mix, widen_shooter_lord_targets=widen_sh)
             print(f"  [SCH EVAL 20v20 upd={upd}] {json.dumps({k: v for k, v in ev20.items() if k != 'by_map'})}", flush=True)
             sc = ev20["trade_mean"] + 0.3 * ev20["win_rate"] - 0.05 * ev20["sh_overlap"] - 0.1 * ev20["parcel_errors"]
-            save_hybrid_ckpt(work_dir / "latest_school.pt", op_net, critic, opt.state_dict(), upd, {"phase": "school", "eval": ev20}, source_ck=init_ck)
+            save_hybrid_ckpt(work_dir / "latest_school.pt", op_net, critic, opt.state_dict(), upd, {"phase": "school", "eval": ev20}, source_ck=init_ck, rel_backbone=rel_bb, rel_mix=rel_mix, widen_shooter_lord_targets=widen_sh)
             if sc > best_score and ev20["parcel_errors"] == 0:
                 best_score = sc
-                save_hybrid_ckpt(out_dir / "final.pt", op_net, critic, opt.state_dict(), upd, {"phase": "school", "eval": ev20}, source_ck=init_ck)
+                save_hybrid_ckpt(out_dir / "final.pt", op_net, critic, opt.state_dict(), upd, {"phase": "school", "eval": ev20}, source_ck=init_ck, rel_backbone=rel_bb, rel_mix=rel_mix, widen_shooter_lord_targets=widen_sh)
                 print(f"  -> NEW BEST SCHOOL saved to {out_dir / 'final.pt'} (score={sc:+.4f})", flush=True)
     if last_upd > 0 and (last_upd % args.eval_every != 0):
-        ev20 = eval_suite(op_net, tac_net, P, dev, n_battles=args.eval_battles, per_side=20, horizon_s=240, sim_step=sim_step, compiled_b=args.battles, strat_pool=strat_pool)
+        ev20 = eval_suite(op_net, tac_net, P, dev, n_battles=args.eval_battles, per_side=20, horizon_s=240, sim_step=sim_step, compiled_b=args.battles, strat_pool=strat_pool, rel_backbone=rel_bb, rel_mix=rel_mix, widen_shooter_lord_targets=widen_sh)
         print(f"  [SCH ROUND-END EVAL 20v20 upd={last_upd}] {json.dumps({k: v for k, v in ev20.items() if k != 'by_map'})}", flush=True)
-        save_hybrid_ckpt(work_dir / "latest_school.pt", op_net, critic, opt.state_dict(), last_upd, {"phase": "school", "eval": ev20}, source_ck=init_ck)
+        save_hybrid_ckpt(work_dir / "latest_school.pt", op_net, critic, opt.state_dict(), last_upd, {"phase": "school", "eval": ev20}, source_ck=init_ck, rel_backbone=rel_bb, rel_mix=rel_mix, widen_shooter_lord_targets=widen_sh)
         sc = ev20["trade_mean"] + 0.3 * ev20["win_rate"] - 0.05 * ev20["sh_overlap"] - 0.1 * ev20["parcel_errors"]
         if sc > best_score and ev20["parcel_errors"] == 0:
             best_score = sc
-            save_hybrid_ckpt(out_dir / "final.pt", op_net, critic, opt.state_dict(), last_upd, {"phase": "school", "eval": ev20}, source_ck=init_ck)
+            save_hybrid_ckpt(out_dir / "final.pt", op_net, critic, opt.state_dict(), last_upd, {"phase": "school", "eval": ev20}, source_ck=init_ck, rel_backbone=rel_bb, rel_mix=rel_mix, widen_shooter_lord_targets=widen_sh)
             print(f"  -> NEW BEST SCHOOL saved to {out_dir / 'final.pt'} (score={sc:+.4f})", flush=True)
     print(f"=== PHASE 1 SCHOOL DONE in {(time.time() - t0)/60:.1f} min ===", flush=True)
 
@@ -2281,31 +2328,34 @@ def run_ppo(args):
     P = load_params()
     dev = args.device
     tac_net = TK.restore(args.tactic, device=dev)[0].eval()
-    op_net, critic, init_ck = OC.restore(args.init, dev)
+    op_bun = OC.restore_bundle(args.init, dev)
+    op_net, critic, init_ck = op_bun["net"], op_bun["critic"], op_bun["ck"]
+    rel_bb, rel_mix, widen_sh = op_bun["rel_backbone"], op_bun["rel_mix"], op_bun["widen_shooter_lord_targets"]
     school_path = args.school_ref if args.school_ref else args.init
-    school_net, _, _ = OC.restore(school_path, dev)
-    school_net.eval()
+    sch_bun = OC.restore_bundle(school_path, dev)
+    school_net = sch_bun["net"].eval()
+    sch_rel_bb, sch_rel_mix = sch_bun["rel_backbone"], sch_bun["rel_mix"]
     for p in school_net.parameters():
         p.requires_grad_(False)
 
     # Optional Self-Play opponent pool (frozen snapshots + periodic live snapshot of current policy!)
     sp_frac = float(args.selfplay_frac)
     sp_paths = [x.strip() for x in (args.selfplay_ckpts or "").split(",") if x.strip()]
-    sp_pool: List[Tuple[str, ONN.OperativeNet]] = []
+    sp_pool: List[Tuple[str, ONN.OperativeNet, Optional[Any], float, bool]] = []
     if sp_frac > 0.0:
         for sp_p in sp_paths:
             if Path(sp_p).exists():
-                m_sp, _, _ = OC.restore(sp_p, dev)
-                m_sp.eval()
+                sp_bun = OC.restore_bundle(sp_p, dev)
+                m_sp = sp_bun["net"].eval()
                 for p in m_sp.parameters():
                     p.requires_grad_(False)
-                sp_pool.append((Path(sp_p).name, m_sp))
+                sp_pool.append((Path(sp_p).name, m_sp, sp_bun["rel_backbone"], sp_bun["rel_mix"], sp_bun["widen_shooter_lord_targets"]))
         # Always include a frozen copy of starting policy if pool was empty
         if not sp_pool:
             m_sp = copy.deepcopy(op_net).eval()
             for p in m_sp.parameters():
                 p.requires_grad_(False)
-            sp_pool.append(("init_self", m_sp))
+            sp_pool.append(("init_self", m_sp, rel_bb, rel_mix, widen_sh))
 
     opp_pool = tuple(x.strip() for x in args.opponents.split(",") if x.strip())
     seed_off = int(args.seed_offset)
@@ -2375,7 +2425,7 @@ def run_ppo(args):
         aud = eval_suite(
             op_net, tac_net, P, dev, n_battles=8 * len(eval_maps), per_side=20, horizon_s=180,
             seed=88504, sim_step=None, compiled_b=0, strat_pool=eval_pool, opponents=ev_opps,
-            eval_maps=eval_maps,
+            eval_maps=eval_maps, rel_backbone=rel_bb, rel_mix=rel_mix, widen_shooter_lord_targets=widen_sh,
         )
         return {"parcel_errors": int(aud.get("parcel_errors", 0)), "audit_errors": int(aud.get("audit_errors", 0))}
 
@@ -2385,7 +2435,7 @@ def run_ppo(args):
         best_score = float(args.base_score)
         print(f"  [PPO SKIP START EVAL] using base_score={best_score:+.4f}", flush=True)
     else:
-        base_ev = eval_suite(op_net, tac_net, P, dev, n_battles=args.eval_battles, per_side=20, horizon_s=eval_h, seed=88000, sim_step=eval_sim_step, compiled_b=eval_per_map, strat_pool=eval_pool, opponents=ev_opps, fair_timeout=bool(args.fair_timeout), eval_maps=eval_maps)
+        base_ev = eval_suite(op_net, tac_net, P, dev, n_battles=args.eval_battles, per_side=20, horizon_s=eval_h, seed=88000, sim_step=eval_sim_step, compiled_b=eval_per_map, strat_pool=eval_pool, opponents=ev_opps, fair_timeout=bool(args.fair_timeout), eval_maps=eval_maps, rel_backbone=rel_bb, rel_mix=rel_mix, widen_shooter_lord_targets=widen_sh)
         print(f"  [PPO START BASELINE 20v20 {eval_h}s] {json.dumps({k: v for k, v in base_ev.items() if k != 'by_map'})}", flush=True)
         best_score = _op_eval_score(base_ev)
         print(f"  [PPO BASELINE SCORE] {best_score:+.4f}", flush=True)
@@ -2410,6 +2460,9 @@ def run_ppo(args):
         )
         # Assign Side-2 Self-Play to `round(B * sp_frac)` battles cleanly
         sp_net_cur = None
+        sp_bb_cur = None
+        sp_mix_cur = 0.0
+        sp_widen_cur = True
         sp_mask_cur = None
         n_sp = 0
         if sp_frac > 0.0 and sp_pool:
@@ -2422,7 +2475,7 @@ def run_ppo(args):
                     des_sp = (idx_sp % 2 == 0)
                     spec["destroy"][bi] = des_sp
                     spec["st"].attacker[bi] = 1 if des_sp else 2
-            _, sp_net_cur = sp_pool[(upd - 1) % len(sp_pool)]
+            _, sp_net_cur, sp_bb_cur, sp_mix_cur, sp_widen_cur = sp_pool[(upd - 1) % len(sp_pool)]
 
         op_net.eval(); critic.eval()
         traj, rs = play_hybrid_batch(
@@ -2435,6 +2488,8 @@ def run_ppo(args):
             sh_move_pen=args.sh_move_pen, reform_pen=args.reform_pen,
             zone_ov_pen=args.zone_ov_pen, sh_ov_pen=args.sh_ov_pen, early_lord_pen=args.early_lord_pen,
             fair_timeout=bool(args.fair_timeout),
+            rel_backbone=rel_bb, rel_mix=rel_mix, widen_shooter_lord_targets=widen_sh,
+            sp_rel_backbone=sp_bb_cur, sp_rel_mix=sp_mix_cur, sp_widen_shooter_lord_targets=sp_widen_cur,
         )
         t_roll = time.time() - ts
         op_net.train(); critic.train()
@@ -2444,11 +2499,12 @@ def run_ppo(args):
             clip_eps=args.clip_eps, beta_kl=args.beta_kl, ent_coef=args.ent_coef,
             target_kl=args.target_kl, gamma=args.gamma, lam=args.lam,
             max_changes=args.max_changes, accum_ticks=args.accum_ticks,
+            school_rel_backbone=sch_rel_bb, school_rel_mix=sch_rel_mix,
         )
         del traj
         if (not critic_only) and int(up.get("actor_steps", 0)) > 0:
             actor_updates += 1
-            save_hybrid_ckpt(work_dir / "latest_ppo.pt", op_net, critic, {"a": opt_a.state_dict(), "c": opt_c.state_dict()}, upd, {"phase": "ppo", "upd": upd}, source_ck=init_ck)
+            save_hybrid_ckpt(work_dir / "latest_ppo.pt", op_net, critic, {"a": opt_a.state_dict(), "c": opt_c.state_dict()}, upd, {"phase": "ppo", "upd": upd}, source_ck=init_ck, rel_backbone=rel_bb, rel_mix=rel_mix, widen_shooter_lord_targets=widen_sh)
         if torch.device(dev).type == "cuda":
             torch.cuda.empty_cache()
         row = {
@@ -2468,39 +2524,39 @@ def run_ppo(args):
             flush=True,
         )
         if actor_updates > 0 and (upd % args.eval_every == 0 or upd == args.updates):
-            ev20 = eval_suite(op_net, tac_net, P, dev, n_battles=args.eval_battles, per_side=20, horizon_s=eval_h, seed=88000, sim_step=eval_sim_step, compiled_b=eval_per_map, strat_pool=eval_pool, opponents=ev_opps, fair_timeout=bool(args.fair_timeout), eval_maps=eval_maps)
+            ev20 = eval_suite(op_net, tac_net, P, dev, n_battles=args.eval_battles, per_side=20, horizon_s=eval_h, seed=88000, sim_step=eval_sim_step, compiled_b=eval_per_map, strat_pool=eval_pool, opponents=ev_opps, fair_timeout=bool(args.fair_timeout), eval_maps=eval_maps, rel_backbone=rel_bb, rel_mix=rel_mix, widen_shooter_lord_targets=widen_sh)
             if eval_per_map > 16:
                 aud_r = _audit_parcels()
                 ev20["audit_parcel_errors"] = aud_r["parcel_errors"]
                 ev20["audit_errors"] = aud_r["audit_errors"]
             last_eval_upd = upd
             print(f"  [PPO EVAL 20v20 {eval_h}s upd={upd}] {json.dumps({k: v for k, v in ev20.items() if k != 'by_map'})}", flush=True)
-            save_hybrid_ckpt(work_dir / "latest_ppo.pt", op_net, critic, {"a": opt_a.state_dict(), "c": opt_c.state_dict()}, upd, {"phase": "ppo", "eval": ev20}, source_ck=init_ck)
+            save_hybrid_ckpt(work_dir / "latest_ppo.pt", op_net, critic, {"a": opt_a.state_dict(), "c": opt_c.state_dict()}, upd, {"phase": "ppo", "eval": ev20}, source_ck=init_ck, rel_backbone=rel_bb, rel_mix=rel_mix, widen_shooter_lord_targets=widen_sh)
             if sp_frac > 0.0:
                 m_snap = copy.deepcopy(op_net).eval()
                 for p in m_snap.parameters():
                     p.requires_grad_(False)
                 if len(sp_pool) >= 4:
-                    sp_pool[1] = (f"live_u{upd}", m_snap)
+                    sp_pool[1] = (f"live_u{upd}", m_snap, rel_bb, rel_mix, widen_sh)
                 else:
-                    sp_pool.append((f"live_u{upd}", m_snap))
+                    sp_pool.append((f"live_u{upd}", m_snap, rel_bb, rel_mix, widen_sh))
             sc = _op_eval_score(ev20)
             if sc > best_score and ev20["parcel_errors"] == 0 and ev20.get("audit_parcel_errors", 0) == 0 and ev20["contact_rate"] >= 0.50:
                 best_score = sc
-                save_hybrid_ckpt(out_dir / "final.pt", op_net, critic, {"a": opt_a.state_dict(), "c": opt_c.state_dict()}, upd, {"phase": "ppo", "eval": ev20}, source_ck=init_ck)
+                save_hybrid_ckpt(out_dir / "final.pt", op_net, critic, {"a": opt_a.state_dict(), "c": opt_c.state_dict()}, upd, {"phase": "ppo", "eval": ev20}, source_ck=init_ck, rel_backbone=rel_bb, rel_mix=rel_mix, widen_shooter_lord_targets=widen_sh)
                 print(f"  -> NEW BEST HYBRID PPO saved to {out_dir / 'final.pt'} (score={sc:+.4f})", flush=True)
     if actor_updates > 0 and last_upd > 0 and last_eval_upd != last_upd:
-        ev20 = eval_suite(op_net, tac_net, P, dev, n_battles=args.eval_battles, per_side=20, horizon_s=eval_h, seed=88000, sim_step=eval_sim_step, compiled_b=eval_per_map, strat_pool=eval_pool, opponents=ev_opps, fair_timeout=bool(args.fair_timeout), eval_maps=eval_maps)
+        ev20 = eval_suite(op_net, tac_net, P, dev, n_battles=args.eval_battles, per_side=20, horizon_s=eval_h, seed=88000, sim_step=eval_sim_step, compiled_b=eval_per_map, strat_pool=eval_pool, opponents=ev_opps, fair_timeout=bool(args.fair_timeout), eval_maps=eval_maps, rel_backbone=rel_bb, rel_mix=rel_mix, widen_shooter_lord_targets=widen_sh)
         if eval_per_map > 16:
             aud_r = _audit_parcels()
             ev20["audit_parcel_errors"] = aud_r["parcel_errors"]
             ev20["audit_errors"] = aud_r["audit_errors"]
         print(f"  [PPO ROUND-END EVAL 20v20 {eval_h}s upd={last_upd}] {json.dumps({k: v for k, v in ev20.items() if k != 'by_map'})}", flush=True)
-        save_hybrid_ckpt(work_dir / "latest_ppo.pt", op_net, critic, {"a": opt_a.state_dict(), "c": opt_c.state_dict()}, last_upd, {"phase": "ppo", "eval": ev20}, source_ck=init_ck)
+        save_hybrid_ckpt(work_dir / "latest_ppo.pt", op_net, critic, {"a": opt_a.state_dict(), "c": opt_c.state_dict()}, last_upd, {"phase": "ppo", "eval": ev20}, source_ck=init_ck, rel_backbone=rel_bb, rel_mix=rel_mix, widen_shooter_lord_targets=widen_sh)
         sc = _op_eval_score(ev20)
         if sc > best_score and ev20["parcel_errors"] == 0 and ev20.get("audit_parcel_errors", 0) == 0 and ev20["contact_rate"] >= 0.50:
             best_score = sc
-            save_hybrid_ckpt(out_dir / "final.pt", op_net, critic, {"a": opt_a.state_dict(), "c": opt_c.state_dict()}, last_upd, {"phase": "ppo", "eval": ev20}, source_ck=init_ck)
+            save_hybrid_ckpt(out_dir / "final.pt", op_net, critic, {"a": opt_a.state_dict(), "c": opt_c.state_dict()}, last_upd, {"phase": "ppo", "eval": ev20}, source_ck=init_ck, rel_backbone=rel_bb, rel_mix=rel_mix, widen_shooter_lord_targets=widen_sh)
             print(f"  -> NEW BEST HYBRID PPO saved to {out_dir / 'final.pt'} (score={sc:+.4f})", flush=True)
     print(f"=== PHASE 2 FREE PPO ROUND DONE in {(time.time() - t0)/60:.1f} min ===", flush=True)
 

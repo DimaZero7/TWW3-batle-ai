@@ -103,6 +103,43 @@ def restore(path, device="cpu"):
     return net, critic, ck
 
 
+def extract_runtime_extras(ck, device="cpu"):
+    """Extract `(rel_backbone, rel_mix, widen_shooter_lord_targets)` from a loaded operative_v1 checkpoint.
+
+    Shared 1:1 by WH3 bridge (`bridge/companion/loop.py`) and all hybrid trainers:
+      - `rel_backbone`: `RelEntityBackbone` on `device` in `.eval()` (strict=True, frozen) when present and non-empty, else `None`.
+      - `rel_mix`: `float(ck.get("rel_mix") or 0.0)`.
+      - `widen_shooter_lord_targets`: `bool(ck["widen_shooter_lord_targets"])` when explicitly set, else `True`.
+    """
+    rel_bb = None
+    rel_sd = ck.get("rel_backbone") if isinstance(ck, dict) else None
+    if isinstance(rel_sd, dict) and len(rel_sd) > 0:
+        from net.common import rel_backbone as RB
+        rel_bb = RB.RelEntityBackbone().to(device)
+        rel_bb.load_state_dict(rel_sd, strict=True)
+        rel_bb.eval()
+        for p in rel_bb.parameters():
+            p.requires_grad_(False)
+    rel_mix = float(ck.get("rel_mix") or 0.0) if isinstance(ck, dict) else 0.0
+    widen_val = ck.get("widen_shooter_lord_targets", None) if isinstance(ck, dict) else None
+    widen_sh = True if widen_val is None else bool(widen_val)
+    return rel_bb, rel_mix, widen_sh
+
+
+def restore_bundle(path, device="cpu"):
+    """Unified operative_v1 loader returning `{net, critic, ck, rel_backbone, rel_mix, widen_shooter_lord_targets}`."""
+    net, critic, ck = restore(path, device)
+    rel_bb, rel_mix, widen_sh = extract_runtime_extras(ck, device=device)
+    return {
+        "net": net,
+        "critic": critic,
+        "ck": ck,
+        "rel_backbone": rel_bb,
+        "rel_mix": rel_mix,
+        "widen_shooter_lord_targets": widen_sh,
+    }
+
+
 KIND_O1 = "operative_o1_v1"           # (heads.OpNet1: drill O0-1's network, tmp/engine/design_merged.md 5)
 
 

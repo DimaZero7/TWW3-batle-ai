@@ -261,17 +261,12 @@ def load_chain(op="formula", tactic="formula", unit=None, greedy=False, plans=No
                 op_kind = op_ck.get("kind")
                 if op_kind == OC.KIND:
                     from bridge.companion.hybrid_chain import HybridChain
-                    op_net, _, _ = OC.restore(op_full, device)
-                    op_net.eval()
+                    op_bun = OC.restore_bundle(op_full, device)
+                    op_net = op_bun["net"].eval()
                     tac_net.eval()
-                    rel_bb = None
-                    rel_mix = float(op_ck.get("rel_mix", 0.0))
-                    widen_sh = bool(op_ck.get("widen_shooter_lord_targets", True))
-                    if "rel_backbone" in op_ck and op_ck["rel_backbone"] is not None:
-                        from net.common import rel_backbone as RB
-                        rel_bb = RB.RelEntityBackbone().to(device)
-                        rel_bb.load_state_dict(op_ck["rel_backbone"])
-                        rel_bb.eval()
+                    rel_bb = op_bun["rel_backbone"]
+                    rel_mix = op_bun["rel_mix"]
+                    widen_sh = op_bun["widen_shooter_lord_targets"]
                     return HybridChain(
                         op_net, tac_net, op_greedy=greedy, tac_greedy=True,
                         plans=plans, task=task, device=device,

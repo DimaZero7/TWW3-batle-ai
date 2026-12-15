@@ -444,6 +444,9 @@ def evaluate_strategist_pair(
     ov0_coef: float = 0.01,
     stall_s: int = 105,
     stall_pen: float = 0.85,
+    op_rel_backbone: Optional[Any] = None,
+    op_rel_mix: float = 0.0,
+    op_widen_shooter_lord_targets: bool = True,
 ) -> Dict[str, Any]:
     """TRUE CRN paired evaluation: packs `32 cand + 32 ref` into ONE compiled `B=64` batch per map with IDENTICAL `BATTLE_ID`
     per pair `(i, i+32)` and compares unrounded paired `Delta R` using the exact training reward formula!
@@ -527,6 +530,8 @@ def evaluate_strategist_pair(
             spec, op_net, tac_net, None, P, device,
             horizon_s=horizon_s, greedy_tac=True, record=False, sim_step=step_fn,
             win_bonus=win_bonus, stall_s=stall_s, stall_pen=stall_pen,
+            rel_backbone=op_rel_backbone, rel_mix=op_rel_mix,
+            widen_shooter_lord_targets=op_widen_shooter_lord_targets,
         )
         # Use frozen per-battle terminal snapshots (zero batch cross-contamination when a row stalls early!)
         w_np = np.asarray(rs_p["_term_win"], dtype=np.float32)
@@ -578,7 +583,9 @@ def run_preflight(strat_ckpt: str, op_ckpt: str, tac_ckpt: str, device: str = "c
     P = OP_T.load_params()
     strat = DEP.StrategistS1Branch(strat_ckpt, task="auto", device="cpu")
     ref_net = copy.deepcopy(strat.net).eval()
-    op_net = OC.restore(op_ckpt, device)[0].eval()
+    op_bun = OC.restore_bundle(op_ckpt, device)
+    op_net = op_bun["net"].eval()
+    op_rel_bb, op_rel_mix, op_widen = op_bun["rel_backbone"], op_bun["rel_mix"], op_bun["widen_shooter_lord_targets"]
     tac_net = TK.restore(tac_ckpt, device)[0].eval()
 
     spec, gm = build_crn_batch(strat, 2, 2, 12, "brt_hills_01", P, device, seed=42, opp_pool=("ai_like", "human"), pad_per_side=12)
@@ -586,7 +593,10 @@ def run_preflight(strat_ckpt: str, op_ckpt: str, tac_ckpt: str, device: str = "c
     assert bids[0] == bids[1] and bids[2] == bids[3] and bids[0] != bids[2], f"CRN BATTLE_ID mismatch: {bids}"
     seer = TR.Seer(P)
     ov0 = OP_T._shooter_overlap(seer.raw(spec["st"]), spec["card"], dist_m=20.0).cpu().numpy()
-    _, rs = TAC_T.play_tactic_batch(spec, op_net, tac_net, None, P, device, horizon_s=45, greedy_tac=True, record=False)
+    _, rs = TAC_T.play_tactic_batch(
+        spec, op_net, tac_net, None, P, device, horizon_s=45, greedy_tac=True, record=False,
+        rel_backbone=op_rel_bb, rel_mix=op_rel_mix, widen_shooter_lord_targets=op_widen,
+    )
     print(f"  1. True CRN batch 2x2 12v12 H=45s: bids={bids} plans={[g['plan_names'] for g in gm]} ov0={ov0.round(2).tolist()} tr={rs['trade_mean']:+.3f}", flush=True)
 
     fake_rew = np.array([0.4, -0.2, -0.1, 0.3], dtype=np.float32)
@@ -625,7 +635,9 @@ def run_grpo(args) -> None:
     for p in ref_net.parameters():
         p.requires_grad_(False)
 
-    op_net = OC.restore(args.operative, dev)[0].eval()
+    op_bun = OC.restore_bundle(args.operative, dev)
+    op_net = op_bun["net"].eval()
+    op_rel_bb, op_rel_mix, op_widen = op_bun["rel_backbone"], op_bun["rel_mix"], op_bun["widen_shooter_lord_targets"]
     tac_net = TK.restore(args.tactic, dev)[0].eval()
     for p in list(op_net.parameters()) + list(tac_net.parameters()):
         p.requires_grad_(False)
@@ -669,6 +681,7 @@ def run_grpo(args) -> None:
             spec, op_net, tac_net, None, P, dev,
             horizon_s=args.horizon_s, greedy_tac=True, record=False, sim_step=sim_step,
             win_bonus=args.win_bonus, stall_s=args.stall_s, stall_pen=args.stall_pen,
+            rel_backbone=op_rel_bb, rel_mix=op_rel_mix, widen_shooter_lord_targets=op_widen,
         )
         w_np = np.asarray(rs.pop("_term_win"), dtype=np.float32)
         l_np = np.asarray(rs.pop("_term_loss"), dtype=np.float32)
@@ -705,6 +718,7 @@ def run_grpo(args) -> None:
         strat, ref_strat, op_net, tac_net, P, dev,
         n_pairs_per_map=32, horizon_s=args.eval_horizon_s, sim_step=sim_step,
         win_bonus=args.win_bonus, ov0_coef=args.ov0_coef, stall_s=args.stall_s, stall_pen=args.stall_pen,
+        op_rel_backbone=op_rel_bb, op_rel_mix=op_rel_mix, op_widen_shooter_lord_targets=op_widen,
     )
     print(f"  [STRAT PAIRED CRN EVAL {args.eval_horizon_s}s] {json.dumps(ev)}", flush=True)
     S1B.save_s1_branch(work_dir / "latest_strat.pt", strat.net, extra={**extra_meta, "grpo_eval": ev})
