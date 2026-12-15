@@ -112,4 +112,5 @@ def build(raw, card, side, axes, groups, command, bounds=None, K=None):
     numbers = (groups.on.float().sum(1, keepdim=True) / G)
     return {"rows": rows, "mask": mask, "slot": slot, "who": who, "J": J, "place": place, "prev": prev, "map": mp,
             "cover": cover, "own": own_rows, "enemy": enemy_rows, "tokens": groups.numbers(axes, raw),
+            "group_combat": groups.combat_numbers(axes, raw, side),
             "members": mem, "targets": tgt, "numbers": numbers, "command": command}

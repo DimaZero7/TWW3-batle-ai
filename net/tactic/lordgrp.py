@@ -153,7 +153,7 @@ class LT:
         skill = torch.where(att, torch.full_like(v.order["skill"], SC.ATTACK), v.order["skill"])
         tgt = torch.where(att, fx.slot_of_row(kk), v.order["tgt"])
         side = torch.where(att, fx.g_side.gather(2, kk.clamp(min=0)[..., None])[..., 0], v.order["side"])
-        skill = OR.fill_default(fx, skill, tgt, self.idle, self.back)
+        skill = OR.fill_default(fx, skill, tgt, self.idle, self.back, command=v.command, side=side)
         self.last_tags = {"cause": torch.where(att, 1, 0), "u": torch.full_like(tgt, -1),
                           "cell": torch.full_like(tgt, -1)}
         return PN._out(v, fr, skill, tgt, side)

@@ -493,7 +493,7 @@ class TacticSide(UnitSide):
 
     def __init__(self, player, hygiene=True, unit_level=None, zones=None, seed=None, worn=None, fearless=None,
                  lord_script=None, lord_buttons=None, group_player=None, waver=None, steady_boost=None,
-                 ranged_group=None, empty_ammo=None):
+                 ranged_group=None, empty_ammo=None, lord_hp=None, rout=None, shatter=None):
         from net.unit import scripts as SC
         super().__init__(SC.Unit() if unit_level is None else unit_level, gate=True, unit_greedy=False,
                          lord_script=lord_script, lord_buttons=lord_buttons)
@@ -504,6 +504,9 @@ class TacticSide(UnitSide):
         self.fearless = fearless
         self.waver, self.steady_boost = waver, steady_boost
         self.empty_ammo = empty_ammo
+        self.lord_hp = lord_hp
+        self.rout = rout
+        self.shatter = shatter
         self.ranged_group = bool(cfg().get("ranged_group", False)) if ranged_group is None else bool(ranged_group)
 
     def start(self, st, P, device, card, unit_net):
@@ -556,19 +559,134 @@ class TacticSide(UnitSide):
                     for j, on in enumerate((ea or {}).get(side) or []):
                         if on:
                             u["a"][b, base + j] = 0.0
+        if self.lord_hp is not None:
+            for b, lh in enumerate(self.lord_hp):
+                if not lh:
+                    continue
+                for key, s_id in (("mine", 1), ("theirs", 2), (1, 1), (2, 2)):
+                    val = lh.get(key)
+                    if val is None:
+                        continue
+                    lm = u["lord"][b] & (u["side"][b] == s_id) & (u["men"][b] > 0)
+                    if bool(lm.any()):
+                        li = int(lm.float().argmax().item())
+                        u["hp"][b, li] = float(val)
+                        u["hp_abs"][b, li] = u["hp0"][b, li] * float(val)
+        if self.rout is not None:
+            for b, rt in enumerate(self.rout):
+                if not rt:
+                    continue
+                for side_k, base in (("mine", 1), ("theirs", PER_SIDE + 1)):
+                    for j, val in enumerate(rt.get(side_k) or []):
+                        if val:
+                            i = base + j
+                            ld = u["leadership"][b, i].clamp(min=1.0)
+                            u["r"][b, i] = True
+                            u["s"][b, i] = False
+                            u["w"][b, i] = False
+                            u["morale"][b, i] = -8.0
+                            u["mp"][b, i] = -8.0 / ld
+                            u["ms"][b, i] = 6.0
+                            if "rout_s" in u:
+                                u["rout_s"][b, i] = float(val) if not isinstance(val, bool) else 4.0
+                            if "rout_count" in u:
+                                u["rout_count"][b, i] = 1
+                if rt.get("lord_theirs"):
+                    lm = u["lord"][b] & (u["side"][b] == 2) & (u["men"][b] > 0)
+                    if bool(lm.any()):
+                        li = int(lm.float().argmax().item())
+                        ld = u["leadership"][b, li].clamp(min=1.0)
+                        u["r"][b, li] = True
+                        u["s"][b, li] = False
+                        u["w"][b, li] = False
+                        u["morale"][b, li] = -8.0
+                        u["mp"][b, li] = -8.0 / ld
+                        u["ms"][b, li] = 6.0
+                        if "rout_s" in u:
+                            val = rt["lord_theirs"]
+                            u["rout_s"][b, li] = float(val) if not isinstance(val, bool) else 4.0
+                        if "rout_count" in u:
+                            u["rout_count"][b, li] = 1
+        if self.shatter is not None:
+            for b, sh in enumerate(self.shatter):
+                if not sh:
+                    continue
+                for side_k, base in (("mine", 1), ("theirs", PER_SIDE + 1)):
+                    for j, val in enumerate(sh.get(side_k) or []):
+                        if val:
+                            i = base + j
+                            ld = u["leadership"][b, i].clamp(min=1.0)
+                            u["r"][b, i] = True
+                            u["s"][b, i] = True
+                            u["w"][b, i] = False
+                            u["morale"][b, i] = -50.0
+                            u["mp"][b, i] = -50.0 / ld
+                            u["ms"][b, i] = 7.0
+                            if "rout_s" in u:
+                                u["rout_s"][b, i] = float(val) if not isinstance(val, bool) else 4.0
+                            if "rout_count" in u:
+                                u["rout_count"][b, i] = 3
+                if sh.get("lord_theirs"):
+                    lm = u["lord"][b] & (u["side"][b] == 2) & (u["men"][b] > 0)
+                    if bool(lm.any()):
+                        li = int(lm.float().argmax().item())
+                        ld = u["leadership"][b, li].clamp(min=1.0)
+                        u["r"][b, li] = True
+                        u["s"][b, li] = True
+                        u["w"][b, li] = False
+                        u["morale"][b, li] = -50.0
+                        u["mp"][b, li] = -50.0 / ld
+                        u["ms"][b, li] = 7.0
+                        if "rout_s" in u:
+                            val = sh["lord_theirs"]
+                            u["rout_s"][b, li] = float(val) if not isinstance(val, bool) else 4.0
+                        if "rout_count" in u:
+                            u["rout_count"][b, li] = 3
         self.mine = (u["side"] == 1) & ~u["lord"] & (u["men"] > 0)
         ranged = None
         if self.ranged_group:
             from net.tactic import shootgrp as SG
             ranged = self.mine & SG.is_missile_infantry(card)
         # the level through the one side wrapper (tactic/side.py), shared with the bridge's companion
+        _p_cur = self.player
+        _p_net = None
+        for _ in range(8):
+            if _p_cur is None:
+                break
+            if hasattr(_p_cur, "net") and getattr(_p_cur, "net") is not None:
+                _p_net = getattr(_p_cur, "net")
+                break
+            _p_cur = (
+                getattr(_p_cur, "main", None)
+                or getattr(_p_cur, "inner", None)
+                or getattr(_p_cur, "player", None)
+            )
+        lr_open = bool(getattr(_p_net, "lord_rescue_open", False))
+        pos_open = bool(getattr(_p_net, "pos_reposition_open", False))
         self.wrap = TS.Side(self.player, self.hygiene, device, group=self.lord_mode == "group",
-                            group_player=self.group_player, ranged_group=self.ranged_group).start(
+                            group_player=self.group_player, ranged_group=self.ranged_group,
+                            lord_rescue_open=lr_open, pos_reposition_open=pos_open).start(
                                 u["x"], u["z"], u["b"], self.mine, self.hide, self.zones, ranged=ranged)
         if self.ranged_group and ranged is not None:
             self.mine = self.mine & ~ranged
+        self._blast_shooters = None
+        if self.ranged_group and ranged is not None and bool(ranged.any()):
+            from net.tactic import shootgrp as SG
+            br = SG.blast_allies_radius(card)
+            if bool((ranged & (br > 0.0)).any()):
+                self._blast_shooters = ranged
+                self._blast_seer = TR.Seer(P)
         self.tac, self.worst = self.wrap.tac, self.wrap.worst
         self.acc = {k: torch.zeros(B, device=device) for k in ("unpinned_attacks", "two_on_side")}
+
+    def orders(self, st, j):
+        o = super().orders(st, j)
+        if self._blast_shooters is not None:
+            from net.tactic import shootgrp as SG
+            raw = self._blast_seer.raw(st)
+            own_all = self.mine | self._blast_shooters | self.hide
+            o = SG.apply_blast_stop(o, raw, self.setup.card, self._blast_shooters, own_all, tac=self.tac)
+        return o
 
     def _wear(self, u):
         """The worn starts (class doc): my units at slots 1.., theirs at PER_SIDE + 1.. (scene_battles' order)."""
@@ -696,6 +814,9 @@ def play_tactic(specs, player, P, device, hygiene=True, chunk=512, compile=None,
         waver = [s.get("waver") for s in batch]
         steady = [s.get("steady_boost") for s in batch]
         empty_ammo = [s.get("empty_ammo") for s in batch]
+        lord_hp = [s.get("lord_hp") for s in batch]
+        rout = [s.get("rout") for s in batch]
+        shatter = [s.get("shatter") for s in batch]
         mine = TacticSide(player(ii) if chunk_args else player(), hygiene=hygiene,
                           zones=zones if any(z is not None for z in zones) else None, seed=seed,
                           worn=worn if any(w is not None for w in worn) else None,
@@ -703,6 +824,9 @@ def play_tactic(specs, player, P, device, hygiene=True, chunk=512, compile=None,
                           waver=waver if any(w is not None for w in waver) else None,
                           steady_boost=steady if any(x is not None for x in steady) else None,
                           empty_ammo=empty_ammo if any(x is not None for x in empty_ammo) else None,
+                          lord_hp=lord_hp if any(x is not None for x in lord_hp) else None,
+                          rout=rout if any(x is not None for x in rout) else None,
+                          shatter=shatter if any(x is not None for x in shatter) else None,
                           group_player=None if group_player is None else
                           (group_player(ii) if chunk_args else group_player()))
         foe = Scripts([s["enemy"] for s in batch], device) if enemy is None else enemy(batch, device)

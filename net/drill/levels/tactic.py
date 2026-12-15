@@ -113,13 +113,25 @@ def _enc(net, batch, inp):
 
 def logits(net, batch, inp=None):
     """{pointer [M, G, 1 + K], side [M, G, 3] at the teacher's label (TacticNet3), enc}."""
+    from net.tactic import chase as CH
     from net.tactic import heads as HD
     from net.tactic import learn as LN
     inp = rebuild(batch) if inp is None else inp
     enc = _enc(net, batch, inp)
     o = batch.obs
     g_row = o["g_row"].long()
-    lg = net.ptr.logits_all(enc["cards"], o["own"], g_row, o["pair"], batch.legal[..., 1:])
+    pf = HD.cos_front_pair(inp["rows"], g_row) if "rows" in inp else None
+    pc, ir = None, None
+    if CH.chase_on() and "rows" in inp:
+        pc = CH.chase_pair_feats(inp["rows"], g_row, o["pair"], mask=inp.get("mask"),
+                                 sv=enc.get("sv"), edge_k=inp.get("edge_k"))
+        ir = CH.router_mask(inp["rows"], mask=inp.get("mask"))[:, None, :].expand(-1, g_row.shape[1], -1)
+    pcb, irg = (
+        HD.cb_pair_feats(inp["rows"], g_row, o["pair"], mask=inp.get("mask"), opn=batch.legal[..., 1:])
+        if "rows" in inp else (None, None)
+    )
+    lg = net.ptr.logits_all(enc["cards"], o["own"], g_row, o["pair"], batch.legal[..., 1:],
+                            pair_front=pf, pair_chase=pc, is_router=ir, pair_cb=pcb, is_ranged_g=irg)
     out = {"pointer": lg, "enc": enc}
     if isinstance(net, HD.TacticNet3):
         cards = enc["cards"]

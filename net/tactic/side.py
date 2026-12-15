@@ -75,7 +75,9 @@ def split_ranged(mine, card):
 
 def zone_of(places, course, spec_zone=None):
     """{cx, cz, heading, line, rows, cols, worst} of one battle's group (module doc: start)."""
+    import math
     from net.tactic import zfit
+    from net.tactic import zone as ZN
     fit = bool(cfg()["orders"]["zone_fit"])
     if spec_zone is not None and fit:
         return spec_zone
@@ -84,7 +86,39 @@ def zone_of(places, course, spec_zone=None):
         n = max(len(places), 1)
         mx = sum(p[0] for p in places) / n if places else 0.0
         mz = sum(p[1] for p in places) / n if places else 0.0
-        zn = {"cx": mx, "cz": mz, "heading": course, "line": True, "rows": 1, "cols": n, "worst": float("nan")}
+        rows, cols = 1, min(n, ZN.MAX_TILES)
+        cx, cz = mx, mz
+        if places:
+            tile = float(cfg()["tile_m"])
+            fr = float(cfg()["orders"]["frame_m"])
+            sf = [zfit.local(mx, mz, course, p[0], p[1]) for p in places]
+            s_lo, s_hi = min(s for s, _ in sf), max(s for s, _ in sf)
+            f_lo, f_hi = min(f for _, f in sf), max(f for _, f in sf)
+            cs, cf = 0.5 * (s_lo + s_hi), 0.5 * (f_lo + f_hi)
+            cx, cz = zfit.world(mx, mz, course, cs, cf)
+            need_w = (s_hi - s_lo) + fr
+            need_d = (f_hi - f_lo) + fr
+            min_t = min(n, ZN.MAX_TILES)
+            cands = [
+                (r * c, max(r, c), r, c)
+                for r in range(1, ZN.MAX_TILES + 1)
+                for c in range(1, ZN.MAX_TILES + 1)
+                if min_t <= r * c <= ZN.MAX_TILES
+                and c * tile >= need_w - 1e-6
+                and r * tile >= need_d - 1e-6
+            ]
+            if cands:
+                _, _, rows, cols = min(cands)
+            else:
+                all_g = [
+                    (max(0.0, need_w - c * tile) + max(0.0, need_d - r * tile), r * c, r, c)
+                    for r in range(1, ZN.MAX_TILES + 1)
+                    for c in range(1, ZN.MAX_TILES + 1)
+                    if min_t <= r * c <= ZN.MAX_TILES
+                ]
+                if all_g:
+                    _, _, rows, cols = min(all_g)
+        zn = {"cx": cx, "cz": cz, "heading": course, "line": rows == 1, "rows": rows, "cols": cols, "worst": float("nan")}
     return zn
 
 
@@ -148,10 +182,24 @@ def group_copy(p):
 class Side:
     """(module doc)"""
 
-    def __init__(self, player, hygiene=True, device="cpu", group=False, group_player=None, ranged_group=False):
+    def __init__(self, player, hygiene=True, device="cpu", group=False, group_player=None, ranged_group=False,
+                 escort_group=False, shooter_reeval=False, shooter_calm=False, contextual_open=False,
+                 ctx_reeval_s=10.0, lord_rescue_open=False, pos_reposition_open=False):
         self.player, self.hygiene, self.device = player, hygiene, device
         self.group = bool(group)
         self.ranged_group = bool(ranged_group)
+        self.escort_group = bool(escort_group)
+        self.shooter_reeval = bool(shooter_reeval)
+        self.shooter_calm = bool(shooter_calm)
+        self.contextual_open = bool(contextual_open)
+        self.ctx_reeval_s = float(ctx_reeval_s)
+        self.lord_rescue_open = bool(lord_rescue_open)
+        self.pos_reposition_open = bool(pos_reposition_open)
+        self._sh_los_blk = {}
+        self.escort = None
+        self.escort_order = None
+        self.escort_face = None
+        self._escort_state = None
         # (group mode: the lord's group's own player - its own driver state and recorder, the same network weights;
         # None: group_copy(player). With ranged_group, group_player may be a 2-tuple (lord_player, ranged_player).
         # Its sampling draws from its own random stream: _own_rng / _own_rng_ranged)
@@ -178,7 +226,7 @@ class Side:
         self.post_leash_m = float(lg.get("post_leash_m", 0.0))
         self.tac = None
 
-    def start(self, x, z, b, mine, hide, zones=None, ranged=None):
+    def start(self, x, z, b, mine, hide, zones=None, ranged=None, escort=None, escort_order=None):
         from net.operative import groups as GR
         from net.operative import lower as LW
         from net.tactic import decide as DC
@@ -186,13 +234,25 @@ class Side:
         dev = self.device
         if self.ranged_group and ranged is not None:
             self.ranged = ranged.to(dev)
-            self.mine = (mine & ~ranged).to(dev)
+            if self.escort_group and escort is not None and bool(escort.any()):
+                self.escort = (escort & mine & ~ranged).to(dev)
+                self.escort_order = escort_order
+                self.mine = (mine & ~ranged & ~self.escort).to(dev)
+            else:
+                self.escort = None
+                self.escort_order = None
+                self.mine = (mine & ~ranged).to(dev)
         else:
             self.ranged = None
+            self.escort = None
+            self.escort_order = None
             self.mine = mine.to(dev)
+        self.escort_face = None
+        self._escort_state = None
         self.hide = hide.to(dev)
         g = GR.stage0(self.mine, self.hide if self.group else None, DC.VERBS.index("hold"),
-                      ranged=self.ranged if self.ranged_group else None)
+                      ranged=self.ranged if self.ranged_group else None,
+                      escort=self.escort if (self.escort_group and self.escort is not None) else None)
         G = g.G
         self.tac = LW.Tacticians(B, N, G, dev, player=self.player, hygiene=self.hygiene)
         # (group mode: the players' View.idx is the battle - the infantry's memories keyed as with one group; View.row
@@ -226,7 +286,7 @@ class Side:
             # (every chunk carries every drop count: the aggregation over chunks reads each name in each)
             for n in DROPS:
                 self.tac.lcnt["lord_drop_" + n] = torch.zeros(B, device=dev)
-        if self.ranged_group and G == 3:
+        if self.ranged_group and G >= 3:
             r_rows, r_cols = [], []
             for k in range(B):
                 r_sl = self.ranged[k].nonzero()[:, 0].tolist() if self.ranged is not None else []
@@ -243,8 +303,19 @@ class Side:
                     r_rows.append(1)
                     r_cols.append(1)
             ones = torch.ones_like(rows)
-            rows = torch.stack([rows, ones, torch.tensor(r_rows)], 1).reshape(-1)
-            cols = torch.stack([cols, ones, torch.tensor(r_cols)], 1).reshape(-1)
+            if G == 4:
+                e_rows, e_cols = [], []
+                for k in range(B):
+                    e_sl = self.escort[k].nonzero()[:, 0].tolist() if self.escort is not None else []
+                    g.cx[k, 3], g.cz[k, 3], g.heading[k, 3], g.line[k, 3] = (
+                        g.cx[k, 2], g.cz[k, 2], g.heading[k, 2], True)
+                    e_rows.append(1)
+                    e_cols.append(max(len(e_sl), 1))
+                rows = torch.stack([rows, ones, torch.tensor(r_rows), torch.tensor(e_rows)], 1).reshape(-1)
+                cols = torch.stack([cols, ones, torch.tensor(r_cols), torch.tensor(e_cols)], 1).reshape(-1)
+            else:
+                rows = torch.stack([rows, ones, torch.tensor(r_rows)], 1).reshape(-1)
+                cols = torch.stack([cols, ones, torch.tensor(r_cols)], 1).reshape(-1)
             self.tac.ranged_row = self._rows(2)
         elif self.group:
             rows = torch.stack([rows, torch.ones_like(rows)], 1).reshape(-1)
@@ -381,28 +452,95 @@ class Side:
         r[..., a] = torch.where(self.hide, torch.zeros_like(r[..., a]), r[..., a])
         return r
 
+    def _seed_deploy_frames(self, raw):
+        """Seed tac.fr (s, f, hw, hd) & tac.fr_on=True for every standing unit in G0 and G2
+        directly from each unit's actual deployed world position (x, z) projected into its
+        group zone's (cx, cz, heading) axes, clamped inside [-hz+hw, hz-hw] x [-dz+hd, dz-hd].
+        Ensures frame_walk preserves Strategist deployment formations & 18m corridors cleanly
+        at t=0 startup and across all rigid operative zone moves (moved=True)."""
+        import math
+        I = TR.I
+        tac = self.tac
+        tile = float(cfg()["tile_m"])
+        half_fr = 0.5 * float(cfg()["orders"]["frame_m"])
+        B, G = tac.B, tac.G
+        grp_list = [0]
+        if self.ranged_group and G >= 3:
+            grp_list.append(2)
+        for b in range(B):
+            S_b = raw[b]
+            alive = (S_b[:, I["alive"]] > 0) & ~(S_b[:, I["r"]] > 0)
+            for gi in grp_list:
+                r = b * G + gi
+                if not bool(tac.active[r].item()):
+                    continue
+                sl = (tac.mine[r] & alive).nonzero()[:, 0].tolist()
+                if not sl:
+                    continue
+                cx = float(tac.cx[r].item())
+                cz = float(tac.cz[r].item())
+                h = float(tac.heading[r].item()) * TR.DEG
+                c, sn = math.cos(h), math.sin(h)
+                hz = float(tac.cols[r].item()) * tile * 0.5
+                dz = float(tac.rows[r].item()) * tile * 0.5
+                hw = min(half_fr, max(hz - 1e-3, 1.0))
+                hd = min(half_fr, max(dz - 1e-3, 1.0))
+                lim_s = max(0.0, hz - hw)
+                lim_f = max(0.0, dz - hd)
+                for i in sl:
+                    dx = float(S_b[i, I["x"]].item()) - cx
+                    dz_u = float(S_b[i, I["z"]].item()) - cz
+                    s_loc = dx * c - dz_u * sn
+                    f_loc = dx * sn + dz_u * c
+                    tac.fr["s"][r, i] = max(-lim_s, min(lim_s, s_loc))
+                    tac.fr["f"][r, i] = max(-lim_f, min(lim_f, f_loc))
+                    tac.fr["hw"][r, i] = hw
+                    tac.fr["hd"][r, i] = hd
+                    tac.fr_on[r, i] = True
+
     def tick(self, raw, card, bounds=None, now=None, sim=None):
         if self.group or self.ranged_group:
             return self._tick_group(raw, card, bounds, now, sim)
+        raw_full = raw
         raw = self.hidden(raw)
         if not self.applied:
             self.applied = True
             on = self.groups0.on
             self.tac.apply(self.groups0, on, torch.zeros_like(on), raw)
             self.tac.shape(*self.shape0)
-        self.tac.tick(raw, card, bounds, now=now, sim=sim)
+            self._seed_deploy_frames(raw)
+        lr_open = bool(getattr(self, "lord_rescue_open", False))
+        pos_open = bool(getattr(self, "pos_reposition_open", False))
+        self.tac.step_hist(raw_full if (lr_open or pos_open) else raw, self.tac.clock if now is None else float(now))
+        self.tac._lord_rescue_open = lr_open
+        self.tac._own_lord_raw = raw_full if lr_open else None
+        self.tac._pos_reposition_open = pos_open
+        self.tac._pos_full_raw = raw_full if pos_open else None
+        try:
+            self.tac.tick(raw, card, bounds, now=now, sim=sim)
+        finally:
+            self.tac._lord_rescue_open = False
+            self.tac._own_lord_raw = None
+            self.tac._pos_reposition_open = False
+            self.tac._pos_full_raw = None
         return self.tac
 
     def _tick_group(self, raw, card, bounds, now, sim):
         """Group mode's tick (module doc): infantry (grp 0) on hidden raw, lord (grp 1) on full raw, shooters (grp 2)
         with per-shooter legality mask under self.rplayer."""
         hid = self.hidden(raw)
+        lr_open = bool(getattr(self, "lord_rescue_open", False))
+        pos_open = bool(getattr(self, "pos_reposition_open", False))
+        # Preserve exact legacy G2 visibility (`full_raw` reveals own lord ONLY when `self.group=True`!);
+        # `step_hist`, `_own_lord_raw` & `_pos_full_raw` read unhidden `raw` separately when active.
         full_raw = raw if self.group else hid
+        hist_raw = raw if (self.group or lr_open or pos_open) else hid
         if not self.applied:
             self.applied = True
             on = self.groups0.on
             self.tac.apply(self.groups0, on, torch.zeros_like(on), full_raw)
             self.tac.shape(*self.shape0)
+            self._seed_deploy_frames(full_raw)
             if self.group:
                 self.tac.lord_ok = self._rows(1) & self.enemy_lord
             if self.ranged_group:
@@ -414,7 +552,18 @@ class Side:
             task[:, 1] = True
             self.tac.apply(g, task, task.clone(), raw)                            # (moved: his tiles and order stay)
         now = self.tac.clock if now is None else float(now)                  # (one second for all passes)
-        self.tac.tick(hid, card, bounds, now=now, sim=sim, rows=self._rows(0))
+        self.tac.step_hist(hist_raw, now)
+        self.tac._lord_rescue_open = lr_open
+        self.tac._own_lord_raw = raw if lr_open else None
+        self.tac._pos_reposition_open = pos_open
+        self.tac._pos_full_raw = raw if pos_open else None
+        try:
+            self.tac.tick(hid, card, bounds, now=now, sim=sim, rows=self._rows(0))
+        finally:
+            self.tac._lord_rescue_open = False
+            self.tac._own_lord_raw = None
+            self.tac._pos_reposition_open = False
+            self.tac._pos_full_raw = None
         if self.group:
             # his row: his group's own player (self.gplayer: its own driver state and recorder, the same network) - the
             # infantry's player, its records, labels, memories and random stream never see his row
@@ -427,15 +576,58 @@ class Side:
                 self.tac.player = self.player
         if self.ranged_group and self.ranged is not None and bool(self.ranged.any()):
             from net.tactic import shootgrp as SG
-            own_all = self.mine | self.ranged | (self.hide if self.group else torch.zeros_like(self.hide))
-            u_leg, g_mask = SG.legal_ranged(full_raw, card, self.ranged, own_all)
+            # Always include own Lord (self.hide) and Escort (self.escort) in own_all for FF / LOS protection
+            own_all = self.mine | self.ranged | self.hide
+            if self.escort is not None:
+                own_all = own_all | self.escort
+            ctx_open = bool(getattr(self, "contextual_open", False))
+            # Decouple physical safety masks (a)/(b) + large-unit LOS from shooter_reeval toggle!
+            cap_safety = self.shooter_reeval or ctx_open
+            u_leg, g_mask = SG.legal_ranged(
+                full_raw, card, self.ranged, own_all,
+                cap_expendable=cap_safety, contextual_open=ctx_open,
+            )
+            if self.shooter_calm:
+                if not hasattr(self, "_sh_los_blk") or self._sh_los_blk is None:
+                    self._sh_los_blk = {}
+                u_leg = SG.apply_los_hysteresis(
+                    u_leg, full_raw, card, self.tac, self.ranged, own_all, now, self._sh_los_blk,
+                    cap_expendable=cap_safety, contextual_open=ctx_open,
+                )
+                g_mask = u_leg.any(1)
             g2 = g.clone() if g is not None else self.groups0.clone()
             alive = full_raw[..., TR.I["alive"]] > 0
+            B, G = self.tac.B, self.tac.G
+            g2.cx[:, 2] = self.tac.cx.view(B, G)[:, 2]
+            g2.cz[:, 2] = self.tac.cz.view(B, G)[:, 2]
+            g2.heading[:, 2] = self.tac.heading.view(B, G)[:, 2]
             g2.target[:, 2] = g_mask
             g2.on[:, 2] = g2.on[:, 2] & (self.ranged & alive).any(1)
             task2 = torch.zeros_like(g2.on)
             task2[:, 2] = True
             self.tac.apply(g2, task2, task2.clone(), full_raw)
+            saved_prev = {} if (self.shooter_calm or ctx_open) else None
+            if self.shooter_reeval:
+                SG.unlock_shooter_reeval(
+                    self.tac, full_raw, card, self.ranged, u_leg, now,
+                    calm=self.shooter_calm, out_saved=saved_prev,
+                    contextual_open=ctx_open, ctx_reeval_s=float(getattr(self, "ctx_reeval_s", 10.0)),
+                )
+            if saved_prev:
+                ptgt = torch.full_like(self.tac.tgt, -1)
+                page = torch.zeros_like(self.tac.born)
+                for (bi, si), (_, tg, _, bn) in saved_prev.items():
+                    r2 = bi * G + 2
+                    ptgt[r2, si] = int(tg)
+                    page[r2, si] = max(0.0, now - float(bn))
+                self.tac._ctx_prev_tgt = ptgt
+                self.tac._ctx_prev_age = page
+            else:
+                self.tac._ctx_prev_tgt = None
+                self.tac._ctx_prev_age = None
+            self.tac._ctx_open = ctx_open
+            self.tac._pos_reposition_open = pos_open
+            self.tac._pos_full_raw = raw if pos_open else None
             self.tac.view_ranged = None
             self.tac.player = self.rplayer
             try:
@@ -443,6 +635,31 @@ class Side:
                     self.tac.tick(full_raw, card, bounds, now=now, sim=sim, rows=self._rows(2), unit_legal=u_leg)
             finally:
                 self.tac.player = self.player
+                self.tac._ctx_prev_tgt = None
+                self.tac._ctx_prev_age = None
+                self.tac._ctx_open = False
+                self.tac._pos_reposition_open = False
+                self.tac._pos_full_raw = None
+            if (self.shooter_calm or ctx_open) and saved_prev:
+                # Never drop to HOLD for 1 tick during re-evaluation when previous target is still legal!
+                # Reset `born = now` when shooter confirms KEEP so re-evaluation runs cleanly every `ctx_reeval_s`
+                # (10-15s) instead of thrashing every 5s tick!
+                # Skip restoring attack target if shooter just initiated or is in active MOVE_FRAME reposition transit!
+                for (bi, si), (sk, tg, sd, bn) in saved_prev.items():
+                    r2 = bi * G + 2
+                    if float(self.tac.reposition_until[r2, si].item()) > now:
+                        continue
+                    cur_tg = int(self.tac.tgt[r2, si].item())
+                    if cur_tg < 0 and tg >= 0 and bool(u_leg[bi, si, tg].item()):
+                        self.tac.skill[r2, si] = sk
+                        self.tac.tgt[r2, si] = tg
+                        self.tac.side[r2, si] = sd
+                        self.tac.born[r2, si] = now
+                    elif cur_tg == tg and int(self.tac.skill[r2, si].item()) == sk:
+                        self.tac.born[r2, si] = now
+        if self.escort_group and self.escort is not None and bool(self.escort.any()):
+            from net.tactic import escort as ESC
+            ESC.tick_escort(self, full_raw, card, now=now)
         return self.tac
 
     @contextlib.contextmanager

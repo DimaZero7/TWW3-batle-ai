@@ -28,7 +28,7 @@ from net.tactic import raw as TR
 DOC = "tww3_bai_nn_deploy.json"       # bridge/lua/apps/bridge/deploy_adapter.lua DOC_FILE, PLAN_FILE
 PLAN = "tww3_bai_nn_plan.txt"
 FORMAT = "tww3_bai_nn_plan 1"         # bridge/lua/apps/bridge/services.lua PLAN_FORMAT
-TASKS = ("hold", "destroy")
+TASKS = ("hold", "destroy", "auto")
 
 
 def plan_text(batch, places, think_ms=None):
@@ -272,16 +272,1257 @@ def laid_out_doc(doc, params, device="cpu"):
     return SI.laid_out(doc, params, device)
 
 
+class StrategistS3:
+    """Strategist S0-1 / S0-2 / S0-3 checkpoint (StratNet1 / StratNet2 / StratNet3, kinds strategist_s1_v1 /
+    strategist_s2_v1 / strategist_s3_v1) in the live game: runs the candidate finder (find_s3 / find_s2 / find) and
+    tick-0 network observer on the deployment document, picks the best candidate (KEEP / crest / open / cover), and
+    lays out all own units (up to 20) in a clean 2-rank formation strictly inside the deployment zone (0 errors)."""
+
+    KINDS = ("strategist_s1_v1", "strategist_s2_v1", "strategist_s3_v1")
+
+    def __init__(self, path, task="hold", device="cpu", params=None, map_root=UI.MAPS, allow_flat=True, kind=None):
+        assert task in TASKS, task
+        from net.strategist import s1_net as SN
+        from net.strategist import s2_forest as S2
+        from net.strategist import s3_cover as S3
+        self.seer = SI.StrategistSeer(map_root, device, params, allow_flat)
+        self.P, self.device, self.task, self.who = self.seer.P, device, task, str(path)
+        self.plans = {}
+        if kind is None:
+            ck = torch.load(self.who, map_location=device, weights_only=False)
+            kind = ck.get("kind")
+        if kind == S3.KIND_S3:
+            self.net, _ = S3.restore_s3(self.who, device)
+        elif kind == S2.KIND_S2:
+            self.net, _ = S2.restore_s2(self.who, device)
+        elif kind == SN.KIND:
+            self.net, _ = SN.restore(self.who, device)
+        else:
+            raise ValueError(f"unsupported S0 strategist kind {kind!r}: {path}")
+        self.kind = kind
+        self.net.eval()
+
+    def _ground(self, doc):
+        import numpy as np
+        from net.strategist import crest as CR
+        folder = UI.map_folder(doc.get("map"))
+        if folder is not None and (folder / "heights.npz").exists():
+            return CR.ground(folder.name)
+        return CR.ground_of(np.zeros((1025, 1025), dtype=np.float64), -512.0, -512.0)
+
+    def _rfs_for_layout(self, G, tok, shooters, own_zone, laid):
+        """Measure S0-2/S0-3 ranged_forest_share at candidate token `tok` using the actual 2-rank shooter layout
+        (exact 15-point box + 15 m forward firing corridor from s3_cover.py)."""
+        import numpy as np
+        from net.strategist import crest as CR
+        from net.strategist import s3_cover as S3
+        if not shooters or G["g"] is None or not G["forest"]:
+            return 0.0
+        nir = [u for u in shooters if not S3.is_ign_trees(u.get("key") or "")]
+        if not nir:
+            return 0.0
+        pts = self._layout_points(tok, own_zone, laid)
+        xs = np.array([pts[u["n"]][0] for u in nir], dtype=np.float64)
+        zs = np.array([pts[u["n"]][1] for u in nir], dtype=np.float64)
+        bs = np.array([pts[u["n"]][2] for u in nir], dtype=np.float64)
+        off = S3._SAMPLE_OFF
+        r = np.radians(bs)[:, None]
+        ca, sa = np.cos(r), np.sin(r)
+        X = xs[:, None] + off[None, :, 0] * ca + off[None, :, 1] * sa
+        Z = zs[:, None] - off[None, :, 0] * sa + off[None, :, 1] * ca
+        g = CR._node(G, "g", X, Z)
+        on_f = np.isin(g, G["forest"])
+        center_hit = on_f[:, S3._CENTER_IDX].any(axis=1)
+        box_hit = on_f.mean(axis=1) >= S3.SHOOTER_BOX_THRESH
+        return float((center_hit | box_hit).mean())
+
+    def _pack_rows(self, units, per_row=5):
+        """Split `units` into balanced rows of at most `per_row` (matching stage0's enemy_rows_of=5 so zfit.fit
+        succeeds in closed form in <10 ms with 48 m tactic frames and zero t=0 reshuffle)."""
+        if not units:
+            return []
+        n_rows = max(1, (len(units) + per_row - 1) // per_row)
+        rows, idx = [], 0
+        for r in range(n_rows):
+            rem_u = len(units) - idx
+            rem_r = n_rows - r
+            take = (rem_u + rem_r - 1) // rem_r
+            rows.append(units[idx:idx + take])
+            idx += take
+        return rows
+
+    def _role_split_melee(self, melee, n1_override=None):
+        """Split melee units into (front_row, reserve_row) using passport attributes from self.P.units:
+        - Front row: shielded melee infantry in center (shielded anti-large outer center, shielded swords dead center),
+          anchored on BOTH flanks by anti-large (bvl >= 6) units (e.g. Halberdiers).
+        - Reserve row (2nd melee row): unshielded high-AP assault infantry (e.g. Greatswords) protected behind front
+          line + remaining anti-large flank reserve."""
+        n = len(melee)
+        if n <= 1:
+            return [list(melee)] if melee else []
+
+        def _attrs(u):
+            p = self.P.units.get(u.get("key") or "") or {}
+            sh = float((p.get("shield") or {}).get("missile_block_chance") or 0.0)
+            ml = p.get("melee") or {}
+            bvl = float(ml.get("bonus_v_large") or 0.0)
+            ap = float(ml.get("ap_damage") or 0.0)
+            return sh > 0.0, bvl >= 6.0, ap, _slot_no(u["n"])
+
+        if n1_override is not None:
+            r1_n = max(1, min(n, int(n1_override)))
+        else:
+            r1_n = min(6, (n + 2) // 2) if n > 6 else n
+
+        if r1_n >= n:
+            # Single melee row: anti-large on outer flanks, shielded in center
+            al = [u for u in melee if _attrs(u)[1]]
+            rest = [u for u in melee if not _attrs(u)[1]]
+            left_f, right_f = [], []
+            for idx, u in enumerate(al):
+                (left_f if idx % 2 == 0 else right_f).append(u)
+            return [left_f + rest + list(reversed(right_f))]
+
+        r2_n = n - r1_n
+
+        # Partition by passport role (no hardcoded unit names)
+        unshielded_al = [u for u in melee if (not _attrs(u)[0]) and _attrs(u)[1]]
+        shielded_al = [u for u in melee if _attrs(u)[0] and _attrs(u)[1]]
+        shielded_std = [u for u in melee if _attrs(u)[0] and (not _attrs(u)[1])]
+        unshielded_ap = [u for u in melee if (not _attrs(u)[0]) and (not _attrs(u)[1])]
+
+        used = set()
+
+        def _take(pool):
+            for u in pool:
+                if u["n"] not in used:
+                    used.add(u["n"])
+                    return u
+            return None
+
+        # Anchor both front flanks with anti-large (preferring unshielded anti-large so shielded units hold center)
+        flank_left = _take(unshielded_al) or _take(shielded_al)
+        flank_right = _take(unshielded_al) or _take(shielded_al) if r1_n >= 2 else None
+        mid_n = r1_n - (1 if flank_left else 0) - (1 if flank_right else 0)
+
+        # Fill front center: shielded swords dead center, shielded anti-large inner flanks, fallback to any remaining
+        mid_pool = []
+        for pool in (shielded_std, shielded_al, unshielded_al, unshielded_ap):
+            while len(mid_pool) < mid_n:
+                u = _take(pool)
+                if u is None:
+                    break
+                mid_pool.append(u)
+        # Order center so shielded anti-large sit outside shielded non-anti-large
+        mid_al = [u for u in mid_pool if _attrs(u)[1]]
+        mid_core = [u for u in mid_pool if not _attrs(u)[1]]
+        ml_l, ml_r = [], []
+        for idx, u in enumerate(mid_al):
+            (ml_l if idx % 2 == 0 else ml_r).append(u)
+        row1 = ([flank_left] if flank_left else []) + ml_l + mid_core + list(reversed(ml_r)) + ([flank_right] if flank_right else [])
+
+        # Reserve row (row 2): unshielded high-AP in center, remaining anti-large anchoring flank
+        rem = [u for u in melee if u["n"] not in used]
+        rem_al = [u for u in rem if _attrs(u)[1]]
+        rem_other = [u for u in rem if not _attrs(u)[1]]
+        r2_l, r2_r = [], []
+        for idx, u in enumerate(rem_al):
+            (r2_r if idx % 2 == 0 else r2_l).append(u)
+        row2 = r2_l + rem_other + list(reversed(r2_r))
+        return [row1, row2] if row2 else [row1]
+
+    def _role_split_shooters(self, shooters, front_span_m=None):
+        """Split missile infantry into 1 wide row (when `front_span_m` accommodates them at >= 36 m)
+        or (front_row, back_row) using passport attributes:
+        - Front shooter row: direct-fire or shorter-range (range_m <= 150 m) shooters in center (for clear firing
+          lanes through infantry gaps), flanked by arching shooters.
+        - Back shooter row: longer-range arching shooters (e.g. Crossbowmen, 160 m)."""
+        from net.common import formation as FM
+
+        n = len(shooters)
+        if n <= 1:
+            return [list(shooters)] if shooters else []
+
+        def _s_attrs(u):
+            p = self.P.units.get(u.get("key") or "") or {}
+            m = p.get("missile") or {}
+            direct = bool(m.get("direct"))
+            rng = float(m.get("range_m") or 0.0)
+            bvl = float(m.get("bonus_v_large") or 0.0)
+            return direct, rng, bvl, _slot_no(u["n"])
+
+        def _is_sniper(u):
+            d, r, _, _ = _s_attrs(u)
+            return d and r >= 200.0
+
+        def _order_row1(r1):
+            # Place long-range direct snipers on the outer open wings of Row 1 (recovering +25..30m reach,
+            # clean direct-fire lanes outside dense center melee, and oblique angles past enemy frontal shields),
+            # with mid/short-range direct gunners in center firing lanes and arching shooters in between.
+            sn_u = [u for u in r1 if _is_sniper(u)]
+            direct_u = [u for u in r1 if _s_attrs(u)[0] and not _is_sniper(u)]
+            other_u = [u for u in r1 if not _s_attrs(u)[0]]
+            o_l, o_r = [], []
+            for idx, u in enumerate(other_u):
+                (o_l if idx % 2 == 0 else o_r).append(u)
+            sn_l, sn_r = [], []
+            for idx, u in enumerate(sn_u):
+                (sn_r if idx % 2 == 0 else sn_l).append(u)
+            return sn_l + o_l + direct_u + list(reversed(o_r)) + list(reversed(sn_r))
+
+        ordered = sorted(shooters, key=lambda u: (
+            0 if _is_sniper(u) else (1 if _s_attrs(u)[0] else (2 if _s_attrs(u)[1] <= 150.0 else (3 if _s_attrs(u)[2] > 0.0 else 4))),
+            -_s_attrs(u)[1] if _is_sniper(u) else _s_attrs(u)[1],
+            _s_attrs(u)[3],
+        ))
+        if front_span_m is not None:
+            raw_rows = FM.choose_shooter_rows(
+                ordered, float(front_span_m), min_step_m=FM.SHOOTER_MIN_STEP_M, unit_w_m=30.0, max_row1=9
+            )
+            r1_raw = raw_rows[0]
+            r2_raw = raw_rows[1] if len(raw_rows) > 1 else []
+            row1 = _order_row1(r1_raw)
+            return [row1, r2_raw] if r2_raw else [row1]
+
+        if n <= 5:
+            return [_order_row1(ordered)]
+
+        r1_n = min(5, (n + 1) // 2)  # 9->5+4, 8->4+4, 7->4+3, 6->3+3
+        r1_raw = ordered[:r1_n]
+        r2_raw = ordered[r1_n:]
+        row1 = _order_row1(r1_raw)
+        return [row1, r2_raw]
+
+    @staticmethod
+    def _row_s_coords(row, min_step, gap_m):
+        """Centered per-pair lateral offsets `s` respecting both `min_step` (zfit frame_m alignment) and adjacent
+        formation widths `(w[i] + w[i+1])/2 + gap_m`, plus outer half-width `max(|s_i| + w_i/2)`."""
+        k = len(row)
+        if k == 0:
+            return [], 0.0
+        ws = [float(u.get("ow") or 24.0) for u in row]
+        if k == 1:
+            return [0.0], ws[0] / 2.0
+        xs = [0.0]
+        for i in range(k - 1):
+            step = max(min_step, 0.5 * (ws[i] + ws[i + 1]) + gap_m)
+            xs.append(xs[-1] + step)
+        mid = 0.5 * (xs[0] + xs[-1])
+        xs = [x - mid for x in xs]
+        outer_half = max(abs(x) + w / 2.0 for x, w in zip(xs, ws))
+        return xs, outer_half
+
+    @staticmethod
+    def _staggered_row2_coords(row1_xs, row2, min_step, gap_m):
+        """Place 2nd melee row staggered (checkerboard / half-step) into the gaps of Row 1 so there are
+        ZERO column stacks and ZERO overlaps."""
+        k1 = len(row1_xs)
+        k2 = len(row2)
+        if k2 == 0:
+            return [], 0.0
+        ws2 = [float(u.get("ow") or 24.0) for u in row2]
+        if k1 <= 1:
+            return StrategistS3._row_s_coords(row2, min_step, gap_m)
+
+        mids = [0.5 * (row1_xs[i] + row1_xs[i + 1]) for i in range(k1 - 1)]
+        step_est = (row1_xs[-1] - row1_xs[0]) / max(k1 - 1, 1)
+        if k2 == len(mids):
+            xs2 = list(mids)
+        elif k2 < len(mids):
+            if k2 == 1:
+                xs2 = [mids[len(mids) // 2]]
+            else:
+                idxs = [int(round(i * (len(mids) - 1) / (k2 - 1))) for i in range(k2)]
+                # Guarantee distinct indices
+                for j in range(1, k2):
+                    if idxs[j] <= idxs[j - 1]:
+                        idxs[j] = min(len(mids) - 1, idxs[j - 1] + 1)
+                xs2 = [mids[idx] for idx in idxs]
+        else:
+            # More/equal units than interior gaps: fill all interior gaps + outer half-steps
+            xs2 = list(mids)
+            left_x = row1_xs[0] - 0.5 * step_est
+            right_x = row1_xs[-1] + 0.5 * step_est
+            toggle = 0
+            while len(xs2) < k2:
+                if toggle % 2 == 0:
+                    xs2.insert(0, left_x)
+                    left_x -= max(min_step, step_est)
+                else:
+                    xs2.append(right_x)
+                    right_x += max(min_step, step_est)
+                toggle += 1
+
+        # Guarantee minimum pairwise spacing in Row 2 (zero overlap even for wide units)
+        for i in range(1, k2):
+            need = 0.5 * (ws2[i - 1] + ws2[i]) + gap_m
+            if xs2[i] - xs2[i - 1] < need:
+                xs2[i] = xs2[i - 1] + need
+        outer_half = max(abs(x) + w / 2.0 for x, w in zip(xs2, ws2))
+        return xs2, outer_half
+
+    def _layout_points(
+        self,
+        tok,
+        own_zone,
+        laid,
+        deploy_front_edge=False,
+        nav_map=None,
+        reverse_slope_back_m=0.0,
+        oblique_side=0,
+        anchor_info=None,
+        use_corridors=False,
+        G=None,
+        archetype="",
+    ):
+        """Build {name: (x, z, b, width)} for all own units in a compact, role-sorted, staggered formation
+        strictly inside `own_zone` with 0 errors.
+        Supports:
+          - `deploy_front_edge=True`: front edge of `own_zone` in cleanest passable corridor via `nav_map`.
+          - `reverse_slope_back_m > 0`: compact reverse-slope formation shifted behind selected crest.
+          - `oblique_side in (-1, +1)`: Oblique Order (`OBLIQUE_LEFT` / `OBLIQUE_RIGHT`) via shared `formation.py`
+            with refused wing (-32m, +6m overlap), hinge (-12m), strike wing + reserve + flank hammer,
+            hinge-pocket direct-fire shooters angled 12 deg, and anchor slide when `anchor >= 0.5`.
+          - `use_corridors=True`: 18 m Mini-Chevron direct-fire corridors in Row 1 with 9 deg inward flank angles
+            and vacated Row 2 behind each corridor."""
+        import math
+        from net.common import formation as FM
+        from net.strategist import s3_cover as S3
+        from net.tactic import escort as ESC
+        from net.tactic import side as TS
+        from sim import geometry
+        from net.unit import zmap as Z
+
+        card = self.seer.tactic.card
+        lords, melee, shooters, enemy_roster = [], [], [], []
+        for idx, u in enumerate(laid["units"]):
+            if int(u["side"]) == 2:
+                enemy_roster.append(u)
+                continue
+            if int(u["side"]) != 1:
+                continue
+            is_lord = u["n"].endswith("_lord") or (card is not None and float(card[0, idx, TS.LORD_CARD]) > 0.5)
+            if is_lord:
+                lords.append(u)
+            elif S3.is_missile_inf(u.get("key") or ""):
+                shooters.append(u)
+            else:
+                melee.append(u)
+        melee.sort(key=lambda u: _slot_no(u["n"]))
+        shooters.sort(key=lambda u: _slot_no(u["n"]))
+        escort = ESC.pick_escort_passports(melee, shooters, enemy_roster, self.P.units)
+        escort_set = {u["n"] for u in escort}
+        front_melee = [u for u in melee if u["n"] not in escort_set]
+        self._last_escort = [u["n"] for u in escort]
+        self._last_oblique_meta = None
+
+        zf = float(own_zone["front"])
+        zd = float(own_zone["depth"])
+        zb = float(own_zone["b"])
+        is_rev = float(reverse_slope_back_m) > 0.0
+        rank_m = 24.0 if is_rev else 28.0
+        sh_row_step = 20.0 if is_rev else 22.0
+        edge_pad = 3.0
+        max_half_s_zone = max(zf / 2.0 - 16.0, 40.0)  # exact parity with s1_branch: half_f - 12.0 = zf/2 - 16.0
+        gap_m = float(DP.GAP_M)
+        melee_gap_m = 6.0
+        melee_min_step = 42.0
+        shooter_min_step = 36.0
+
+        def _fm_desc(u):
+            at = FM.unit_passport_attrs(u.get("key") or "", self.P.units)
+            return {
+                "id": u["n"],
+                "u": u,
+                "w": float(u.get("ow") or at["default_w"]),
+                "shielded": at["shielded"],
+                "anti_large": at["anti_large"],
+                "bvl": at["bvl"],
+                "ap": at["ap"],
+                "direct": at["direct"],
+                "range_m": at["range_m"],
+                "slot_no": _slot_no(u["n"]),
+            }
+
+        def build_at(cx, cz, heading):
+            b_eng = float(DP.round_bearing(torch.tensor(float(heading))).item())
+            rad = math.radians(b_eng)
+            ca, sa = math.cos(rad), math.sin(rad)
+            f_scan = (0.0, -25.0) if is_rev else (0.0, 20.0, -25.0)
+            sL, sR = FM.passable_lateral_span(
+                cx, cz, b_eng, max_half_s_zone, f_samples=f_scan, G=G, nav=nav_map, own_zone=own_zone
+            )
+            span_width_m = max(0.0, sR - sL)
+
+            if archetype:
+                items = FM.build_archetype_local(
+                    str(archetype),
+                    [_fm_desc(u) for u in front_melee],
+                    [_fm_desc(u) for u in shooters],
+                    [_fm_desc(u) for u in lords],
+                    [_fm_desc(u) for u in escort],
+                    max_half_s=max_half_s_zone,
+                    span_width_m=span_width_m,
+                )
+                if items:
+                    f_hi = max(it["f"] for it in items)
+                    f_lo = min(it["f"] for it in items)
+                    f_mid = 0.5 * (f_hi + f_lo)
+                    out = {}
+                    for it in items:
+                        f_c = it["f"] - f_mid
+                        s_c = it["s"]
+                        ux = cx + s_c * ca + f_c * sa
+                        uz = cz - s_c * sa + f_c * ca
+                        bu = float(DP.round_bearing(torch.tensor(float(b_eng + it["db"]))).item())
+                        out[it["id"]] = (float(ux), float(uz), bu, float(it["w"]))
+                    return out
+
+            if oblique_side in (-1, 1) and len(front_melee) >= 3:
+                items, ob_meta = FM.build_oblique_local(
+                    [_fm_desc(u) for u in front_melee],
+                    [_fm_desc(u) for u in shooters],
+                    [_fm_desc(u) for u in lords],
+                    [_fm_desc(u) for u in escort],
+                    oblique_side=int(oblique_side),
+                    max_half_s=max_half_s_zone,
+                    anchor_info=anchor_info,
+                    use_corridors=True,
+                    span_width_m=span_width_m,
+                )
+                self._last_oblique_meta = ob_meta
+                if items:
+                    f_hi = max(it["f"] for it in items)
+                    f_lo = min(it["f"] for it in items)
+                    f_mid = 0.5 * (f_hi + f_lo)
+                    out = {}
+                    for it in items:
+                        f_c = it["f"] - f_mid
+                        s_c = it["s"]
+                        ux = cx + s_c * ca + f_c * sa
+                        uz = cz - s_c * sa + f_c * ca
+                        bu = float(DP.round_bearing(torch.tensor(float(b_eng + it["db"]))).item())
+                        out[it["id"]] = (float(ux), float(uz), bu, float(it["w"]))
+                    return out
+
+            fm_front = [_fm_desc(u) for u in front_melee]
+            fm_sh_all = [_fm_desc(u) for u in shooters]
+            n_m = len(front_melee)
+            n_direct = sum(1 for d in fm_sh_all if d["direct"]) if use_corridors else 0
+            min_f = min(6, (n_m + 2) // 2) if n_m > 6 else n_m
+            n1_pick = FM.choose_front_row_count(
+                fm_front, span_width_m,
+                n_corridors=n_direct,
+                melee_gap_m=melee_gap_m,
+                corridor_m=FM.CORRIDOR_GAP_M,
+                min_front=min_f,
+                max_front=6 if is_rev else 10,
+            )
+            m_rows = self._role_split_melee(front_melee, n1_override=n1_pick)
+
+            # 1. Natural compact melee frontage (NEVER stretch melee spacing to match shooter width!):
+            #    adjacent front melee edge-to-edge gap stays <= 16-20m (18m when direct-fire corridor active).
+            m_coords = []
+            m_step_eff = melee_min_step
+            r1_dbs = []
+            corridor_shooters = []
+            rem_sh_u = list(shooters)
+            row_half_cap = min(max_half_s_zone, max(100.0, 0.5 * span_width_m)) if span_width_m > 0.0 else max_half_s_zone
+            if m_rows:
+                ws1 = [float(u.get("ow") or 26.0) for u in m_rows[0]]
+                w0_mean = sum(ws1) / max(len(ws1), 1)
+                m_step_eff = max(40.0, min(melee_min_step, w0_mean + 16.0))
+                r1_xs, r1_half = self._row_s_coords(m_rows[0], m_step_eff, melee_gap_m)
+                r1_xs = FM._fit_row_within_span(r1_xs, ws1, row_half_cap, min_gap=4.0)
+                r1_half = max((abs(x) + 0.5 * w for x, w in zip(r1_xs, ws1)), default=0.0)
+                m_coords.append((r1_xs, r1_half))
+                r1_dbs = [0.0] * len(m_rows[0])
+                if len(m_rows) > 1:
+                    r2_xs, r2_half = self._staggered_row2_coords(r1_xs, m_rows[1], m_step_eff, melee_gap_m)
+                    ws2 = [float(u.get("ow") or 26.0) for u in m_rows[1]]
+                    r2_xs = FM._fit_row_within_span(r2_xs, ws2, row_half_cap, min_gap=4.0)
+                    r2_half = max((abs(x) + 0.5 * w for x, w in zip(r2_xs, ws2)), default=0.0)
+                    m_coords.append((r2_xs, r2_half))
+                for extra_row in m_rows[2:]:
+                    m_coords.append(self._row_s_coords(extra_row, m_step_eff, melee_gap_m))
+
+                # 18 m Mini-Chevron direct-fire corridors (on ALL plans when direct-fire shooters exist!)
+                if use_corridors and shooters:
+                    fm_m_rows = [[_fm_desc(u) for u in row] for row in m_rows]
+                    cres = FM.apply_corridors_to_standard_rows(
+                        fm_m_rows, m_coords, fm_sh_all,
+                        max_half_s=row_half_cap, m_step_eff=m_step_eff, melee_gap_m=melee_gap_m,
+                    )
+                    if cres["corridor_shooters"]:
+                        r1_xs_new = cres["r1_xs"]
+                        r1_oh_new = max((abs(x) + w / 2.0 for x, w in zip(r1_xs_new, ws1)), default=0.0)
+                        m_coords[0] = (r1_xs_new, r1_oh_new)
+                        r1_dbs = cres["r1_dbs"]
+                        if len(m_rows) > 1 and cres["r2_xs"]:
+                            ws2 = [float(u.get("ow") or 26.0) for u in m_rows[1]]
+                            r2_xs_new = cres["r2_xs"]
+                            r2_oh_new = max((abs(x) + w / 2.0 for x, w in zip(r2_xs_new, ws2)), default=0.0)
+                            m_coords[1] = (r2_xs_new, r2_oh_new)
+                        corridor_shooters = cres["corridor_shooters"]
+                        rem_sh_u = [d["u"] for d in cres["remaining_shooters"]]
+
+            m0_half = m_coords[0][1] if m_coords else 0.0
+            base_sh_half = m0_half if (m_rows and m0_half > 0.0) else max_half_s_zone
+            esc_pad = 56.0 if escort else 0.0
+            max_allowed_sh_half = (
+                min(base_sh_half, max(60.0, 0.5 * max(0.0, span_width_m - esc_pad)))
+                if span_width_m > 0.0 else base_sh_half
+            )
+            s_rows = self._role_split_shooters(rem_sh_u, front_span_m=2.0 * max_allowed_sh_half) if rem_sh_u else []
+
+            # 2. Spread remaining shooter rows cleanly across melee frontage width while keeping >= 36 m spacing
+            sh_widths = {}
+            s_coords = []
+            for row in s_rows:
+                k_r = len(row)
+                raw_ws = [float(u.get("ow") or 30.0) for u in row]
+                if k_r <= 1:
+                    eff_ws = [min(w, 32.0) for w in raw_ws]
+                    step_r = shooter_min_step
+                else:
+                    step_r = FM.wide_shooter_step(
+                        k_r, max_allowed_sh_half, unit_w_m=min(max(raw_ws), 32.0),
+                        min_step_m=shooter_min_step, max_step_m=56.0,
+                    )
+                    w_cap = max(26.0, min(32.0, step_r - gap_m))
+                    eff_ws = [min(w, w_cap) for w in raw_ws]
+                    eff_rows = [dict(u, ow=w) for u, w in zip(row, eff_ws)]
+                    xs_r, oh_r = self._row_s_coords(eff_rows, step_r, gap_m)
+                    if oh_r > max_allowed_sh_half and step_r > shooter_min_step:
+                        step_r = max(shooter_min_step, step_r - (oh_r - max_allowed_sh_half) * 2.0 / (k_r - 1))
+                        w_cap = max(26.0, min(32.0, step_r - gap_m))
+                        eff_ws = [min(w, w_cap) for w in raw_ws]
+                for u, w in zip(row, eff_ws):
+                    sh_widths[u["n"]] = w
+                eff_rows = [dict(u, ow=w) for u, w in zip(row, eff_ws)]
+                xs_r, oh_r = self._row_s_coords(eff_rows, step_r, gap_m)
+                xs_r = FM._fit_row_within_span(xs_r, eff_ws, min(max_allowed_sh_half, max_half_s_zone), min_gap=4.0)
+                oh_r = max((abs(x) + 0.5 * w for x, w in zip(xs_r, eff_ws)), default=0.0)
+                s_coords.append((xs_r, oh_r))
+            max_sh_half = max((oh for _, oh in s_coords), default=0.0)
+            if corridor_shooters:
+                max_sh_half = max(max_sh_half, max(abs(cs["s"]) + 0.5 * cs["w"] for cs in corridor_shooters))
+
+            # 3. Assign compact forward offsets (100% synced with s1_branch._deploy_plan_units!)
+            placed_rows = []   # [(f_off, row, xs, dbs)]
+            cur_f = 0.0
+            for ri, (row, (xs, _)) in enumerate(zip(m_rows, m_coords)):
+                if ri > 0:
+                    cur_f -= rank_m
+                dbs = r1_dbs if ri == 0 else [0.0] * len(row)
+                placed_rows.append((cur_f, row, xs, dbs))
+
+            s_f_vals = []
+            if corridor_shooters:
+                for cs in corridor_shooters:
+                    u = cs["unit"]["u"]
+                    sh_widths[u["n"]] = float(cs["w"])
+                    f_cs = -20.0 if is_rev else float(cs["f_rel_r1"])
+                    s_f_vals.append(f_cs)
+                    placed_rows.append((f_cs, [u], [float(cs["s"])], [float(cs["db"])]))
+
+            lord_f = None
+            if lords:
+                if len(m_rows) >= 2:
+                    lord_f = -0.5 * rank_m
+                elif m_rows:
+                    lord_f = -14.0 if is_rev else -18.0
+                else:
+                    lord_f = 0.0
+                l_s = (-0.5 * m_step_eff) if (m_rows and len(m_rows[0]) % 2 == 0) else 0.0
+                if corridor_shooters and any(abs(l_s - float(cs["s"])) < 20.0 for cs in corridor_shooters):
+                    l_s = float(m_coords[0][0][0]) if (m_coords and m_coords[0][0]) else -30.0
+                l_xs = [l_s + (i - (len(lords) - 1) / 2.0) * 12.0 for i in range(len(lords))]
+                placed_rows.append((lord_f, lords, l_xs, [0.0] * len(lords)))
+
+            if s_rows:
+                if is_rev:
+                    if len(m_rows) > 1:
+                        cur_f = -rank_m - 20.0
+                    elif corridor_shooters:
+                        cur_f = -40.0
+                    elif m_rows:
+                        cur_f = -24.0
+                    else:
+                        cur_f = 0.0
+                else:
+                    if len(m_rows) > 1:
+                        cur_f = -rank_m - 22.0
+                    elif corridor_shooters:
+                        cur_f = -44.0
+                    elif m_rows:
+                        cur_f = -32.0
+                    else:
+                        cur_f = 0.0
+                for ri, (row, (xs, _)) in enumerate(zip(s_rows, s_coords)):
+                    if ri > 0:
+                        cur_f -= sh_row_step
+                    s_f_vals.append(cur_f)
+                    placed_rows.append((cur_f, row, xs, [0.0] * len(row)))
+
+            escort_spec = []   # [(f_off, u, s_c, b_u)]
+            if len(escort) == 2 and s_f_vals:
+                max_esc_w = max(float(u.get("ow") or 30.0) for u in escort)
+                esc_s = max_sh_half + max(ESC.CORNER_MARGIN_M, 0.5 * max_esc_w + gap_m)
+                f_esc = 0.5 * (s_f_vals[0] + s_f_vals[-1])
+                max_zone_s = min(zf / 2.0 - edge_pad, row_half_cap) - 0.5 * max_esc_w - 2.0
+                if esc_s > max_zone_s:
+                    esc_s = max(0.0, min(max_sh_half, max_zone_s))
+                    f_esc = min(s_f_vals) - 24.0
+                escort_spec = [
+                    (f_esc, escort[0], -esc_s, (b_eng - ESC.OUTWARD_DEG) % 360.0),
+                    (f_esc, escort[1], +esc_s, (b_eng + ESC.OUTWARD_DEG) % 360.0),
+                ]
+
+            # Guard against any local overlap (e.g. tight passable corridor squeezing Row 2 near a corridor shooter),
+            # matching s1_branch._deploy_plan_units 100%!
+            r1_names = {u["n"] for u in (m_rows[0] if m_rows else [])}
+            r2_names = {u["n"] for row in m_rows[1:] for u in row}
+            local_items = []
+            for f_off, row, xs, dbs in placed_rows:
+                for u, s_c, db in zip(row, xs, dbs):
+                    nm = u["n"]
+                    pr = 0 if nm in r1_names else (1 if nm in r2_names else 2)
+                    bu = float(DP.round_bearing(torch.tensor(float(b_eng + db))).item()) if abs(db) > 1e-3 else b_eng
+                    local_items.append({
+                        "id": nm, "s": float(s_c), "f": float(f_off), "b": bu,
+                        "w": float(sh_widths.get(nm, u["ow"])), "prio": pr,
+                    })
+            for f_off, u, s_c, b_u in escort_spec:
+                local_items.append({
+                    "id": u["n"], "s": float(s_c), "f": float(f_off), "b": float(b_u),
+                    "w": float(u["ow"]), "prio": 3,
+                })
+            FM._resolve_overlaps_local(
+                local_items, max_half_s=max_half_s_zone, depth_clear_m=13.0 if is_rev else 21.0
+            )
+
+            # Center forward span around anchor
+            if local_items:
+                f_hi = max(it["f"] for it in local_items)
+                f_lo = min(it["f"] for it in local_items)
+                f_mid = 0.5 * (f_hi + f_lo)
+            else:
+                f_mid = 0.0
+
+            out = {}
+            for it in local_items:
+                f_c = it["f"] - f_mid
+                s_c = it["s"]
+                ux = cx + s_c * ca + f_c * sa
+                uz = cz - s_c * sa + f_c * ca
+                out[it["id"]] = (float(ux), float(uz), float(it["b"]), float(it["w"]))
+            return out
+
+        def zone_span(places):
+            st, own_st, _ = state_with(laid, places, self.P, self.device)
+            spacing = self.P.sim["formation"]["spacing_m"]
+            front, depth = geometry.dims(st.u, spacing)
+            cs = DP.corners(st.u["x"], st.u["z"], st.u["b"], front, depth)      # [1, N, 4, 2]
+            z_t = SI.zone_of(own_zone, self.device)
+            s_c, f_c = Z.local(cs[..., 0], cs[..., 1], z_t["x"][:, None, None], z_t["z"][:, None, None],
+                               z_t["b"][:, None, None])
+            sel = own_st[0]
+            s_vals = s_c[0, sel]
+            f_vals = f_c[0, sel]
+            return float(s_vals.min()), float(s_vals.max()), float(f_vals.min()), float(f_vals.max())
+
+        def shift_in_zone(places, ds, df):
+            if ds == 0.0 and df == 0.0:
+                return places
+            zrad = math.radians(zb)
+            dx = ds * math.cos(zrad) + df * math.sin(zrad)
+            dz = -ds * math.sin(zrad) + df * math.cos(zrad)
+            return {nm: (p[0] + dx, p[1] + dz, p[2], p[3]) for nm, p in places.items()}
+
+        def clamp_into_zone(places):
+            s_lo, s_hi, f_lo, f_hi = zone_span(places)
+            hs, hf = zf / 2.0 - edge_pad, zd / 2.0 - edge_pad
+            fits = (s_hi - s_lo) <= 2.0 * hs and (f_hi - f_lo) <= 2.0 * hf
+            ds = 0.0
+            if s_lo < -hs:
+                ds = -hs - s_lo
+            elif s_hi > hs:
+                ds = hs - s_hi
+            df = 0.0
+            if f_lo < -hf:
+                df = -hf - f_lo
+            elif f_hi > hf:
+                df = hf - f_hi
+            return shift_in_zone(places, ds, df), fits
+
+        if deploy_front_edge:
+            # BattlePlan CLOSE_TO_MIDRANGE / ASSAULT: deploy right at the front edge of own_zone
+            # in the laterally clearest passable corridor toward the enemy (+50..60m saved at t=0!).
+            zrad_fe = math.radians(zb)
+            fe_off = max(0.0, zd / 2.0 - 26.0)
+            fe_x = float(own_zone["x"]) + fe_off * math.sin(zrad_fe)
+            fe_z = float(own_zone["z"]) + fe_off * math.cos(zrad_fe)
+            places = build_at(fe_x, fe_z, zb)
+            places, _ = clamp_into_zone(places)
+            s_lo, s_hi, f_lo, f_hi = zone_span(places)
+            hs, hf = zf / 2.0 - edge_pad, zd / 2.0 - edge_pad
+            # Push formation forward right up to the front edge of own_zone
+            df_front = max(0.0, hf - f_hi)
+            # Keep back edge inside zone
+            if f_lo + df_front < -hf:
+                df_front = -hf - f_lo
+            places = shift_in_zone(places, 0.0, df_front)
+            if nav_map is not None and nav_map.has_terrain:
+                ds_min = -hs - s_lo
+                ds_max = hs - s_hi
+                if ds_max >= ds_min:
+                    raw_ds = [0.0, -30.0, 30.0, -60.0, 60.0, -90.0, 90.0, -120.0, 120.0, ds_min, ds_max]
+                    cand_ds = sorted({round(max(ds_min, min(ds_max, d)), 1) for d in raw_ds})
+                    half_w_est = min(max(0.5 * (s_hi - s_lo), 65.0), 100.0)
+                    best_score = -1e18
+                    best_places = places
+                    for ds in cand_ds:
+                        cand_p = shift_in_zone(places, ds, 0.0)
+                        pts_xy = [(p[0], p[1]) for p in cand_p.values()]
+                        ox = sum(p[0] for p in pts_xy) / max(len(pts_xy), 1)
+                        oz = sum(p[1] for p in pts_xy) / max(len(pts_xy), 1)
+                        sc = nav_map.corridor_clear_score(
+                            (ox, oz), zb, lookahead_m=220.0, half_w=half_w_est, footprint_xy=pts_xy
+                        )
+                        tot = sc["score"] - 0.05 * abs(ds)
+                        if tot > best_score:
+                            best_score = tot
+                            best_places = cand_p
+                    places = best_places
+            places, _ = clamp_into_zone(places)
+        else:
+            anc_x, anc_z, anc_b = float(tok["x"]), float(tok["z"]), float(tok["b"])
+            if reverse_slope_back_m > 0.0:
+                anc_x, anc_z = DP.reverse_slope_shift(anc_x, anc_z, anc_b, back_m=float(reverse_slope_back_m))
+            places = build_at(anc_x, anc_z, anc_b)
+            places, fits = clamp_into_zone(places)
+            if not fits:
+                # A turned 20-unit wide line exceeded the rotated zone corners: align facing to zone bearing
+                places = build_at(anc_x, anc_z, zb)
+                places, _ = clamp_into_zone(places)
+        if nav_map is not None and nav_map.has_terrain:
+            # Clear local rocks/riverbanks AND G2-behind-impassable-cliff splits inside own_zone for ALL plans!
+            g0_names = {u["n"] for u in front_melee} or {u["n"] for u in melee}
+            g2_names = {u["n"] for u in shooters}
+
+            def _is_blk_pt(px, pz):
+                return nav_map.is_blocked_pt(px, pz, r_m=2.0, margin=8.0)
+
+            def _seg_blk_pt(px, pz):
+                return nav_map.is_blocked_pt(px, pz, r_m=0.0, margin=4.0)
+
+            def _n_blk_p(pl):
+                return sum(1 for p in pl.values() if _is_blk_pt(p[0], p[1]))
+
+            def _split_low_p(pl):
+                g0_p = [(pl[nm][0], pl[nm][1]) for nm in g0_names if nm in pl]
+                g2_p = [(pl[nm][0], pl[nm][1]) for nm in g2_names if nm in pl]
+                return FM.g2_cliff_split_counts(g0_p, g2_p, own_zone, _seg_blk_pt, nav_map.height_at, max_drop_m=15.0)
+
+            cur_b = _n_blk_p(places)
+            cur_sp, cur_lw = _split_low_p(places)
+            if cur_b > 0 or cur_sp > 0 or cur_lw > 0:
+                best_p = places
+                best_sc = (cur_b, cur_sp, cur_lw, 0.0, 0.0)
+                df_cands = (0.0, -20.0, -40.0) if reverse_slope_back_m > 0.0 else (0.0, 20.0, 40.0, 60.0, -20.0, -40.0, -60.0)
+                ds_cands = (
+                    0.0, -20.0, 20.0, -40.0, 40.0, -60.0, 60.0, -80.0, 80.0,
+                    -100.0, 100.0, -120.0, 120.0, -150.0, 150.0, -180.0, 180.0, -220.0, 220.0, -260.0, 260.0,
+                )
+                shifts = sorted(
+                    ((max(0.0, -df) if deploy_front_edge else 0.0, ds * ds + df * df, ds, df)
+                     for df in df_cands
+                     for ds in ds_cands),
+                    key=lambda t: (t[0], t[1]),
+                )
+                for back_pen, d2, ds, df in shifts:
+                    cand_p, _ = clamp_into_zone(shift_in_zone(places, ds, df))
+                    cnt_b = _n_blk_p(cand_p)
+                    cnt_sp, cnt_lw = _split_low_p(cand_p)
+                    sc = (cnt_b, cnt_sp, cnt_lw, float(back_pen), float(d2))
+                    if sc < best_sc:
+                        best_sc = sc
+                        best_p = cand_p
+                        if cnt_b == 0 and cnt_sp == 0 and cnt_lw == 0 and back_pen == 0.0:
+                            break
+                places = best_p
+                # Step 2: if 1-2 isolated units still touch a rock/tree inside own_zone,
+                # nudge ONLY those units to the nearest passable point inside own_zone (matching s1_branch.py)!
+                if _n_blk_p(places) > 0:
+                    zrad = math.radians(zb)
+                    cz_z, sz_z = math.cos(zrad), math.sin(zrad)
+                    zx0, zz0 = float(own_zone["x"]), float(own_zone["z"])
+                    hs_n, hf_n = zf / 2.0 - edge_pad - 10.0, zd / 2.0 - edge_pad - 10.0
+                    nudge_steps = sorted(
+                        ((ds * ds + df * df, ds, df)
+                         for df in (0.0, -10.0, 10.0, -20.0, 20.0, -30.0, 30.0, -40.0, 40.0, -50.0, 50.0, -60.0, 60.0)
+                         for ds in (0.0, -10.0, 10.0, -20.0, 20.0, -30.0, 30.0, -40.0, 40.0, -50.0, 50.0, -60.0, 60.0)
+                         if not (ds == 0.0 and df == 0.0)),
+                        key=lambda t: t[0],
+                    )
+                    places = dict(places)
+                    for nm in list(places.keys()):
+                        ux0, uz0, ub0, uw0 = places[nm]
+                        if not nav_map.is_blocked_pt(ux0, uz0, r_m=0.0, margin=4.0):
+                            continue
+                        placed_ok = False
+                        if nm in g2_names:
+                            # Displaced G2 shooter: search covered passable slot behind local G0 front within
+                            # G0 flank span & closest to original row depth (36m -> 25m -> 12m with non-overlap).
+                            def _box_hf_hs(u_nm, p_tup):
+                                px_, pz_, pb_, pw_ = p_tup
+                                db_ = math.radians(float(pb_) - zb)
+                                d_half_ = 1.0 if u_nm.endswith("_lord") else 4.0
+                                hs_ = 0.5 * float(pw_) * abs(math.cos(db_)) + d_half_ * abs(math.sin(db_))
+                                hf_ = 0.5 * float(pw_) * abs(math.sin(db_)) + d_half_ * abs(math.cos(db_))
+                                return (float(px_), float(pz_), hs_, hf_)
+
+                            _, _, hs_u, hf_u = _box_hf_hs(nm, places[nm])
+                            g0_b = [_box_hf_hs(gn, places[gn]) for gn in g0_names if gn in places]
+                            oth_b = [_box_hf_hs(onm, op) for onm, op in places.items() if onm != nm]
+                            cov_pt = FM.nudge_displaced_shooter(
+                                ux0, uz0, hs_u, hf_u, g0_b, oth_b, own_zone, _is_blk_pt,
+                                edge_pad=edge_pad + 2.0, min_clearances=(36.0, 25.0, 12.0),
+                            )
+                            if cov_pt is not None:
+                                places[nm] = (cov_pt[0], cov_pt[1], ub0, uw0)
+                                placed_ok = True
+                        if not placed_ok:
+                            for min_d2, chk_box in ((1444.0, True), (1296.0, True), (625.0, True), (196.0, True), (144.0, False)):
+                                for _, ds, df in nudge_steps:
+                                    nx = ux0 + ds * cz_z + df * sz_z
+                                    nz = uz0 - ds * sz_z + df * cz_z
+                                    sl = (nx - zx0) * cz_z - (nz - zz0) * sz_z
+                                    fl = (nx - zx0) * sz_z + (nz - zz0) * cz_z
+                                    if abs(sl) > hs_n or abs(fl) > hf_n:
+                                        continue
+                                    if nav_map.is_blocked_pt(nx, nz, r_m=2.0, margin=8.0):
+                                        continue
+                                    bad_o = False
+                                    for onm, op in places.items():
+                                        if onm == nm:
+                                            continue
+                                        ddx, ddz = nx - op[0], nz - op[1]
+                                        if ddx * ddx + ddz * ddz < min_d2:
+                                            bad_o = True
+                                            break
+                                        if chk_box:
+                                            dso = abs(ddx * cz_z - ddz * sz_z)
+                                            dfo = abs(ddx * sz_z + ddz * cz_z)
+                                            if dfo < 21.0 and dso < 0.5 * (float(uw0) + float(op[3])) + 3.0:
+                                                bad_o = True
+                                                break
+                                    if bad_o:
+                                        continue
+                                    places[nm] = (nx, nz, ub0, uw0)
+                                    placed_ok = True
+                                    break
+                                if placed_ok:
+                                    break
+                # Step 3: if any G2 shooter is STILL separated from G0 by an impassable cliff wall or >15m below G0,
+                # nudge ONLY those G2 shooters onto the clear side of the cliff (>= 18m behind G0, inside own_zone)!
+                rem_sp, rem_lw = _split_low_p(places)
+                if rem_sp > 0 or rem_lw > 0:
+                    places = dict(places)
+                    g0_pts = [(places[nm][0], places[nm][1]) for nm in g0_names if nm in places]
+                    g2_specs = []
+                    all_pts = {}
+                    # Compute actual per-unit depth via geometry.dims (matching sim) instead of hardcoded 6m!
+                    depth_by_name = {}
+                    try:
+                        st_d, _, _ = state_with(laid, places, self.P, self.device)
+                        sp_d = self.P.sim["formation"]["spacing_m"]
+                        _, dep_d = geometry.dims(st_d.u, sp_d)
+                        for idx_u, u_d in enumerate(laid["units"]):
+                            if idx_u < dep_d.shape[1]:
+                                depth_by_name[u_d["n"]] = float(dep_d[0, idx_u].item())
+                    except Exception:
+                        pass
+                    for nm, (px, pz, pb, pw) in places.items():
+                        db = math.radians(float(pb) - zb)
+                        d_est = depth_by_name.get(nm, 2.0 if nm.endswith("_lord") else 8.0)
+                        d_half = 0.5 * max(float(d_est), 1.5 if nm.endswith("_lord") else 4.0)
+                        hs_u = 0.5 * float(pw) * abs(math.cos(db)) + d_half * abs(math.sin(db))
+                        hf_u = 0.5 * float(pw) * abs(math.sin(db)) + d_half * abs(math.cos(db))
+                        all_pts[nm] = (float(px), float(pz), hs_u, hf_u)
+                        if nm in g2_names:
+                            g2_specs.append((nm, float(px), float(pz), hs_u, hf_u))
+                    ov = FM.repair_g2_cliff_split(
+                        g0_pts, g2_specs, all_pts, own_zone,
+                        _is_blk_pt, _seg_blk_pt, nav_map.height_at,
+                        edge_pad=edge_pad + 2.0, min_behind_m=18.0, max_drop_m=15.0,
+                    )
+                    for nm, (nx, nz) in ov.items():
+                        _, _, pb, pw = places[nm]
+                        places[nm] = (nx, nz, pb, pw)
+        return places
+
+    @torch.no_grad()
+    def decide(self, doc):
+        from net.operative import heads as HD
+        from net.strategist import crest as CR
+        from net.strategist import s1_net as SN
+        from net.strategist import s2_forest as S2
+        from net.strategist import s3_cover as S3
+        from net.tactic import side as TS
+        from sim import geometry
+
+        t0 = time.perf_counter()
+        laid = SI.laid_out(doc, self.P, self.device)
+        raw = self.seer.tactic.raw(laid)
+        card = self.seer.tactic.card
+        self.seer.raw = raw
+
+        side_t = raw[..., TR.I["side"]].round().long()
+        raw[..., TR.I["vis"]] = torch.where(side_t == 2, torch.ones_like(raw[..., TR.I["vis"]]),
+                                            raw[..., TR.I["vis"]])
+        by_name = torch.tensor([[u["n"].endswith("_lord") for u in laid["units"]]], device=self.device)
+        is_lord = (card[..., TS.LORD_CARD] > 0.5) | by_name
+        alive = raw[..., TR.I["alive"]] > 0
+        mem = (side_t[0] == 1) & ~is_lord[0] & alive[0]
+        E = (side_t[0] == 2) & ~is_lord[0] & alive[0]
+
+        mine_units = [u for i, u in enumerate(laid["units"]) if bool(mem[i])]
+        enemy_units = [u for i, u in enumerate(laid["units"]) if bool(E[i])]
+        mine_keys = [u.get("key") or "" for u in mine_units]
+        enemy_keys = [u.get("key") or "" for u in enemy_units]
+        shooters = [u for u in mine_units if S3.is_missile_inf(u.get("key") or "")]
+
+        mz = {k: float(doc["zones"]["own"][k]) for k in SI.KEYS}
+        att = 1 if self.task == "destroy" else 0
+        G = self._ground(doc)
+        has_nir = S3.has_non_ign_ranged(mine_keys, self.P)
+        n_find = min(max(len(mine_keys), 1), 10)
+
+        if self.kind == S3.KIND_S3:
+            fd = S3.find_s3(G, mz, n_find, has_nir=has_nir)
+            if len(mine_keys) <= 10:
+                cand, legal = S3.tokens_of_s3(G, fd, mine_keys, enemy_keys, self.P)
+            else:
+                # 20v20: evaluate shooter forest share on actual 2-rank layout at each candidate
+                rfs_keep = self._rfs_for_layout(G, fd["centre"], shooters, mz, laid) if has_nir > 0.5 else 0.0
+                rfs_cands = [self._rfs_for_layout(G, t, shooters, mz, laid) if has_nir > 0.5 else 0.0
+                             for t in fd["cands"]]
+                e_rl = S3.enemy_ranged_or_large(enemy_keys)
+                mfs_keep = S3.melee_forest_share(fd["centre"], mine_keys)
+                cand = [S3._cand_feats_s1(fd["centre"], fd["centre"], True) + [rfs_keep, has_nir, mfs_keep, e_rl]]
+                legal = [True]
+                for j in range(S3.TOP):
+                    t = fd["cands"][j] if j < len(fd["cands"]) else None
+                    if t is None:
+                        cand.append([0.0] * S3.FEATS_S3)
+                        legal.append(False)
+                    else:
+                        mfs_j = S3.melee_forest_share(t, mine_keys)
+                        cand.append(S3._cand_feats_s1(t, fd["centre"], False) + [rfs_cands[j], has_nir, mfs_j, e_rl])
+                        legal.append(bool(t["valid"]))
+        elif self.kind == S2.KIND_S2:
+            fd = S2.find_s2(G, mz, n_find)
+            if len(mine_keys) <= 10:
+                cand, legal = S2.tokens_of_s2(G, fd, mine_keys, self.P)
+            else:
+                rfs_keep = self._rfs_for_layout(G, fd["centre"], shooters, mz, laid) if has_nir > 0.5 else 0.0
+                rfs_cands = [self._rfs_for_layout(G, t, shooters, mz, laid) if has_nir > 0.5 else 0.0
+                             for t in fd["cands"]]
+                cand = [SN.cand_feats(fd["centre"], fd["centre"], True) + [rfs_keep, has_nir]]
+                legal = [True]
+                for j in range(SN.TOP):
+                    t = fd["cands"][j] if j < len(fd["cands"]) else None
+                    if t is None:
+                        cand.append([0.0] * S2.FEATS_S2)
+                        legal.append(False)
+                    else:
+                        cand.append(SN.cand_feats(t, fd["centre"], False) + [rfs_cands[j], has_nir])
+                        legal.append(bool(t["valid"]))
+        else:
+            fd = CR.find(G, mz, n_find)
+            cand, legal = SN.tokens_of(fd)
+
+        axes = HD.axes_of(raw, self.P.map_half)
+        o = HD.inputs_of(raw, card, mem, E, (mz["x"], mz["z"], mz["b"]), 0, axes)
+        ob = {k: o[k].to(self.device) for k in SN.KEYS_HD}
+        ob["seat"] = torch.tensor([float(att), len(mine_keys) / 20.0, len(enemy_keys) / 20.0,
+                                   mz["front"] / 416.0, mz["depth"] / 176.0], dtype=torch.float32, device=self.device)
+        ob["cand"] = torch.tensor(cand, dtype=torch.float32, device=self.device)
+        ob["legal"] = torch.tensor(legal, dtype=torch.bool, device=self.device)
+
+        logits = self.net(SN.stack([ob]))[0]
+        pick = int(logits.argmax().item())
+        tok = fd["centre"] if pick == 0 else fd["cands"][pick - 1]
+        if pick == 0:
+            cand_kind = "KEEP"
+        elif tok.get("forest_cover"):
+            cand_kind = "cover"
+        elif pick - 1 < int(fd.get("crest_n", len(fd["cands"]))):
+            cand_kind = "crest"
+        else:
+            cand_kind = "open"
+
+        from net.common import battle_plan as BP
+        from net.operative import nav as NAV
+        own_all_units = [u for u in laid["units"] if int(u["side"]) == 1]
+        enemy_all_units = [u for u in laid["units"] if int(u["side"]) == 2]
+        pre_plan = BP.assess_battle_plan(own_all_units, enemy_all_units, self.P.units, task=self.task)
+        nav_map = NAV.load_nav_map(doc.get("map"))
+
+        places = self._layout_points(
+            tok,
+            mz,
+            laid,
+            deploy_front_edge=pre_plan.deploy_front_edge,
+            nav_map=nav_map,
+            reverse_slope_back_m=pre_plan.reverse_slope_back_m,
+            use_corridors=True,
+            G=G,
+        )
+        escort_names = list(getattr(self, "_last_escort", []) or [])
+        battle_plan = BP.assess_battle_plan(
+            own_all_units, enemy_all_units, self.P.units, task=self.task, escort_names=escort_names
+        )
+        # Attach best ridge crest_xy to BattlePlan so O1 can use HOLD_CREST / RETIRE_REVERSE in live WH3
+        cands_fd = fd.get("cands") or []
+        best_crest = None
+        if pick > 0 and (pick - 1) < len(cands_fd) and bool(cands_fd[pick - 1].get("valid", False)):
+            best_crest = [round(float(cands_fd[pick - 1]["x"]), 2), round(float(cands_fd[pick - 1]["z"]), 2)]
+        else:
+            for c_tok in cands_fd:
+                if bool(c_tok.get("valid", False)):
+                    best_crest = [round(float(c_tok["x"]), 2), round(float(c_tok["z"]), 2)]
+                    break
+        battle_plan.crest_xy = best_crest
+        self.chain_plan = battle_plan.to_dict()
+        self.plans[doc["batch"]] = self.chain_plan
+        st, own_st, index = state_with(laid, places, self.P, self.device)
+        names = [u["n"] for u in laid["units"]]
+        member = torch.full(own_st.shape, -1, dtype=torch.long, device=self.device)
+        for i, nm in enumerate(names):
+            if nm in places:
+                member[0, index[i]] = 0
+        zone = SI.zone_of(doc["zones"]["own"], self.device)
+        spacing = self.P.sim["formation"]["spacing_m"]
+        errors = int(DP.errors(st, own_st, member, zone, spacing).sum())
+        _, depth = geometry.dims(st.u, spacing)
+        sent = {}
+        for i, nm in enumerate(names):
+            if nm in places:
+                k = index[i]
+                x, z, b, _ = places[nm]
+                px, pz = teleport_point(x, z, b, depth[0, k], st.u["men0"][0, k])
+                sent[nm] = (float(px), float(pz))
+
+        think_ms = (time.perf_counter() - t0) * 1000
+        rows = [(nm, *sent[nm], p[2], p[3], p[0], p[1]) for nm, p in places.items()]
+        record = {
+            "batch": doc["batch"], "who": f"{self.kind}:{self.who}", "task": self.task,
+            "think_ms": round(think_ms, 1), "errors": errors,
+            "pick": pick, "candidate": cand_kind,
+            "logits": [round(float(v), 3) for v in logits.tolist()],
+            "line": {"x": round(float(tok["x"]), 2), "z": round(float(tok["z"]), 2),
+                     "b": round(float(tok["b"]), 2), "band": round(float(tok["band"]), 4),
+                     "forest": round(float(tok["forest"]), 3)},
+            "groups": [{"units": [nm for nm in places if not nm.endswith("_lord")],
+                        "cx": round(float(tok["x"]), 1), "cz": round(float(tok["z"]), 1),
+                        "heading": round(float(tok["b"]), 2), "line": True}],
+            "escort": escort_names,
+            "battle_plan": self.chain_plan,
+            "verb": self.task, "pace": "any",
+            "places": {nm: [round(p[0], 2), round(p[1], 2), round(p[2], 4), round(p[3], 2)] for nm, p in places.items()},
+            "sent": {nm: [round(v, 2) for v in xz] for nm, xz in sent.items()},
+            "own": sum(1 for u in doc["units"] if int(u["side"]) == 1),
+            "enemy": sum(1 for u in doc["units"] if int(u["side"]) == 2),
+        }
+        return plan_text(doc["batch"], rows, think_ms), record
+
+
+class StrategistS1Branch(StrategistS3):
+    """Step 2 S1 8-plan Strategist (`strategist_s1_branch_v1`, StratBranchNet with frozen B1 FeatureMask):
+    evaluates the 8 BattlePlans (HOLD_CREST_1..3, REVERSE_SLOPE_1..3, CLOSE_TO_MIDRANGE, ASSAULT),
+    lays out all own units with 0 deployment errors, and passes BattlePlan + crest_xy into TacticChain."""
+
+    KIND = "strategist_s1_branch_v1"
+
+    def __init__(self, path, task="hold", device="cpu", params=None, map_root=UI.MAPS, allow_flat=True):
+        assert task in TASKS, task
+        from net.strategist import s1_branch as S1B
+        self.seer = SI.StrategistSeer(map_root, device, params, allow_flat)
+        self.P, self.device, self.task, self.who = self.seer.P, device, task, str(path)
+        self.plans = {}
+        self.net, self.ckpt_meta = S1B.restore_s1_branch(self.who, device)
+        self.kind = self.KIND
+        self.net.eval()
+
+    @torch.no_grad()
+    def decide(self, doc):
+        from net.common import battle_plan as BP
+        from net.operative import nav as NAV
+        from net.strategist import crest as CR
+        from net.strategist import s1_branch as S1B
+        from net.tactic import side as TS
+        from sim import geometry
+
+        t0 = time.perf_counter()
+        laid = SI.laid_out(doc, self.P, self.device)
+        raw = self.seer.tactic.raw(laid)
+        card = self.seer.tactic.card
+        self.seer.raw = raw
+
+        own_all_units = [u for u in laid["units"] if int(u["side"]) == 1]
+        enemy_all_units = [u for u in laid["units"] if int(u["side"]) == 2]
+        by_name = torch.tensor([[u["n"].endswith("_lord") for u in laid["units"]]], device=self.device)
+        is_lord = (card[..., TS.LORD_CARD] > 0.5) | by_name
+
+        # Put lord first (matching S1B.extract_s1_features convention)
+        own_lords = [u for i, u in enumerate(laid["units"]) if int(u["side"]) == 1 and bool(is_lord[0, i])]
+        own_rest = [u for i, u in enumerate(laid["units"]) if int(u["side"]) == 1 and not bool(is_lord[0, i])]
+        en_lords = [u for i, u in enumerate(laid["units"]) if int(u["side"]) == 2 and bool(is_lord[0, i])]
+        en_rest = [u for i, u in enumerate(laid["units"]) if int(u["side"]) == 2 and not bool(is_lord[0, i])]
+        own_keys = [str(u.get("key") or "") for u in (own_lords + own_rest)]
+        en_keys = [str(u.get("key") or "") for u in (en_lords + en_rest)]
+
+        mz = {k: float(doc["zones"]["own"][k]) for k in SI.KEYS}
+        G = self._ground(doc)
+        n_find = min(max(len(own_rest), 1), 10)
+        fd = CR.find(G, mz, n_find)
+        anc = S1B._plan_anchor_info(fd, G, mz)
+        # Backward compatibility: legacy 50-dim S1 checkpoints use S1_PLANS; 56-dim S2 checkpoints use S2_PLANS
+        meta_plans = self.ckpt_meta.get("plan_names")
+        if meta_plans:
+            plan_names = tuple(meta_plans)
+        elif int(self.net.in_dim) == S1B.S1_LEGACY_FEAT_DIM:
+            plan_names = BP.S1_PLANS
+        else:
+            plan_names = BP.S2_PLANS
+        eff_task = (
+            BP.resolve_auto_task(doc.get("attacker", 2), own_all_units, enemy_all_units, self.P.units)
+            if self.task == "auto"
+            else self.task
+        )
+        legal = S1B.legal_plans_for_names(
+            plan_names, fd, G, mz,
+            own_keys=own_keys, en_keys=en_keys, passports=self.P.units, anchor_info=anc, task=eff_task,
+        )
+        feat_full = S1B.extract_s1_features(own_keys, en_keys, fd, G, mz, self.P.units, task=eff_task, anchor_info=anc)
+        feat = feat_full[:int(self.net.in_dim)]
+
+        xt = torch.tensor(feat[None], dtype=torch.float32, device=self.device)
+        lt = torch.tensor([legal], dtype=torch.bool, device=self.device)
+        logits = self.net(xt, lt)[0]
+        pick = int(logits.argmax().item())
+        plan_name = plan_names[pick]
+
+        cands = fd.get("cands") or []
+        pre_plan = BP.plan_from_s1_action(plan_name, own_all_units, enemy_all_units, self.P.units, task=eff_task)
+        if pre_plan.ridge_idx >= 0 and pre_plan.ridge_idx < len(cands) and bool(cands[pre_plan.ridge_idx].get("valid", False)):
+            tok = cands[pre_plan.ridge_idx]
+        else:
+            # OBLIQUE_LEFT/RIGHT and non-ridge plans anchor symmetrically on own_zone center (L<->R reflection invariant!)
+            tok = fd["centre"]
+
+        nav_map = NAV.load_nav_map(doc.get("map"))
+        # Enable 18m direct-fire corridors on ALL plans (HOLD_CREST, REVERSE_SLOPE, OBLIQUE, CLOSE_TO_MIDRANGE, ASSAULT)
+        # whenever direct-fire shooters exist (matches s1_branch.py 100%).
+        use_corr = True
+        places = self._layout_points(
+            tok,
+            mz,
+            laid,
+            deploy_front_edge=pre_plan.deploy_front_edge,
+            nav_map=nav_map,
+            reverse_slope_back_m=pre_plan.reverse_slope_back_m,
+            oblique_side=pre_plan.oblique_side,
+            anchor_info=anc,
+            use_corridors=use_corr,
+            G=G,
+            archetype=pre_plan.archetype,
+        )
+        escort_names = list(getattr(self, "_last_escort", []) or [])
+        battle_plan = BP.plan_from_s1_action(
+            plan_name, own_all_units, enemy_all_units, self.P.units, task=eff_task, escort_names=escort_names
+        )
+        if getattr(self, "_last_oblique_meta", None):
+            battle_plan.oblique_ratio = float(self._last_oblique_meta.get("oblique_ratio", 0.0))
+        best_crest = None
+        if pre_plan.ridge_idx >= 0 and pre_plan.ridge_idx < len(cands) and bool(cands[pre_plan.ridge_idx].get("valid", False)):
+            best_crest = [round(float(cands[pre_plan.ridge_idx]["x"]), 2), round(float(cands[pre_plan.ridge_idx]["z"]), 2)]
+        else:
+            for c_tok in cands:
+                if bool(c_tok.get("valid", False)):
+                    best_crest = [round(float(c_tok["x"]), 2), round(float(c_tok["z"]), 2)]
+                    break
+        battle_plan.crest_xy = best_crest
+        self.chain_plan = battle_plan.to_dict()
+        self.plans[doc["batch"]] = self.chain_plan
+
+        st, own_st, index = state_with(laid, places, self.P, self.device)
+        names = [u["n"] for u in laid["units"]]
+        member = torch.full(own_st.shape, -1, dtype=torch.long, device=self.device)
+        for i, nm in enumerate(names):
+            if nm in places:
+                member[0, index[i]] = 0
+        zone = SI.zone_of(doc["zones"]["own"], self.device)
+        spacing = self.P.sim["formation"]["spacing_m"]
+        errors = int(DP.errors(st, own_st, member, zone, spacing).sum())
+        _, depth = geometry.dims(st.u, spacing)
+        sent = {}
+        for i, nm in enumerate(names):
+            if nm in places:
+                k = index[i]
+                x, z, b, _ = places[nm]
+                px, pz = teleport_point(x, z, b, depth[0, k], st.u["men0"][0, k])
+                sent[nm] = (float(px), float(pz))
+
+        think_ms = (time.perf_counter() - t0) * 1000
+        rows = [(nm, *sent[nm], p[2], p[3], p[0], p[1]) for nm, p in places.items()]
+        record = {
+            "batch": doc["batch"], "who": f"{self.kind}:{self.who}", "task": eff_task,
+            "think_ms": round(think_ms, 1), "errors": errors,
+            "pick": pick, "plan_name": plan_name, "candidate": battle_plan.doctrine,
+            "logits": [round(float(v), 3) for v in logits.tolist()],
+            "crest_xy": best_crest,
+            "line": {"x": round(float(tok["x"]), 2), "z": round(float(tok["z"]), 2),
+                     "b": round(float(tok["b"]), 2), "band": round(float(tok.get("band", 0.0)), 4),
+                     "forest": round(float(tok.get("forest", 0.0)), 3)},
+            "groups": [{"units": [nm for nm in places if not nm.endswith("_lord")],
+                        "cx": round(float(tok["x"]), 1), "cz": round(float(tok["z"]), 1),
+                        "heading": round(float(tok["b"]), 2), "line": True}],
+            "escort": escort_names,
+            "battle_plan": self.chain_plan,
+            "verb": eff_task, "pace": "any",
+            "places": {nm: [round(p[0], 2), round(p[1], 2), round(p[2], 4), round(p[3], 2)] for nm, p in places.items()},
+            "sent": {nm: [round(v, 2) for v in xz] for nm, xz in sent.items()},
+            "own": sum(1 for u in doc["units"] if int(u["side"]) == 1),
+            "enemy": sum(1 for u in doc["units"] if int(u["side"]) == 2),
+        }
+        return plan_text(doc["batch"], rows, think_ms), record
+
+
 def make(who="default", task="hold", device="cpu"):
-    """The deployment's answerer of companion --strategist: a .json - the place switch (LinePlace), else Strategist."""
+    """The deployment's answerer of companion --strategist: a .json - the place switch (LinePlace); a strategist_s1/s2/s3
+    or strategist_s1_branch_v1 checkpoint - StrategistS3 / StrategistS1Branch; else Strategist."""
     if str(who).endswith(".json"):
         from bridge.config import resolve as _path
         return LinePlace(str(_path(who)), device)
+    if who not in ("default", "formula"):
+        from bridge.config import resolve as _path
+        p = str(_path(who))
+        ck = torch.load(p, map_location="cpu", weights_only=False)
+        if ck.get("kind") == StrategistS1Branch.KIND:
+            return StrategistS1Branch(p, task=task, device=device)
+        if ck.get("kind") in StrategistS3.KINDS:
+            return StrategistS3(p, task=task, device=device, kind=ck["kind"])
     return Strategist(who, task, device)
 
 
 def describe(record):
     gs = " | ".join(f"g{i} [{', '.join(n.removeprefix('own_') for n in g['units'])}] at ({g['cx']:.0f}, {g['cz']:.0f})"
                     f" facing {g['heading']:.0f}{' line' if g['line'] else ''}" for i, g in enumerate(record["groups"]))
+    bp = record.get("battle_plan")
+    bp_part = f", plan {bp['doctrine']}/{bp['initial_op_ptr']}" if isinstance(bp, dict) and "doctrine" in bp else ""
     return (f"strategist {record['who']} task {record['task']}: {len(record['places'])} of {record['own']} units "
-            f"placed, errors {record['errors']}, verb {record['verb']}, think {record['think_ms']:.0f} ms | {gs}")
+            f"placed, errors {record['errors']}, verb {record['verb']}{bp_part}, think {record['think_ms']:.0f} ms | {gs}")

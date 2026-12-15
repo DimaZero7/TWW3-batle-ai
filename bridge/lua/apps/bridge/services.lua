@@ -48,6 +48,8 @@ local function unit_order(w)
         local field, v = w[rest], tonumber(w[rest + 1])
         if (field == 'face' or field == 'width') and value.finite(v) and v >= 0 then
             order[field] = v
+        elseif field == 'stop_fire' and (v == 0 or v == 1) then
+            order.stop_fire = (v == 1)
         else
             return nil, 'bad formation for ' .. name
         end
@@ -105,6 +107,7 @@ function M.changed(old, new, shooter)
     if not old then return true end
     if shooter and old.kind == 'attack' and new.kind == 'attack' and old.target == new.target then return false end
     if old.kind ~= new.kind or old.run ~= new.run or old.target ~= new.target then return true end
+    if (old.stop_fire == true) ~= (new.stop_fire == true) then return true end
     if (old.face == nil) ~= (new.face == nil) then return true end
     if new.face and math.abs((new.face - old.face + 180) % 360 - 180) > M.FACE_SAME_DEG then return true end
     if new.width and (old.width == nil or math.abs(new.width - old.width) > M.WIDTH_SAME_M) then return true end

@@ -4,9 +4,9 @@
   "no_draw": {
     "site": "no_draw",
     "bytes": 5,
-    "allowed": ["charge-probe", "missile-probe", "morale-probe", "nn-arena --own-ai ai", "nn-arena --own-ai net under lock-step (not an exam)"],
-    "never": ["human", "exams", "anything the owner watches", "a game left open with the call patched out"],
-    "decided": "23.11.2026, the coordinator; the owner's word 23.11.2026: decide yourself"
+    "allowed": ["charge-probe", "missile-probe", "morale-probe", "nn-arena --own-ai ai", "nn-arena --own-ai net under lock-step", "automated WH3 exams (approved by user 11.12.2026)"],
+    "never": ["human", "anything the owner watches", "a game left open with the call patched out"],
+    "decided": "11.12.2026, user explicitly approved --no-draw x40 for automated 12-battle WH3 exams"
   },
   "mem_diag": {
     "target": "nn-arena --own-ai net --mem-diag",
@@ -19,7 +19,7 @@
   "author": "Druwski (PKozdra)",
   "url": "https://github.com/PKozdra/memreader_plus",
   "pack_name": "memreader_plus.pack",
-  "sha256": "0c751ae032bb51718c267cd06b67c648035367c13338763edf9a689be4ce9ae1",
+  "sha256": "36f38b081b798d9ca57ca31a788936a3c8cbb4db464355b3486f3285652ecd61",
   "release": "0_15_2",
-  "sites_file": "reverse/mem/sites_exe1103.json"
+  "sites_file": "reverse/mem/sites_exe1211.json"
 }

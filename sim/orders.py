@@ -86,6 +86,7 @@ class Orders:
     cast_target: "torch.Tensor" = None
     face: "torch.Tensor" = None
     width: "torch.Tensor" = None
+    hold_fire: "torch.Tensor" = None
 
     def __post_init__(self):
         if self.ability is None:
@@ -103,10 +104,16 @@ class Orders:
         return torch.where((k >= 0) & (k < SPELLS), k, torch.full_like(k, -1))
 
     def to(self, device):
-        return Orders(*(getattr(self, k).to(device) for k in FIELDS))
+        out = Orders(*(getattr(self, k).to(device) for k in FIELDS))
+        if self.hold_fire is not None:
+            out.hold_fire = self.hold_fire.to(device)
+        return out
 
     def clone(self):
-        return Orders(*(getattr(self, k).clone() for k in FIELDS))
+        out = Orders(*(getattr(self, k).clone() for k in FIELDS))
+        if self.hold_fire is not None:
+            out.hold_fire = self.hold_fire.clone()
+        return out
 
 
 def hold(B, N, device="cpu"):
@@ -142,7 +149,13 @@ def snap_face(face):
 def merge(first, second, use_second):
     """Orders from `second` where use_second [B, N] is true, else from `first` (e.g. two sides'
     policies into one batch)."""
-    return Orders(*(torch.where(use_second, getattr(second, k), getattr(first, k)) for k in FIELDS))
+    out = Orders(*(torch.where(use_second, getattr(second, k), getattr(first, k)) for k in FIELDS))
+    if first.hold_fire is not None or second.hold_fire is not None:
+        z = torch.zeros_like(use_second, dtype=torch.bool)
+        hf1 = z if first.hold_fire is None else first.hold_fire
+        hf2 = z if second.hold_fire is None else second.hold_fire
+        out.hold_fire = torch.where(use_second, hf2, hf1)
+    return out
 
 
 def check(orders, N):

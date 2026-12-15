@@ -394,7 +394,7 @@ class Teacher:
             hold = go & v.must[:, g] & ~has                                        # forced, no candidate: hold
             skill[:, g] = torch.where(hold, torch.full_like(skill[:, g], SC.HOLD), skill[:, g])
             tgt[:, g] = torch.where(hold, torch.full_like(tgt[:, g], -1), tgt[:, g])
-        skill = OR.fill_default(fx, skill, tgt, self.idle, self.back)
+        skill = OR.fill_default(fx, skill, tgt, self.idle, self.back, command=v.command, side=side)
         self.last_tags = {"cause": cause, "u": u_of, "cell": cell(fx, tgt)}
         return _out(v, fr, skill, tgt, side)
 
@@ -490,7 +490,11 @@ class Counter:
 
     def __call__(self, v):
         fr = v.frames()
-        return _out(v, fr, OR.fill_default(v.fx, v.order["skill"], v.order["tgt"], SC.COUNTER))
+        skill = v.order["skill"].clone()
+        tgt = v.order["tgt"].clone()
+        side = v.order["side"].clone()
+        skill = OR.fill_default(v.fx, skill, tgt, SC.COUNTER, command=v.command, side=side)
+        return _out(v, fr, skill, tgt, side)
 
 
 class NetPlayer:
@@ -528,17 +532,23 @@ class NetPlayer:
         skill = torch.where(att, torch.full_like(v.order["skill"], SC.ATTACK), v.order["skill"])
         tgt = torch.where(att, fx.slot_of_row(k), v.order["tgt"])
         side = torch.where(att, fx.g_side.gather(2, kc[..., None])[..., 0], v.order["side"])
-        skill = OR.fill_default(fx, skill, tgt, self.idle, self.back)
+        skill = OR.fill_default(fx, skill, tgt, self.idle, self.back, command=v.command, side=side)
         cause = pinned(fx, touch=self.touch) & (fx.mt >= 2)
         cause = torch.where(att, torch.where(cause.gather(1, kc), 1, 3), 0)
         self.last_tags = {"cause": cause, "u": torch.full_like(tgt, -1), "cell": cell(fx, tgt)}
         self.last = o
+        res = _out(v, fr, skill, tgt, side)
+        if "pos_action" in o:
+            res["pos_action"] = o["pos_action"]
+            res["pos_logits"] = o["pos_logits"]
         if "approach" not in o:
-            return _out(v, fr, skill, tgt, side)
+            return res
         ap = torch.where(att, o["approach"], torch.zeros_like(o["approach"]))
         side = torch.where(ap > OR.FRONT, ap, side)
         self.last_tags["approach"] = ap
-        return {**_out(v, fr, skill, tgt, side), "approach": ap}
+        res["side"] = side
+        res["approach"] = ap
+        return res
 
 
 PLAYERS = {"K": Keep, "T": Teacher, "D": lambda: Teacher(dumb="reach"), "D35": lambda: Teacher(dumb="d35"),

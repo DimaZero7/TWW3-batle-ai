@@ -715,6 +715,11 @@ function M.main(bm, config, globals)
                 flush()
                 return
             end
+            if config.own_ai == 'human' then
+                -- a human deploys freely in his deployment_area and starts the battle himself
+                flush()
+                return
+            end
             bm:callback(guarded(function() bm:end_current_battle_phase() end), 1000, 'tww3_bai_nn_arena_start')
         end
         bm:register_phase_change_callback('Deployment', guarded(deployment))

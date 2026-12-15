@@ -47,6 +47,7 @@ class Battle:
         self.name, self.frames, self.t, self.keys = name, frames, t, keys
         self.map, self.groups, self.kind, self.winner, self.own = map_name, groups or [], kind, winner, own_side
         self.inside = {}
+        self.orders_sent, self.op_notes, self.plan = [], [], None
         db = passports()
         self.pp = {n: db.get(k) or {} for n, k in keys.items()}
         self.role = {n: role_of(self.pp.get(n)) for n in keys}
@@ -151,25 +152,45 @@ def load(run):
             continue
         frames.append({u["n"]: u for u in d["units"]})
         ts.append(sec)
-    groups, inside = [], {}
+    groups, inside, orders_sent, op_notes, plan = [], {}, [], [], None
     comp = R / "companion.jsonl"
     if comp.exists():
         for line in comp.open(encoding="utf-8", errors="ignore"):
-            if '"chain"' not in line:
+            if '"chain"' not in line and '"deploy"' not in line:
                 continue
-            c = json.loads(line).get("chain") or {}
+            row = json.loads(line)
+            if row.get("event") == "deploy":
+                if plan is None:
+                    bp = row.get("battle_plan")
+                    if isinstance(bp, dict):
+                        plan = bp
+                    elif row.get("plan_name"):
+                        plan = {"plan_name": row.get("plan_name"), "crest_xy": row.get("crest_xy")}
+                continue
+            c = row.get("chain")
             if not isinstance(c, dict):      # a companion row that only names the chain (a string)
                 continue
+            sec = c.get("sec")
             if c.get("operative"):
-                groups.append((c["sec"], c["operative"]))
+                groups.append((sec, c["operative"]))
             if c.get("inside"):
-                inside[c["sec"]] = c["inside"]
+                inside[sec] = c["inside"]
+            if sec is not None and row.get("orders"):
+                orders_sent.extend((sec, o) for o in row["orders"])
+            if c.get("op"):
+                op_notes.extend(c["op"])
+            st = c.get("start")
+            if isinstance(st, dict) and isinstance(st.get("battle_plan"), dict):
+                plan = st["battle_plan"]
     mp = m.get("map_name") or Path(str(m.get("map") or "").rstrip("\\/")).name.replace("wh3_main_macro_", "")
     if not (game.ROOT / "sim" / "maps" / mp / "heights.npz").exists():
         mp = None
     kind = "net" if m.get("own_ai") in (None, "net") and groups else (m.get("own_ai") or "game")
     b = Battle(R.name, frames, ts, keys, map_name=mp, groups=groups, kind=kind, winner=winner)
     b.inside = inside                                  # {sec: {unit: inside its area}} (the chain's areas)
+    b.orders_sent = orders_sent                        # [(sec, order_dict)] sent by companion
+    b.op_notes = op_notes                              # [chain.op dict] operative decisions
+    b.plan = plan                                      # battle_plan dict (chain.start or deploy)
     return b
 
 

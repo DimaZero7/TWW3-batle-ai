@@ -1,0 +1,316 @@
+"""WH3 Companion Bridge for Hybrid-Op-v1 (`OperativeNet operative_v1` + `s4_rl_p3 tactic_v2/v3` + `SC.Unit`).
+
+Uses the exact same `HybridTacticEngine`, `OIN.build`, `ONN.ctx_of`, `cyclic_g_order`, `HYBRID_MAX_CHANGES`,
+and `SC.Unit + reissue.Gate` as the simulator (`net/operative/train_hybrid_ppo.py`), guaranteeing 1:1 parity.
+Starts cleanly from empty `Groups` on t=0 (accepts `s2_positional_v2` BattlePlan task & deployment positions
+without ever calling legacy `groups_of_plan`), letting `OperativeNet` freely organize the whole army into
+live dynamic groups (up to G=40)!
+"""
+from __future__ import annotations
+
+import os
+import time
+from typing import Any, Dict, List, Optional
+
+import torch
+
+from bridge.companion import exchange
+from bridge.companion import tactic_input as TI
+from bridge.companion import unit_input as UI
+from bridge.companion.chain import GameUnits
+from bridge.companion.tactic_chain import _frame0
+from net.operative import cfg as ocfg
+from net.operative import env as OEN
+from net.operative import frame as FR
+from net.operative import groups as GR
+from net.operative import hybrid_runner as HR
+from net.operative import inputs as OIN
+from net.operative import nav as NAV
+from net.operative import net as ONN
+from net.tactic import cfg as tcfg
+from net.tactic import parcel as PC
+from net.tactic import raw as TR
+from net.tactic import side as TS
+from net.common import reissue
+from net.unit import decode as Dc
+from net.unit import scripts as SC
+from net.unit import view as V
+from sim import orders as O
+
+
+class HybridChain:
+    """Our side in WH3 under the Hybrid Multi-Group Chain (`OperativeNet -> s4_rl_p3 -> SC.Unit`)."""
+
+    MODE = "chain"
+
+    def __init__(
+        self,
+        op_net,
+        tac_net,
+        *,
+        op_greedy: bool = False,
+        tac_greedy: bool = True,
+        plans: Optional[Dict[str, Any]] = None,
+        task: str = "hold",
+        params=None,
+        device: str = "cpu",
+        map_root=UI.MAPS,
+        allow_flat: bool = True,
+        own: int = 1,
+        check: bool = True,
+        max_changes: int = HR.HYBRID_MAX_CHANGES,
+        rel_backbone=None,
+        rel_mix: float = 0.0,
+        widen_shooter_lord_targets: bool = True,
+    ):
+        assert own == 1, "HybridChain commands side 1"
+        self.seer = TI.TacticSeer(map_root, device, own, params, allow_flat)
+        self.P = self.seer.P
+        self.bounds = self.P.map_half
+        self.op_net = op_net
+        self.tac_net = tac_net
+        self.rel_backbone = rel_backbone
+        self.rel_mix = float(rel_mix)
+        self.widen_shooter_lord_targets = bool(widen_shooter_lord_targets)
+        self.op_greedy = bool(op_greedy)
+        self.tac_greedy = bool(tac_greedy)
+        self.plans = plans if plans is not None else {}
+        self.task = str(task)
+        self.device = device
+        self.own = int(own)
+        self.check = bool(check)
+        self.max_changes = max_changes
+        self.every = int(ocfg()["decide_s"])
+        self.t_every = int(tcfg()["decide_s"])
+        self.G = int(ocfg()["groups"])
+        self.batch = None
+        self.times: Dict[str, float] = {}
+        self.stats: Dict[str, Any] = {}
+        self.last_extra: Optional[Dict[str, Any]] = None
+
+    def start(self, doc: Dict[str, Any], r: torch.Tensor):
+        dev = self.device
+        self.batch = doc["batch"]
+        self.names = [u["n"] for u in doc["units"]]
+        self.keys = [u.get("key") or "" for u in doc["units"]]
+        self.card = self.seer.card
+        N = r.shape[1]
+        self.side = torch.full((1,), self.own, dtype=torch.long, device=dev)
+        self.axes = FR.Axes.of(r, self.side, self.bounds)
+        # Always start from empty Groups so `OperativeNet` freely builds all live groups at t=0
+        # (100% compatible with both `s2_positional_v2` BattlePlan and no-strategist starts!)
+        from net.common import battle_plan as BP
+        self.attacker = int(doc.get("attacker", 2))
+        plan_b = self.plans.get(self.batch) if isinstance(self.plans, dict) else None
+        verb_task = self.task
+        if isinstance(plan_b, dict):
+            if plan_b.get("task") in ("hold", "destroy"):
+                verb_task = str(plan_b["task"])
+            elif plan_b.get("verb") in ("hold", "destroy"):
+                verb_task = str(plan_b["verb"])
+        if verb_task not in ("hold", "destroy"):
+            own_u = [u for u in doc["units"] if int(u.get("side", 0)) == self.own]
+            en_u = [u for u in doc["units"] if int(u.get("side", 0)) != self.own and int(u.get("side", 0)) > 0]
+            verb_task = BP.resolve_auto_task(self.attacker, own_u, en_u, self.P.units)
+        self.verb = verb_task
+        self.destroy = torch.tensor([verb_task == "destroy"], dtype=torch.bool, device=dev)
+        self.order = HR.command_vec(self.destroy, dev)
+        # True Strategist -> Operative handoff: seed initial live Groups directly from Strategist's deployment
+        # & BattlePlan so OperativeNet continues Strategist's plan via KEEP / MOVE / REFORM (zero t=0 scramble!).
+        self.groups = HR.strategist_to_groups(
+            r, self.card, self.G, self.own, self.destroy, plan_dicts=[plan_b],
+        )
+        self.K = OEN.rows_of(N)
+        self.op_step_idx = 0
+
+        map_name = doc.get("map")
+        nav_map = NAV.load_nav_map(map_name)
+        self.nav_map = nav_map
+        _h_arr = getattr(nav_map, "_h_arr", None) if nav_map is not None else None
+        if _h_arr is not None:
+            print(
+                f"[HYBRID_CHAIN] map={map_name!r} nav_heights=OK grid={tuple(_h_arr.shape)} step={getattr(nav_map, '_hst', None)}",
+                flush=True,
+            )
+        else:
+            print(f"[HYBRID_CHAIN] map={map_name!r} nav_heights=NONE (flat or missing heights.npz)", flush=True)
+        unit_h = torch.tensor(
+            [[float(self.P.static(k)["height"]) if k else 1.8 for k in self.keys]],
+            dtype=torch.float32,
+            device=dev,
+        )
+        self.engine = HR.HybridTacticEngine(
+            1, N, self.G, dev, self.tac_net, greedy=self.tac_greedy, nav_list=[nav_map], unit_height=unit_h,
+            widen_shooter_lord_targets=self.widen_shooter_lord_targets,
+        )
+        # Apply Strategist's initial groups to Tacticians so any group OperativeNet chooses to KEEP is immediately active!
+        self.engine.apply_operative(
+            self.groups, self.groups.on.clone(), torch.zeros_like(self.groups.on), r, card=self.card,
+        )
+        side_n = r[..., TR.I["side"]].round().long() == self.own
+        by_name = torch.tensor([[n.endswith("_lord") for n in self.names]], device=dev) & side_n
+        lords = (side_n & (self.card[..., TS.LORD_CARD] > 0.5)) | by_name
+
+        self.units = GameUnits(
+            r[..., :TR.BASE], self.keys, self.card, self.P,
+            SC.Unit(idle_face_infantry=True, no_shooter_stack=True, shooter_calm=True),
+            targets=False, still=True, aim=True, lords=lords,
+        )
+        self.units.gate = reissue.Gate(1, N, dev)
+        _frame0(self.units, self.units.setup.own)
+
+        self.next_op: Optional[float] = None
+        self.next_tac: Optional[float] = None
+        self.stats = {
+            "parcels": 0, "parcel_errors": 0, "errors": [],
+            "op_decisions": 0, "op_reforms": 0.0, "op_moves": 0.0,
+            "tactic_ticks": 0, "unit_seconds": 0,
+        }
+
+    def _describe_groups(self, g: GR.Groups, task: torch.Tensor, moved: torch.Tensor, reformed: torch.Tensor) -> List[Dict[str, Any]]:
+        out = []
+        for k in range(g.G):
+            if not bool(g.on[0, k]):
+                continue
+            out.append({
+                "g": k,
+                "units": [n for i, n in enumerate(self.names) if int(g.member[0, i]) == k],
+                "target": [n for i, n in enumerate(self.names) if bool(g.target[0, k, i])],
+                "cx": round(float(g.cx[0, k]), 1),
+                "cz": round(float(g.cz[0, k]), 1),
+                "heading": round(float(g.heading[0, k]), 1),
+                "line": bool(g.line[0, k]),
+                "verb": int(g.verb[0, k]),
+                "task": bool(task[0, k]),
+                "moved": bool(moved[0, k]),
+                "reformed": bool(reformed[0, k]),
+            })
+        return out
+
+    @torch.no_grad()
+    def decide(self, doc: Dict[str, Any]):
+        t_all = time.perf_counter()
+        t0 = time.perf_counter()
+        r = self.seer.raw(doc)
+        raw_ms = (time.perf_counter() - t0) * 1000.0
+        if doc["batch"] != self.batch:
+            self.start(doc, r)
+
+        sec = round(float(doc.get("t", 0.0)) / 1000.0)
+        op_desc = None
+        op_ms = 0.0
+        if self.next_op is None or sec >= self.next_op:
+            t0 = time.perf_counter()
+            # Live autonomy: if we are the battle attacker and started in `hold` (e.g. ranged poke),
+            # automatically switch to `destroy` if enemy refuses to advance and stays undamaged past 45s!
+            if self.verb == "hold" and getattr(self, "attacker", 2) == 1 and sec >= 45:
+                I = TR.I
+                s_n = r[0, :, I["side"]].round().long()
+                st_n = (r[0, :, I["alive"]] > 0) & ~(r[0, :, I["r"]] > 0)
+                own_st = st_n & (s_n == self.own)
+                en_st = st_n & (s_n != self.own) & (s_n > 0) & (r[0, :, I["vis"]] > 0)
+                in_melee = bool((own_st & (r[0, :, I["m"]] > 0)).any().item())
+                if (not in_melee) and bool(own_st.any()) and bool(en_st.any()):
+                    en_hp = float(r[0, en_st, I["hp"]].mean().item())
+                    dx = r[0, own_st, I["x"]][:, None] - r[0, en_st, I["x"]][None, :]
+                    dz = r[0, own_st, I["z"]][:, None] - r[0, en_st, I["z"]][None, :]
+                    min_gap = float(torch.sqrt(dx * dx + dz * dz).min().item())
+                    if min_gap > 170.0 and en_hp > 0.96:
+                        self.verb = "destroy"
+                        self.destroy = torch.tensor([True], dtype=torch.bool, device=self.device)
+                        self.order = HR.command_vec(self.destroy, self.device)
+            self.groups.drop_dead(r)
+            inp = OIN.build(r, self.card, self.side, self.axes, self.groups, self.order, bounds=self.bounds, K=self.K)
+            if self.rel_backbone is not None:
+                inp["rel_h"] = self.rel_backbone(r, self.card, self.side, axes=self.axes, bounds=self.bounds)["h"]
+                inp["rel_mix"] = float(self.rel_mix)
+            ctx = ONN.ctx_of(inp, r, self.axes, self.groups)
+            g_ord = HR.cyclic_g_order(self.op_step_idx, self.G)
+            o, _ = self.op_net(
+                inp, ctx, greedy=self.op_greedy,
+                verbs_open=HR.HYBRID_VERBS_OPEN,
+                max_changes=self.max_changes,
+                g_order=g_ord,
+            )
+            self.op_step_idx += 1
+            live = ctx.own.any(1)
+            new = o["new"]
+            new.age = torch.where(new.on, new.age + self.every, new.age)
+            task = o["task"] & live[:, None]
+            parcels, idx = self.engine.apply_operative(
+                new, task, o["moved"], r,
+                card=self.card, prev_groups=self.groups, bounds=self.bounds, is_first=(self.op_step_idx == 1),
+            )
+            if self.check and idx.numel():
+                errs = PC.check(r, parcels, OEN.field_dict(self.axes, None))
+                self.stats["parcels"] += len(errs)
+                bad = [e for e in errs if e]
+                self.stats["parcel_errors"] += len(bad)
+                if bad and len(self.stats["errors"]) < 5:
+                    self.stats["errors"].append(bad[0])
+            self.groups = new
+            self.stats["op_decisions"] += int(live.sum())
+            self.stats["op_reforms"] += float((o["reformed"] & live[:, None]).sum())
+            self.stats["op_moves"] += float((task & o["moved"]).sum())
+            op_desc = self._describe_groups(new, task, o["moved"], o["reformed"])
+            self.next_op = float(sec + self.every)
+            op_ms = (time.perf_counter() - t0) * 1000.0
+
+        tac_ms = 0.0
+        if self.next_tac is None or sec >= self.next_tac:
+            t0 = time.perf_counter()
+            self.engine.tick_tactic(r, self.card, self.bounds, now=float(sec))
+            self.units.write(self.engine.tac)
+            self.stats["tactic_ticks"] += 1
+            self.next_tac = float(sec + self.t_every)
+            tac_ms = (time.perf_counter() - t0) * 1000.0
+
+        t0 = time.perf_counter()
+        raw_u = r[..., :TR.BASE].clone()
+        raw_u[..., V.I["leash"]] = 0.0
+        u = self.units
+        own = u.setup.own
+        ar = {k: u.area[k] for k in ("x", "z", "b", "front", "depth")}
+        inside = Dc.signed_dist(raw_u[..., V.I["x"]], raw_u[..., V.I["z"]], ar) >= 0
+        u.arrived = u.arrived | (inside & own)
+        live_u = own & (raw_u[..., V.I["alive"]] > 0) & ~(raw_u[..., V.I["r"]] > 0)
+        now_t = torch.full_like(u.born, float(sec))
+        ord_u = u.script_order(raw_u, ar, now_t)
+        intended = u.net.intend(raw_u, ord_u, live_u)
+        intended = HR.snap_passable_orders(intended, raw_u, live_u, ar, self.engine.tac._pos_nav)
+        u.note_sent(intended, live_u, now_t)
+        out = u.gate.apply(intended, live_u)
+        out = self.engine.apply_blast_safety(out, r, self.card)
+        u.intended = out
+        given = own & (out.kind != O.KEEP)
+        u.order_kind = torch.where(given, out.kind, u.order_kind)
+        u.order_target = torch.where(given, out.target, u.order_target)
+        col = lambda f: getattr(out, f)[0].cpu().numpy()  # noqa: E731
+        side_l = [int(u["side"]) for u in doc["units"]]
+        hf = None if out.hold_fire is None else out.hold_fire[0].cpu().numpy()
+        orders = exchange.orders_list(
+            self.names, side_l, col("kind"), col("x"), col("z"), col("target"), col("run"),
+            own=self.own, face=col("face"), width=col("width"), hold_fire=hf,
+        )
+        self.stats["unit_seconds"] += 1
+        unit_ms = (time.perf_counter() - t0) * 1000.0
+
+        think_ms = (time.perf_counter() - t_all) * 1000.0
+        self.times = {
+            "raw_ms": round(raw_ms, 2),
+            "op_ms": round(op_ms, 2),
+            "tac_ms": round(tac_ms, 2),
+            "unit_ms": round(unit_ms, 2),
+        }
+        ins_map = {n: bool(inside[0, i]) for i, n in enumerate(self.names) if bool(self.units.setup.own[0, i])}
+        self.last_extra = {
+            "sec": int(sec),
+            "ms": self.times,
+            "inside": ins_map,
+            "operative": op_desc,
+            "n_groups": int(self.groups.on[0].sum().item()),
+        }
+        return orders, think_ms, []
+
+    def log_extra(self):
+        return self.last_extra

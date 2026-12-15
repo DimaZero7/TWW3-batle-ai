@@ -224,7 +224,7 @@ def pick_walk_s3b(v, base=None):
         if bool(g_tie.any()):
             tie_out = tie_out | (elig_g & g_tie[:, None] & ((d_gk.double() - best_g_d[:, None]).abs() < TIE_M))
 
-    skill = OR.fill_default(fx, skill, tgt, base.idle, base.back)
+    skill = OR.fill_default(fx, skill, tgt, base.idle, base.back, command=v.command, side=side)
     out = dict(out1)
     out["skill"] = skill
     out["target"] = tgt

@@ -243,15 +243,60 @@ def load_chain(op="formula", tactic="formula", unit=None, greedy=False, plans=No
         path = scfg()["tactic_ckpt"] if tactic == "net" else tactic
         tac_net, _, ck = TC.restore(str(_path(path)), device)
         if ck.get("kind") in (TC.KIND2, TC.KIND3):
-            # the chain 'tactic_v2 only' (bridge/companion/tactic_chain.py): the trained tactic level, the unit's
-            # script, the operative and the strategist's groups not used (one group for the whole army)
+            # the chain 'tactic_v2 / tactic_v3' (bridge/companion/tactic_chain.py): the trained tactic level, the unit's
+            # script, and an optional O0-1/O0-2/O0-3 trained operative network (--chain-op <o1/o2/o3 ckpt>)
             from bridge.companion.tactic_chain import TacticChain
-            if op != "formula" or unit is not None:
-                raise ValueError("a tactic_v2 / tactic_v3 checkpoint runs without an operative network and a unit network "
-                                 "(--chain-op formula, no --chain-unit)")
+            if unit is not None:
+                raise ValueError("a tactic_v2 / tactic_v3 checkpoint runs with the unit script (no --chain-unit)")
+            op_net, op_kind, op_desc = None, None, "no operative"
+            if op != "formula":
+                import torch
+                from net.operative import o1_branch as O1B
+                from net.operative import o2_assault as O2
+                from net.operative import o3_standoff as O3
+                from net.operative import o4_outranged as O4
+                op_path = scfg()["operative_ckpt"] if op == "net" else op
+                op_full = str(_path(op_path))
+                op_ck = torch.load(op_full, map_location=device, weights_only=False)
+                op_kind = op_ck.get("kind")
+                if op_kind == OC.KIND:
+                    from bridge.companion.hybrid_chain import HybridChain
+                    op_net, _, _ = OC.restore(op_full, device)
+                    op_net.eval()
+                    tac_net.eval()
+                    rel_bb = None
+                    rel_mix = float(op_ck.get("rel_mix", 0.0))
+                    widen_sh = bool(op_ck.get("widen_shooter_lord_targets", True))
+                    if "rel_backbone" in op_ck and op_ck["rel_backbone"] is not None:
+                        from net.common import rel_backbone as RB
+                        rel_bb = RB.RelEntityBackbone().to(device)
+                        rel_bb.load_state_dict(op_ck["rel_backbone"])
+                        rel_bb.eval()
+                    return HybridChain(
+                        op_net, tac_net, op_greedy=greedy, tac_greedy=True,
+                        plans=plans, task=task, device=device,
+                        rel_backbone=rel_bb, rel_mix=rel_mix,
+                        widen_shooter_lord_targets=widen_sh,
+                    ), f"hybrid_v1: operative {op_kind} ({op_path}, rel={rel_bb is not None}, widen={widen_sh}, greedy={greedy}, task={task}), tactic {path}, unit script"
+                if op_kind == O1B.KIND_O1_BRANCH:
+                    op_net, _ = O1B.restore_o1_branch(op_full, device)
+                elif op_kind == O4.KIND_O4:
+                    op_net, _ = O4.restore_o4(op_full, device)
+                elif op_kind == O3.KIND_O3:
+                    op_net, _ = O3.restore_o3(op_full, device)
+                elif op_kind == O2.KIND_O2:
+                    op_net, _ = O2.restore_o2(op_full, device)
+                elif op_kind == OC.KIND_O1:
+                    op_net, _ = OC.restore_o1(op_full, device)
+                else:
+                    raise ValueError("a tactic_v2 / tactic_v3 checkpoint only accepts an O0-1/O0-2/O0-3/O0-4/O1-branch "
+                                     f"operative checkpoint (or --chain-op formula), got kind={op_kind!r}: {op_path}")
+                op_net.eval()
+                op_desc = f"operative {op_kind} ({op_path}, task={task})"
             tac_net.eval()
-            return TacticChain(tac_net, greedy=True, device=device), (
-                f"{ck.get('kind')} only: tactic {path} (NetPlayer greedy, one group), unit script, no operative")
+            return TacticChain(tac_net, greedy=True, device=device, op_net=op_net, op_kind=op_kind, op_task=task,
+                               plans=plans), (
+                f"{ck.get('kind')}: tactic {path} (NetPlayer greedy), unit script, {op_desc}")
     unit_net = unit_network(unit, device)
     op_net, op_what = None, "formula"
     if op != "formula":
@@ -286,8 +331,8 @@ def main(argv=None):
                              "'default' - net/config/strategist.json default, 'formula' or a strategist checkpoint, "
                              "greedy; answers the deployment document once a battle (bridge/companion/deploy.py); "
                              "a .json - the place switch: my infantry on the file's line (deploy.LinePlace)")
-    parser.add_argument("--strategist-task", choices=("hold", "destroy"), default="hold",
-                        help="the battle's task the strategist is given (no level above it yet)")
+    parser.add_argument("--strategist-task", choices=("auto", "hold", "destroy"), default="auto",
+                        help="battle task: 'auto' decides from attacker role & ranged potential, or force 'hold'/'destroy'")
     parser.add_argument("--chain", action="store_true",
                         help="our side under the chain operative -> tacticians -> unit network (bridge/companion/"
                              "chain.py): the operative every 15 s, the tacticians every 5 s, the unit network every "

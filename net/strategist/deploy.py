@@ -172,3 +172,14 @@ def errors(st, own, member, zone, spacing):
             if bool(both.any()):
                 err = err + (_overlap(cs[:, i], cs[:, j]) & both).long()
     return err
+
+
+def reverse_slope_shift(cx, cz, heading, back_m=30.0):
+    """Shift line/zone center (cx, cz) by `back_m` (25-35 m) behind a ridge crest along -heading,
+    preserving facing toward the enemy for REVERSE_SLOPE deployment (works on floats or tensors)."""
+    rad = torch.deg2rad(torch.as_tensor(heading, dtype=torch.float32))
+    x = torch.as_tensor(cx, dtype=torch.float32) - float(back_m) * torch.sin(rad)
+    z = torch.as_tensor(cz, dtype=torch.float32) - float(back_m) * torch.cos(rad)
+    if not torch.is_tensor(cx) and not torch.is_tensor(cz):
+        return float(x.item()), float(z.item())
+    return x, z

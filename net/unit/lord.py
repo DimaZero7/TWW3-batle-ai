@@ -246,7 +246,8 @@ class T2:
         lx, lz = g(x), g(z)
         up = live & g(standing)
         ph = torch.zeros(B, dtype=torch.long, device=dev)
-        inf = own & standing & ~lmask
+        all_own = own & standing & ~lmask
+        inf = all_own
         if members is not None:
             inf = inf & members.to(dev)                              # (mode group: the anchor group's members)
         foe = (side != self.own) & (side > 0) & vis & standing
@@ -278,23 +279,31 @@ class T2:
         orun = torch.zeros(B, dtype=torch.bool, device=dev)
         otg = torch.full((B,), -1, dtype=torch.long, device=dev)
         o = [kind, ox, oz, oface, orun, otg]
+        step_hp = LS.GROUP_STEP_OUT_HP if tac else LS.STEP_OUT_HP
+        n35 = near.sum(1)
+        need_so = (g(hp) < step_hp) | (tac & lord_m & (n35 == 0))
+        cmd_eff = cmd
+        if tac:
+            att_ok = (g(hp) >= LS.GROUP_ATTACK_MIN_HP) & (n35 >= LS.GROUP_ATTACK_MIN_NEAR)
+            cmd_eff = torch.where(att_ok, cmd, torch.full_like(cmd, -1))
+        retreat_pool = all_own if tac else inf
         b_out = up & self.out
         b_step = up & ~self.out & self.step
-        b_so = up & ~self.out & ~self.step & (g(hp) < LS.STEP_OUT_HP)
-        b_mel = up & ~self.out & ~self.step & ~(g(hp) < LS.STEP_OUT_HP) & lord_m
-        b_mf = up & ~self.out & ~self.step & ~(g(hp) < LS.STEP_OUT_HP) & ~lord_m
+        b_so = up & ~self.out & ~self.step & need_so
+        b_mel = up & ~self.out & ~self.step & ~need_so & lord_m
+        b_mf = up & ~self.out & ~self.step & ~need_so & ~lord_m
         ph = _w(~up, torch.full_like(ph, PHASES.index("down")), ph)
         ph = _w(b_out, torch.full_like(ph, PHASES.index("out")), ph)
         ph = _w(b_mel, torch.full_like(ph, PHASES.index("melee")), ph)
         held = self._witnessed(inf, foe, m, tgt, x, z)                                   # [B, N] enemies held
-        self._stepping(b_step, inf, x, z, bb, lx, lz, dl, t, o, ph)
-        self._step_out(b_so, inf, x, z, bb, lx, lz, dl, t, o, ph)
+        self._stepping(b_step, retreat_pool, x, z, bb, lx, lz, dl, t, o, ph)
+        self._step_out(b_so, retreat_pool, x, z, bb, lx, lz, dl, t, o, ph)
         lt = g(tgt)
         if self.mode == "t2":
             self._keep_target(b_mel, held, foe, lord_m, lt, tgt, t)
         elif tac:
-            self._take_cmd(b_mel, foe, cmd)
-        self._move_or_fight(b_mf, held, foe, lord_m, lt, tgt, t, x, z, lx, lz, post_ok, px, pz, o, ph, cmd)
+            self._take_cmd(b_mel, foe, cmd_eff)
+        self._move_or_fight(b_mf, held, foe, lord_m, lt, tgt, t, x, z, lx, lz, post_ok, px, pz, o, ph, cmd_eff)
         if tac:
             # the step-out (and after it) drops the command: he is not the level's while stepping out (BUILD_NOTES 8)
             stepd = up & (self.step | self.out) & (cmd >= 0)
@@ -405,7 +414,7 @@ class T2:
         front = torch.zeros_like(inf).scatter_(1, order, front_s)
         nfr = front.sum(1)
         mean_f = (ff * front.to(F64)).sum(1) / nfr.clamp(min=1)
-        rear = _w(front, ff, INF).min(1).values
+        rear = _w(inf if self.mode == "group" else front, ff, INF).min(1).values
         # the pair kept by name while both stand within KEEP_M of the front cluster's mean
         p0, p1 = self.pair[:, 0], self.pair[:, 1]
         has_p = p0 >= 0
@@ -570,7 +579,9 @@ class T2:
         moved = torch.sqrt((px - self.lpt_x) ** 2 + (pz - self.lpt_z) ** 2)
         was_move = place & (self.kind == O.MOVE) & self.has_lp
         if self.mode == "group":
-            go1 = was_move & (moved > LS.GROUP_REORDER_M)       # (lord_script.GROUP_REORDER_M: one threshold)
+            thr_g = torch.where(self.adv, torch.full_like(moved, LS.GROUP_ADV_REORDER_M),
+                                torch.full_like(moved, LS.GROUP_REORDER_M))
+            go1 = was_move & (moved > thr_g)                    # (30m while advancing, 8m once stopped!)
         else:
             go1 = was_move & ((moved > LS.REORDER_M) | ((self.adv | self.led) & (moved > LS.ADV_REORDER_M)))
         go2 = place & ~was_move & ((self.kind == O.ATTACK) | (d_lord > LS.REORDER_M))
@@ -589,6 +600,12 @@ class T2:
         has = cand.any(1)
         x0 = _w(has, x[bi, j] - LS.OUT_BACK_M * fx, lx - 2 * LS.OUT_BACK_M * fx)
         z0 = _w(has, z[bi, j] - LS.OUT_BACK_M * fz, lz - 2 * LS.OUT_BACK_M * fz)
+        if self.mode == "group":
+            d_out = torch.sqrt((x0 - lx) ** 2 + (z0 - lz) ** 2)
+            over = has & (d_out > LS.GROUP_OUT_MAX_M)
+            scale = LS.GROUP_OUT_MAX_M / d_out.clamp(min=1e-6)
+            x0 = _w(over, lx + (x0 - lx) * scale, x0)
+            z0 = _w(over, lz + (z0 - lz) * scale, z0)
         return x0, z0, h, _w(has, j, torch.full_like(j, -1))
 
     def _step_out(self, on, inf, x, z, bb, lx, lz, dl, t, o, ph):
