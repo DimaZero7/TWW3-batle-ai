@@ -63,6 +63,13 @@ _LINES_WHY = ("the card's absolute lines on V (network at the wheel); QUIET's te
               "without a bound enemy), so teacher + 0.03 = 0.03; REACHES' teacher floor 0.6 (STAGES.md section 6)")
 
 
+REFERENCE = {
+    "path": "weights/tactic/tl_1/final.pt",
+    "sha256": "f3592fe4351c86c6abbfb82aeeec0c67d681ad0d37526b33e2c66d3801ed74ae",
+    "why": "TL-1 accepted 28.11 (commit b4ea67f, net/drills.json); round_02.pt certified as parent for subsequent tactic drills",
+}
+
+
 def marks(tv):
     t = (tv or {}).get("table") or {}
     return {k: {"N": t.get(k) if isinstance(t.get(k), dict) and "share" in (t.get(k) or {}) else None}
@@ -89,4 +96,4 @@ def card():
         masks={"pointer": "tactic_pointer"},
         census={"pointer": {"attack": 50, "keep": 50}, "lord": {"attack": 50, "keep": 50}},
         dont_care_max={"pointer": {"attack": 0.35, "keep": 0.20}}, marks=marks, marks_lines=LINES,
-        mark_min=MARK_MIN, reference=None)
+        mark_min=MARK_MIN, reference=REFERENCE)

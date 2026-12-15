@@ -88,11 +88,16 @@ def shattered(v):
 
 def bound(v):
     from net.tactic import orders as OR
+    from net.tactic import shootgrp as SG
     fx = v.fx
     touch = float(_o()["teach"]["touch_m"])
     reach = float(_o()["reach_m"])
     sh = shattered(v)
     wit = fx.ours & ~fx.mine & ~fx.r & ~sh & fx.m                      # (standing anchor infantry in melee)
+    if v.card is not None:
+        mi = SG.is_missile_infantry(v.card)
+        mi_row = torch.where(fx.slot >= 0, mi.gather(1, fx.slot.clamp(min=0)), torch.zeros_like(fx.mask))
+        wit = wit & ~mi_row
     tch = (wit[:, :, None] & (fx.gap <= touch)).any(1)
     slow = fx.speed < SC.APPROACH_MS
     dist = fx.g_dist[:, 0]
@@ -148,7 +153,7 @@ class LT:
         skill = torch.where(att, torch.full_like(v.order["skill"], SC.ATTACK), v.order["skill"])
         tgt = torch.where(att, fx.slot_of_row(kk), v.order["tgt"])
         side = torch.where(att, fx.g_side.gather(2, kk.clamp(min=0)[..., None])[..., 0], v.order["side"])
-        skill = OR.fill_default(fx, skill, tgt, self.idle, self.back)
+        skill = OR.fill_default(fx, skill, tgt, self.idle, self.back, command=v.command, side=side)
         self.last_tags = {"cause": torch.where(att, 1, 0), "u": torch.full_like(tgt, -1),
                           "cell": torch.full_like(tgt, -1)}
         return PN._out(v, fr, skill, tgt, side)

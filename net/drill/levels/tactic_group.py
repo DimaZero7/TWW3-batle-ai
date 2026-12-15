@@ -71,6 +71,9 @@ def net_parent(card, path, device):
     return net
 
 
+net_reference = net_parent
+
+
 def save(path, net, opt, card, state):
     from net.tactic import ckpt as TK
     TK.save_v2(path, net, opt, list(card.level_args.get("tags", ())), **state)

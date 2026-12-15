@@ -1,0 +1,200 @@
+"""Bit-exact parity (`sim == bridge`), hidden-enemy zero-leak, and 0-init migration tests for RelEntityBackbone."""
+from __future__ import annotations
+
+import os
+from pathlib import Path
+
+os.environ.setdefault("CUDA_VISIBLE_DEVICES", "")
+os.environ.setdefault("OMP_NUM_THREADS", "1")
+os.environ.setdefault("MKL_NUM_THREADS", "1")
+os.environ.setdefault("OPENBLAS_NUM_THREADS", "1")
+os.environ.setdefault("TORCH_NUM_THREADS", "1")
+
+import pytest
+
+torch = pytest.importorskip("torch")
+torch.set_num_threads(1)
+
+from bridge.companion import operative_input as OPI  # noqa: E402
+from contract import test_tactic_bridge_parity_torch as TP  # noqa: E402
+from net.common import rel_backbone as RB  # noqa: E402
+from net.operative import ckpt as OC  # noqa: E402
+from net.operative import env as OEN  # noqa: E402
+from net.operative import frame as FR  # noqa: E402
+from net.operative import groups as GR  # noqa: E402
+from net.operative import hybrid_runner as HR  # noqa: E402
+from net.operative import inputs as OIN  # noqa: E402
+from net.operative import lower as LW  # noqa: E402
+from net.operative import net as ONN  # noqa: E402
+from net.tactic import ckpt as TK  # noqa: E402
+from net.tactic import decide as DC  # noqa: E402
+from net.tactic import inputs as TIN  # noqa: E402
+from net.tactic import heads as TH  # noqa: E402
+from net.tactic import raw as TR  # noqa: E402
+from net.unit import ckpt as UT  # noqa: E402
+from sim import scenario, terrain  # noqa: E402
+
+P = TP.P
+ROOT = Path(__file__).resolve().parents[1]
+
+
+def test_rel_backbone_sim_bridge_parity_flat():
+    """On a flat field, sim and bridge raw tensors produce bit-exact (`max_diff == 0.0`) node, E_ij, and backbone outputs."""
+    torch.manual_seed(7)
+    st = scenario.build([TP.skirmish(gap=120.0, generals=True)], P)
+    seers = {k: OPI.OperativeSeer(allow_flat=True, params=P, own=k) for k in (1, 2)}
+    sim_raws, game_raws = TP.run_both(st, 25, seers)
+    card = UT.cards(st, "cpu")[:1].float()
+
+    bb = RB.RelEntityBackbone().eval()
+    max_node_diff = 0.0
+    max_edge_diff = 0.0
+    max_h_diff = 0.0
+
+    with torch.no_grad():
+        for side in (1, 2):
+            sd = torch.full((1,), side, dtype=torch.long)
+            for d in (2, 12, 24):
+                rs = sim_raws[d]
+                rg = game_raws[side][d]
+                ax_s = FR.Axes.of(rs, sd, st.bounds)
+                ax_g = FR.Axes.of(rg, sd, st.bounds)
+                out_s = bb(rs, card, sd, axes=ax_s, bounds=st.bounds)
+                out_g = bb(rg, card, sd, axes=ax_g, bounds=st.bounds)
+                assert torch.equal(out_s["mask"], out_g["mask"])
+                max_node_diff = max(max_node_diff, float((out_s["node"] - out_g["node"]).abs().max()))
+                max_edge_diff = max(max_edge_diff, float((out_s["edge"] - out_g["edge"]).abs().max()))
+                max_h_diff = max(max_h_diff, float((out_s["h"] - out_g["h"]).abs().max()))
+
+    assert max_node_diff == 0.0, f"flat sim==bridge node max_diff={max_node_diff}"
+    assert max_edge_diff == 0.0, f"flat sim==bridge edge max_diff={max_edge_diff}"
+    assert max_h_diff == 0.0, f"flat sim==bridge backbone h max_diff={max_h_diff}"
+
+
+def test_rel_backbone_sim_bridge_parity_rotated_map(tmp_path):
+    """On a rotated & translated terrain map with elevation, E_ij and RelEntityBackbone stay invariant sim == bridge."""
+    folder = TP.write_map(tmp_path / "testmap")
+    mid = terrain.load_npz(folder / "heights.npz")
+    torch.manual_seed(11)
+    st = scenario.build([TP.skirmish(gap=100.0, generals=True)], P)
+    place = (150.0, 380.0, 35.0)
+    terrain.set_map(st, mid, place=tuple(torch.tensor([v]) for v in place))
+    seers = {k: OPI.OperativeSeer(map_root=tmp_path, params=P, own=k) for k in (1, 2)}
+    sim_raws, game_raws = TP.run_both(st, 20, seers, place=place, terrain_path="testmap")
+    card = UT.cards(st, "cpu")[:1].float()
+
+    bb = RB.RelEntityBackbone().eval()
+    with torch.no_grad():
+        for side in (1, 2):
+            sd = torch.full((1,), side, dtype=torch.long)
+            for d in (2, 10, 19):
+                rs = sim_raws[d]
+                rg = game_raws[side][d]
+                ax_s = FR.Axes.of(rs, sd)
+                ax_g = FR.Axes.of(rg, sd)
+                out_s = bb(rs, card, sd, axes=ax_s)
+                out_g = bb(rg, card, sd, axes=ax_g)
+                assert torch.equal(out_s["mask"], out_g["mask"])
+                assert float((out_s["node"] - out_g["node"]).abs().max()) < 2e-3
+                assert float((out_s["edge"] - out_g["edge"]).abs().max()) < 2e-3
+                assert float((out_s["h"] - out_g["h"]).abs().max()) < 5e-3
+
+
+def test_rel_backbone_hidden_enemy_zero_leak():
+    """Moving or modifying a hidden enemy (`vis == 0`) changes ZERO bits in node, E_ij, and backbone outputs."""
+    torch.manual_seed(13)
+    st = scenario.build([TP.skirmish(gap=120.0, generals=True)], P)
+    seer = TR.Seer(P)
+    raw_a = seer.raw(st)[:1].clone()
+    card = UT.cards(st, "cpu")[:1].float()
+    sd = torch.ones(1, dtype=torch.long)
+    I = TR.I
+
+    en_idx = int(((raw_a[0, :, I["side"]] == 2) & (raw_a[0, :, I["alive"]] > 0)).nonzero()[0, 0])
+    raw_a[0, en_idx, I["vis"]] = 0.0
+    raw_b = raw_a.clone()
+    raw_b[0, en_idx, I["x"]] += 450.0
+    raw_b[0, en_idx, I["z"]] -= 300.0
+    raw_b[0, en_idx, I["hp"]] = 0.1
+
+    bb = RB.RelEntityBackbone().eval()
+    with torch.no_grad():
+        oa = bb(raw_a, card, sd, bounds=st.bounds)
+        ob = bb(raw_b, card, sd, bounds=st.bounds)
+    assert torch.equal(oa["mask"], ob["mask"])
+    assert not bool(oa["mask"][0, en_idx])
+    assert float((oa["node"] - ob["node"]).abs().max()) == 0.0
+    assert float((oa["edge"] - ob["edge"]).abs().max()) == 0.0
+    assert float((oa["h"] - ob["h"]).abs().max()) == 0.0
+
+
+def test_zero_init_migration_operative_and_tactic():
+    """Attaching RelEntityBackbone via 0-init projection yields exact `max_diff == 0.0` vs v14_ppo & s4_rl_p13."""
+    op_p = ROOT / "weights/operative/hybrid_v14_ppo/final.pt"
+    tac_p = ROOT / "weights/tactic/s4_rl_p13/final.pt"
+    if not (op_p.exists() and tac_p.exists()):
+        pytest.skip("Pretrained weights not present")
+
+    torch.manual_seed(19)
+    st = scenario.build([TP.skirmish(gap=120.0, generals=True)], P)
+    seer = TR.Seer(P)
+    raw = seer.raw(st)[:1]
+    card = UT.cards(st, "cpu")[:1].float()
+    sd = torch.ones(1, dtype=torch.long)
+    axes = FR.Axes.of(raw, sd, st.bounds)
+    cmd = HR.command_vec(torch.tensor([True]), "cpu")
+    G = 40
+    K = OEN.rows_of(raw.shape[1])
+
+    op_net, _, _ = OC.restore(str(op_p), device="cpu")
+    op_net.eval()
+    tac_net, _, _ = TK.restore(str(tac_p), device="cpu")
+    tac_net.eval()
+    bb = RB.RelEntityBackbone().eval()
+
+    with torch.no_grad():
+        rel_out = bb(raw, card, sd, axes=axes, bounds=st.bounds)
+        groups = HR.strategist_to_groups(raw, card, G, 1, torch.tensor([True]))
+
+        # 1) OperativeNet zero-diff check
+        inp_base = OIN.build(raw, card, sd, axes, groups, cmd, bounds=st.bounds, K=K)
+        inp_rel = dict(inp_base, rel_h=rel_out["h"])
+        ctx = ONN.ctx_of(inp_base, raw, axes, groups)
+        g_ord = HR.cyclic_g_order(0, G)
+
+        o_base, enc_base = op_net(inp_base, ctx, greedy=True, verbs_open=HR.HYBRID_VERBS_OPEN, max_changes=4, g_order=g_ord)
+        o_rel, enc_rel = op_net(inp_rel, ctx, greedy=True, verbs_open=HR.HYBRID_VERBS_OPEN, max_changes=4, g_order=g_ord)
+
+        assert float((enc_base["units"] - enc_rel["units"]).abs().max()) == 0.0
+        assert float((enc_base["tokens"] - enc_rel["tokens"]).abs().max()) == 0.0
+        assert float((o_base["lp"] - o_rel["lp"]).abs().max()) == 0.0
+        for hk in o_base["act"]:
+            assert torch.equal(o_base["act"][hk], o_rel["act"][hk]), f"Operative act mismatch on {hk}"
+
+        # 2) TacticNet3 zero-diff check (reusing the SAME `rel_out["h"]` computed once on [B, N]!)
+        tac = LW.Tacticians(1, raw.shape[1], G, "cpu", hygiene=True)
+        parcels, idx = tac.apply(groups, groups.on.clone(), torch.zeros_like(groups.on), raw)
+        tiles = tac.tiles(idx)
+        inp_t_base = TIN.build(raw, card, parcels, tiles, bounds=st.bounds)
+        inp_t_rel = dict(inp_t_base, rel_h=rel_out["h"], rel_bi=tac.bi[idx])
+        order_t = tac.order[idx]
+        ctx_t = DC.ctx_of(inp_t_base, parcels, tiles)
+        my = ctx_t.my
+        s0 = my.clamp(min=0)
+        on_my = my >= 0
+        k_ar = torch.arange(idx.numel())[:, None]
+        ord_in = {
+            "skill": tac.skill[idx][k_ar, s0],
+            "tgt": torch.where(on_my, tac.tgt[idx][k_ar, s0], -1),
+            "side": torch.where(on_my, tac.side[idx][k_ar, s0], -1),
+            "born": tac.born[idx][k_ar, s0],
+            "approach": torch.where(on_my, tac.approach[idx][k_ar, s0], 0),
+        }
+        fx_base = TH.OR.Facts(inp_t_base, ctx_t, ord_in)
+        fx_rel = TH.OR.Facts(inp_t_rel, ctx_t, ord_in)
+        v_base = type("V", (), {"inp": inp_t_base, "command": order_t, "fx": fx_base, "ctx": ctx_t, "order": ord_in, "now": 0.0})()
+        v_rel = type("V", (), {"inp": inp_t_rel, "command": order_t, "fx": fx_rel, "ctx": ctx_t, "order": ord_in, "now": 0.0})()
+        t_out_base = tac_net.act(v_base, greedy=True)
+        t_out_rel = tac_net.act(v_rel, greedy=True)
+        assert float((t_out_base["logits"] - t_out_rel["logits"]).abs().max()) == 0.0
+        assert torch.equal(t_out_base["k"], t_out_rel["k"])

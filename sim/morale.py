@@ -97,8 +97,9 @@ def army_collapse(u, params):
 
 
 def battle_ids(u):
-    """[B, 1] each battle's id for the hash draws: state `row` (fixed when the batch is built, carried through every
-    narrowing), else the row now."""
+    """Event hash key. Optional CRN repeats leave the script/movement key `row` intact."""
+    if "event_rng_id" in u:
+        return u["event_rng_id"][:, :1].long()
     if "row" in u:
         return u["row"][:, :1].long()
     return torch.arange(u["side"].shape[0], device=u["side"].device)[:, None]

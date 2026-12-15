@@ -34,11 +34,21 @@ from net.tactic import cfg as tcfg
 from net.tactic import decide as DC
 from net.tactic import net as NT
 from net.tactic import raw as TR
+from net.unit import zmap as Z
 from net.unit.net import NEG
 
 FORMS = ("square", "line")
 SQUARE, LINE = 0, 1
 Q = 64                       # the pointers' key width
+GR_TOK_DIM = GR.NUMBERS + GR.COMBAT_NUMBERS
+
+
+def _tok_numbers(inp):
+    t = inp["tokens"]
+    gc = inp.get("group_combat")
+    if gc is None:
+        gc = torch.zeros((t.shape[0], t.shape[1], GR.COMBAT_NUMBERS), dtype=t.dtype, device=t.device)
+    return torch.cat([t, gc], -1)
 
 
 def _w():
@@ -56,9 +66,11 @@ class Encoder(nn.Module):
         self.map = NT.Stack((len(IN.layers(k)), 48, 64, 64), 128)
         self.record = nn.Linear(int(tcfg()["analysis"]["out"]) + 3 + GR.PREV, W)
         self.number = nn.Parameter(torch.randn(G, W) * 0.1)
-        self.token = nn.Linear(2 * W + GR.NUMBERS, W)
+        self.token = nn.Linear(2 * W + GR_TOK_DIM, W)
         self.summary = nn.Linear(128 + 1 + len(DC.VERBS) + len(DC.PACES), W)
         self.council = DC.Council()
+        from net.common.rel_backbone import ZeroInitRelProj
+        self.rel_proj = ZeroInitRelProj(128, W)
         if card:
             ck = torch.load(DC.CARD_CKPT, map_location="cpu", weights_only=False)
             self.analysis.load_state_dict(ck["analysis"])
@@ -78,7 +90,12 @@ class Encoder(nn.Module):
                        NT.paint_cards(card8, inp["cover"], inp["enemy"]), m[:, j + k:]], 1)
         vec, fmap = self.map(m)
         rec = torch.where(mask[..., None], F.relu(self.record(torch.cat([cards, inp["place"], inp["prev"]], -1))), zero)
-        tok = self.tokens(rec, inp["members"], inp["targets"], inp["tokens"])
+        rel_h = inp.get("rel_h")
+        if rel_h is not None:
+            rel_mix = float(inp.get("rel_mix", 0.0))
+            rel_add = self.rel_proj(rel_h, inp["slot"], mask)
+            rec = ((1.0 - rel_mix) * rec + rel_add) if rel_mix > 0.0 else (rec + rel_add)
+        tok = self.tokens(rec, inp["members"], inp["targets"], _tok_numbers(inp))
         s = self.summary(torch.cat([vec, inp["numbers"], inp["command"]], 1))
         B, K = mask.shape
         x = torch.cat([rec, tok], 1)
@@ -111,7 +128,7 @@ class Heads(nn.Module):
         S = int(c["sectors"])
         C = int(c["cells"])
         h = int(c["council_extra"]["hidden"])
-        self.keep_in = nn.Linear(W + GR.NUMBERS, h)
+        self.keep_in = nn.Linear(W + GR_TOK_DIM, h)
         self.keep = nn.Linear(h, 3)
         with torch.no_grad():
             self.keep.weight.zero_()
@@ -126,7 +143,7 @@ class Heads(nn.Module):
         self.turn = nn.Linear(W, S)
         self.turn_emb = nn.Embedding(S, W)
         self.where_core = nn.Linear(W, 64)
-        self.where_a = nn.Conv2d(64 + 2 + 2, 32, 3, padding=1)
+        self.where_a = nn.Conv2d(64 + 2 + 4, 32, 3, padding=1)  # +1 live placed-zones occ +1 per-group fire-reach (0-init!)
         self.join = nn.Linear(W, W)
         # the members' prior (a feature of the positions, learned scale): - distance to the group's centre so far / 100 m
         # for a group with members, a bias for an empty one; at the start 'join a group within join_m, else a new one'
@@ -229,11 +246,13 @@ def _soft_ce(lg, q):
 HEADS = ("keep", "comp", "form", "target", "turn", "cell", "verb", "pace")
 
 
-def choose(enc, inp, ctx, heads, act=None, greedy=False, labels=None):
+def choose(enc, inp, ctx, heads, act=None, greedy=False, labels=None,
+           verbs_open=None, max_changes=None, g_order=None, collect_kl=False,
+           force_keep=None, collect_group_steps=False):
     """The walk (module doc). Returns {act: {keep [B, G], comp [B, K], form, target, turn, cell, verb, pace [B, G]},
-    lp [B], ent {head: [B]}, new: the groups after (groups.Groups), task [B, G] (a new parcel), moved [B, G] (the same
-    members: the tactician's tiles may stay), reformed [B, G] (the members changed by the network's choice), goal_x,
-    goal_z [B, G] (the cell chosen), teach (with labels): the term and its agreement counts}."""
+    lp [B], ent {head: [B]}, n_choices [B], new: the groups after (groups.Groups), task [B, G] (a new parcel),
+    moved [B, G] (the same members: the tactician's tiles may stay), reformed [B, G] (the members changed by the
+    network's choice), goal_x, goal_z [B, G] (the cell chosen), teach (with labels): the term and its agreement counts}."""
     c = cfg()
     raw, axes, old = ctx.raw, ctx.axes, ctx.groups
     G = old.G                                         # (up to config groups: the strategist hands its own number)
@@ -243,7 +262,13 @@ def choose(enc, inp, ctx, heads, act=None, greedy=False, labels=None):
     idx = torch.arange(B, device=dev)
     units, tok = enc["units"], enc["tokens"]
     lp = torch.zeros(B, device=dev)
+    n_choices = torch.zeros(B, device=dev)
+    lp_head = {h: torch.zeros(B, device=dev) for h in HEADS}
+    n_head = {h: torch.zeros(B, device=dev) for h in HEADS}
     ent = {h: torch.zeros(B, device=dev) for h in HEADS}
+    kl_steps = [] if collect_kl else None
+    group_steps = [] if collect_group_steps else None
+    cell_steps = {} if collect_group_steps else None
     teach = {"term": torch.zeros((), device=dev), "keep_term": torch.zeros((), device=dev), "n": 0.0, **{f"{h}_ok": 0.0 for h in HEADS},
              **{f"{h}_n": 0.0 for h in HEADS}}
     A = {k: (act[k] if act is not None else None) for k in HEADS}
@@ -252,11 +277,21 @@ def choose(enc, inp, ctx, heads, act=None, greedy=False, labels=None):
            **{k: torch.zeros((B, G), dtype=torch.long, device=dev) for k in ("form", "target", "turn", "cell", "verb",
                                                                               "pace")}}
 
-    def score(name, lg, x, use, q=None, hard=None):
-        nonlocal lp
+    def score(name, lg, x, use, q=None, hard=None, group_id=-1):
+        nonlocal lp, n_choices
         l, e = _lp_ent(lg, x)
         lp = lp + l * use
+        n_choices = n_choices + use.float()
+        lp_head[name] = lp_head[name] + l * use
+        n_head[name] = n_head[name] + use.float()
         ent[name] = ent[name] + e * use
+        if kl_steps is not None and bool(use.any()):
+            kl_steps.append((name, lg, use))
+        if group_steps is not None and bool(use.any()):
+            chosen_ok = lg.gather(1, x.clamp(0, lg.shape[-1] - 1)[:, None])[:, 0] > (NEG * 0.5)
+            group_steps.append((name, int(group_id), l, use, chosen_ok))
+            if name == "cell" and cell_steps is not None:
+                cell_steps[int(group_id)] = (lg, x, use, chosen_ok)
         if labels is not None and bool(use.any()):
             if q is None:
                 q = F.one_hot(hard.clamp(min=0), lg.shape[-1]).float()
@@ -287,11 +322,46 @@ def choose(enc, inp, ctx, heads, act=None, greedy=False, labels=None):
     # 1. keep / move / re-form, per non-empty group
     on = old.on
     cmd = heads.cmd(inp["command"])                                       # [B, W]: the order from above, to every head
-    lk = heads.keep_logits(tok + cmd[:, None], inp["tokens"])
-    k = _pick(lk, A["keep"], greedy)
-    k = torch.where(on, k, torch.full_like(k, GR.REFORM))
-    for g in range(G):
-        score("keep", lk[:, g], k[:, g], on[:, g], hard=None if labels is None else labels["keep"][:, g])
+    lk = heads.keep_logits(tok + cmd[:, None], _tok_numbers(inp))
+    if max_changes is None:
+        k = _pick(lk, A["keep"], greedy)
+        k = torch.where(on, k, torch.full_like(k, GR.REFORM))
+        for g in range(G):
+            score("keep", lk[:, g], k[:, g], on[:, g], hard=None if labels is None else labels["keep"][:, g])
+    else:
+        # Per-battle human attention cap on t > 0 (~first_b), visiting active groups in cyclic `g_order` to eliminate slot bias.
+        # MOVE costs 1, REFORM costs 2; once exhausted, MOVE/REFORM are masked to NEG and forced KEEP contributes 0.0 to lp!
+        first_b = (~on.any(dim=1)) | (~(on & (old.age > 0.5)).any(dim=1))  # [B] true on t=0 even after strategist_to_groups!
+        used_ch = torch.zeros(B, dtype=torch.long, device=dev)
+        order = list(range(G)) if g_order is None else [int(x) for x in g_order]
+        k = torch.full((B, G), GR.REFORM, dtype=torch.long, device=dev)
+        on_any = on.any(0).tolist()
+        for g in order:
+            if not on_any[g]:
+                continue
+            act_g = on[:, g]
+            can_move = first_b | (used_ch < int(max_changes))
+            can_ref = first_b | (used_ch + 2 <= int(max_changes))
+            if force_keep is not None:
+                fk_g = force_keep[:, g]
+                can_move = can_move & ~fk_g
+                can_ref = can_ref & ~fk_g
+            lk_g = lk[:, g].clone()
+            lk_g[:, GR.MOVE] = torch.where(can_move, lk_g[:, GR.MOVE], torch.full_like(lk_g[:, GR.MOVE], NEG))
+            lk_g[:, GR.REFORM] = torch.where(can_ref, lk_g[:, GR.REFORM], torch.full_like(lk_g[:, GR.REFORM], NEG))
+            given_g = None
+            if A["keep"] is not None:
+                given_g = A["keep"][:, g]
+                given_g = torch.where(~can_move, torch.zeros_like(given_g), given_g)
+                given_g = torch.where(~can_ref & (given_g == GR.REFORM), torch.zeros_like(given_g), given_g)
+            kg = _pick(lk_g, given_g, greedy)
+            kg = torch.where(act_g, kg, torch.full_like(kg, GR.REFORM))
+            k[:, g] = kg
+            use_g = act_g & can_move
+            score("keep", lk_g, kg, use_g, hard=None if labels is None else labels["keep"][:, g], group_id=g)
+            cost_g = torch.where(use_g & (kg == GR.MOVE), torch.ones_like(used_ch),
+                                 torch.where(use_g & (kg == GR.REFORM), torch.full_like(used_ch, 2), torch.zeros_like(used_ch)))
+            used_ch = used_ch + cost_g
     out["keep"] = k
     # 2. the members: free units in slot order, pointing at the open groups
     rg = ctx.row_group
@@ -302,10 +372,11 @@ def choose(enc, inp, ctx, heads, act=None, greedy=False, labels=None):
     full = int(tcfg()["max_group"])
     spread = float(c["spread_m"])
     tok_c = tok + cmd[:, None]
+    free_any = free.any(0).tolist()
     for j in range(K):
-        a = free[:, j]
-        if not bool(a.any()):
+        if not free_any[j]:
             continue
+        a = free[:, j]
         lg = torch.einsum("bq,bgq->bg", heads.cq(units[:, j]), heads.ck(tok_c)) / Q ** 0.5
         # the prior: the distance from this unit to each group's members chosen so far (kept groups: their members)
         w = ((new_rg[:, None, :] == torch.arange(G, device=dev)[None, :, None]) & ctx.own[:, None, :]).float()
@@ -343,7 +414,7 @@ def choose(enc, inp, ctx, heads, act=None, greedy=False, labels=None):
     new.age = torch.where(task & ~same, torch.zeros_like(old.age), old.age)
     # 3. the tasks
     I = TR.I
-    vopen = open_mask(c["verbs_open"], DC.VERBS, B, dev)
+    vopen = open_mask(c["verbs_open"] if verbs_open is None else list(verbs_open), DC.VERBS, B, dev)
     popen = open_mask(c["paces_open"], DC.PACES, B, dev)
     cx_, cz_ = ctx.cells()
     S = int(c["sectors"])
@@ -352,16 +423,34 @@ def choose(enc, inp, ctx, heads, act=None, greedy=False, labels=None):
     moved = torch.zeros((B, G), dtype=torch.bool, device=dev)
     placed = new_on & ~task                       # the zones already in force this decision (kept groups), then the new
     sep = float(c["zone_sep_m"])
+    task_any = task.any(0).tolist()
+    keys_all = heads.tk(units) if any(task_any) else None
+    if any(task_any):
+        en_st_k = (
+            ctx.enemy
+            & (ctx.J[..., I["alive"]] > 0)
+            & ~(ctx.J[..., I["r"]] > 0)
+            & ~(ctx.J[..., I["s"]] > 0)
+            & (ctx.J[..., I["vis"]] > 0)
+        )
+        _dx_ce = cx_[:, :, None] - ctx.J[..., I["x"]][:, None, :]
+        _dz_ce = cz_[:, :, None] - ctx.J[..., I["z"]][:, None, :]
+        cell_en_d = torch.sqrt(_dx_ce * _dx_ce + _dz_ce * _dz_ce + 1e-12)
+        j_rng = ctx.J[..., I["range"]].float()
+        j_rmin = ctx.J[..., I["min_range"]].float()
+        j_sh_ok = (j_rng > 0.5) & (ctx.J[..., I["ammo"]] > 0) & ~(ctx.J[..., I["r"]] > 0) & ~(ctx.J[..., I["s"]] > 0)
+    else:
+        en_st_k = cell_en_d = j_rng = j_rmin = j_sh_ok = None
     for g in range(G):
-        a = task[:, g]
-        if not bool(a.any()):
+        if not task_any[g]:
             continue
+        a = task[:, g]
         L = None if labels is None else {h: labels[h][:, g] for h in ("form", "target", "turn", "cell", "verb", "pace")}
         sel = mem_rows[:, g]
         h = tok[:, g] + heads.mix(_mean(units, sel[:, None])[:, 0]) + cmd
         lf = heads.form(h)
         fo = _pick(lf, None if A["form"] is None else A["form"][:, g], greedy)
-        score("form", lf, fo, a, hard=None if L is None else L["form"])
+        score("form", lf, fo, a, hard=None if L is None else L["form"], group_id=g)
         line = fo == LINE
         h = h + heads.form_emb(fo)
         n_al = n_new[:, g].clamp(min=1)
@@ -371,14 +460,14 @@ def choose(enc, inp, ctx, heads, act=None, greedy=False, labels=None):
         nw = w.sum(1).clamp(min=1)
         gx = (ctx.J[..., I["x"]] * w).sum(1) / nw
         gz = (ctx.J[..., I["z"]] * w).sum(1) / nw
-        keys = heads.tk(units)
+        keys = keys_all
         lt = torch.einsum("bq,bkq->bk", heads.tq(h), keys) / Q ** 0.5
         td = torch.sqrt((ctx.J[..., I["x"]] - gx[:, None]) ** 2 + (ctx.J[..., I["z"]] - gz[:, None]) ** 2)
         held = old.target[:, g].gather(1, ctx.slot.clamp(min=0)) & on[:, g, None] & same[:, g, None]
         lt = lt - heads.tnear_w * td / 100.0 + heads.tkeep_b * held.float()
         lt = torch.cat([lt.masked_fill(~ctx.enemy, NEG), heads.tnone(h)], 1)
         tt = _pick(lt, None if A["target"] is None else A["target"][:, g], greedy)
-        score("target", lt, tt, a, q=None if L is None else L["target"])
+        score("target", lt, tt, a, q=None if L is None else L["target"], group_id=g)
         seed = torch.where(tt < K, ctx.slot.gather(1, tt.clamp(max=K - 1)[:, None])[:, 0], torch.full_like(tt, -1))
         seed = torch.where(a, seed, torch.full_like(seed, -1))
         tgt = TG.grow(raw, idx, seed, ctx.cand, gx, gz, near_m)
@@ -409,7 +498,7 @@ def choose(enc, inp, ctx, heads, act=None, greedy=False, labels=None):
             dd = torch.minimum(dd, S - dd).float()
             qt = torch.exp(-dd ** 2 / (2 * sg * sg)) * ok.float()
             qt = qt / qt.sum(1, keepdim=True).clamp(min=1e-12)
-        score("turn", lr, tr, a, q=qt)
+        score("turn", lr, tr, a, q=qt, group_id=g)
         heading = torch.remainder(base + tr.float() * (360.0 / S), 360.0)
         h = h + heads.turn_emb(tr)
         # the cell: the goal; the zone's size - the tiles kept on a move of the same form, else the members now
@@ -421,8 +510,31 @@ def choose(enc, inp, ctx, heads, act=None, greedy=False, labels=None):
         other[:, g] = False
         fok = sep_ok(cx_, cz_, new, tgt, other, sep)
         cov = inp["cover"]
+        C_sz = int(c["cells"])
+        # Live occupancy map of ALL OTHER active/already-placed groups' zone cells (updated each group in the loop!)
+        # Gives OperativeNet eyes to see occupied cells and never stack shooter groups onto the same cell.
+        occ_flat = torch.zeros((B, C_sz * C_sz), dtype=cov.dtype, device=dev)
+        if bool(other.any()):
+            oc_idx = SP.cell_of(axes, new.cx, new.cz).clamp(0, C_sz * C_sz - 1)
+            occ_flat.scatter_add_(1, oc_idx, other.to(cov.dtype))
+        occ_map = occ_flat.clamp(max=1.0).view(B, C_sz, C_sz)
+        # Per-group fire-reach map [B, C, C]: cells from which this group's alive shooters (post-reorg `sel`)
+        # reach >=1 visible standing enemy inside the common interval [max(min_range_i), min(range_i)].
+        sh_sel = sel & j_sh_ok
+        has_sh_g = sh_sel.any(1)
+        r_hi = j_rng.masked_fill(~sh_sel, 1e9).amin(1)
+        r_lo = j_rmin.masked_fill(~sh_sel, 0.0).amax(1)
+        valid_rng = has_sh_g & (r_hi > r_lo) & (r_hi < 1e8)
+        reach_cells = (
+            (cell_en_d <= r_hi[:, None, None])
+            & (cell_en_d >= r_lo[:, None, None])
+            & en_st_k[:, None, :]
+        ).any(2) & valid_rng[:, None]
+        fire_reach_map = reach_cells.to(cov.dtype).view(B, C_sz, C_sz)
         extra = torch.stack([torch.einsum("bk,bkhw->bhw", sel.float(), cov),
-                             torch.einsum("bk,bkhw->bhw", trows.float(), cov)], 1).clamp(max=1.0)
+                             torch.einsum("bk,bkhw->bhw", trows.float(), cov),
+                             occ_map,
+                             fire_reach_map], 1).clamp(max=1.0)
         lw = heads.where(h, enc["map"], extra).masked_fill(~fok, NEG)
         cl = _pick(lw, None if A["cell"] is None else A["cell"][:, g], greedy)
         qc = None
@@ -434,31 +546,54 @@ def choose(enc, inp, ctx, heads, act=None, greedy=False, labels=None):
             d2 = (torch.div(ar, C, rounding_mode="floor")[None] - r0[:, None]) ** 2 + ((ar % C)[None] - c0[:, None]) ** 2
             qc = torch.exp(-d2.float().view(B, -1) / (2 * sg * sg)) * fok.float()
             qc = qc / qc.sum(1, keepdim=True).clamp(min=1e-12)
-        score("cell", lw, cl, a, q=qc)
+        score("cell", lw, cl, a, q=qc, group_id=g)
         qx, qz = cx_.gather(1, cl[:, None])[:, 0], cz_.gather(1, cl[:, None])[:, 0]
-        zx, zz = SP.clamp(gx, gz, qx, qz, near_m, front, depth, heading, axes.field)
+        # Clamp group centroid into the playable field (a routing unit running off-map past +-512 cannot pull
+        # the zone outside the field; inside the field this is an exact no-op).
+        _fld = axes.field
+        _ls, _lf = Z.local(gx, gz, _fld["x"], _fld["z"], _fld["b"])
+        _in_fld = (_ls.abs() <= _fld["front"] / 2) & (_lf.abs() <= _fld["depth"] / 2)
+        _ls = torch.maximum(torch.minimum(_ls, _fld["front"] / 2), -_fld["front"] / 2)
+        _lf = torch.maximum(torch.minimum(_lf, _fld["depth"] / 2), -_fld["depth"] / 2)
+        _gx_w, _gz_w = Z.world(_ls, _lf, _fld["x"], _fld["z"], _fld["b"])
+        gx_f = torch.where(_in_fld, gx, _gx_w)
+        gz_f = torch.where(_in_fld, gz, _gz_w)
+        zx, zz = SP.clamp(gx_f, gz_f, qx, qz, near_m, front, depth, heading, _fld)
+        # If an oversized kept tile grid (old.n0 > n_al) pushed the clamped zone beyond near_m / 2 from the
+        # surviving group near the field border, drop keep_tiles and refit to actual surviving size n_al.
+        _far_n0 = keep_tiles & (n0 > n_al) & (((zx - gx_f) ** 2 + (zz - gz_f) ** 2) > (near_m / 2 - 0.5).clamp(min=0) ** 2)
+        if bool(_far_n0.any()):
+            keep_tiles = keep_tiles & ~_far_n0
+            n0 = torch.where(keep_tiles, old.n0[:, g], n_al)
+            front, depth = SP.size(n0, line)
+            zx_r, zz_r = SP.clamp(gx_f, gz_f, qx, qz, near_m, front, depth, heading, _fld)
+            zx = torch.where(_far_n0, zx_r, zx)
+            zz = torch.where(_far_n0, zz_r, zz)
         # the same zone again (the same members and form, the cell of the zone in force, the turn within half a sector):
         # the zone in force exactly - a new target of a group that holds does not shift it by the cells' grid (07.11)
         ocx, ocz, ohd = old.cx[:, g], old.cz[:, g], old.heading[:, g]
         dhd = (torch.remainder(heading - ohd + 180.0, 360.0) - 180.0).abs()
         lim = near_m / 2 - float(c["step_margin_m"])
-        near_ok = (ocx - gx) ** 2 + (ocz - gz) ** 2 <= lim * lim               # (the step's rule still kept)
+        near_ok = (ocx - gx_f) ** 2 + (ocz - gz_f) ** 2 <= lim * lim           # (the step's rule still kept)
         # (and a zone that moved less than zone_stick_m stays where it was: 08.11, sim/evidence/diag_m1/night.md 22 - the
         # network's zones crept by a cell or two each decision, its units walked 1.5-2x the teacher's)
         stick = float(c.get("zone_stick_m", 0.0))
         small = (zx - ocx) ** 2 + (zz - ocz) ** 2 <= stick * stick
         exact = keep_tiles & ((cl == SP.cell_of(axes, ocx, ocz)) | small) & (dhd <= 180.0 / S + 1e-3) & near_ok
         if bool(exact.any()):
-            zx, zz = torch.where(exact, ocx, zx), torch.where(exact, ocz, zz)
-            # (the old turn only while the target's rules still hold in it)
+            # (the old turn only while the target's rules still hold in it; only keep old centre if legal in field)
             ok_old = TG.turn_ok(raw, idx, tgt, ohd, near_m, gx, gz)[:, 0]
+            h_cand = torch.where(exact & ok_old, ohd, heading)
+            f_ok_old = SP.field_ok(ocx[:, None], ocz[:, None], front, depth, h_cand, _fld)[:, 0]
+            exact = exact & f_ok_old
+            zx, zz = torch.where(exact, ocx, zx), torch.where(exact, ocz, zz)
             heading = torch.where(exact & ok_old, ohd, heading)
         lv = heads.verb(h).masked_fill(~vopen, NEG)
         vb = _pick(lv, None if A["verb"] is None else A["verb"][:, g], greedy)
-        score("verb", lv, vb, a & (vopen.sum(1) > 1), hard=None if L is None else L["verb"])
+        score("verb", lv, vb, a & (vopen.sum(1) > 1), hard=None if L is None else L["verb"], group_id=g)
         lpc = heads.pace(h).masked_fill(~popen, NEG)
         pc = _pick(lpc, None if A["pace"] is None else A["pace"][:, g], greedy)
-        score("pace", lpc, pc, a & (popen.sum(1) > 1), hard=None if L is None else L["pace"])
+        score("pace", lpc, pc, a & (popen.sum(1) > 1), hard=None if L is None else L["pace"], group_id=g)
         for name, v in (("form", fo), ("target", tt), ("turn", tr), ("cell", cl), ("verb", vb), ("pace", pc)):
             out[name][:, g] = torch.where(a, v, out[name][:, g])
         new.target[:, g] = torch.where(a[:, None], tgt, new.target[:, g])
@@ -472,11 +607,49 @@ def choose(enc, inp, ctx, heads, act=None, greedy=False, labels=None):
         new.n0[:, g] = torch.where(a, n0, new.n0[:, g])
         goal_x[:, g] = torch.where(a, qx, goal_x[:, g])
         goal_z[:, g] = torch.where(a, qz, goal_z[:, g])
-        moved[:, g] = a & keep_tiles
+        moved[:, g] = a & keep_tiles & (~exact)
         placed[:, g] = placed[:, g] | a
     new.target = new.target & new.on[..., None]
-    return {"act": out, "lp": lp, "ent": ent, "new": new, "task": task, "moved": moved, "reformed": reformed,
-            "goal_x": goal_x, "goal_z": goal_z, "teach": teach}
+    ret = {"act": out, "lp": lp, "lp_head": lp_head, "n_head": n_head, "ent": ent, "n_choices": n_choices,
+           "new": new, "task": task, "moved": moved, "reformed": reformed, "goal_x": goal_x, "goal_z": goal_z, "teach": teach}
+    if kl_steps is not None:
+        ret["kl_steps"] = kl_steps
+    if group_steps is not None:
+        ret["group_steps"] = group_steps
+    if cell_steps is not None:
+        ret["cell_steps"] = cell_steps
+    return ret
+
+
+def exact_kl_to_ref(kl_cur, kl_ref):
+    """Exact per-choice categorical KL(pi_cur || pi_ref) averaged over visited active autoregressive steps (FP32).
+    Guaranteed >= 0 and exact 0.0 when pi_cur == pi_ref, with zero Monte-Carlo variance and zero off-policy bias."""
+    if not kl_cur or not kl_ref:
+        return torch.zeros((), dtype=torch.float32)
+    assert len(kl_cur) == len(kl_ref), f"KL prefix mismatch: {len(kl_cur)} vs {len(kl_ref)}"
+    tot_kl = None
+    tot_n = 0.0
+    for (nm1, lg1, u1), (nm2, lg2, u2) in zip(kl_cur, kl_ref):
+        assert nm1 == nm2, f"KL head mismatch: {nm1} vs {nm2}"
+        u = (u1 & u2).bool()
+        if not bool(u.any()):
+            continue
+        l1 = lg1[u].float()
+        l2 = lg2[u].float()
+        # Shared valid support mask (ignore closed NEG entries cleanly)
+        ok = (l1 > NEG / 2) & (l2 > NEG / 2)
+        l1 = l1.masked_fill(~ok, NEG)
+        l2 = l2.masked_fill(~ok, NEG)
+        log_p = F.log_softmax(l1, dim=-1)
+        log_q = F.log_softmax(l2, dim=-1)
+        p = log_p.exp()
+        step_kl = torch.where(ok, p * (log_p - log_q), torch.zeros_like(p)).sum(dim=-1).clamp(min=0.0)
+        s = step_kl.sum()
+        tot_kl = s if tot_kl is None else (tot_kl + s)
+        tot_n += float(u.sum().item())
+    if tot_kl is None or tot_n <= 0.0:
+        return torch.zeros((), dtype=torch.float32)
+    return tot_kl / tot_n
 
 
 class NullHeads:
@@ -554,9 +727,14 @@ class OperativeNet(nn.Module):
         self.enc = Encoder(card)
         self.heads = Heads()
 
-    def forward(self, inp, ctx, act=None, greedy=False, labels=None):
+    def forward(self, inp, ctx, act=None, greedy=False, labels=None,
+                verbs_open=None, max_changes=None, g_order=None, collect_kl=False,
+                force_keep=None, collect_group_steps=False):
         enc = self.enc(inp)
-        return choose(enc, inp, ctx, self.heads, act, greedy, labels), enc
+        return choose(enc, inp, ctx, self.heads, act, greedy, labels,
+                      verbs_open=verbs_open, max_changes=max_changes, g_order=g_order,
+                      collect_kl=collect_kl, force_keep=force_keep,
+                      collect_group_steps=collect_group_steps), enc
 
 
 class OperativeCritic(nn.Module):

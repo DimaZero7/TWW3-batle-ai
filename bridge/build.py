@@ -181,17 +181,31 @@ def check_syntax(script):
     return True
 
 
-def build(target, run_config, dependencies=None, scenario=None, kv=None, out=None, entry=None, mem_diag=False):
+FAIR_VH_KV = {
+    "morale": {
+        "difficulty_modifier_player_hard": 0.0,
+        "difficulty_modifier_player_very_hard": 0.0,
+    }
+}
+
+
+def build(target, run_config, dependencies=None, scenario=None, kv=None, out=None, entry=None, mem_diag=False,
+          fair_vh=False):
     """dependencies defaults to the required mods; every battle loads them.
     scenario overrides the target's scenario file (a name in bridge/scenarios/, or a path).
     kv ({section: {key: value}}, a probe only): the pack carries its own rule tables with these rows
     (bridge/pack/kvtable.py); the run's config and manifest name them (kv, kv_label).
+    fair_vh (nn-arena only): strips the hidden player leadership penalty on Hard/Very Hard (-2/-4) via
+    _kv_morale_tables so battle_difficulty 3 + battle_ai_stats_modifier 1 gives VH AI brains with 100% fair stats.
     out: the output folder (default build/<target>/)."""
     if dependencies is None:
         dependencies = project.required_mods()
     if kv:
         assert target in KV_TARGETS, f"--kv is for the probes {KV_TARGETS}"
         run_config = dict(run_config, kv=kv, kv_label=kvtable.label(kv))
+    if fair_vh:
+        assert target in ("nn-arena", "human"), "--fair-vh is for nn-arena and human only"
+        run_config = dict(run_config, fair_vh=True)
     spec = dict(TARGETS[target])
     if entry:                                # (--mem-diag only)
         spec["entry"] = entry
@@ -213,7 +227,7 @@ def build(target, run_config, dependencies=None, scenario=None, kv=None, out=Non
         f"script\\battle\\{folder}\\scenario.lua": SCENARIO_LUA,
         f"script\\battle\\{folder}\\{spec['packed_scenario']}": scenario_xml,
     }
-    files.update(kvtable.entries(kv or {}))
+    files.update(kvtable.entries(kv or (FAIR_VH_KV if fair_vh else {})))
     if (run_config or {}).get("live_label"):
         # the labelling's marks over the battle (bridge/lua/apps/battle/label_overlay.lua): the group icons; the enemy
         # cards' pictures (bridge/lua/apps/battle/enemy_cards.lua) by the units' keys
@@ -247,6 +261,9 @@ def build(target, run_config, dependencies=None, scenario=None, kv=None, out=Non
         manifest["mem_diag"] = True
     if kv:
         manifest["kv_override"] = kv
+    if fair_vh:
+        manifest["fair_vh"] = True
+        manifest["kv_override"] = FAIR_VH_KV
     if (run_config or {}).get("no_draw"):
         manifest["no_draw"] = True
     (out / "manifest.json").write_text(json.dumps(manifest, indent=2) + "\n", encoding="utf-8")
@@ -294,6 +311,8 @@ def nn_arena_config(args, run_config):
     from sim import arena as nn_scenario
     # The side that wins on timeout defends: the game's AI when ours attacks (--own-role; default defend).
     own_role = args.own_role or "defend"
+    if getattr(args, "full_swap", False):
+        own_role = "attack" if own_role == "defend" else "defend"
     enemy_role = "defend" if own_role == "attack" else "attack"
     defender = "enemy" if enemy_role == "defend" else "own"
     duration_s = max(3600, args.timeout + TIMEOUT_MARGIN_S)
@@ -302,26 +321,34 @@ def nn_arena_config(args, run_config):
     if getattr(args, "arena_json", None) is not None:
         # an arena dict written elsewhere (game: the stage 0 armies against the game's AI)
         arena = json.loads(Path(args.arena_json).read_text(encoding="utf-8"))
-        army = {"from_file": str(args.arena_json)}
+        if args.army_swap or getattr(args, "full_swap", False):
+            arena = dict(arena, name=f"{arena['name']}_swap",
+                         sides={"own": arena["sides"]["enemy"], "enemy": arena["sides"]["own"]})
+        army = {"from_file": str(args.arena_json),
+                **({"swap": True} if (args.army_swap or getattr(args, "full_swap", False)) else {})}
     elif args.army_from_run is not None:
         # an old run's armies and deployment (game/arena/army_from_run.py): its manifest, not the generator
         from game.arena import army_from_run
-        arena, army = army_from_run.load(args.army_from_run, swap=args.army_swap,
+        do_swap = bool(args.army_swap or getattr(args, "full_swap", False))
+        arena, army = army_from_run.load(args.army_from_run, swap=do_swap,
                                          replace=dict(x.split("=", 1) for x in args.army_replace or ()))
     elif args.army_seed is not None:
         from sim.armies import generate
+        do_swap = bool(args.army_swap or getattr(args, "full_swap", False))
         arena = generate.battle(args.army_seed, armies=args.armies)
-        if args.army_swap:
+        if do_swap:
             # the other half of a swapped pair: our side takes the generator's enemy army
             arena = dict(arena, name=f"{arena['name']}_swap",
                          sides={"own": arena["sides"]["enemy"], "enemy": arena["sides"]["own"]})
-        army = {"seed": args.army_seed, "split": generate.split(args.army_seed), "swap": args.army_swap,
+        army = {"seed": args.army_seed, "split": generate.split(args.army_seed), "swap": do_swap,
                 "armies": args.armies,
                 "budget": arena["budget"],
                 "side_budget": {s: arena["sides"][s]["budget"] for s in nn_scenario.SIDES},
                 "template": {s: arena["sides"][s]["army"] for s in nn_scenario.SIDES}}
     else:
         arena = nn_scenario.load_arena()          # sim/config/arena.json: the same army on both sides
+    if getattr(args, "flip_sides", False) or getattr(args, "full_swap", False):
+        arena = dict(arena, flip_sides=True, name=f"{arena.get('name', 'arena')}_flip")
     if args.deploy == "strategist":
         arena = strategist_zone(arena)
     if args.map:
@@ -413,7 +440,7 @@ def probe_module(target):
 def parser_of():
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("target", choices=sorted(TARGETS))
-    parser.add_argument("--speed", type=int, choices=(1, 3, 10, 20, 40),
+    parser.add_argument("--speed", type=int, choices=(1, 3, 4, 10, 20, 40),
                         help="battle speed (default 20; human: 1; --no-draw: 40, and 40 only with it)")
     parser.add_argument("--timeout", type=int, help="model seconds, 30..3600 (default 600; human: 3600)")
     parser.add_argument("--tick-ms", type=int, help="ms between samples (default 1000; the probes 500)")
@@ -468,7 +495,11 @@ def parser_of():
     parser.add_argument("--armies", choices=("v1", "v2", "v3"), default="v1",
                         help="--army-seed: the generator's scheme (sim/armies/generate.py); v3 the training's")
     parser.add_argument("--army-swap", action="store_true",
-                        help="--army-seed / --army-from-run: the armies swapped (our side gets the enemy army)")
+                        help="--army-seed / --army-from-run / --arena-json: the armies swapped (our side gets the enemy army)")
+    parser.add_argument("--flip-sides", action="store_true",
+                        help="nn-arena, human: swap west/east deployment sides on the map (own takes East/+x facing 270 deg)")
+    parser.add_argument("--full-swap", action="store_true",
+                        help="nn-arena, human: full mirror swap of armies, west/east map sides, and attacker/defender role")
     parser.add_argument("--arena-json", type=Path, metavar="FILE",
                         help="nn-arena, human: the arena dict (sim/arena.py shape: sides own / enemy with units' slot, "
                              "key, men, forward, lateral, width) from a JSON file instead of the generator")
@@ -520,6 +551,9 @@ def parser_of():
                              "next to our pack turns the view / present call into a nop after the start and back at "
                              "the end (bridge/lua/apps/battle/no_draw.lua; site no_draw of memreader.json sites_file); "
                              "refused in the game - drawn, event v2_refused; speed 40 by default")
+    parser.add_argument("--fair-vh", action="store_true",
+                        help="nn-arena only: zero the hidden player leadership penalty on Hard/Very Hard (-2/-4) "
+                             "in _kv_morale_tables so battle_difficulty=3 + battle_ai_stats_modifier=1 has 100%% fair stats")
     parser.add_argument("--kv", action="append", metavar="[SECTION.]KEY=VALUE|xN",
                         help="a probe only: a row of the game's rule tables (_kv_morale/_kv_rules/_kv_fatigue: section "
                              "morale/battle/fatigue) set to VALUE or N times the game's value, by a table of the probe's "
@@ -587,11 +621,15 @@ def check_args(parser, args):
             parser.error("--army-from-run and --army-seed are two sources of armies: give one")
         if not (args.army_from_run / "manifest.json").exists():
             parser.error(f"--army-from-run: no manifest.json in {args.army_from_run}")
-    generated = args.army_seed is not None or args.army_from_run is not None
+    generated = args.army_seed is not None or args.army_from_run is not None or getattr(args, "arena_json", None) is not None
     if args.army_seed is not None and not arena:
         parser.error("--army-seed is for nn-arena and human")
     if args.army_swap and not generated:
-        parser.error("--army-swap is for --army-seed and --army-from-run")
+        parser.error("--army-swap is for --army-seed, --army-from-run, and --arena-json")
+    if (args.flip_sides or args.full_swap) and not arena:
+        parser.error("--flip-sides / --full-swap are for nn-arena and human")
+    if args.full_swap and not generated:
+        parser.error("--full-swap requires --army-seed, --army-from-run, or --arena-json")
     if args.map and not arena:
         parser.error("--map is for nn-arena and human")
     if args.deploy != "script" and args.target != "nn-arena":
@@ -606,6 +644,8 @@ def check_args(parser, args):
         parser.error("--mem-diag is for nn-arena --own-ai net only (bridge/config/memreader.json mem_diag)")
     if args.kv and args.target not in KV_TARGETS:
         parser.error(f"--kv is for the probes: {', '.join(KV_TARGETS)}")
+    if args.fair_vh and args.target not in ("nn-arena", "human"):
+        parser.error("--fair-vh is for nn-arena and human only")
     if args.target in PROBES:
         plans = tuple(probe_module(args.target).PLANS)
         plan = getattr(args, PROBES[args.target][1])
@@ -701,7 +741,8 @@ def main(argv=None):
             dependencies = (dependencies or project.required_mods()) + [mem_sites.dependency()]
     manifest = build(args.target, run_config, scenario=args.scenario, **({"kv": kv} if kv else {}),
                      **({"dependencies": dependencies} if dependencies else {}), out=args.out,
-                     **({"entry": MEM_DIAG_ENTRY, "mem_diag": True} if args.mem_diag else {}))
+                     **({"entry": MEM_DIAG_ENTRY, "mem_diag": True} if args.mem_diag else {}),
+                     **({"fair_vh": True} if args.fair_vh else {}))
     print(json.dumps(manifest, indent=2))
     return 0
 

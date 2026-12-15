@@ -95,18 +95,23 @@ from net.cards import passport
 from sim import abilities as sim_abilities
 
 ARMS = ("T",)
-MODES = ("post", "t2", "tactic", "group")
+MODES = ("post", "t2", "group")
 POST_BACK_M, POST_MIN_M = 20.0, 10.0
 REORDER_M = 5.0
 # mode group: the post MOVE is re-sent only past the threshold every other order of ours is re-given at
 # (net/common/reissue.MOVE_M 8 m, METHOD 'Уровень'; game/vision's 'a new order') - not past ADV_REORDER_M on the run-in:
 # an idle lord at his post got 4.8 orders a minute against 1.6 attacking (the orchestrator's run of 28.11)
 GROUP_REORDER_M = 8.0
+GROUP_ADV_REORDER_M = 30.0
 RUN_FAR_M = 15.0
 AURA_M = 35.0
 SYG_MIN = 2
 STEP_OUT_HP = 0.35
+GROUP_STEP_OUT_HP = 0.55
+GROUP_ATTACK_MIN_HP = 0.65
+GROUP_ATTACK_MIN_NEAR = 2
 OUT_BACK_M = 30.0
+GROUP_OUT_MAX_M = 60.0
 RANK_M, KEEP_M = 15.0, 25.0
 LINK_M, NEAR_M = 60.0, 25.0
 GRACE_S = 5.0
@@ -495,13 +500,14 @@ class LordScript:
         if not standing(lord):
             note["ph"] = "down"
             return keep, []
-        inf = [u for u in doc["units"] if int(u.get("side", 0)) == self.own and u["n"] != self.lord and standing(u)]
+        all_own = [u for u in doc["units"] if int(u.get("side", 0)) == self.own and u["n"] != self.lord and standing(u)]
+        inf = list(all_own)
         if members is not None:
             inf = [u for u in inf if u["n"] in members]
         foes = [u for u in doc["units"] if int(u.get("side", 0)) != self.own and u.get("v") is True and standing(u)]
         hp = float(lord["hp"]) if fin(lord.get("hp")) else None
         melee = lord.get("m")
-        if self.mode in ("tactic", "group") and engaged:
+        if self.mode == "group" and engaged:
             melee = True                                 # (the contact gap, module doc 'modes')
         if self.contact_t is None and any(u.get("m") is True for u in inf):
             self.contact_t = t
@@ -516,22 +522,29 @@ class LordScript:
         n_melee = sum(1 for u in near if u.get("m") is True)
         n_waver = sum(1 for u in near if u.get("w") is True)
         note.update(hp=hp, m=melee, contact=self.contact_t, n35=len(near), melee35=n_melee, waver35=n_waver)
+        step_hp = GROUP_STEP_OUT_HP if self.mode == "group" else STEP_OUT_HP
+        isolated_melee = (self.mode == "group") and (melee is True) and (len(near) == 0)
+        cmd_eff = cmd
+        if self.mode == "group" and cmd_eff is not None:
+            if (hp is None or hp < GROUP_ATTACK_MIN_HP) or len(near) < GROUP_ATTACK_MIN_NEAR:
+                cmd_eff = None
+        retreat_pool = all_own if self.mode == "group" else inf
         order = keep
         if self.out:
             note["ph"] = "out"
         elif self.step is not None:
-            order = self._stepping(lord, inf, t, note)
-        elif hp is not None and hp < STEP_OUT_HP:
-            order = self._step_out(lord, inf, t, note)
+            order = self._stepping(lord, retreat_pool, t, note)
+        elif (hp is not None and hp < step_hp) or isolated_melee:
+            order = self._step_out(lord, retreat_pool, t, note)
         elif melee is not False:
             note["ph"] = "melee" if melee is True else "melee_unread"      # hygiene: no new order in melee
             if self.mode == "t2":
                 self._keep_target(lord, rows, inf, t, note)
-            elif self.mode in ("tactic", "group"):
-                self._take_cmd(rows, cmd, note)
+            elif self.mode == "group":
+                self._take_cmd(rows, cmd_eff, note)
         else:
-            order = self._move_or_fight(lord, rows, inf, foes, post, t, note, cmd)
-        if self.mode in ("tactic", "group") and (self.step is not None or self.out):
+            order = self._move_or_fight(lord, rows, inf, foes, post, t, note, cmd_eff)
+        if self.mode == "group" and (self.step is not None or self.out):
             if cmd is not None:
                 self.drop = "step_out"
             self.target = None
@@ -562,7 +575,8 @@ class LordScript:
         back = POST_BACK_M
         # never in front of the line: at least POST_MIN_M behind the rearmost centre of the front cluster
         pf = sum(fl[n][0] for n in self.pair) / len(self.pair)
-        rear = min(fl[n][0] for n in front)
+        # In group mode, anchor Lord 10m behind Row 2 (rearmost infantry of the group), NOT between Row 1 & Row 2!
+        rear = min(fl[n][0] for n in fl) if self.mode == "group" else min(fl[n][0] for n in front)
         # the run-in (module doc): the pair's forward speed since the last decision (the same pair) or its ATTACK
         v = None
         pp = self.pair_prev
@@ -632,7 +646,7 @@ class LordScript:
 
     def _move_or_fight(self, lord, rows, inf, foes, post, t, note, cmd=None):
         keep = {"unit": self.lord, "kind": "keep"}
-        if self.mode in ("tactic", "group"):
+        if self.mode == "group":
             has = self._take_cmd(rows, cmd, note)
         elif self.mode == "post":
             has = False
@@ -674,7 +688,8 @@ class LordScript:
         if self.kind == "move" and lp is not None:
             moved = math.hypot(post[0] - lp[0], post[1] - lp[1])
             if self.mode == "group":
-                again = moved > GROUP_REORDER_M          # (mode group: the infantry frame's re-issue threshold)
+                thr_g = GROUP_ADV_REORDER_M if self.advance else GROUP_REORDER_M
+                again = moved > thr_g                    # (30m while advancing, 8m once stopped to cut order spam!)
             else:
                 again = moved > REORDER_M or ((self.advance or self.led) and moved > ADV_REORDER_M)
             if again:
@@ -691,10 +706,17 @@ class LordScript:
         cand = [u for u in inf if u["n"] not in avoid] or inf
         h = self.heading if self.heading is not None else (float(lord["b"]) if fin(lord.get("b")) else 0.0)
         fx, fz = fwd(h)
+        lx, lz = float(lord["x"]), float(lord["z"])
         if cand:
             u = min(cand, key=lambda v: dist(v, lord))
-            return float(u["x"]) - OUT_BACK_M * fx, float(u["z"]) - OUT_BACK_M * fz, h, u["n"]
-        return float(lord["x"]) - 2 * OUT_BACK_M * fx, float(lord["z"]) - 2 * OUT_BACK_M * fz, h, None
+            ox, oz = float(u["x"]) - OUT_BACK_M * fx, float(u["z"]) - OUT_BACK_M * fz
+            if self.mode == "group":
+                d_out = math.hypot(ox - lx, oz - lz)
+                if d_out > GROUP_OUT_MAX_M:
+                    scale = GROUP_OUT_MAX_M / d_out
+                    ox, oz = lx + (ox - lx) * scale, lz + (oz - lz) * scale
+            return ox, oz, h, u["n"]
+        return lx - 2 * OUT_BACK_M * fx, lz - 2 * OUT_BACK_M * fz, h, None
 
     def _step_out(self, lord, inf, t, note):
         note["ph"] = "step_out"

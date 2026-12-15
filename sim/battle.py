@@ -757,6 +757,11 @@ def step(st, orders, params=None, dt=None):
     # swordsmen in contact with it)
     free = ~engaged | u["melee_fire"] if "melee_fire" in u else ~engaged
     ready = standing & free & (u["a"] > 0) & (u["range"] > 0) & still & (~sk_run | u["fire_move"])
+    hf = getattr(orders, "hold_fire", None)
+    if hf is not None:
+        ready = ready & ~hf
+        if "aim_tgt" in u:
+            u["aim_tgt"] = torch.where(hf, torch.full_like(u["aim_tgt"], -1), u["aim_tgt"])
     art_on = artillery.on(params)
     if art_on:
         # an artillery unit fires while one of its guns has its crew (artillery.guns; sim/config/sim.json artillery)

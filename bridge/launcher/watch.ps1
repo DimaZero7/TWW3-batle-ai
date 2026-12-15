@@ -31,14 +31,14 @@
 #                                          bridge/config/memreader.json; with -NoBuild the build must be a no-draw one,
 #                                          and a no-draw build without -NoDraw is refused)
 param(
-    [ValidateSet(1, 3, 10, 20)][int]$Speed = 1,
+    [ValidateSet(1, 3, 4, 10, 20)][int]$Speed = 1,
     [int]$DecideMs = 1000,
     [int]$TimeoutModelSeconds = 600,
     [ValidateSet('', 'game', 'off')][string]$Skirmish = '',
     [int]$LingerSeconds = 30,
-    [ValidateSet('', 'ultra', 'ultrafull', 'low')][string]$Graphics = '',
+    [ValidateSet('', 'ultra', 'ultrafull', 'low', 'lowfull')][string]$Graphics = '',
     [string]$Strategist = '',
-    [ValidateSet('hold', 'destroy')][string]$StrategistTask = 'hold',
+    [ValidateSet('auto', 'hold', 'destroy')][string]$StrategistTask = 'auto',
     [switch]$Chain,
     [string]$ChainOp = 'formula',
     [string]$ChainTactic = 'formula',
@@ -52,7 +52,14 @@ param(
     [switch]$NoStepLock,
     # the lord line's lane instrument (bridge/companion/lord_script.py): 'T' only by this parameter - an inherited
     # BAI_LORD_SCRIPT of the caller's shell never reaches the companion
-    [ValidateSet('', 'T')][string]$LordScript = ''
+    [ValidateSet('', 'T')][string]$LordScript = '',
+    # Stage-4 group flags (avoid falling back to legacy 1-group mode if caller's shell lacks BAI_* env vars)
+    [ValidateSet('', 'group', 't2')][string]$LordMode = '',
+    [switch]$RangedGroup,
+    [switch]$EscortGroup,
+    [switch]$ChaseOn,
+    # Battle AI tactical difficulty: 1 = Normal (default), 2 = Hard, 3 = Very Hard AI brains + fair stats (--fair-vh build)
+    [ValidateSet(1, 2, 3)][int]$BattleDifficulty = 1
 )
 $ErrorActionPreference = 'Stop'
 $Target = 'nn-arena'
@@ -123,8 +130,14 @@ Write-Output ("Build {0}: arena {1}, speed x{2}, a decision every {3} ms, lock-s
 
 $stamp = Get-Date -Format 'yyyyMMdd-HHmmss'
 $logRel = "build/$Target/companion/$stamp.jsonl"
+$isStage4 = $Chain -and (($ChainOp -match 'o2_positional') -or ($ChainTactic -match 's4_'))
+$effLordMode = if ($LordMode) { $LordMode } elseif ($env:BAI_LORD_MODE) { $env:BAI_LORD_MODE } elseif ($isStage4 -and $LordScript -eq 'T') { 'group' } else { '' }
+$effRanged = if ($RangedGroup) { '1' } elseif ($env:BAI_RANGED_GROUP) { $env:BAI_RANGED_GROUP } elseif ($isStage4) { '1' } else { '' }
+$effEscort = if ($EscortGroup) { '1' } elseif ($env:BAI_ESCORT_GROUP) { $env:BAI_ESCORT_GROUP } elseif ($isStage4) { '1' } else { '' }
+$effChase = if ($ChaseOn) { '1' } elseif ($env:BAI_CHASE_ON) { $env:BAI_CHASE_ON } elseif ($ChainTactic -match 'tp1|cb\d+|rl_p\d+|cf_v\d+') { '1' } else { '' }
+Write-Output ("Groups config: lord_script={0} lord_mode={1} ranged={2} escort={3} chase_on={4}" -f $LordScript, $effLordMode, $effRanged, $effEscort, $effChase)
 $dockerArgs = "run --rm --init --name $container -v `"${repo}:/repo`" -v `"${game}:/game`" -w /repo -e PYTHONPATH=/repo " +
-    "-e PYTHONUNBUFFERED=1 -e BAI_TICK_MS=$env:BAI_TICK_MS -e BAI_OP_SCRIPT=$env:BAI_OP_SCRIPT -e BAI_LORD_SCRIPT=$LordScript -e BAI_LORD_PRESS=$env:BAI_LORD_PRESS -e BAI_READY_TOKEN=$stamp snake-ai-trainer python -m bridge.companion --game /game --log /repo/$logRel --threads $PyThreads"
+    "-e PYTHONUNBUFFERED=1 -e BAI_TICK_MS=$env:BAI_TICK_MS -e BAI_OP_SCRIPT=$env:BAI_OP_SCRIPT -e BAI_LORD_SCRIPT=$LordScript -e BAI_LORD_MODE=$effLordMode -e BAI_LORD_PRESS=$env:BAI_LORD_PRESS -e BAI_RANGED_GROUP=$effRanged -e BAI_ESCORT_GROUP=$effEscort -e BAI_CHASE_ON=$effChase -e BAI_READY_TOKEN=$stamp snake-ai-trainer python -m bridge.companion --game /game --log /repo/$logRel --threads $PyThreads"
 if ($Chain) {
     $dockerArgs += ' --chain --chain-op ' + ($ChainOp -replace '\\', '/') + ' --chain-tactic ' + ($ChainTactic -replace '\\', '/')
     if ($ChainGreedy) { $dockerArgs += ' --chain-greedy' }
@@ -153,6 +166,7 @@ try {
     if (-not (Wait-CompanionReady $ready $stamp $ReadySeconds $companion)) { throw ("The companion wrote no readiness mark for this run within {0} s: the game is not started" -f $ReadySeconds) }
     $graphicsArgs = @{}
     if ($Graphics) { $graphicsArgs['Graphics'] = $Graphics }
+    if ($BattleDifficulty -ne 1) { $graphicsArgs['BattleDifficulty'] = $BattleDifficulty }
     & (Join-Path $PSScriptRoot 'launch.ps1') -Target $Target -LingerSeconds $LingerSeconds @graphicsArgs
     $code = $LASTEXITCODE
 } finally {

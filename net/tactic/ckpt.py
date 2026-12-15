@@ -89,6 +89,10 @@ def _restore_v2(ck, path, device):
                          f"has {width} and {cols}")
     net = HD.TacticNet2(card=False).to(device)
     net.load_state_dict(ck["net"])
+    net.contextual_open = bool(ck.get("contextual_open", False))
+    net.lord_rescue_open = bool(ck.get("lord_rescue_open", False))
+    net.pos_reposition_open = bool(ck.get("pos_reposition_open", False))
+    net.shooter_screen_open = bool(ck.get("shooter_screen_open", False))
     for p in net.frozen():
         p.requires_grad_(False)
     return net, None, ck
@@ -119,6 +123,10 @@ def _restore_v3(ck, path, device):
                          f"columns {ck.get('side_cols')}; this code has {width}, {cols}, {_side_cols()}")
     net = HD.TacticNet3(card=False).to(device)
     net.load_state_dict(ck["net"])
+    net.contextual_open = bool(ck.get("contextual_open", False))
+    net.lord_rescue_open = bool(ck.get("lord_rescue_open", False))
+    net.pos_reposition_open = bool(ck.get("pos_reposition_open", False))
+    net.shooter_screen_open = bool(ck.get("shooter_screen_open", False))
     for p in net.frozen():
         p.requires_grad_(False)
     return net, None, ck

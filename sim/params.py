@@ -378,6 +378,10 @@ def artillery_static(units, sim, effects_index, key):
            "m_g": 9.81, "exp_m": 0.0, "rd": False, "cat_art": False, "p_fire": False, "ex_fire": False,
            "p_spell": False, "ex_spell": False, "lob_el": 0.0, "land_w": 0.0}
     rd = is_round(u, sim)
+    if m and (m.get("bonus_v_large") or 0):
+        # Populate missile bonus_v_large for ALL missile units (e.g. Huntsmen +8, Warp Lightning Cannon +70);
+        # units with bonus_v_large == 0 keep exact 0.0 (bit-for-bit invariant).
+        out["m_bvl"] = float(m.get("bonus_v_large") or 0.0)
     if not (sim.get("artillery") or {}).get("on") or not (eng.get("n") or rd):
         return out
     if rd:

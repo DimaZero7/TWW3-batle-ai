@@ -1,4 +1,4 @@
-# Installs a built pack, starts WH3 on its scenario, waits for the result and
+﻿# Installs a built pack, starts WH3 on its scenario, waits for the result and
 # cleans up. Build first: python -m bridge.build <target>
 #
 #   powershell -NoProfile -ExecutionPolicy Bypass -File bridge/launcher/launch.ps1 -Target nn-arena
@@ -42,7 +42,7 @@ param(
     # sees the end of the battle; then the usual cleanup (bridge/launcher/watch.ps1 uses it).
     [int]$LingerSeconds = 0,
     # A graphics preset for this run only (bridge/launcher/preferences.ps1); empty: the user's own.
-    [ValidateSet('', 'ultra', 'ultrafull', 'low')][string]$Graphics = '',
+    [ValidateSet('', 'ultra', 'ultrafull', 'low', 'lowfull')][string]$Graphics = '',
     # The engine's step for this run (ms a tick): the console command set_model_tick_time_ms on the game's command
     # line (reverse/notes/tick_step.md; the retail game accepts it, probe of 14.11); 0 - off, the engine chooses
     # (100 ms, 200 above 5000 men). -TickPlacement 'first' puts it before game_startup_mode, 'last' after the mod list.
@@ -53,7 +53,10 @@ param(
     # build/<target>); -ShowPlan: print the launch's names and paths, touch nothing.
     [ValidateRange(0, 3)][int]$Slot = 0,
     [string]$BuildDir = '',
-    [switch]$ShowPlan
+    [switch]$ShowPlan,
+    # Battle AI tactical difficulty: 1 = Normal (default, standard for all training/evals),
+    # 2 = Hard, 3 = Very Hard AI brains with battle_ai_stats_modifier = 1 (requires --fair-vh build so player morale penalty is 0).
+    [ValidateSet(1, 2, 3)][int]$BattleDifficulty = 1
 )
 $ErrorActionPreference = 'Stop'
 if (-not $Graphics -and $env:BAI_GRAPHICS) { $Graphics = $env:BAI_GRAPHICS }
@@ -301,7 +304,10 @@ if ((Get-FileHash -LiteralPath $installedPack).Hash.ToLowerInvariant() -ne $mani
 [IO.File]::WriteAllText($modList, $modText, [Text.UTF8Encoding]::new($false))
 
 # Fair difficulty. A backup left by an interrupted run is the user's file: put it back first.
-$fairDifficulty = 1
+$fairDifficulty = $BattleDifficulty
+if ($fairDifficulty -ge 2 -and $Target -in @('nn-arena', 'human') -and -not $manifest.fair_vh) {
+    throw "BattleDifficulty $fairDifficulty requires a --fair-vh build (zeroes the hidden -2/-4 player morale penalty in _kv_morale_tables)."
+}
 if ($Slot -gt 0) {
     # the session of slots: the first in backs up and writes Normal + the graphics; later ones joined with the same
     if ($session.first) {
@@ -311,19 +317,20 @@ if ($Slot -gt 0) {
     } else { $userDifficulty = $session.user_difficulty }
     Write-Output ("Slot {0}: {1} of the session of slots (Normal, graphics '{2}'; the last slot out restores the user's preferences)" -f $Slot, $(if ($session.first) { 'first' } else { 'joined' }), $Graphics)
 } else {
-$left = Restore-SinglePreferences $prefs $prefsBackup @{battle_difficulty = $fairDifficulty}
+$left = Restore-SinglePreferences $prefs $prefsBackup @{battle_difficulty = $fairDifficulty; battle_ai_stats_modifier = 1}
 if ($left.conflict) { throw ('Not starting: ' + $left.conflict) }
 $latin = [Text.Encoding]::GetEncoding(28591)
 $prefsText = $latin.GetString([IO.File]::ReadAllBytes($prefs))
 if ($prefsText -notmatch 'battle_difficulty (\d+);') { throw "battle_difficulty not found in $prefs" }
 $userDifficulty = [int]$Matches[1]
-$prefValues = [ordered]@{battle_difficulty = $fairDifficulty}
+$prefValues = [ordered]@{battle_difficulty = $fairDifficulty; battle_ai_stats_modifier = 1}
 if ($Graphics) { foreach ($key in $GraphicsPresets[$Graphics].Keys) { $prefValues[$key] = $GraphicsPresets[$Graphics][$key] } }
 $normalText = Set-PreferenceValues -Text $prefsText -Values $prefValues      # (a missing key throws before any change)
 $prefsBytes = Backup-SinglePreferences $prefs $prefsBackup
 if ($latin.GetString($prefsBytes) -cne $prefsText) { throw "$prefs changed while it was read: the backup kept, not starting" }
 Set-SingleNormal $prefs $prefsBackup $latin.GetBytes($normalText)
-Write-Output ("Battle difficulty for this run: {0} (normal); the user's {1} is restored afterwards" -f $fairDifficulty, $userDifficulty)
+$diffName = if ($fairDifficulty -eq 3) { 'very_hard, fair stats (ai_stats_modifier=1, fair_vh morale=0)' } elseif ($fairDifficulty -eq 2) { 'hard, fair stats (ai_stats_modifier=1, fair_vh morale=0)' } else { 'normal' }
+Write-Output ("Battle difficulty for this run: {0} ({1}); the user's {2} is restored afterwards" -f $fairDifficulty, $diffName, $userDifficulty)
 if ($Graphics) { Write-Output ("Graphics for this run: {0}; the user's are restored afterwards" -f $Graphics) }
 }
 

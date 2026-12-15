@@ -185,7 +185,14 @@ def check(raw, parcel, field=None, groups_of_battle=True, near_rule=True):
         m = (parcel.mine & alive).float()
         k = m.sum(1).clamp(min=1)
         gx, gz = (x * m).sum(1) / k, (z * m).sum(1) / k
-        far_g = (torch.sqrt((gx - parcel.cx) ** 2 + (gz - parcel.cz) ** 2) > size / 2) & (m > 0).any(1)
+        if field is not None:
+            # Routing units keep running past the playable field border toward map exit (sim/movement.py),
+            # where no legal zone can sit; measure near_rule from the group's centroid clamped into the field.
+            ls_g, lf_g = Z.local(gx, gz, fx, fz, fb)
+            ls_g = torch.maximum(torch.minimum(ls_g, ff / 2), -ff / 2)
+            lf_g = torch.maximum(torch.minimum(lf_g, fd / 2), -fd / 2)
+            gx, gz = Z.world(ls_g, lf_g, fx, fz, fb)
+        far_g = (torch.sqrt((gx - parcel.cx) ** 2 + (gz - parcel.cz) ** 2) > size / 2 + 1e-3) & (m > 0).any(1)
     n_l = n.tolist()
     flags = torch.stack([(n < 1) | (n > max_group), bad_mine.any(1), bad_target.any(1), ~ok_conn, loose,
                          twice.any(1), outside, far_g], 1)
