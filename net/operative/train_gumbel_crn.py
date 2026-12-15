@@ -126,6 +126,9 @@ def run_packed_crn_pack(
     raw_t = roll.last_raw
     inp = OIN.build(raw_t, roll.card, roll.side_t, roll.axes, roll.groups, roll.cmd_t,
                     bounds=roll.st.bounds, K=roll.K)
+    if roll.rel_backbone is not None:
+        inp["rel_h"] = roll.rel_backbone(raw_t, roll.card, roll.side_t, axes=roll.axes, bounds=roll.st.bounds)["h"]
+        inp["rel_mix"] = float(roll.rel_mix)
     ctx = ONN.ctx_of(inp, raw_t, roll.axes, roll.groups)
     g_ord = HR.cyclic_g_order(roll.op_step_idx, roll.G)
     enc_all = op_net.enc(inp)
@@ -166,6 +169,8 @@ def run_packed_crn_pack(
             "gres": gres,
             "raw_b": raw_t[b],
             "card_b": roll.card[b],
+            "side_b": roll.side_t[b],
+            "bounds": roll.st.bounds,
             "econ_b": econ_fork[b],
             "phi_b": phi_fork[b],
             "done_b": trk.frozen[b],
@@ -189,6 +194,9 @@ def run_packed_crn_pack(
         did_fork[0] = True
         inp_f = OIN.build(rw, r_obj.card, r_obj.side_t, r_obj.axes, r_obj.groups, r_obj.cmd_t,
                           bounds=r_obj.st.bounds, K=r_obj.K)
+        if r_obj.rel_backbone is not None:
+            inp_f["rel_h"] = r_obj.rel_backbone(rw, r_obj.card, r_obj.side_t, axes=r_obj.axes, bounds=r_obj.st.bounds)["h"]
+            inp_f["rel_mix"] = float(r_obj.rel_mix)
         ctx_f = ONN.ctx_of(inp_f, rw, r_obj.axes, r_obj.groups)
         go = HR.cyclic_g_order(r_obj.op_step_idx, r_obj.G)
         r_obj.op_step_idx += 1
@@ -214,6 +222,9 @@ def run_packed_crn_pack(
     raw_end = r_br.last_raw
     inp_end = OIN.build(raw_end, r_br.card, r_br.side_t, r_br.axes, r_br.groups, r_br.cmd_t,
                         bounds=r_br.st.bounds, K=r_br.K)
+    if r_br.rel_backbone is not None:
+        inp_end["rel_h"] = r_br.rel_backbone(raw_end, r_br.card, r_br.side_t, axes=r_br.axes, bounds=r_br.st.bounds)["h"]
+        inp_end["rel_mix"] = float(r_br.rel_mix)
     econ_end = RV.extract_economy_features(r_br.st, r_br.st_root, r_br.sec, card=r_br.card)
     enc_end = op_net.enc(inp_end)
     v_out = v_rem(enc_end["summary"], econ_end, done=t_br.frozen)
@@ -242,6 +253,8 @@ def run_packed_crn_pack(
             "g_order": g_ord,
             "raw_b": meta["raw_b"],
             "card_b": meta["card_b"],
+            "side_b": meta["side_b"],
+            "bounds": meta["bounds"],
             "econ_b": meta["econ_b"],
             "phi_b": meta["phi_b"],
             "done_b": meta["done_b"],
@@ -270,6 +283,9 @@ def eval_val_fixed_batch(
     horizon_s: int = 900,
     opponents: Sequence[str] = ("ai_train", "human_train", "nearest", "flank_hunter"),
     seed: int = 88000,
+    rel_backbone: Optional[Any] = None,
+    rel_mix: float = 0.0,
+    widen_shooter_lord_targets: bool = True,
 ) -> Dict[str, Any]:
     """Run a fixed-batch (`B = sim_batch_size`) val check reusing the compiled `sim_step` (0 recompiles!)."""
     by_map: Dict[str, List[Dict[str, Any]]] = {}
@@ -282,13 +298,20 @@ def eval_val_fixed_batch(
         destroy_prob=-1.0, enemy_scripts_pool=opponents,
         strat_pool=ents, pad_per_side=20, explicit_order=True, fixed_destroy=None,
     )
-    roll = HS.HybridRollout(spec, op_net.eval(), tac_net, P, dev, greedy_op=True, greedy_tac=True)
+    roll = HS.HybridRollout(
+        spec, op_net.eval(), tac_net, P, dev, greedy_op=True, greedy_tac=True,
+        widen_shooter_lord_targets=widen_shooter_lord_targets,
+        rel_backbone=rel_backbone, rel_mix=rel_mix,
+    )
     parcel_errors = 0
 
     def _chk_op(r_obj: HS.HybridRollout, rw: torch.Tensor, de: torch.Tensor) -> bool:
         nonlocal parcel_errors
         inp = OIN.build(rw, r_obj.card, r_obj.side_t, r_obj.axes, r_obj.groups, r_obj.cmd_t,
                         bounds=r_obj.st.bounds, K=r_obj.K)
+        if r_obj.rel_backbone is not None:
+            inp["rel_h"] = r_obj.rel_backbone(rw, r_obj.card, r_obj.side_t, axes=r_obj.axes, bounds=r_obj.st.bounds)["h"]
+            inp["rel_mix"] = float(r_obj.rel_mix)
         ctx = ONN.ctx_of(inp, rw, r_obj.axes, r_obj.groups)
         go = HR.cyclic_g_order(r_obj.op_step_idx, r_obj.G)
         r_obj.op_step_idx += 1
@@ -1177,16 +1200,25 @@ def generate_gumbel_branches_b1(
                     temp_low=cfg.temp_low, temp_high=cfg.temp_high, hot_weight=cfg.hot_weight,
                 )
                 tr_s = gumbel_sample_index(q_tr, gen=gen)
+                # Q01.6: recompute dependent heads (`cell`, `verb`, `pace`) with actual `turn_emb(tr_s)` when turn changed.
+                info_tr = (
+                    info_t
+                    if tr_s == int(info_t["turn_idx"])
+                    else _compute_group_conditional_logits_b1(
+                        enc1, inp1, ctx1, op_net.heads, o0, g,
+                        verbs_open=verbs_open, target_override=tt_s, turn_override=tr_s,
+                    )
+                )
                 q_cl = temperature_mixture_probs(
-                    info_t["cell_logits"],
+                    info_tr["cell_logits"],
                     temp_low=cfg.temp_low, temp_high=cfg.temp_high, hot_weight=cfg.hot_weight,
                     top_k=cfg.top_k_cell,
                 )
                 cl_s = gumbel_sample_index(q_cl, gen=gen)
-                vb_s = int(info_t["verb_logits"].argmax().item())
-                if cfg.allow_verb_flip and int((info_t["verb_logits"] > ONN.NEG * 0.5).sum().item()) > 1:
+                vb_s = int(info_tr["verb_logits"].argmax().item())
+                if cfg.allow_verb_flip and int((info_tr["verb_logits"] > ONN.NEG * 0.5).sum().item()) > 1:
                     q_vb = temperature_mixture_probs(
-                        info_t["verb_logits"],
+                        info_tr["verb_logits"],
                         temp_low=cfg.temp_low, temp_high=cfg.temp_high, hot_weight=cfg.hot_weight,
                     )
                     vb_s = gumbel_sample_index(q_vb, gen=gen)
@@ -1194,6 +1226,7 @@ def generate_gumbel_branches_b1(
                 cand["turn"][0, g] = tr_s
                 cand["cell"][0, g] = cl_s
                 cand["verb"][0, g] = vb_s
+                cand["pace"][0, g] = info_tr["pace_idx"]
                 any_cell_sampled = True
                 if cl_s != int(act0["cell"][0, g]):
                     pre_cell_changed = True
@@ -1322,6 +1355,8 @@ def listwise_awr_update(
     grad_clip: float = 1.0,
     verbs_open: Sequence[str] = HR.HYBRID_VERBS_OPEN,
     max_changes: int = HR.HYBRID_MAX_CHANGES,
+    ref_rel_backbone: Optional[Any] = None,
+    ref_rel_mix: float = 0.0,
 ) -> Dict[str, Any]:
     """Listwise AWR across ALL K branches per snapshot with exact per-head `KL <= kl_cap_per_head`.
 
@@ -1340,11 +1375,26 @@ def listwise_awr_update(
             act_k = bg["act_k"]
             K = act_k["keep"].shape[0]
             inpK, ctxK = _expand_inp_ctx(inp1, ctx1, K)
-            enc_ref1 = ref_net.enc(inp1)
+            inp_ref1 = {k: v for k, v in inp1.items() if k not in ("rel_h", "rel_mix")}
+            if ref_rel_backbone is not None:
+                if "raw_b" in bg and "card_b" in bg and "side_b" in bg:
+                    inp_ref1["rel_h"] = ref_rel_backbone(
+                        bg["raw_b"].unsqueeze(0),
+                        bg["card_b"].unsqueeze(0),
+                        bg["side_b"].unsqueeze(0),
+                        axes=ctx1.axes,
+                        bounds=bg.get("bounds"),
+                    )["h"]
+                    inp_ref1["rel_mix"] = float(ref_rel_mix)
+                elif "rel_h" in inp1:
+                    inp_ref1["rel_h"] = inp1["rel_h"]
+                    inp_ref1["rel_mix"] = float(ref_rel_mix)
+            enc_ref1 = ref_net.enc(inp_ref1)
             idx0 = torch.zeros((K,), dtype=torch.long, device=ctx1.raw.device)
             enc_refK = {k: (v[idx0] if torch.is_tensor(v) else v) for k, v in enc_ref1.items()}
+            inp_refK = {k: (v[idx0] if torch.is_tensor(v) else v) for k, v in inp_ref1.items()}
             o_ref = ONN.choose(
-                enc_refK, inpK, ctxK, ref_net.heads, act=act_k, greedy=True,
+                enc_refK, inp_refK, ctxK, ref_net.heads, act=act_k, greedy=True,
                 verbs_open=verbs_open, max_changes=max_changes, g_order=bg.get("g_order"),
                 collect_kl=True,
             )
@@ -1646,8 +1696,12 @@ def run_staged_training(args: argparse.Namespace) -> Dict[str, Any]:
         torch.set_num_threads(1)
 
     P = OP_T.load_params()
-    op_net = OC.restore(args.init, dev)[0]
-    ref_net = OC.restore(args.ref or args.init, dev)[0].eval()
+    op_bun = OC.restore_bundle(args.init, dev)
+    op_net = op_bun["net"]
+    rel_bb, rel_mix, widen_sh = op_bun["rel_backbone"], op_bun["rel_mix"], op_bun["widen_shooter_lord_targets"]
+    ref_bun = OC.restore_bundle(args.ref or args.init, dev)
+    ref_net = ref_bun["net"].eval()
+    ref_rel_bb, ref_rel_mix = ref_bun["rel_backbone"], ref_bun["rel_mix"]
     for p in ref_net.parameters():
         p.requires_grad_(False)
     _freeze_card_backbone(op_net)
@@ -1707,6 +1761,15 @@ def run_staged_training(args: argparse.Namespace) -> Dict[str, Any]:
     val_reserve_s = 240.0 if (budget_s > 0.0 and int(getattr(args, "val_every", 0)) > 0) else 0.0
     stopped_by_budget = False
 
+    def _extra_payload() -> Dict[str, Any]:
+        ex: Dict[str, Any] = {
+            "rel_mix": float(rel_mix),
+            "widen_shooter_lord_targets": bool(widen_sh),
+        }
+        if rel_bb is not None:
+            ex["rel_backbone"] = {k: v.detach().cpu() for k, v in rel_bb.state_dict().items()}
+        return ex
+
     def _save_atomic_snapshot() -> Dict[str, Any]:
         atomic_torch_save(
             {
@@ -1716,6 +1779,7 @@ def run_staged_training(args: argparse.Namespace) -> Dict[str, Any]:
                 "args": vars(args),
                 "best_val": best_val,
                 "history": history,
+                **_extra_payload(),
             },
             out_dir / "gumbel_crn_ckpt.pt",
         )
@@ -1745,7 +1809,10 @@ def run_staged_training(args: argparse.Namespace) -> Dict[str, Any]:
             destroy_prob=-1.0, enemy_scripts_pool=opp_pool,
             strat_pool=train_pool, stage_split="train", pad_per_side=20,
         )
-        roll = HS.HybridRollout(spec, op_net.eval(), tac_net, P, dev, greedy_op=True, greedy_tac=True)
+        roll = HS.HybridRollout(
+            spec, op_net.eval(), tac_net, P, dev, greedy_op=True, greedy_tac=True,
+            widen_shooter_lord_targets=widen_sh, rel_backbone=rel_bb, rel_mix=rel_mix,
+        )
         trk = RV.CampaignTracker(roll)
 
         for _ in range(int(args.snap_sec)):
@@ -1834,6 +1901,7 @@ def run_staged_training(args: argparse.Namespace) -> Dict[str, Any]:
                 op_net, ref_net, opt_pi, branch_groups,
                 tau_awr=args.tau_awr, beta_kl=args.beta_kl,
                 kl_cap_per_head=args.kl_cap, epochs=args.awr_epochs,
+                ref_rel_backbone=ref_rel_bb, ref_rel_mix=ref_rel_mix,
             )
 
         rd_info = {
@@ -1858,6 +1926,7 @@ def run_staged_training(args: argparse.Namespace) -> Dict[str, Any]:
                 op_net, tac_net, P, val_pool, dev, sim_step,
                 sim_batch_size=B_sim, horizon_s=int(getattr(args, "val_horizon_s", 900)),
                 opponents=opp_pool, seed=88000,
+                rel_backbone=rel_bb, rel_mix=rel_mix, widen_shooter_lord_targets=widen_sh,
             )
             sc_v = float(ev["score"])
             pe_v = int(ev["parcel_errors"])
@@ -1868,7 +1937,7 @@ def run_staged_training(args: argparse.Namespace) -> Dict[str, Any]:
                 best_val = {"score": round(sc_v, 4), "parcel_errors": pe_v, "max_head_kl": round(mkl_v, 5), "round": rd}
                 best_op_state = {k: v.detach().clone() for k, v in op_net.state_dict().items()}
                 atomic_torch_save(
-                    {"op_net": best_op_state, "v_rem": v_rem.state_dict(), "coord": coord.state_dict(), "val": best_val},
+                    {"op_net": best_op_state, "v_rem": v_rem.state_dict(), "coord": coord.state_dict(), "val": best_val, **_extra_payload()},
                     out_dir / "best_val_ckpt.pt",
                 )
             elif pe_v > 0 or (best_val["round"] >= 0 and sc_v < best_val["score"] - 0.025):
@@ -1887,12 +1956,13 @@ def run_staged_training(args: argparse.Namespace) -> Dict[str, Any]:
             op_net, tac_net, P, val_pool, dev, sim_step,
             sim_batch_size=B_sim, horizon_s=int(getattr(args, "val_horizon_s", 900)),
             opponents=opp_pool, seed=88000,
+            rel_backbone=rel_bb, rel_mix=rel_mix, widen_shooter_lord_targets=widen_sh,
         )
         mkl_v = float((history[-1].get("policy") or {}).get("final_max_head_kl", 0.0))
         best_val = {"score": ev["score"], "parcel_errors": ev["parcel_errors"], "max_head_kl": round(mkl_v, 5), "round": history[-1]["round"]}
         if ev["parcel_errors"] == 0 and mkl_v <= float(args.kl_cap) + 1e-6:
             atomic_torch_save(
-                {"op_net": op_net.state_dict(), "v_rem": v_rem.state_dict(), "coord": coord.state_dict(), "val": best_val},
+                {"op_net": op_net.state_dict(), "v_rem": v_rem.state_dict(), "coord": coord.state_dict(), "val": best_val, **_extra_payload()},
                 out_dir / "best_val_ckpt.pt",
             )
 

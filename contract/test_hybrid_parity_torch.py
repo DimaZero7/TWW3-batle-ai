@@ -196,6 +196,62 @@ def test_hybrid_tactic_engine_and_group_combat_sim_bridge_parity():
     assert torch.allclose(eng_s.tac.cz, eng_b.tac.cz, atol=1e-2)
 
 
+def test_operative_restore_bundle_loop_trainer_parity(tmp_path, monkeypatch):
+    """Q01.2: OC.restore_bundle matches bridge loop.load_chain 1:1 for both champion (rel_bb+widen=False)
+    and legacy (rel_bb=None+widen=True) checkpoints, preserving OC.restore backward compatibility."""
+    from bridge.companion import loop as bridge_loop
+    from net.operative import ckpt as OC
+    from net.operative import train_hybrid_ppo as OP_T
+    from net.tactic import ckpt as TC
+    from net.tactic import decide as DC
+
+    op_net, tac_net, rel_bb = _fresh_hybrid_nets(29)
+    if not DC.CARD_CKPT.exists():
+        tmp_c8 = tmp_path / "card8.pt"
+        torch.save(
+            {
+                "analysis": op_net.enc.analysis.state_dict(),
+                "squeeze": op_net.enc.squeeze.state_dict(),
+            },
+            tmp_c8,
+        )
+        monkeypatch.setattr(DC, "CARD_CKPT", tmp_c8)
+    tac_p = tmp_path / "tac_v3.pt"
+    TC.save_v3(tac_p, tac_net, None, [])
+
+    # 1) Champion-style checkpoint: rel_backbone present, rel_mix=0.0, widen_shooter_lord_targets=False
+    champ_p = tmp_path / "op_champ.pt"
+    critic = ONN.OperativeCritic()
+    OP_T.save_hybrid_ckpt(
+        champ_p, op_net, critic, {}, 1, {"phase": "test"},
+        rel_backbone=rel_bb, rel_mix=0.0, widen_shooter_lord_targets=False,
+    )
+    bun_c = OC.restore_bundle(str(champ_p), "cpu")
+    net_old, crit_old, ck_old = OC.restore(str(champ_p), "cpu")
+    assert bun_c["rel_backbone"] is not None
+    assert not any(p.requires_grad for p in bun_c["rel_backbone"].parameters())
+    assert bun_c["rel_mix"] == 0.0
+    assert bun_c["widen_shooter_lord_targets"] is False
+    for k, v in net_old.state_dict().items():
+        assert torch.equal(v, bun_c["net"].state_dict()[k])
+    for k, v in crit_old.state_dict().items():
+        assert torch.equal(v, bun_c["critic"].state_dict()[k])
+    assert ck_old["kind"] == OC.KIND
+
+    hc_c, _ = bridge_loop.load_chain(op=str(champ_p), tactic=str(tac_p), greedy=True, task="destroy", device="cpu")
+    assert hc_c.rel_backbone is not None and hc_c.rel_mix == 0.0 and hc_c.widen_shooter_lord_targets is False
+    for k, v in bun_c["rel_backbone"].state_dict().items():
+        assert torch.equal(v, hc_c.rel_backbone.state_dict()[k])
+
+    # 2) Legacy checkpoint without rel_backbone / widen_shooter_lord_targets: rel_bb=None, rel_mix=0.0, widen=True
+    leg_p = tmp_path / "op_legacy.pt"
+    torch.save({"kind": OC.KIND, "groups": 40, "net": op_net.state_dict(), "critic": critic.state_dict(), "opt": {}, "updates": 1}, leg_p)
+    bun_l = OC.restore_bundle(str(leg_p), "cpu")
+    assert bun_l["rel_backbone"] is None and bun_l["rel_mix"] == 0.0 and bun_l["widen_shooter_lord_targets"] is True
+    hc_l, _ = bridge_loop.load_chain(op=str(leg_p), tactic=str(tac_p), greedy=True, task="destroy", device="cpu")
+    assert hc_l.rel_backbone is None and hc_l.rel_mix == 0.0 and hc_l.widen_shooter_lord_targets is True
+
+
 def test_hybrid_chain_hygiene_and_sim_live_mask_contract(tmp_path, monkeypatch):
     """Q06.1 (6/6) + Q06.3: HybridChain out=True, lords=park, lag-free clocks, log_extra -> sim_live_mask,
     BAI_LORD_SCRIPT warning (without wiring LordScript), units.setup.st.u sync, and sim_live_gate NaN check."""

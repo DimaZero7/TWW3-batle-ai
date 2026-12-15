@@ -379,6 +379,12 @@ def play_tactic_batch(
     blob_pen: float = 0.0,
     early_lord_pen: float = 0.20,
     fair_timeout: bool = False,
+    rel_backbone: Optional[Any] = None,
+    rel_mix: float = 0.0,
+    widen_shooter_lord_targets: bool = True,
+    sp_rel_backbone: Optional[Any] = None,
+    sp_rel_mix: float = 0.0,
+    sp_widen_shooter_lord_targets: bool = True,
 ) -> Tuple[Optional[Dict[str, Any]], Dict[str, Any]]:
     """Run B full battles to completion (`horizon_s`) recording Tactic transitions at every 5s tick."""
     st = batch_spec["st"]
@@ -401,7 +407,10 @@ def play_tactic_batch(
     own_mask = st.u["side"] == 1
     en_mask = st.u["side"] == 2
 
-    engine = HR.HybridTacticEngine(B, N, G, device, tac_net, greedy=greedy_tac, nav_list=nav_list, own_side=1)
+    engine = HR.HybridTacticEngine(
+        B, N, G, device, tac_net, greedy=greedy_tac, nav_list=nav_list, own_side=1,
+        widen_shooter_lord_targets=widen_shooter_lord_targets,
+    )
     rec_player = RecordingNetPlayer(tac_net, v_head, greedy=greedy_tac, record=record)
     rec_player.tac_bi = engine.tac.bi
     engine.player = rec_player
@@ -435,6 +444,7 @@ def play_tactic_batch(
         cmd2_t = HR.command_vec(~destroy, device)
         engine_en = HR.HybridTacticEngine(
             B, N, G, device, sp_tac_net or tac_net, greedy=True, nav_list=nav_list, own_side=2,
+            widen_shooter_lord_targets=sp_widen_shooter_lord_targets,
         )
         setup_en = SimpleNamespace(
             st=st, P=P, device=device, own=en_mask,
@@ -537,6 +547,9 @@ def play_tactic_batch(
                 cmd_t = HR.command_vec(destroy, device)
             groups.drop_dead(raw_t)
             inp = OIN.build(raw_t, card, side_t, axes, groups, cmd_t, bounds=st.bounds, K=K)
+            if rel_backbone is not None:
+                inp["rel_h"] = rel_backbone(raw_t, card, side_t, axes=axes, bounds=st.bounds)["h"]
+                inp["rel_mix"] = float(rel_mix)
             ctx = ONN.ctx_of(inp, raw_t, axes, groups)
             g_ord = HR.cyclic_g_order(op_step_idx, G)
             op_step_idx += 1
@@ -551,6 +564,9 @@ def play_tactic_batch(
             if use_sp:
                 groups_en.drop_dead(raw_t)
                 inp2 = OIN.build(raw_t, card, side2_t, axes_en, groups_en, cmd2_t, bounds=st.bounds, K=K)
+                if sp_rel_backbone is not None:
+                    inp2["rel_h"] = sp_rel_backbone(raw_t, card, side2_t, axes=axes_en, bounds=st.bounds)["h"]
+                    inp2["rel_mix"] = float(sp_rel_mix)
                 ctx2 = ONN.ctx_of(inp2, raw_t, axes_en, groups_en)
                 o2, _ = sp_op_net(inp2, ctx2, greedy=True, verbs_open=HR.HYBRID_VERBS_OPEN,
                                   max_changes=HR.HYBRID_MAX_CHANGES, g_order=g_ord)
@@ -788,6 +804,9 @@ def play_tactic_batch(
                     cmd_t = HR.command_vec(destroy, device)
                 groups.drop_dead(raw_end)
                 inp_e = OIN.build(raw_end, card, side_t, axes, groups, cmd_t, bounds=st.bounds, K=K)
+                if rel_backbone is not None:
+                    inp_e["rel_h"] = rel_backbone(raw_end, card, side_t, axes=axes, bounds=st.bounds)["h"]
+                    inp_e["rel_mix"] = float(rel_mix)
                 ctx_e = ONN.ctx_of(inp_e, raw_end, axes, groups)
                 g_ord_e = HR.cyclic_g_order(op_step_idx, G)
                 op_step_idx += 1
@@ -1114,6 +1133,9 @@ def eval_tactic_full(
     strat_pool=None,
     opponents: Optional[Sequence[str]] = None,
     fair_timeout: bool = False,
+    rel_backbone: Optional[Any] = None,
+    rel_mix: float = 0.0,
+    widen_shooter_lord_targets: bool = True,
 ) -> Dict[str, Any]:
     """Full-battle (`900s`) 20v20 evaluation reporting exact win_rate / loss_rate / trade per opponent."""
     op_net.eval()
@@ -1133,6 +1155,7 @@ def eval_tactic_full(
             spec, op_net, tac_net, None, P, device,
             horizon_s=horizon_s, greedy_tac=True, record=False, sim_step=eval_step,
             fair_timeout=fair_timeout,
+            rel_backbone=rel_backbone, rel_mix=rel_mix, widen_shooter_lord_targets=widen_shooter_lord_targets,
         )
         res_all.append(st_m)
 
@@ -1204,7 +1227,9 @@ def run_preflight(op_ckpt: str, tac_ckpt: str, device: str = "cpu") -> None:
     t0 = time.time()
     print("=== HYBRID TACTIC PPO PREFLIGHT ===", flush=True)
     P = OP_T.load_params()
-    op_net = OC.restore(op_ckpt, device)[0].eval()
+    op_bun = OC.restore_bundle(op_ckpt, device)
+    op_net = op_bun["net"].eval()
+    rel_bb, rel_mix, widen_sh = op_bun["rel_backbone"], op_bun["rel_mix"], op_bun["widen_shooter_lord_targets"]
     tac_net, _, parent_ck = TK.restore(tac_ckpt, device)
     freeze_tactic_backbone(tac_net)
     ref_net = copy.deepcopy(tac_net).eval()
@@ -1212,7 +1237,10 @@ def run_preflight(op_ckpt: str, tac_ckpt: str, device: str = "cpu") -> None:
 
     spec = OP_T.build_stage4_batch(4, 12, "brt_hills_01", P, device, seed=101, pad_per_side=12)
     tac_net.eval()
-    traj, rs = play_tactic_batch(spec, op_net, tac_net, v_head, P, device, horizon_s=60, greedy_tac=False, record=True)
+    traj, rs = play_tactic_batch(
+        spec, op_net, tac_net, v_head, P, device, horizon_s=60, greedy_tac=False, record=True,
+        rel_backbone=rel_bb, rel_mix=rel_mix, widen_shooter_lord_targets=widen_sh,
+    )
     assert traj["records"], "No active tactic records captured!"
     print(f"  1. Rollout 4x 12v12 H=60s: {rs}", flush=True)
 
@@ -1261,7 +1289,9 @@ def run_preflight(op_ckpt: str, tac_ckpt: str, device: str = "cpu") -> None:
 def run_ppo(args) -> None:
     P = OP_T.load_params()
     dev = args.device
-    op_net = OC.restore(args.operative, dev)[0].eval()
+    op_bun = OC.restore_bundle(args.operative, dev)
+    op_net = op_bun["net"].eval()
+    rel_bb, rel_mix, widen_sh = op_bun["rel_backbone"], op_bun["rel_mix"], op_bun["widen_shooter_lord_targets"]
     for p in op_net.parameters():
         p.requires_grad_(False)
 
@@ -1298,7 +1328,7 @@ def run_ppo(args) -> None:
     train_pool, eval_pool = OP_T._split_strat_pool(strat_pool)
     opp_pool = tuple(s.strip() for s in args.opponents.split(",") if s.strip())
     sp_frac = float(args.selfplay_frac)
-    sp_op = OC.restore(args.operative, dev)[0].eval() if sp_frac > 0.0 else None
+    sp_op = op_net if sp_frac > 0.0 else None
     sp_tac_pool = [("ref", copy.deepcopy(ref_net).eval())] if sp_frac > 0.0 else []
 
     # Protect accepted parent checkpoints from accidental overwrite
@@ -1349,6 +1379,7 @@ def run_ppo(args) -> None:
             op_net, tac_net, P, dev, n_battles=args.eval_battles, per_side=20,
             horizon_s=args.eval_horizon_s, sim_step=eval_sim_step, compiled_b=eval_per_map,
             strat_pool=eval_pool, opponents=ev_opps, fair_timeout=bool(args.fair_timeout),
+            rel_backbone=rel_bb, rel_mix=rel_mix, widen_shooter_lord_targets=widen_sh,
         )
         print(f"  [TAC START BASELINE {args.eval_horizon_s}s] {json.dumps(base_ev)}", flush=True)
         base_ord = float(base_ev.get("orders_per_unit_min", 2.0))
@@ -1412,6 +1443,10 @@ def run_ppo(args) -> None:
             blob_pen=args.blob_pen,
             early_lord_pen=(0.0 if args.pure_outcome else args.early_lord_pen),
             fair_timeout=bool(args.fair_timeout),
+            rel_backbone=rel_bb, rel_mix=rel_mix, widen_shooter_lord_targets=widen_sh,
+            sp_rel_backbone=(rel_bb if sp_op is not None else None),
+            sp_rel_mix=rel_mix,
+            sp_widen_shooter_lord_targets=widen_sh,
         )
         for _k in ("_term_win", "_term_loss", "_term_stall", "_term_trade", "_term_bon"):
             rs.pop(_k, None)
@@ -1450,6 +1485,7 @@ def run_ppo(args) -> None:
                 op_net, tac_net, P, dev, n_battles=args.eval_battles, per_side=20,
                 horizon_s=args.eval_horizon_s, sim_step=eval_sim_step, compiled_b=eval_per_map,
                 strat_pool=eval_pool, opponents=ev_opps, fair_timeout=bool(args.fair_timeout),
+                rel_backbone=rel_bb, rel_mix=rel_mix, widen_shooter_lord_targets=widen_sh,
             )
             last_eval_upd = upd
             print(f"  [TAC EVAL {args.eval_horizon_s}s upd={upd}] {json.dumps(ev)}", flush=True)
@@ -1485,6 +1521,7 @@ def run_ppo(args) -> None:
             op_net, tac_net, P, dev, n_battles=args.eval_battles, per_side=20,
             horizon_s=args.eval_horizon_s, sim_step=eval_sim_step, compiled_b=eval_per_map,
             strat_pool=eval_pool, opponents=ev_opps, fair_timeout=bool(args.fair_timeout),
+            rel_backbone=rel_bb, rel_mix=rel_mix, widen_shooter_lord_targets=widen_sh,
         )
         print(f"  [TAC ROUND-END EVAL {args.eval_horizon_s}s upd={last_upd}] {json.dumps(ev)}", flush=True)
         save_tactic_ckpt(work_dir / "latest_tactic.pt", tac_net, parent_ck, {"phase": "tactic_ppo", "upd": last_upd, "eval": ev})
