@@ -89,10 +89,12 @@ def parity(sim, game, st, place=None, bounds=None):
     cmd = DC.order_vec(1, "hold", "any")
     keep = [i for i, n in enumerate(RW.ROW) if n not in TP.ROW_NOT_YET]
     seen = 0
+    sim0 = sim[1] if isinstance(sim, dict) else sim
     for side in (1, 2):
         sd = torch.full((1,), side, dtype=torch.long)
-        for d in (2, len(sim) // 2, len(sim) - 1):
-            rs, rg = sim[d], game[side][d]
+        s_all = sim[side] if isinstance(sim, dict) else sim
+        for d in (2, len(sim0) // 2, len(sim0) - 1):
+            rs, rg = s_all[d], game[side][d]
             a_ax = FR.Axes.of(rs, sd, bounds)
             b_ax = FR.Axes.of(rg, sd, bounds)
             a = IN.build(rs, card, sd, a_ax, groups_of(rs), cmd, bounds=bounds)
@@ -125,9 +127,9 @@ def test_the_bridge_gives_the_operatives_input_on_a_map_in_the_games_coordinates
     place = (150.0, 380.0, 35.0)
     terrain.set_map(st, mid, place=tuple(torch.tensor([v]) for v in place))
     seers = {k: OPI.OperativeSeer(map_root=tmp_path, params=P, own=k) for k in (1, 2)}
-    sim, game = TP.run_both(st, 20, seers, place=place, terrain_path="testmap")
+    sim, game = TP.run_both(st, 20, seers, place=place, terrain_path="testmap", by_side=True)
     assert parity(sim, game, st, place=place) == 6
-    a = IN.build(sim[5], T.cards(st, "cpu")[:1].float(), torch.ones(1, dtype=torch.long),
-                 FR.Axes.of(sim[5], torch.ones(1, dtype=torch.long)), groups_of(sim[5]), DC.order_vec(1, "hold", "any"))
+    a = IN.build(sim[1][5], T.cards(st, "cpu")[:1].float(), torch.ones(1, dtype=torch.long),
+                 FR.Axes.of(sim[1][5], torch.ones(1, dtype=torch.long)), groups_of(sim[1][5]), DC.order_vec(1, "hold", "any"))
     for n in ("field", "forest", "height"):
         assert float(a["map"][0, IN.LI[n]].abs().max()) > 0, n

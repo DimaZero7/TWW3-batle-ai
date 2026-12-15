@@ -60,7 +60,7 @@ def test_the_memory_is_the_same_in_the_game_and_holds_nothing_unseen():
     torch.manual_seed(6)
     st = scenario.build([battle_spec()], P)
     seers = {s: OPI.OperativeSeer(allow_flat=True, params=P, own=s) for s in (1, 2)}
-    sim_seer = TR.Seer(P)
+    sim_seers = {s: TR.Seer(P, own=s) for s in (1, 2)}
     gen = torch.Generator().manual_seed(1)
     stores = {(s, k): MM.Store(1, st.N, s, T=8) for s in (1, 2) for k in ("sim", "game", "noise")}
     axes, unseen, vanished, ghosts = {}, 0, 0.0, 0
@@ -69,8 +69,8 @@ def test_the_memory_is_the_same_in_the_game_and_holds_nothing_unseen():
     for sec in range(1, 121):
         for _ in range(steps):
             battle.step(st, O.merge(opponents.nearest(st), opponents.hold_shoot(st), two), P)
-        rs = sim_seer.raw(st)[:1]
         for s in (1, 2):
+            rs = sim_seers[s].raw(st)[:1]
             rg = seers[s].raw(TP.doc_of_sim(st, 0, 1000 * sec, own=s))
             sd = torch.full((1,), s, dtype=torch.long)
             if s not in axes:

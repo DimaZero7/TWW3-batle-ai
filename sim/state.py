@@ -686,9 +686,13 @@ class State:
         return out
 
     def clone(self):
-        return State({k: v.clone() for k, v in self.u.items()}, self.t.clone(), self.attacker.clone(),
-                     self.done.clone(), self.winner.clone(), self.lord_dead_s.clone(), self.bounds,
-                     [list(r) for r in self.keys], copy.deepcopy(self.cfg))
+        out = State({k: v.clone() for k, v in self.u.items()}, self.t.clone(), self.attacker.clone(),
+                    self.done.clone(), self.winner.clone(), self.lord_dead_s.clone(), self.bounds,
+                    [list(r) for r in self.keys], copy.deepcopy(self.cfg))
+        for attr, val in list(vars(self).items()):
+            if attr.startswith("_vref") and isinstance(val, dict):
+                setattr(out, attr, {k: v.clone() if torch.is_tensor(v) else copy.deepcopy(v) for k, v in val.items()})
+        return out
 
 
 def empty(B, N, device="cpu", history=0):

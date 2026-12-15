@@ -119,15 +119,15 @@ class NavMap:
         )
 
     def blocked_mask(self, xs: np.ndarray, zs: np.ndarray, r_m: float = 4.0, margin: float = SAFE_EDGE_MARGIN_M) -> np.ndarray:
-        """Vectorized bool mask: True where (xs, zs) is OOB or within r_m of blocked terrain."""
-        xs = np.asarray(xs, dtype=np.float64)
-        zs = np.asarray(zs, dtype=np.float64)
+        """Vectorized bool mask: True where (xs, zs) is OOB or within r_m of blocked terrain (float32 floor parity with sim/ground.py)."""
+        xs = np.asarray(xs, dtype=np.float32)
+        zs = np.asarray(zs, dtype=np.float32)
         x0, x1, z0, z1 = self.bounds(margin)
         oob = (xs < x0) | (xs > x1) | (zs < z0) | (zs > z1)
         if self._b_arr is None:
             return oob
-        ix = np.rint((xs - self._bx0) / self._bst).astype(np.int64)
-        iz = np.rint((zs - self._bz0) / self._bst).astype(np.int64)
+        ix = np.floor((xs - np.float32(self._bx0)) / np.float32(self._bst)).astype(np.int64)
+        iz = np.floor((zs - np.float32(self._bz0)) / np.float32(self._bst)).astype(np.int64)
         in_g = (ix >= 0) & (ix < self._bw) & (iz >= 0) & (iz < self._bh)
         ixc = np.clip(ix, 0, self._bw - 1)
         izc = np.clip(iz, 0, self._bh - 1)
@@ -140,14 +140,14 @@ class NavMap:
         return oob | (~in_g) | blk
 
     def blocked_mask_torch(self, xs, zs, r_m: float = 4.0, margin: float = SAFE_EDGE_MARGIN_M):
-        """Exact GPU/Torch twin of `blocked_mask` (float64, round-to-even, 8-way disk taps, zero GPU->CPU sync!)."""
+        """Exact GPU/Torch twin of `blocked_mask` (float32, floor, 8-way disk taps, zero GPU->CPU sync!)."""
         import torch
 
         dev = xs.device
-        xs64 = xs.to(torch.float64)
-        zs64 = zs.to(torch.float64)
+        xs32 = xs.to(torch.float32)
+        zs32 = zs.to(torch.float32)
         x0, x1, z0, z1 = self.bounds(margin)
-        oob = (xs64 < x0) | (xs64 > x1) | (zs64 < z0) | (zs64 > z1)
+        oob = (xs32 < x0) | (xs32 > x1) | (zs32 < z0) | (zs32 > z1)
         if self._b_arr is None:
             return oob
         dk = str(dev)
@@ -155,8 +155,8 @@ class NavMap:
         if b_t is None:
             b_t = torch.from_numpy(self._b_arr).to(device=dev)
             self._b_arr_torch[dk] = b_t
-        ix = torch.round((xs64 - self._bx0) / self._bst).to(torch.long)
-        iz = torch.round((zs64 - self._bz0) / self._bst).to(torch.long)
+        ix = torch.floor((xs32 - float(self._bx0)) / float(self._bst)).to(torch.long)
+        iz = torch.floor((zs32 - float(self._bz0)) / float(self._bst)).to(torch.long)
         in_g = (ix >= 0) & (ix < self._bw) & (iz >= 0) & (iz < self._bh)
         ixc = ix.clamp(0, self._bw - 1)
         izc = iz.clamp(0, self._bh - 1)
@@ -168,15 +168,15 @@ class NavMap:
         return oob | (~in_g) | blk
 
     def is_blocked_pt_torch(self, xs, zs, r_m: float = 6.0, margin: float = SAFE_EDGE_MARGIN_M):
-        """Exact GPU/Torch twin of `is_blocked_pt` (full `(2*r+1)x(2*r+1)` square via cached `max_pool2d`)."""
+        """Exact GPU/Torch twin of `is_blocked_pt` (float32 floor, full `(2*r+1)x(2*r+1)` square via cached `max_pool2d`)."""
         import torch
         import torch.nn.functional as F
 
         dev = xs.device
-        xs64 = xs.to(torch.float64)
-        zs64 = zs.to(torch.float64)
+        xs32 = xs.to(torch.float32)
+        zs32 = zs.to(torch.float32)
         x0, x1, z0, z1 = self.bounds(margin)
-        oob = (xs64 < x0) | (xs64 > x1) | (zs64 < z0) | (zs64 > z1)
+        oob = (xs32 < x0) | (xs32 > x1) | (zs32 < z0) | (zs32 > z1)
         if self._b_arr is None:
             return oob
         dk = str(dev)
@@ -193,8 +193,8 @@ class NavMap:
             else:
                 dil = b_t > 0
             self._b_dilated_torch[dil_key] = dil
-        ix = torch.round((xs64 - self._bx0) / self._bst).to(torch.long)
-        iz = torch.round((zs64 - self._bz0) / self._bst).to(torch.long)
+        ix = torch.floor((xs32 - float(self._bx0)) / float(self._bst)).to(torch.long)
+        iz = torch.floor((zs32 - float(self._bz0)) / float(self._bst)).to(torch.long)
         in_g = (ix >= 0) & (ix < self._bw) & (iz >= 0) & (iz < self._bh)
         ixc = ix.clamp(0, self._bw - 1)
         izc = iz.clamp(0, self._bh - 1)
@@ -267,8 +267,8 @@ class NavMap:
         if self._b_arr is None:
             return False
         r = int(math.ceil(float(r_m) / self._bst))
-        ix = int(round((float(x) - self._bx0) / self._bst))
-        iz = int(round((float(z) - self._bz0) / self._bst))
+        ix = int(math.floor(float((np.float32(x) - np.float32(self._bx0)) / np.float32(self._bst))))
+        iz = int(math.floor(float((np.float32(z) - np.float32(self._bz0)) / np.float32(self._bst))))
         if not (0 <= ix < self._bw and 0 <= iz < self._bh):
             return True
         return bool(self._b_arr[max(iz - r, 0):iz + r + 1, max(ix - r, 0):ix + r + 1].max() > 0)

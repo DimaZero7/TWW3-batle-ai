@@ -99,7 +99,7 @@ class TacticSeer:
     def __init__(self, map_root=UI.MAPS, device="cpu", own=1, params=None, allow_flat=False):
         from sim.params import load
         self.P = params or load()
-        self.unit = UI.UnitSeer(map_root, device, self.P, allow_flat)
+        self.unit = UI.UnitSeer(map_root, device, self.P, allow_flat, own=own)
         self.device, self.own = device, own
         self.batch = self.prev = self.t = self.static = self.card = None
 
@@ -116,7 +116,7 @@ class TacticSeer:
         t = float(doc.get("t", 0)) / 1000.0
         dt = (t - self.t) if self.t is not None and t > self.t else 1.0
         obs = observe_game(doc, self.unit.battle, self.device, self.own)
-        r = TR.extend(base, obs, self.static, self.prev, dt, self.P)
+        r = TR.extend(base, obs, self.static, self.prev, dt, self.P, own=self.own)
         self.prev, self.t = r, t
         return r
 

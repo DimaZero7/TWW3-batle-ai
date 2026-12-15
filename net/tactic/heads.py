@@ -937,7 +937,7 @@ def build_shooter_screen_static(
     return static * h_m[..., None], screen_crisis_base * h_m, has_sh
 
 
-def _direct_los_open_frac(px, pz, gh_g, v_g, rng_g, g_slot, S_full, own_stand, en_in_rng, nav_list=None):
+def _direct_los_open_frac(px, pz, gh_g, v_g, rng_g, g_slot, S_full, own_stand, en_in_rng, nav_list=None, card=None, unit_height=None):
     """[M, G] float in [0, 1]: fraction of `en_in_rng` ([M, G, N] bool) that are within `rng_g + 10.0` of candidate
     world point `(px, pz)` AND NOT direct-fire LOS-blocked by any standing own unit `own_stand` ([M, N], excluding
     `g_slot` itself). Uses exact `shootgrp.line_closed_raw` ballistic arc + ground-height clearance (100% sim==bridge)."""
@@ -1012,7 +1012,8 @@ def _direct_los_open_frac(px, pz, gh_g, v_g, rng_g, g_slot, S_full, own_stand, e
             from net.tactic import shootgrp as _SG_MOD
             hm_c, aim_f_c, _, samp_c = _SG_MOD._sim_terrain_los_cfg()
             h0_k = gh_g[mi_k, gi_k].float() + hm_c
-            ht_k = gh_n[mi_k, ji_k] + (aim_f_c * 1.8)
+            h_tgt_k = _SG_MOD.target_height_of(card, mi_k, ji_k, gh_n, unit_height=unit_height)
+            ht_k = gh_n[mi_k, ji_k] + (aim_f_c * h_tgt_k)
             v_k = v_g[mi_k, gi_k].float().clamp(min=1.0)
             L_k = torch.sqrt((tx_k - ox_k) ** 2 + (tz_k - oz_k) ** 2).clamp(min=1.0)
             dh_k = ht_k - h0_k
@@ -1052,7 +1053,7 @@ OPEN_FLANK_POS: bool = False
 def pos_reposition_feats(
     S_full, card, rows, g_row, g_slot, g_able, g_melee, g_striking,
     heading, bounds, dhp_full, in_transit_g, cd_active_g, already_adv_b,
-    has_open_tgt, mask=None, nav_list=None,
+    has_open_tgt, mask=None, nav_list=None, unit_height=None,
 ):
     """Wave 3 (MOVE_FRAME) world-rotation-invariant observable features, strict causal legality mask,
     and candidate world coordinates `(tx, tz)` for the 5 discrete actions:
@@ -1195,7 +1196,7 @@ def pos_reposition_feats(
     # --- 1) Direct-fire LOS blockage & candidate LOS gain (W3A) ---
     en_in_rng = en_stand[:, None, :] & (d_gn <= (urng_m[:, :, None] + 20.0)) & is_direct_g[:, :, None]
     has_en_in_rng = en_in_rng.any(dim=-1)                                      # [M, G]
-    open_curr = _direct_los_open_frac(ux, uz, ugh, uv, urng_m, sl_c, S_full, own_stand, en_in_rng, nav_list=nav_list)
+    open_curr = _direct_los_open_frac(ux, uz, ugh, uv, urng_m, sl_c, S_full, own_stand, en_in_rng, nav_list=nav_list, card=card, unit_height=unit_height)
     direct_los_blk_frac = torch.where(has_en_in_rng, (1.0 - open_curr).clamp(0.0, 1.0), torch.zeros_like(open_curr))
     if bool(has_en_in_rng.any()):
         # True candidate ground heights from NavMap heights.npz (never stale current ugh!)
@@ -1210,9 +1211,9 @@ def pos_reposition_feats(
                 for mi in range(M):
                     if mi < len(nav_list) and has_h_n[mi]:
                         cand_gh[mi] = nav_list[mi].height_at_torch(tx[mi, :, 1:4], tz[mi, :, 1:4])
-        open_ret = _direct_los_open_frac(tx[:, :, 1], tz[:, :, 1], cand_gh[:, :, 0], uv, urng_m, sl_c, S_full, own_stand, en_in_rng, nav_list=nav_list)
-        open_fl = _direct_los_open_frac(tx[:, :, 2], tz[:, :, 2], cand_gh[:, :, 1], uv, urng_m, sl_c, S_full, own_stand, en_in_rng, nav_list=nav_list)
-        open_fr = _direct_los_open_frac(tx[:, :, 3], tz[:, :, 3], cand_gh[:, :, 2], uv, urng_m, sl_c, S_full, own_stand, en_in_rng, nav_list=nav_list)
+        open_ret = _direct_los_open_frac(tx[:, :, 1], tz[:, :, 1], cand_gh[:, :, 0], uv, urng_m, sl_c, S_full, own_stand, en_in_rng, nav_list=nav_list, card=card, unit_height=unit_height)
+        open_fl = _direct_los_open_frac(tx[:, :, 2], tz[:, :, 2], cand_gh[:, :, 1], uv, urng_m, sl_c, S_full, own_stand, en_in_rng, nav_list=nav_list, card=card, unit_height=unit_height)
+        open_fr = _direct_los_open_frac(tx[:, :, 3], tz[:, :, 3], cand_gh[:, :, 2], uv, urng_m, sl_c, S_full, own_stand, en_in_rng, nav_list=nav_list, card=card, unit_height=unit_height)
         retreat_los_gain = torch.where(has_en_in_rng, (open_ret - open_curr).clamp(0.0, 1.0), torch.zeros_like(open_curr))
         flank_l_los_gain = torch.where(has_en_in_rng, (open_fl - open_curr).clamp(0.0, 1.0), torch.zeros_like(open_curr))
         flank_r_los_gain = torch.where(has_en_in_rng, (open_fr - open_curr).clamp(0.0, 1.0), torch.zeros_like(open_curr))

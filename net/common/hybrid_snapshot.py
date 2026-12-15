@@ -124,11 +124,12 @@ def _slice_units(u_src: LW.Units, st_new: S.State, card_new: torch.Tensor, P: An
     B_dst, N = st_new.B, st_new.N
     own_mask = st_new.u["side"] == int(own_side)
     setup_new = SimpleNamespace(
-        st=st_new, P=P, device=dev, own=own_mask,
+        st=st_new, P=P, device=dev, own=own_mask, own_side=int(own_side),
         shooter=(st_new.u["range"] > 0) & own_mask, card=card_new,
     )
     u = LW.Units.__new__(LW.Units)
     u.setup = setup_new
+    u.own_side = int(own_side)
     u.net = _clone_unit_script(u_src.net)
     u.greedy = u_src.greedy
     u.targets = u_src.targets
@@ -274,11 +275,11 @@ class HybridRollout:
             self.engine.tac.player = pl
 
         setup_u = SimpleNamespace(
-            st=self.st, P=P, device=device, own=self.own_mask,
+            st=self.st, P=P, device=device, own=self.own_mask, own_side=1,
             shooter=(self.st.u["range"] > 0) & self.own_mask, card=self.card,
         )
         unit_script = SC.Unit(idle_face_infantry=True, no_shooter_stack=True, shooter_calm=True)
-        self.units = LW.Units(setup_u, unit_script, False, targets=False, still=True, aim=True)
+        self.units = LW.Units(setup_u, unit_script, False, targets=False, still=True, aim=True, own=1)
         self.units.gate = reissue.Gate(self.B, self.N, device)
         _ar0 = self.units.area
         _ar0["x"] = self.st.u["x"].clone()
@@ -307,6 +308,7 @@ class HybridRollout:
         self.term_stall = torch.zeros(self.B, dtype=torch.bool, device=device)
         self.term_trade = torch.zeros(self.B, device=device)
         self.term_lord_up = torch.zeros(self.B, dtype=torch.bool, device=device)
+        self.term_lord_hp = torch.zeros(self.B, device=device)
         self.term_sec = torch.full((self.B,), -1, dtype=torch.long, device=device)
 
     def gather(
@@ -375,7 +377,7 @@ class HybridRollout:
 
         for name in (
             "had_contact", "last_hp", "last_dmg_sec", "stalled", "lord_lost_paid",
-            "term_paid", "term_win", "term_loss", "term_stall", "term_trade", "term_lord_up", "term_sec",
+            "term_paid", "term_win", "term_loss", "term_stall", "term_trade", "term_lord_up", "term_lord_hp", "term_sec",
         ):
             setattr(dst, name, getattr(self, name)[idx].clone())
         return dst
@@ -439,11 +441,13 @@ class HybridRollout:
             u_j = self.st.u
             is_lord_j = (self.card[..., OP_T.TS.LORD_CARD] > 0.5) & self.own_mask
             lord_up_j = (is_lord_j & (u_j["men"] > 0) & ~u_j["gone"] & ~u_j["r"]).any(dim=1)
+            lord_hp_j = (u_j["hp"].clamp(0.0, 1.0) * is_lord_j.float() * ((u_j["men"] > 0) & ~u_j["gone"]).float()).sum(dim=1)
             self.term_win = torch.where(just_fin, win_now, self.term_win)
             self.term_loss = torch.where(just_fin, loss_now | (is_st_j & is_att_b), self.term_loss)
             self.term_stall = torch.where(just_fin, is_st_j, self.term_stall)
             self.term_trade = torch.where(just_fin, cur_trade, self.term_trade)
             self.term_lord_up = torch.where(just_fin, lord_up_j, self.term_lord_up)
+            self.term_lord_hp = torch.where(just_fin, lord_hp_j, self.term_lord_hp)
             self.term_sec = torch.where(just_fin, torch.full_like(self.term_sec, int(sec)), self.term_sec)
             self.term_paid = self.term_paid | just_fin
 
@@ -568,7 +572,8 @@ class HybridRollout:
         has_lord = is_lord_u.any(dim=1)
         lord_up_now = (is_lord_u & (u["men"] > 0) & ~u["gone"] & ~u["r"]).any(dim=1)
         lord_up = torch.where(self.term_paid, self.term_lord_up, lord_up_now)
-        lord_hp = (u["hp"].clamp(0.0, 1.0) * is_lord_u.float() * ((u["men"] > 0) & ~u["gone"]).float()).sum(dim=1)
+        lord_hp_now = (u["hp"].clamp(0.0, 1.0) * is_lord_u.float() * ((u["men"] > 0) & ~u["gone"]).float()).sum(dim=1)
+        lord_hp = torch.where(self.term_paid, self.term_lord_hp, lord_hp_now)
 
         return {
             "trade": final_trade,

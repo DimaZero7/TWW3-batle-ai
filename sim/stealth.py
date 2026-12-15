@@ -57,24 +57,89 @@ def on(params):
     return bool(c.get("on")) and bool(getattr(params, "can_hide", False))      # (Params.can_hide: once, at the load)
 
 
+def apply_start_ground(u, sim_cfg, battles=None):
+    """Apply t=0 forest hiding for deployed hidef units when ground layers are already present (Q11.1b)."""
+    c = (sim_cfg or {}).get("stealth") or {}
+    if not c.get("on") or not c.get("start_hidden") or "hid" not in u or "hidef" not in u:
+        return
+    from types import SimpleNamespace
+    from sim import geometry, ground
+    if not ground.on(u):
+        return
+    present = u["side"] > 0
+    cand_hf = present & (u["men"] > 0) & u["hidef"] & ~u["hid"]
+    if battles is not None:
+        cand_hf = cand_hf & battles[:, None]
+    if not bool(cand_hf.any()):
+        return
+    spacing = float((sim_cfg.get("formation") or {}).get("spacing_m", 1.5))
+    rect = bool((sim_cfg.get("contact") or {}).get("rect_gap", False))
+    p_ns = SimpleNamespace(sim=sim_cfg)
+    pw = geometry.pairwise(u, spacing, rect=rect)
+    sh = ground.shares(u, pw["front"], pw["depth"], p_ns)
+    forest = sh[..., 1]
+    mostly = (forest > 0) & (forest >= sh.amax(-1) - 1e-6)
+    share = cover(u, forest)
+    begin = share > float(c["share_hide"])
+    spot = u["spot_m"][:, None, :]
+    if "spot_tree" in u:
+        spot = torch.where(mostly[:, :, None], u["spot_tree"][:, None, :], spot)
+    reach = spot * u["hide_k"][:, :, None]
+    unsp_m = float(c.get("unspottable_m") or 0.0)
+    if unsp_m > 0 and "unsp" in u:
+        reach = torch.where(u["unsp"][:, :, None], torch.full_like(reach, unsp_m), reach)
+    alive = present & (u["men"] > 0) & ~u["gone"]
+    eyes = alive & ~u["r"] if c.get("routers_blind") else alive
+    spotted = (pw["enemy"] & eyes[:, None, :] & (pw["gap"] <= reach)).any(2)
+    hides_f = cand_hf & begin & ~spotted
+    if not bool(hides_f.any()):
+        return
+    u["hid"] = u["hid"] | hides_f
+    u["hid_s"] = torch.where(hides_f, torch.full_like(u["hid_s"], float(c["hide_s"])), u["hid_s"])
+    u["hid_t"] = torch.where(hides_f, torch.full_like(u["hid_t"], float(c["fresh_s"])), u["hid_t"])
+    if "hid_d" in u:
+        u["hid_d"] = u["hid_d"] & ~hides_f
+    u["vis"] = present & ~u["hid"]
+
+
+def refresh_start(u, sim_cfg, battles=None):
+    """Recompute t=0 stealth state for `battles` (None: all) from base `stalk`, then forest `hidef` (P2-1)."""
+    c = (sim_cfg or {}).get("stealth") or {}
+    if not c.get("on") or "hid" not in u:
+        return
+    present = u["side"] > 0
+    can = present & u["stalk"] & (u["men"] > 0)
+    b_mask = (
+        torch.ones(u["hid"].shape[0], dtype=torch.bool, device=u["hid"].device)
+        if battles is None else battles.bool()
+    )[:, None]
+    if c.get("start_hidden"):
+        u["hid"] = torch.where(b_mask, can, u["hid"])
+        u["hid_s"] = torch.where(
+            b_mask,
+            torch.where(can, torch.full_like(u["hid_s"], float(c["hide_s"])), torch.zeros_like(u["hid_s"])),
+            u["hid_s"],
+        )
+        u["hid_t"] = torch.where(
+            b_mask,
+            torch.where(can, torch.full_like(u["hid_t"], float(c["fresh_s"])), torch.zeros_like(u["hid_t"])),
+            u["hid_t"],
+        )
+        if "hid_d" in u:
+            u["hid_d"] = torch.where(b_mask, present & ~can, u["hid_d"])
+    else:
+        u["hid"] = torch.where(b_mask, torch.zeros_like(u["hid"]), u["hid"])
+    u["vis"] = torch.where(b_mask, present & ~u["hid"], u["vis"])
+    apply_start_ground(u, sim_cfg, battles=battles)
+
+
 def start(u, params):
     """At the battle's start (scenario.build), in place: a unit that can hide starts hidden (stealth.start_hidden; an
     assumption: the deployment's units are hidden from the first second, as the game shows them) - hid on, its clock
     full, the fresh bonus over; vis = not hidden."""
     if not on(params) or "hid" not in u:
         return
-    present = u["side"] > 0
-    can = present & u["stalk"] & (u["men"] > 0)
-    c = cfg(params)
-    if c.get("start_hidden"):
-        u["hid"] = can.clone()
-        u["hid_s"] = torch.where(can, torch.full_like(u["hid_s"], float(c["hide_s"])), torch.zeros_like(u["hid_s"]))
-        u["hid_t"] = torch.where(can, torch.full_like(u["hid_t"], float(c["fresh_s"])), torch.zeros_like(u["hid_t"]))
-        if "hid_d" in u:
-            # a hide_forest unit deployed in the woods starts hidden too - decided at the first step, once the battle's
-            # map is set (ground.py; the same assumption as stalk's)
-            u["hid_d"] = present & ~can
-    u["vis"] = present & ~u["hid"]
+    refresh_start(u, params.sim)
 
 
 def seen(u):

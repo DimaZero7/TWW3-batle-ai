@@ -210,21 +210,34 @@ def observe_sim(st, P):
 
 
 # ------------------------------------------------------------------------------------------------- the shared formula
-def shift_speed(base, prev, dt):
-    """[B, N] the centre's shift since the previous snapshot / dt (m/s; 0 without one or for a unit not alive in
-    either) - from the positions alone, the same in the simulator and the game."""
+def _obs_mask(arr, col_map, own=1):
+    """[B, N] bool: units observable to `own` (`side == own` or `vis > 0`)."""
+    side = arr[..., col_map["side"]].round().long()
+    vis = arr[..., col_map["vis"]] > 0
+    if own is None:
+        return vis
+    own_t = own.view(-1, 1).to(side.device) if torch.is_tensor(own) else int(own)
+    return (side == own_t) | vis
+
+
+def shift_speed(base, prev, dt, own=1):
+    """[B, N] the centre's shift since the previous snapshot / dt (m/s; 0 without one or for a unit not alive and
+    observable to `own` in both) - from the observable positions alone, the same in the simulator and the game."""
     if prev is None:
         return torch.zeros_like(base[..., V.I["x"]])
-    ok = (base[..., V.I["alive"]] > 0) & (prev[..., I["alive"]] > 0)
+    ok = (
+        (base[..., V.I["alive"]] > 0) & (prev[..., I["alive"]] > 0)
+        & _obs_mask(base, V.I, own) & _obs_mask(prev, I, own)
+    )
     d = torch.sqrt((base[..., V.I["x"]] - prev[..., I["x"]]) ** 2 + (base[..., V.I["z"]] - prev[..., I["z"]]) ** 2)
     return torch.where(ok, d / dt, torch.zeros_like(d))
 
 
-def rule_effects(raw, static, prev, dt, params):
+def rule_effects(raw, static, prev, dt, params, own=1):
     """([B, N, E] bool on, [B, N, E] bool restart): the "rule" effects worked out from the raw state now (raw [B, N,
     RAW] with the base columns, spd and the terror's clock filled) and the previous snapshot, the same rule for the
     simulator and the game:
-      lord_near      a living own unit that encourages (the lord) within LORD_NEAR_M, centre to centre
+      lord_near      a living own unit that encourages (the lord) within LORD_NEAR_M, centre to centre (observable to `own`)
       fear_near      a living enemy seen by its side that causes fear within FEAR_M of its formation's edge
       charge         came into melee (m now, not before) from a run - the centre's shift over this or the previous
                      second at least charge.min_speed_share of its run speed - and for the charge's decay after
@@ -239,7 +252,8 @@ def rule_effects(raw, static, prev, dt, params):
     eye = torch.eye(N, dtype=torch.bool, device=raw.device)[None]
     same = (side[:, :, None] == side[:, None, :]) & ~eye
     d = torch.sqrt((x[:, :, None] - x[:, None, :]) ** 2 + (z[:, :, None] - z[:, None, :]) ** 2)
-    enc = static["encourages"].bool() & alive
+    obs_now = _obs_mask(raw, I, own)
+    enc = static["encourages"].bool() & alive & obs_now
     out[..., EI["lord_near"]] = alive & (same & enc[:, None, :] & (d <= LORD_NEAR_M)).any(2)
     gap = geometry.rect_gap(x, z, raw[..., I["b"]], raw[..., I["front"]], raw[..., I["depth"]])
     foe = (side[:, :, None] != side[:, None, :]) & (side[:, None, :] > 0)
@@ -252,7 +266,8 @@ def rule_effects(raw, static, prev, dt, params):
         return out, restart
     decay = float(params.battle.get("charge_decay_duration", 13.0))
     share = float(params.sim["charge"]["min_speed_share"])
-    pm, pmv = prev[..., I["m"]] > 0, prev[..., I["mv"]] > 0
+    p_obs = _obs_mask(prev, I, own)
+    pm, pmv = (prev[..., I["m"]] > 0) & p_obs, (prev[..., I["mv"]] > 0) & p_obs
     pv = torch.maximum(raw[..., I["spd"]], prev[..., I["spd"]])
     start = alive & m & ~pm & (pv >= share * raw[..., I["run"]]) & (pv > 0.1)
     pc = prev[..., I["e_charge"]]
@@ -277,7 +292,7 @@ def clocks(on, prev_clock, dt, restart=None):
     return torch.where(on, run, torch.zeros_like(run))
 
 
-def extend(base, obs, static, prev=None, dt=1.0, params=None):
+def extend(base, obs, static, prev=None, dt=1.0, params=None, own=1):
     """[B, N, len(RAW)]: base [B, N, len(view.RAW)] (view.raw / unit_input.game_raw) + MORE from the observed (obs,
     static: observe_sim / the companion's observe_game) and the previous snapshot prev [B, N, len(RAW)] (dt s before;
     None: the first)."""
@@ -288,12 +303,12 @@ def extend(base, obs, static, prev=None, dt=1.0, params=None):
     raw = torch.zeros((B, N, len(RAW)), device=base.device)
     raw[..., :BASE] = base
     alive = base[..., V.I["alive"]] > 0
-    raw[..., I["spd"]] = shift_speed(base, prev, dt)
+    raw[..., I["spd"]] = shift_speed(base, prev, dt, own=own)
     e0 = I["e_" + EFFECTS[0][0]]
     pclk = None if prev is None else prev[..., e0:e0 + E]
     on = obs["fx"].bool() & alive[..., None]
     raw[..., I["e_terror"]] = clocks(on, pclk, dt)[..., EI["terror"]]
-    rule, restart = rule_effects(raw, static, prev, dt, params)
+    rule, restart = rule_effects(raw, static, prev, dt, params, own=own)
     kinds = torch.tensor([e[1] == "rule" for e in EFFECTS], device=base.device)
     wait = torch.tensor([e[1] == "wait" for e in EFFECTS], device=base.device)
     on = torch.where(kinds, rule, on) & ~wait
@@ -310,15 +325,16 @@ def extend(base, obs, static, prev=None, dt=1.0, params=None):
 class Seer:
     """The tactician's raw state of a simulator battle, one call a decision (the previous snapshot kept)."""
 
-    def __init__(self, params=None):
+    def __init__(self, params=None, own=1):
         from sim.params import load
         self.P = params or load()
+        self.own = own
         self.prev = None
 
     def peek(self, st, dt=1.0):
-        base = V.raw(st, self.P.sim["formation"]["spacing_m"], missile=self.P.sim["missile"])
+        base = V.raw(st, self.P.sim["formation"]["spacing_m"], missile=self.P.sim["missile"], own=self.own)
         obs, static = observe_sim(st, self.P)
-        return extend(base, obs, static, self.prev, dt, self.P)
+        return extend(base, obs, static, self.prev, dt, self.P, own=self.own)
 
     def raw(self, st, dt=1.0):
         r = self.peek(st, dt=dt)

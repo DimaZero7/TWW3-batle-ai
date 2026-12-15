@@ -45,6 +45,7 @@ class _SideSetup:
 
     def __init__(self, st, P, device, side, card):
         self.st, self.P, self.device = st, P, device
+        self.own_side = int(side)
         u = st.u
         self.own = u["side"] == side
         self.shooter = (u["range"] > 0) & self.own
@@ -73,7 +74,7 @@ class Chain:
         self.tac = LW.Tacticians(B, N, self.G, device, net=self.tactic)
         self.units = LW.Units(self.setup, unit_net if self.unit_level is None else self.unit_level,
                               unit_greedy=self.unit_greedy, targets=self.targets, still=self.still, aim=self.aim,
-                              gate=self.gate)
+                              gate=self.gate, own=self.side)
         self.sidev = torch.full((B,), self.side, dtype=torch.long, device=device)
         self.command = DC.order_vec(B, self.command_word, "any", device)
         self.destroy = torch.full((B,), self.command_word == "destroy", dtype=torch.bool, device=device)
@@ -196,7 +197,7 @@ def play(name, battles, sides, unit_net, P=None, device="cpu", limit_s=None, dut
     for s, sd in sides.items():
         if isinstance(sd, Chain):
             sd.start(st, P, device, card, unit_net)
-    seer = TR.Seer(P)
+    seers = {s: TR.Seer(P, own=s) for s, sd in sides.items() if isinstance(sd, Chain)}
     sim_step = battle.stepper(device, compile)
     m0 = reward.measure(st)
     side = st.u["side"]
@@ -221,13 +222,14 @@ def play(name, battles, sides, unit_net, P=None, device="cpu", limit_s=None, dut
     for sec in range(limit + 1):
         if bool(over.all()):
             break
-        raw = seer.raw(st)
+        raw_by = {s: sr.raw(st) for s, sr in seers.items()}
         for s, sd in sides.items():
             if isinstance(sd, Chain):
+                raw_s = raw_by[s]
                 if sec % every == 0:
-                    sd.decide(st, raw, K)
+                    sd.decide(st, raw_s, K)
                 if sec % t_every == 0:
-                    sd.tick(st, raw)
+                    sd.tick(st, raw_s)
                 sd.second(st)
         for j in range(steps):
             o = {s: sd.orders(st, j) for s, sd in sides.items()}

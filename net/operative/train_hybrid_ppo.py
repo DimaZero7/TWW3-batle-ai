@@ -747,11 +747,11 @@ def play_hybrid_batch(
     own_mask = st.u["side"] == 1
     en_mask = st.u["side"] == 2
     setup_u = SimpleNamespace(
-        st=st, P=P, device=device, own=own_mask,
+        st=st, P=P, device=device, own=own_mask, own_side=1,
         shooter=(st.u["range"] > 0) & own_mask, card=card,
     )
     unit_script = SC.Unit(idle_face_infantry=True, no_shooter_stack=True, shooter_calm=True)
-    units = LW.Units(setup_u, unit_script, False, targets=False, still=True, aim=True)
+    units = LW.Units(setup_u, unit_script, False, targets=False, still=True, aim=True, own=1)
     units.gate = reissue.Gate(B, N, device)
     # Seed initial area so unit script never sees zero-area on t=0 before first write
     _ar0 = units.area
@@ -775,11 +775,11 @@ def play_hybrid_batch(
             widen_shooter_lord_targets=sp_widen_shooter_lord_targets,
         )
         setup_en = SimpleNamespace(
-            st=st, P=P, device=device, own=en_mask,
+            st=st, P=P, device=device, own=en_mask, own_side=2,
             shooter=(st.u["range"] > 0) & en_mask, card=card,
         )
         unit_script_en = SC.Unit(idle_face_infantry=True, no_shooter_stack=True, shooter_calm=True)
-        units_en = LW.Units(setup_en, unit_script_en, False, targets=False, still=True, aim=True)
+        units_en = LW.Units(setup_en, unit_script_en, False, targets=False, still=True, aim=True, own=2)
         units_en.gate = reissue.Gate(B, N, device)
         _ar2 = units_en.area
         _ar2["x"] = st.u["x"].clone()
@@ -789,8 +789,10 @@ def play_hybrid_batch(
         _ar2["depth"] = torch.full((B, N), 40.0, device=device)
         _ar2["on"] = en_mask.clone()
         axes_en = None
+        seer_en = TR.Seer(P, own=2)
     else:
         sp_mask_b = torch.zeros(B, dtype=torch.bool, device=device)
+        seer_en = None
 
     en_fn = BR.make_enemy_fn([s if s != "selfplay" else "human" for s in en_scripts])
     if sim_step is None:
@@ -867,6 +869,7 @@ def play_hybrid_batch(
         if bool(done_eff.all()):
             break
         raw_t = seer.raw(st)
+        raw2_t = seer_en.raw(st) if use_sp else raw_t
         if axes is None:
             axes = FR.Axes.of(raw_t, side_t, st.bounds)
             prev_gap = _min_front_gap(raw_t)
@@ -878,10 +881,10 @@ def play_hybrid_batch(
                 engine.record_audit(raw_t, OEN.field_dict(axes, None), is_t0=True)
                 stats["audit_errors"] = int(engine.audit_errors)
             if use_sp:
-                axes_en = FR.Axes.of(raw_t, side2_t, st.bounds)
-                groups_en = HR.strategist_to_groups(raw_t, card, G, 2, ~destroy)
+                axes_en = FR.Axes.of(raw2_t, side2_t, st.bounds)
+                groups_en = HR.strategist_to_groups(raw2_t, card, G, 2, ~destroy)
                 engine_en.apply_operative(
-                    groups_en, groups_en.on & sp_mask_b[:, None], torch.zeros_like(groups_en.on), raw_t, card=card,
+                    groups_en, groups_en.on & sp_mask_b[:, None], torch.zeros_like(groups_en.on), raw2_t, card=card,
                 )
 
         # Track real melee contact (only on active non-terminated battles)
@@ -1075,13 +1078,13 @@ def play_hybrid_batch(
 
             if use_sp:
                 if axes_en is None:
-                    axes_en = FR.Axes.of(raw_t, side2_t, st.bounds)
-                groups_en.drop_dead(raw_t)
-                inp_en = OIN.build(raw_t, card, side2_t, axes_en, groups_en, cmd2_t, bounds=st.bounds, K=K)
+                    axes_en = FR.Axes.of(raw2_t, side2_t, st.bounds)
+                groups_en.drop_dead(raw2_t)
+                inp_en = OIN.build(raw2_t, card, side2_t, axes_en, groups_en, cmd2_t, bounds=st.bounds, K=K)
                 if sp_rel_backbone is not None:
-                    inp_en["rel_h"] = sp_rel_backbone(raw_t, card, side2_t, axes=axes_en, bounds=st.bounds)["h"]
+                    inp_en["rel_h"] = sp_rel_backbone(raw2_t, card, side2_t, axes=axes_en, bounds=st.bounds)["h"]
                     inp_en["rel_mix"] = float(sp_rel_mix)
-                ctx_en = ONN.ctx_of(inp_en, raw_t, axes_en, groups_en)
+                ctx_en = ONN.ctx_of(inp_en, raw2_t, axes_en, groups_en)
                 o_en, _ = sp_op_net(
                     inp_en, ctx_en, greedy=False, verbs_open=HR.HYBRID_VERBS_OPEN,
                     max_changes=max_changes, g_order=g_ord,
@@ -1090,7 +1093,7 @@ def play_hybrid_batch(
                 live_en = (~fin_now) & sp_mask_b & ctx_en.own.any(1)
                 new_en.age = torch.where(new_en.on, new_en.age + every, new_en.age)
                 engine_en.apply_operative(
-                    new_en, o_en["task"] & live_en[:, None], o_en["moved"], raw_t,
+                    new_en, o_en["task"] & live_en[:, None], o_en["moved"], raw2_t,
                     card=card, prev_groups=groups_en, bounds=st.bounds, is_first=(op_step_idx == 1),
                 )
                 groups_en = new_en
@@ -1099,7 +1102,7 @@ def play_hybrid_batch(
             engine.tick_tactic(raw_t, card, st.bounds, now=float(sec), sim=st)
             units.write(engine.tac)
             if use_sp:
-                engine_en.tick_tactic(raw_t, card, st.bounds, now=float(sec), sim=st)
+                engine_en.tick_tactic(raw2_t, card, st.bounds, now=float(sec), sim=st)
                 units_en.write(engine_en.tac)
 
         # 1-second unit script step (EXACT same pipeline as WH3 HybridChain!)
@@ -1122,16 +1125,17 @@ def play_hybrid_batch(
         # Step simulator 1 full second (constant Tensor hold_fire prevents sim_step recompilation!)
         en_o = en_fn(st)
         if use_sp:
+            raw2_u = raw2_t[..., :TR.BASE]
             ar_en = {k: units_en.area[k] for k in ("x", "z", "b", "front", "depth")}
-            inside_en = Dc.signed_dist(raw_u[..., V.I["x"]], raw_u[..., V.I["z"]], ar_en) >= 0
+            inside_en = Dc.signed_dist(raw2_u[..., V.I["x"]], raw2_u[..., V.I["z"]], ar_en) >= 0
             units_en.arrived = units_en.arrived | (inside_en & en_mask)
-            live_en_u = en_mask & sp_mask_b[:, None] & (raw_u[..., V.I["alive"]] > 0) & ~(raw_u[..., V.I["r"]] > 0)
-            ord_en = units_en.script_order(raw_u, ar_en, now_t)
-            int_en = units_en.net.intend(raw_u, ord_en, live_en_u)
-            int_en = HR.snap_passable_orders(int_en, raw_u, live_en_u, ar_en, engine_en.tac._pos_nav)
+            live_en_u = en_mask & sp_mask_b[:, None] & (raw2_u[..., V.I["alive"]] > 0) & ~(raw2_u[..., V.I["r"]] > 0)
+            ord_en = units_en.script_order(raw2_u, ar_en, now_t)
+            int_en = units_en.net.intend(raw2_u, ord_en, live_en_u)
+            int_en = HR.snap_passable_orders(int_en, raw2_u, live_en_u, ar_en, engine_en.tac._pos_nav)
             units_en.note_sent(int_en, live_en_u, now_t)
             en_o_sp = units_en.gate.apply(int_en, live_en_u)
-            en_o_sp = engine_en.apply_blast_safety(en_o_sp, raw_t, card)
+            en_o_sp = engine_en.apply_blast_safety(en_o_sp, raw2_t, card)
             units_en.intended = en_o_sp
             en_o = O.merge(en_o, en_o_sp, sp_mask_b[:, None])
 

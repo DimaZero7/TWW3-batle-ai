@@ -62,40 +62,51 @@ def cell_size(me, base=8.0):
     return torch.maximum(torch.full_like(me[:, I["range"]], float(base)), me[:, I["range"]] / RANGE_CELLS)
 
 
-def shift_velocity(st, alive):
+def shift_velocity(st, alive, own=1):
     """(vx, vz, f) [B, N]: the velocity as the game's bridge gives it (bridge/companion/unit_input.game_raw): the centre's
     shift since the previous call on this state over the time between, 0 for a unit not moving in both snapshots
-    (mv), locked in melee in both (m) or not alive; f: moving and the shift faster than its walk + RUN_MARGIN. The
-    previous snapshot is kept on the state (st._vref); a second call at the same time returns the same numbers, the
-    first call (and one after the battle's clock went back) gives 0 - as the companion's first document. Not the
-    simulator's own u["vx"] (its physics: the movement, the leash)."""
+    (mv), locked in melee in both (m), hidden enemy (~obs now or before), or not alive; f: moving and the shift faster
+    than its walk + RUN_MARGIN. The previous snapshot is kept on the state (st._vref); a second call at the same time
+    returns the same numbers, the first call (and one after the battle's clock went back) gives 0 - as the companion's
+    first document. Not the simulator's own u["vx"] (its physics: the movement, the leash)."""
     from bridge.companion.exchange import RUN_MARGIN
     u = st.u
     x, z, mv, m = u["x"].float(), u["z"].float(), u["mv"].bool(), u["m"].bool()
+    vis = u["vis"].bool()
+    if torch.is_tensor(own):
+        own_t = own.view(-1, 1).to(u["side"].device)
+        ref_attr = "_vref"
+    else:
+        own_t = 1 if own is None else int(own)
+        ref_attr = "_vref" if own_t == 1 else f"_vref_{own_t}"
+    obs = (u["side"] == own_t) | vis
     t = st.t.float()[:, None]
-    ref = getattr(st, "_vref", None)
+    ref = getattr(st, ref_attr, None)
     if ref is not None and (ref["x"].shape != x.shape or ref["x"].device != x.device):
         ref = None
     zero = torch.zeros_like(x)
     if ref is None:
         vx, vz = zero, zero.clone()
-        st._vref = {"t": t.clone(), "x": x.clone(), "z": z.clone(), "mv": mv.clone(), "m": m.clone(), "vx": vx, "vz": vz}
+        setattr(st, ref_attr, {"t": t.clone(), "x": x.clone(), "z": z.clone(), "mv": mv.clone(), "m": m.clone(),
+                               "obs": obs.clone(), "vx": vx, "vz": vz})
     else:
         later = (t > ref["t"] + 1e-6).expand_as(x)
         same = ((t - ref["t"]).abs() <= 1e-6).expand_as(x)
         dt = (t - ref["t"]).clamp(min=1e-6)
-        still = (~mv & ~ref["mv"]) | (m & ref["m"]) | ~alive
+        ref_obs = ref.get("obs", torch.ones_like(obs))
+        still = (~mv & ~ref["mv"]) | (m & ref["m"]) | ~alive | ~obs | ~ref_obs
         vx = torch.where(later, torch.where(still, zero, (x - ref["x"]) / dt), torch.where(same, ref["vx"], zero))
         vz = torch.where(later, torch.where(still, zero, (z - ref["z"]) / dt), torch.where(same, ref["vz"], zero))
         new = ~same                                  # a later snapshot (or the clock went back): it is the reference now
-        st._vref = {"t": torch.where(new[:, :1], t, ref["t"]), "x": torch.where(new, x, ref["x"]),
-                    "z": torch.where(new, z, ref["z"]), "mv": torch.where(new, mv, ref["mv"]),
-                    "m": torch.where(new, m, ref["m"]), "vx": vx.clone(), "vz": vz.clone()}
+        setattr(st, ref_attr, {"t": torch.where(new[:, :1], t, ref["t"]), "x": torch.where(new, x, ref["x"]),
+                               "z": torch.where(new, z, ref["z"]), "mv": torch.where(new, mv, ref["mv"]),
+                               "m": torch.where(new, m, ref["m"]), "obs": torch.where(new, obs, ref_obs),
+                               "vx": vx.clone(), "vz": vz.clone()})
     run_f = mv & (torch.sqrt(vx * vx + vz * vz) > u["walk"] + RUN_MARGIN)
     return vx, vz, run_f
 
 
-def raw(st, spacing, melee_depth=0.0, leash=None, missile=None):
+def raw(st, spacing, melee_depth=0.0, leash=None, missile=None, own=1):
     """[B, N, len(RAW)] the slots' raw state now (world frame; sim/state.py names). alive: present, men left,
     not gone; vis: visible to the other side; fill: the share of the formation's places filled (zmap.rects_of);
     leash [B, N] bool: the unit's order is now replaced by the leash (net/unit/decode.py; only its own row shows
@@ -108,7 +119,7 @@ def raw(st, spacing, melee_depth=0.0, leash=None, missile=None):
     men0 = u["men0"].clamp(min=1)
     ammo = torch.where(u["ammo0"] > 0, u["a"] / u["ammo0"].clamp(min=1), torch.zeros_like(u["a"]))
     alive = (u["side"] > 0) & (u["men"] > 0) & ~u["gone"]
-    vx, vz, run_f = shift_velocity(st, alive)
+    vx, vz, run_f = shift_velocity(st, alive, own=own)
     cols = {"x": u["x"], "z": u["z"], "b": u["b"], "vx": vx, "vz": vz, "front": r["front"],
             "depth": r["depth"], "fill": r["fill"], "men": u["men"] / men0, "hp": u["hp"], "mp": u["mp"], "ms": u["ms"],
             "r": u["r"], "s": u["s"], "w": u["w"], "m": u["m"], "mv": u["mv"], "f": run_f, "fire": u["fire"],

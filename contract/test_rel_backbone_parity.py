@@ -80,7 +80,7 @@ def test_rel_backbone_sim_bridge_parity_rotated_map(tmp_path):
     place = (150.0, 380.0, 35.0)
     terrain.set_map(st, mid, place=tuple(torch.tensor([v]) for v in place))
     seers = {k: OPI.OperativeSeer(map_root=tmp_path, params=P, own=k) for k in (1, 2)}
-    sim_raws, game_raws = TP.run_both(st, 20, seers, place=place, terrain_path="testmap")
+    sim_raws, game_raws = TP.run_both(st, 20, seers, place=place, terrain_path="testmap", by_side=True)
     card = UT.cards(st, "cpu")[:1].float()
 
     bb = RB.RelEntityBackbone().eval()
@@ -88,7 +88,7 @@ def test_rel_backbone_sim_bridge_parity_rotated_map(tmp_path):
         for side in (1, 2):
             sd = torch.full((1,), side, dtype=torch.long)
             for d in (2, 10, 19):
-                rs = sim_raws[d]
+                rs = sim_raws[side][d]
                 rg = game_raws[side][d]
                 ax_s = FR.Axes.of(rs, sd)
                 ax_g = FR.Axes.of(rg, sd)
@@ -202,3 +202,64 @@ def test_zero_init_migration_operative_and_tactic():
         t_out_rel = tac_net.act(v_rel, greedy=True)
         assert float((t_out_base["logits"] - t_out_rel["logits"]).abs().max()) == 0.0
         assert torch.equal(t_out_base["k"], t_out_rel["k"])
+
+
+def test_rel_backbone_hidden_enemy_lord_zero_leak():
+    """Q11.1c_i: hidden enemy lord (`vis == 0`) near visible enemy leaks ZERO into `e_lord_near` and `RelEntityBackbone`."""
+    torch.manual_seed(23)
+    st_far = scenario.build([TP.skirmish(gap=160.0, generals=True)], P)
+    st_near = scenario.build([TP.skirmish(gap=160.0, generals=True)], P)
+    en_lord = ((st_far.u["side"][0] == 2) & (st_far.u["men"][0] > 0) & st_far.u["lord"][0]).nonzero()[0, 0].item()
+    en_vis = ((st_far.u["side"][0] == 2) & (st_far.u["men"][0] > 0) & ~st_far.u["lord"][0]).nonzero()[0, 0].item()
+    for st_i, dist in ((st_far, 350.0), (st_near, 15.0)):
+        st_i.u["x"][0, en_lord] = st_i.u["x"][0, en_vis] + dist
+        st_i.u["z"][0, en_lord] = st_i.u["z"][0, en_vis]
+        st_i.u["hid"][0, en_lord] = True
+        st_i.u["vis"][0, en_lord] = False
+
+    raw_far = TR.Seer(P).raw(st_far)[:1]
+    raw_near = TR.Seer(P).raw(st_near)[:1]
+    assert float(raw_far[0, en_vis, TR.I["e_lord_near"]].item()) == 0.0
+    assert float(raw_near[0, en_vis, TR.I["e_lord_near"]].item()) == 0.0
+
+    card = UT.cards(st_far, "cpu")[:1].float()
+    sd = torch.ones(1, dtype=torch.long)
+    bb = RB.RelEntityBackbone().eval()
+    with torch.no_grad():
+        ax_f = FR.Axes.of(raw_far, sd, st_far.bounds)
+        ax_n = FR.Axes.of(raw_near, sd, st_near.bounds)
+        of = bb(raw_far, card, sd, axes=ax_f, bounds=st_far.bounds)
+        on = bb(raw_near, card, sd, axes=ax_n, bounds=st_near.bounds)
+    assert float((of["node"] - on["node"]).abs().max()) == 0.0
+    assert float((of["h"] - on["h"]).abs().max()) == 0.0
+
+    # Positive controls (P1-1):
+    # (a) Own hidden lord (`side == 1, vis == 0`) STILL provides `e_lord_near` to own units!
+    own_lord = ((st_near.u["side"][0] == 1) & (st_near.u["men"][0] > 0) & st_near.u["lord"][0]).nonzero()[0, 0].item()
+    own_inf = ((st_near.u["side"][0] == 1) & (st_near.u["men"][0] > 0) & ~st_near.u["lord"][0]).nonzero()[0, 0].item()
+    st_own = scenario.build([TP.skirmish(gap=160.0, generals=True)], P)
+    st_own.u["x"][0, own_lord] = st_own.u["x"][0, own_inf] + 15.0
+    st_own.u["z"][0, own_lord] = st_own.u["z"][0, own_inf]
+    st_own.u["hid"][0, own_lord] = True
+    st_own.u["vis"][0, own_lord] = False
+    raw_own = TR.Seer(P, own=1).raw(st_own)[:1]
+    assert float(raw_own[0, own_inf, TR.I["e_lord_near"]].item()) > 0.0
+
+    # (b) Own moving hidden unit (`side == 1, vis == 0, stalk`) preserves observable vx/vz/spd/f (`sim == bridge`)!
+    st_st = scenario.build([TP.skirmish(gap=160.0, generals=False)], P)
+    st_st.u["hid"][0, 0] = True
+    st_st.u["vis"][0, 0] = False
+    st_st.u["mv"][0, 0] = True
+    sr_s1 = TR.Seer(P, own=1)
+    ts_s1 = OPI.TI.TacticSeer(allow_flat=True, params=P, own=1)
+    sr_s1.raw(st_st, dt=1.0)
+    ts_s1.raw(TP.doc_of_sim(st_st, 0, 0, own=1))
+    st_st.t.fill_(1.0)
+    st_st.u["x"][0, 0] += 4.5
+    rs1 = sr_s1.raw(st_st, dt=1.0)
+    rg1 = ts_s1.raw(TP.doc_of_sim(st_st, 0, 1000, own=1))
+    assert abs(float(rs1[0, 0, TR.I["vx"]].item()) - 4.5) < 1e-4
+    assert abs(float(rs1[0, 0, TR.I["spd"]].item()) - 4.5) < 1e-4
+    assert float(rs1[0, 0, TR.I["f"]].item()) > 0.5
+    assert float((rs1[0, 0, TR.I["vx"]] - rg1[0, 0, TR.I["vx"]]).abs().item()) < 1e-4
+    assert float((rs1[0, 0, TR.I["spd"]] - rg1[0, 0, TR.I["spd"]]).abs().item()) < 1e-4

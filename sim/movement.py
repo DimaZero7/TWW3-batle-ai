@@ -131,6 +131,7 @@ def clamp_to_map(u, bounds):
     u["gone"] = u["gone"] | leave
     keep = ~u["r"]
     cx, cz, b, front, depth = terrain.frame_local(u["terr"][:, 0], [u[k][:, 0] for k in terrain.PLACE])
+    has_frame = ((u["terr"][:, 0] >= 0) & (front > 0) & (depth > 0))[:, None].expand_as(u["x"])
     t = (b * (math.pi / 180))[:, None]
     c, s = torch.cos(t), torch.sin(t)
     dx, dz = u["x"] - cx[:, None], u["z"] - cz[:, None]
@@ -138,7 +139,7 @@ def clamp_to_map(u, bounds):
     hw, hd = (front / 2)[:, None], (depth / 2)[:, None]
     across, along = torch.maximum(torch.minimum(across, hw), -hw), torch.maximum(torch.minimum(along, hd), -hd)
     fx, fz = cx[:, None] + across * c + along * s, cz[:, None] - across * s + along * c
-    u["x"] = torch.where(keep, torch.where(mapped, fx, u["x"].clamp(-bounds, bounds)), u["x"])
-    u["z"] = torch.where(keep, torch.where(mapped, fz, u["z"].clamp(-bounds, bounds)), u["z"])
+    u["x"] = torch.where(keep, torch.where(has_frame, fx, u["x"].clamp(-bounds, bounds)), u["x"])
+    u["z"] = torch.where(keep, torch.where(has_frame, fz, u["z"].clamp(-bounds, bounds)), u["z"])
     return leave
 
