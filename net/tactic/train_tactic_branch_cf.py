@@ -834,6 +834,8 @@ def collect_counterfactual_round(
     opp_pool: Sequence[str] = ("ai_train", "human_train", "nearest"),
     screen_focus_frac: float = 0.0,
     pure_outcome: bool = False,
+    shuffle_pool: bool = False,
+    strict_pool: bool = False,
 ) -> Tuple[List[Dict[str, Any]], List[Dict[str, Any]], Dict[str, Any]]:
     """Run 1 full counterfactual discovery round on `B_batch=64` battles across `snap_secs`
     (with optional hindsight look-back shooter-breakthrough tagging & pure-outcome scoring)."""
@@ -848,6 +850,7 @@ def collect_counterfactual_round(
     spec = OP_T.build_stage4_batch(
         B_batch, 20, map_name, P, device, seed=seed, destroy_prob=-1.0,
         enemy_scripts_pool=tuple(opp_pool), pad_per_side=20, strat_pool=strat_pool,
+        shuffle_pool=shuffle_pool, strict_pool=strict_pool,
     )
     insp = InspectHeadPlayer(tac_net, G_groups)
     base_rollout = HS.HybridRollout(
@@ -1561,7 +1564,7 @@ def run_train(args) -> None:
         p.requires_grad_(False)
 
     out_dir = Path(args.out)
-    protected = ("s4_rl_p5", "s4_rl_p4", "s4_rl_p3", "s4_rl_p2", "s4_cb2", "s4_cb1", "s4_tp1", "s4_c1_v2", "s4_cf_v1", "s4_cf_v3")
+    protected = ("s4_rl_p6", "s4_rl_p5", "s4_rl_p4", "s4_rl_p3", "s4_rl_p2", "s4_cb2", "s4_cb1", "s4_tp1", "s4_c1_v2", "s4_cf_v1", "s4_cf_v3")
     assert out_dir.name not in protected, f"Refusing to write into protected folder: {out_dir}"
 
     strat_pool = OP_T._load_strat_pool(args.strat_pool) if args.strat_pool else None
@@ -1636,6 +1639,8 @@ def run_train(args) -> None:
             w_short=args.w_short, opp_pool=opp_pool,
             screen_focus_frac=float(args.screen_focus_frac),
             pure_outcome=bool(args.pure_outcome),
+            shuffle_pool=bool(args.pool_always),
+            strict_pool=bool(args.pool_always),
         )
         disc_buf.extend(disc)
         anch_buf.extend(anch)
@@ -1763,6 +1768,7 @@ def main():
     ap.add_argument("--open-screen", action="store_true")
     ap.add_argument("--screen-focus-frac", type=float, default=0.0)
     ap.add_argument("--pure-outcome", action="store_true")
+    ap.add_argument("--pool-always", action="store_true")
     ap.add_argument("--beta-kl", type=float, default=0.08)
     ap.add_argument("--anchor-kl-w", type=float, default=0.50)
     ap.add_argument("--target-kl", type=float, default=0.035)

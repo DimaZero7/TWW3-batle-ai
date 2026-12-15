@@ -389,7 +389,19 @@ def lord_or_other(st, p, free_shooter, foe, lord, fighting, d, ld, li):
     return mask, torch.where(in_reach & (on_lord | ~has_alt), li, alt)
 
 
-def lap_shift(st, p, fx, fz, cx, cz, line, foe, missile, lord):
+def _side_mask(side, sides):
+    """[B, N] bool mask for active sides, or None when both sides (1, 2) are active."""
+    if 1 in sides and 2 in sides:
+        return None
+    if len(sides) == 1:
+        return side == sides[0]
+    m = torch.zeros_like(side, dtype=torch.bool)
+    for s in sides:
+        m = m | (side == s)
+    return m
+
+
+def lap_shift(st, p, fx, fz, cx, cz, line, foe, missile, lord, sides=(1, 2)):
     """[B, N] the shift aside (m, along the side's left (-fz, fx)) that takes a unit of the line to its place
     in a line lapping the enemy's line (its melee units, else all its standing units) by p.overlap_m at both
     ends: each line unit keeps its share of the way along its line, the line at most p.lap_space_m between
@@ -405,7 +417,7 @@ def lap_shift(st, p, fx, fz, cx, cz, line, foe, missile, lord):
     elo = torch.where(eb, elat, torch.full_like(elat, BIG)).min(2).values
     ehi = torch.where(eb, elat, torch.full_like(elat, -BIG)).max(2).values
     lo, hi, n = torch.zeros_like(x), torch.zeros_like(x), torch.zeros_like(x)
-    for s in (1, 2):
+    for s in sides:
         mine = side == s
         ln = line & mine
         lo = torch.where(mine, torch.where(ln, lat, torch.full_like(lat, BIG)).min(1, keepdim=True).values, lo)
@@ -423,10 +435,11 @@ def lap_shift(st, p, fx, fz, cx, cz, line, foe, missile, lord):
     return torch.where(ok, dlo + frac * (dhi - dlo) - lat, torch.zeros_like(lat))
 
 
-def ai_like(st, p=Line()):
-    """Orders [B, N] of the game-like line for both sides (see Line)."""
+def ai_like(st, p=Line(), sides=(1, 2)):
+    """Orders [B, N] of the game-like line for `sides` (default both `(1, 2)`; see Line)."""
     u = st.u
     side, x, z = u["side"], u["x"], u["z"]
+    s_mask = _side_mask(side, sides)
     alive = (side > 0) & (u["men"] > 0) & ~u["gone"]
     standing = alive & ~u["r"]
     dx = x[:, None, :] - x[:, :, None]                         # [b, i, j]: from i to j
@@ -452,7 +465,7 @@ def ai_like(st, p=Line()):
     has_body = torch.zeros_like(standing)
     threat = torch.zeros_like(d, dtype=torch.bool)             # [b, i, j]: j threatens a missile unit of i's side
     near_missile = (missile & standing & ~fighting)[:, :, None] & foe & (d <= p.cover_m)
-    for s in (1, 2):
+    for s in sides:
         mine = side == s
         ref = line & mine
         ref = torch.where(ref.any(1, keepdim=True), ref, body & mine)
@@ -518,7 +531,7 @@ def ai_like(st, p=Line()):
     free_line = line & ~fighting & ~cur_ok                     # (not those already sent at an enemy)
     rear = torch.where(free_line, ahead, torch.full_like(ahead, BIG))
     rear_s = torch.zeros_like(ahead)
-    for s in (1, 2):
+    for s in sides:
         mine = side == s
         r = torch.where(mine, rear, torch.full_like(rear, BIG)).min(1, keepdim=True).values
         rear_s = torch.where(mine, torch.where(r < BIG, r, torch.zeros_like(r)), rear_s)
@@ -546,7 +559,7 @@ def ai_like(st, p=Line()):
         # Before contact the line widens to lap the enemy's line at both ends: a marching unit adds the shift
         # aside to its point (at most half a step), a holding one sidesteps (within the simulator's step_m it
         # does not turn: a formation steps aside facing the enemy).
-        shift = lap_shift(st, p, fx, fz, cx, cz, line, foe, missile, lord)
+        shift = lap_shift(st, p, fx, fz, cx, cz, line, foe, missile, lord, sides=sides)
         free = line & has & ~charge & ~fighting & ~cur_ok & ~side_fought
         sh = shift.clamp(-p.step_m / 2, p.step_m / 2)
         put(walk & free, O.MOVE, fwd_x - fz * sh, fwd_z + fx * sh, r=p.advance_run)
@@ -610,7 +623,7 @@ def ai_like(st, p=Line()):
         lx, lz = -fz, fx                                       # the side's left
         lat = (x - cx) * lx + (z - cz) * lz
         half = torch.zeros_like(x)
-        for s in (1, 2):
+        for s in sides:
             mine = side == s
             h = torch.where(line & mine, lat.abs(), torch.zeros_like(lat)).max(1, keepdim=True).values
             half = torch.where(mine, h, half)
@@ -664,7 +677,7 @@ def ai_like(st, p=Line()):
     put(the_lord & far & ~fighting, O.MOVE, post_x, post_z, r=p.advance_run)
     going = line & (charge | cur_ok | fighting)
     line_goes = torch.zeros_like(standing)
-    for s in (1, 2):
+    for s in sides:
         mine = side == s
         line_goes = torch.where(mine, (going & mine).any(1, keepdim=True), line_goes)
     busy = torch.where(foe & (fighting[:, None, :] | fighting[:, :, None]), d, torch.full_like(d, BIG))
@@ -693,6 +706,8 @@ def ai_like(st, p=Line()):
         put(unit_go, O.ATTACK, tg=ui, r=True)
 
     ok = standing & has
+    if s_mask is not None:
+        ok = ok & s_mask
     kind = torch.where(ok | (kind == O.HOLD), kind, torch.full_like(kind, O.HOLD))
     target = torch.where(kind == O.ATTACK, target, torch.full_like(target, -1))
     wait_all = getattr(p, "wait_all", False)                  # (a parameter object without the new fields: as before)
@@ -712,6 +727,8 @@ def ai_like(st, p=Line()):
     if p.fast_free:
         go_s = max(p.fast_go_s, p.start_wait_s) if wait_all else p.fast_go_s     # (wait_all: they wait too)
         fast = line & (u["run"] >= p.fast_run_ms) & standing & has & (st.t[:, None] >= go_s)
+        if s_mask is not None:
+            fast = fast & s_mask
         fast = fast & ~((kind == O.ATTACK) & (target >= 0)) & ~(kind == O.WITHDRAW)
         ni = d_foe.argmin(2)
         kind = torch.where(fast, torch.full_like(kind, O.ATTACK), kind)
@@ -728,30 +745,68 @@ def ai_like(st, p=Line()):
                                                                        | (kind == O.WITHDRAW)))
 
 
+ai_like._supports_sides = True
+
+
 AROUND = ((1.0, 0.0), (1.0, 15.0), (1.0, -15.0), (1.0, 30.0), (1.0, -30.0), (1.0, 45.0), (1.0, -45.0),
           (0.5, 0.0), (0.5, 30.0), (0.5, -30.0), (1.0, 60.0), (1.0, -60.0))
+
+_AROUND_CACHE = {}
+_MARCH_CACHE = {}
+
+
+def _around_tensors(dev, dt):
+    key = (dev, dt)
+    val = _AROUND_CACHE.get(key)
+    if val is None:
+        shares = torch.tensor([s for s, _ in AROUND], device=dev, dtype=dt)
+        sides = torch.tensor([m for _, m in AROUND], device=dev, dtype=dt)
+        k_idx = torch.arange(len(AROUND), device=dev, dtype=torch.long)
+        val = (shares, sides, k_idx, len(AROUND))
+        _AROUND_CACHE[key] = val
+    return val
+
+
+def _march_tensors(beyond, dev, dt):
+    bt = tuple(float(s) for s in beyond)
+    key = (bt, dev, dt)
+    val = _MARCH_CACHE.get(key)
+    if val is None:
+        tries = ([(s, 0.0, False) for s in bt] + [(s, m, False) for s, m in AROUND]
+                 + [(s, 0.0, True) for s in STEP_SHORT])
+        shares = torch.tensor([s for s, _, _ in tries], device=dev, dtype=dt)
+        sides = torch.tensor([m for _, m, _ in tries], device=dev, dtype=dt)
+        is_last = torch.tensor([last for _, _, last in tries], device=dev, dtype=torch.bool)
+        k_idx = torch.arange(len(tries), device=dev, dtype=torch.long)
+        val = (shares, sides, is_last, k_idx, len(tries))
+        _MARCH_CACHE[key] = val
+    return val
 
 
 def _around(u, kind, x, z, tx, tz):
     """Line.step_around: a MOVE / WITHDRAW point on 'cannot stand' ground -> the first free of AROUND (the way's share,
-    a shift across it in m) from the unit's place; none free: the point as it was."""
+    a shift across it in m) from the unit's place; none free: the point as it was. Batched single pass (0 host syncs)."""
     from sim import ground
-    point = (kind == O.MOVE) | (kind == O.WITHDRAW)
-    bad = point & ground.blocked(u, tx, tz)
-    if not bool(bad.any()):
+    if not (ground.on(u) and ground.has_passable()):
         return tx, tz
+    point = (kind == O.MOVE) | (kind == O.WITHDRAW)
     vx, vz = tx - x, tz - z
     n = torch.sqrt(vx * vx + vz * vz).clamp(min=1e-6)
     ax, az = -vz / n, vx / n                                    # across the way
-    nx, nz = tx.clone(), tz.clone()
-    left = bad.clone()
-    for share, side_m in AROUND:
-        cx, cz = x + vx * share + ax * side_m, z + vz * share + az * side_m
-        free = left & ~ground.blocked(u, cx, cz)
-        nx, nz = torch.where(free, cx, nx), torch.where(free, cz, nz)
-        left = left & ~free
-        if not bool(left.any()):
-            break
+    shares, sides, k_idx, K = _around_tensors(x.device, x.dtype)
+    cx = x[..., None] + vx[..., None] * shares + ax[..., None] * sides
+    cz = z[..., None] + vz[..., None] * shares + az[..., None] * sides
+    all_x = torch.cat([tx[..., None], cx], dim=-1)
+    all_z = torch.cat([tz[..., None], cz], dim=-1)
+    blk = ground.blocked(u, all_x, all_z)
+    bad = point & blk[..., 0]
+    free_k = ~blk[..., 1:]
+    # Strict first-valid index in AROUND order (unique keys 0..K-1, no tie-breaking ambiguity)
+    best_k = torch.where(free_k, k_idx, K).argmin(dim=-1)
+    take = bad & free_k.any(dim=-1)
+    idx_g = best_k[..., None]
+    nx = torch.where(take, cx.gather(2, idx_g).squeeze(2), tx)
+    nz = torch.where(take, cz.gather(2, idx_g).squeeze(2), tz)
     return nx, nz
 
 
@@ -763,50 +818,56 @@ def in_field(u, x, z, bounds):
     terrain.frame_local), where movement.clamp_to_map keeps the standing units; a flat one - |x|, |z| <= bounds."""
     from sim import terrain
     flat = (x.abs() <= bounds) & (z.abs() <= bounds)
-    if not ("tpx" in u and "terr" in u and bool((u["terr"][:, 0] >= 0).any())):
+    if not ("tpx" in u and "terr" in u):
         return flat
     cx, cz, b, front, depth = terrain.frame_local(u["terr"][:, 0], [u[k][:, 0] for k in terrain.PLACE])
-    t = (b * (math.pi / 180))[:, None]
+    sh = (-1,) + (1,) * (x.dim() - 1)
+    t = (b * (math.pi / 180)).view(sh)
     c, s = torch.cos(t), torch.sin(t)
-    dx, dz = x - cx[:, None], z - cz[:, None]
+    dx, dz = x - cx.view(sh), z - cz.view(sh)
     across, along = dx * c - dz * s, dx * s + dz * c         # (movement.clamp_to_map's frame)
-    inside = (across.abs() <= (front / 2)[:, None]) & (along.abs() <= (depth / 2)[:, None])
-    return torch.where((u["terr"][:, :1] >= 0).expand_as(x), inside, flat)
+    inside = (across.abs() <= (front / 2).view(sh)) & (along.abs() <= (depth / 2).view(sh))
+    return torch.where((u["terr"][:, 0] >= 0).view(sh), inside, flat)
 
 
 def _march_round(u, kind, x, z, tx, tz, mv, beyond, bounds):
     """Line.step_beyond: the line's march points mv [B, N] (MOVE) on 'cannot stand' ground -> the first free point inside
     the field of: the way straight on at the shares beyond, AROUND, the way short of it at STEP_SHORT; none: the order
     in force if it is a move / withdrawal to a free point in the field, else HOLD where it stands. Returns kind, x, z and
-    the masks short (a STEP_SHORT point taken) and held (HOLD given)."""
+    the masks short (a STEP_SHORT point taken) and held (HOLD given). Batched single pass (0 host syncs)."""
     from sim import ground
-    bad = mv & ground.blocked(u, tx, tz)
-    none = torch.zeros_like(bad)
-    if not bool(bad.any()):
+    if not (ground.on(u) and ground.has_passable()):
+        none = torch.zeros_like(mv)
         return kind, tx, tz, none, none
     vx, vz = tx - x, tz - z
     n = torch.sqrt(vx * vx + vz * vz).clamp(min=1e-6)
     ax, az = -vz / n, vx / n                                    # across the way
-    nx, nz = tx.clone(), tz.clone()
-    left = bad.clone()
-    short = none.clone()
-    tries = ([(s, 0.0, False) for s in beyond] + [(s, m, False) for s, m in AROUND]
-             + [(s, 0.0, True) for s in STEP_SHORT])
-    for share, side_m, last in tries:
-        cx, cz = x + vx * share + ax * side_m, z + vz * share + az * side_m
-        free = left & ~ground.blocked(u, cx, cz) & in_field(u, cx, cz, bounds)
-        nx, nz = torch.where(free, cx, nx), torch.where(free, cz, nz)
-        if last:
-            short = short | free
-        left = left & ~free
-        if not bool(left.any()):
-            break
+    shares, sides, is_last, k_idx, K = _march_tensors(beyond, x.device, x.dtype)
+    cx = x[..., None] + vx[..., None] * shares + ax[..., None] * sides
+    cz = z[..., None] + vz[..., None] * shares + az[..., None] * sides
+    ox, oz = u["ox"], u["oz"]
+    all_x = torch.cat([tx[..., None], cx, ox[..., None]], dim=-1)
+    all_z = torch.cat([tz[..., None], cz, oz[..., None]], dim=-1)
+    blk = ground.blocked(u, all_x, all_z)
+    inf = in_field(u, all_x[..., 1:], all_z[..., 1:], bounds)
+    bad = mv & blk[..., 0]
+    free_k = ~blk[..., 1:-1] & inf[..., :-1]
+    ox_ok = ~blk[..., -1] & inf[..., -1]
+    # Strict first-valid index in tries order (unique keys 0..K-1)
+    best_k = torch.where(free_k, k_idx, K).argmin(dim=-1)
+    found = free_k.any(dim=-1)
+    take = bad & found
+    left = bad & ~found
+    idx_g = best_k[..., None]
+    nx = torch.where(take, cx.gather(2, idx_g).squeeze(2), tx)
+    nz = torch.where(take, cz.gather(2, idx_g).squeeze(2), tz)
+    short = take & is_last[best_k]
     # none free: the order in force goes on when it is a move / withdrawal to a free point inside the field (as before,
     # when the refused point left it in force); else the unit holds where it stands
     ik = u["order_kind"]
-    keep = left & ((ik == O.MOVE) | (ik == O.WITHDRAW)) & ~ground.blocked(u, u["ox"], u["oz"])         & in_field(u, u["ox"], u["oz"], bounds)
+    keep = left & ((ik == O.MOVE) | (ik == O.WITHDRAW)) & ox_ok
     kind = torch.where(keep, ik, torch.where(left, torch.full_like(kind, O.HOLD), kind))
-    nx, nz = torch.where(keep, u["ox"], torch.where(left, x, nx)), torch.where(keep, u["oz"], torch.where(left, z, nz))
+    nx, nz = torch.where(keep, ox, torch.where(left, x, nx)), torch.where(keep, oz, torch.where(left, z, nz))
     return kind, nx, nz, short, left & ~keep
 
 
@@ -834,10 +895,13 @@ def game_line(st=None):
     return _APPROACH[key]
 
 
-def ai_game(st):
+def ai_game(st, sides=(1, 2)):
     """ai_like for the user's matchups (tools/nn/matchup; sim/evidence/diag_m1/night.md 28, 31): the same line, stepping round
     'cannot stand' ground, standing its first start_wait_s, its fast units running ahead alone (ai_game.approach: game_line)."""
-    return ai_like(st, game_line(st))
+    return ai_like(st, game_line(st), sides=sides)
+
+
+ai_game._supports_sides = True
 
 
 @dataclass(frozen=True)
@@ -889,10 +953,11 @@ class Human:
     #                               cleanly instead of freezing 60m behind; empty-quiver shooters stop kiting forever
 
 
-def human(st, p=Human()):
-    """Orders [B, N] of the defence in depth for both sides (see Human and the module doc)."""
+def human(st, p=Human(), sides=(1, 2)):
+    """Orders [B, N] of the defence in depth for `sides` (default both `(1, 2)`; see Human and the module doc)."""
     u = st.u
     side, x, z = u["side"], u["x"], u["z"]
+    s_mask = _side_mask(side, sides)
     alive = (side > 0) & (u["men"] > 0) & ~u["gone"]
     standing = alive & ~u["r"]
     dx = x[:, None, :] - x[:, :, None]                         # [b, i, j]: from i to j
@@ -911,7 +976,7 @@ def human(st, p=Human()):
     # leaves its gap, the reserve stays the reserve; with endgame_commit on, an attacking side whose entire front
     # line is wiped out promotes its standing reserve into the attacking line instead of freezing 60m behind forever)
     line_slot = torch.zeros_like(melee_slot)
-    for s in (1, 2):
+    for s in sides:
         mine = melee_slot & (side == s)
         rank = torch.cumsum(mine.long(), 1) - 1
         n = mine.sum(1, keepdim=True)
@@ -919,7 +984,7 @@ def human(st, p=Human()):
     line = line_slot & standing
     reserve = melee_slot & ~line_slot & standing
     if p.endgame_commit:
-        for s in (1, 2):
+        for s in sides:
             mine = side == s
             att_s = (attacker & mine).any(1, keepdim=True)
             no_line = ~(line & mine).any(1, keepdim=True)
@@ -931,7 +996,7 @@ def human(st, p=Human()):
     # units fight now (engaged), whether an enemy unit has routed (or fallen), the enemy's span across our forward
     fx, fz, cx, cz, fought, engaged, routed = (torch.zeros_like(x) for _ in range(7))
     frames = {}
-    for s in (1, 2):
+    for s in sides:
         mine = side == s
         ref = line & mine
         ref = torch.where(ref.any(1, keepdim=True), ref, standing & ~lord & mine)
@@ -982,7 +1047,7 @@ def human(st, p=Human()):
     span_e = torch.zeros_like(x)
     n_line = torch.zeros_like(x)
     gap = torch.zeros_like(x)
-    for s in (1, 2):
+    for s in sides:
         mine = side == s
         theirs = standing & (side == 3 - s)
         sx, sz, sfx, sfz = frames[s]
@@ -1006,7 +1071,7 @@ def human(st, p=Human()):
     # farther than step_near_m), before the side's melee: every free line unit walks step_m forward from its post; an
     # order of such a step in force is kept until it is done
     melee_foe_c = torch.full_like(x, BIG)
-    for s in (1, 2):
+    for s in sides:
         mine = side == s
         theirs = standing & (side == 3 - s) & (u["range"] <= 0)
         sx, sz, _, _ = frames[s]
@@ -1021,8 +1086,10 @@ def human(st, p=Human()):
     put(step_now & ~stepping, O.MOVE, clamp(lpx + fx * p.step_m), clamp(lpz + fz * p.step_m), r=False)
     put(stepping, O.MOVE, u["ox"], u["oz"], r=False)
     put(line & fighting & has, O.ATTACK, tg=opp_i, r=True)
-    att = attacker & torch.tensor(bool(p.attack), device=x.device)
-    if p.attack and bool((att & line).any()):
+    att = attacker if p.attack else torch.zeros_like(attacker)
+    if s_mask is not None:
+        att = att & s_mask
+    if p.attack:
         # The attack (Human.attack; by the manual, not from the human's battles): the line - its posts across as above -
         # walks on together, adv_m ahead of its rearmost free unit; each line unit has its own enemy, the enemy's
         # standing units matched to ours by their order across our forward (ours spread wider: the outer ones share
@@ -1031,7 +1098,7 @@ def human(st, p=Human()):
         own_e = torch.zeros_like(near_i)
         f_pos = (x - cx) * fx + (z - cz) * fz                                    # along the side's forward
         lead = torch.zeros_like(x)
-        for s in (1, 2):
+        for s in sides:
             mine = side == s
             sx, sz, sfx, sfz = frames[s]
             lat_s = (x - sx) * -sfz + (z - sz) * sfx
@@ -1075,7 +1142,7 @@ def human(st, p=Human()):
     # the reserve: posts behind the line's centre, spread across; it waits until an enemy unit routs
     rrank = torch.zeros_like(x)
     rn = torch.zeros_like(x)
-    for s in (1, 2):
+    for s in sides:
         mine = reserve & (side == s)
         rrank = torch.where(mine, (torch.cumsum(mine.long(), 1) - 1).to(x.dtype), rrank)
         rn = torch.where(side == s, mine.sum(1, keepdim=True).to(x.dtype), rn)
@@ -1091,7 +1158,7 @@ def human(st, p=Human()):
     # ... after the enemy's first rout, one at a time (none on its way): to the line's unit in melee in the worst state
     # (health x morale)
     cond = u["hp"].float() * u["mp"].float().clamp(0.0, 1.0)
-    for s in (1, 2):
+    for s in sides:
         mine = side == s
         on_way = (committed & ~fighting & mine).any(1)                                   # [B]
         bad = torch.where(line & fighting & mine & opp_ok, cond, torch.full_like(cond, BIG))
@@ -1102,7 +1169,7 @@ def human(st, p=Human()):
         rd, ri = dr.min(1)
         pick = (ar[None, :] == ri[:, None]) & (need & (rd < BIG))[:, None]
         put(pick, O.ATTACK, tg=opp_i.gather(1, worst[:, None]).expand_as(opp_i), r=True)
-    if p.attack and bool((att & reserve).any()):
+    if p.attack:
         # The attacker's flank blow (Human.attack; the manual: 'фланговый удар - когда ИИ втянулся в лоб'): once an enemy
         # unit fights our line, one free reserve unit at a time runs to flank_gap_m beyond the outer side of the
         # flank-most such enemy (across our forward) and attacks it within flank_arrive_m of that point; a reserve unit
@@ -1110,10 +1177,8 @@ def human(st, p=Human()):
         rpx, rpz = clamp(bx + lx * off), clamp(bz + lz * off)
         on_run = (att & free_res & (u["order_kind"] == O.MOVE)
                   & (((u["ox"] - rpx) ** 2 + (u["oz"] - rpz) ** 2) > p.flank_far_m ** 2))
-        for s in (1, 2):
+        for s in sides:
             mine = att & (side == s)
-            if not bool(mine.any()):
-                continue
             sx, sz, sfx, sfz = frames[s]
             lat_s = (x - sx) * -sfz + (z - sz) * sfx
             # the enemies our line fights (its units' opponents), the flank-most across
@@ -1142,7 +1207,7 @@ def human(st, p=Human()):
     # level with it - once our melee units fight, flank_fwd_m forward along that flank - and fire at will there; step
     # back from an enemy melee unit that comes close; in melee they fight
     half = torch.zeros_like(x)
-    for s in (1, 2):
+    for s in sides:
         mine = side == s
         h = torch.where(line & mine, lat.abs(), torch.zeros_like(lat)).max(1, keepdim=True).values
         half = torch.where(mine, torch.maximum(h, torch.where(n_line > 1, width / 2, torch.zeros_like(width))), half)
@@ -1156,7 +1221,7 @@ def human(st, p=Human()):
         # (never running 50m sideways to a self-referenced flank post!), advance only when out of range;
         # empty-quiver shooters attack instead of kiting endlessly on the map edge.
         has_any_mel = torch.zeros_like(standing)
-        for s in (1, 2):
+        for s in sides:
             mine = side == s
             has_any_mel = torch.where(mine, (melee_slot & standing & mine).any(1, keepdim=True), has_any_mel)
         sh_ammo = u["a"] > 0
@@ -1189,9 +1254,11 @@ def human(st, p=Human()):
     put(late, O.ATTACK, tg=opp_i, r=True)
 
     ok = standing & has
+    if s_mask is not None:
+        ok = ok & s_mask
     kind = torch.where(ok | (kind == O.HOLD), kind, torch.full_like(kind, O.HOLD))
     target = torch.where(kind == O.ATTACK, target, torch.full_like(target, -1))
-    if p.attack and bool(att.any()):
+    if p.attack:
         # (the attacker) a point on 'cannot stand' ground - the game refuses it, the line would wait for that unit
         # forever - steps round it as ai_game's (Line.step_around, _around)
         ax_, az_ = _around(u, torch.where(att, kind, torch.full_like(kind, O.HOLD)), x, z, tx, tz)
@@ -1200,18 +1267,27 @@ def human(st, p=Human()):
                                                                        | (kind == O.WITHDRAW)))
 
 
+human._supports_sides = True
+
+
 AI_TRAIN = Line(step_around=True, step_beyond=(1.5, 2.0, 3.0), start_wait_s=0.0, endgame_shooters=True)
 HUMAN_TRAIN = Human(endgame_commit=True)
 
 
-def ai_train(st):
+def ai_train(st, sides=(1, 2)):
     """Training sparring `ai_like` on real terrain maps: paths around blocked rocks/cliffs and finishes endgame."""
-    return ai_like(st, AI_TRAIN)
+    return ai_like(st, AI_TRAIN, sides=sides)
 
 
-def human_train(st):
+ai_train._supports_sides = True
+
+
+def human_train(st, sides=(1, 2)):
     """Training sparring `human`: commits attacking reserve/shooters when front line falls instead of freezing."""
-    return human(st, HUMAN_TRAIN)
+    return human(st, HUMAN_TRAIN, sides=sides)
+
+
+human_train._supports_sides = True
 
 
 SCRIPTS = {

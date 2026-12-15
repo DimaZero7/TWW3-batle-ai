@@ -267,21 +267,34 @@ class Facts:
         return out
 
     def zone_moves(self):
-        """Honest zone move counts from B.op_notes vs raw groups moved sum."""
+        """Honest zone move counts from B.op_notes (legacy O2) OR B.groups (HybridChain per-group cx/cz shifts)."""
         ptrs = {"LS", "LR", "LM", "L0"}
         moves, rollups, prev_z = 0, 0, None
-        for op in self.B.op_notes:
-            if not isinstance(op, dict):
-                continue
-            ep = op.get("exec_ptr")
-            z = op.get("zone")
-            if ep in ("ROLL_UP_FLANK", "HUNT_RANGED"):
-                rollups += 1
-            elif ep in ptrs and isinstance(z, (list, tuple)) and len(z) >= 2:
-                if prev_z is None or math.hypot(z[0] - prev_z[0], z[1] - prev_z[1]) > ORDER_M:
-                    moves += 1
-            if isinstance(z, (list, tuple)) and len(z) >= 2:
-                prev_z = (z[0], z[1])
+        if self.B.op_notes:
+            for op in self.B.op_notes:
+                if not isinstance(op, dict):
+                    continue
+                ep = op.get("exec_ptr")
+                z = op.get("zone")
+                if ep in ("ROLL_UP_FLANK", "HUNT_RANGED"):
+                    rollups += 1
+                elif ep in ptrs and isinstance(z, (list, tuple)) and len(z) >= 2:
+                    if prev_z is None or math.hypot(z[0] - prev_z[0], z[1] - prev_z[1]) > ORDER_M:
+                        moves += 1
+                if isinstance(z, (list, tuple)) and len(z) >= 2:
+                    prev_z = (z[0], z[1])
+        else:
+            prev_g = {}
+            for _sec, gs in self.B.groups:
+                for g in gs:
+                    gid = g.get("g", g.get("id"))
+                    cx, cz = g.get("cx"), g.get("cz")
+                    if gid is None or cx is None or cz is None:
+                        continue
+                    p = prev_g.get(gid)
+                    if p is not None and math.hypot(float(cx) - p[0], float(cz) - p[1]) > ORDER_M:
+                        moves += 1
+                    prev_g[gid] = (float(cx), float(cz))
         raw = sum(g.get("moved", 0) for _, gs in self.B.groups for g in gs)
         return {"zone_moves": moves, "rollups": rollups, "zone_moved_raw": raw}
 

@@ -59,6 +59,9 @@ class HybridChain:
         own: int = 1,
         check: bool = True,
         max_changes: int = HR.HYBRID_MAX_CHANGES,
+        rel_backbone=None,
+        rel_mix: float = 0.0,
+        widen_shooter_lord_targets: bool = True,
     ):
         assert own == 1, "HybridChain commands side 1"
         self.seer = TI.TacticSeer(map_root, device, own, params, allow_flat)
@@ -66,6 +69,9 @@ class HybridChain:
         self.bounds = self.P.map_half
         self.op_net = op_net
         self.tac_net = tac_net
+        self.rel_backbone = rel_backbone
+        self.rel_mix = float(rel_mix)
+        self.widen_shooter_lord_targets = bool(widen_shooter_lord_targets)
         self.op_greedy = bool(op_greedy)
         self.tac_greedy = bool(tac_greedy)
         self.plans = plans if plans is not None else {}
@@ -117,9 +123,25 @@ class HybridChain:
         self.K = OEN.rows_of(N)
         self.op_step_idx = 0
 
-        nav_map = NAV.load_nav_map(doc.get("map"))
+        map_name = doc.get("map")
+        nav_map = NAV.load_nav_map(map_name)
+        self.nav_map = nav_map
+        _h_arr = getattr(nav_map, "_h_arr", None) if nav_map is not None else None
+        if _h_arr is not None:
+            print(
+                f"[HYBRID_CHAIN] map={map_name!r} nav_heights=OK grid={tuple(_h_arr.shape)} step={getattr(nav_map, '_hst', None)}",
+                flush=True,
+            )
+        else:
+            print(f"[HYBRID_CHAIN] map={map_name!r} nav_heights=NONE (flat or missing heights.npz)", flush=True)
+        unit_h = torch.tensor(
+            [[float(self.P.static(k)["height"]) if k else 1.8 for k in self.keys]],
+            dtype=torch.float32,
+            device=dev,
+        )
         self.engine = HR.HybridTacticEngine(
-            1, N, self.G, dev, self.tac_net, greedy=self.tac_greedy, nav_list=[nav_map],
+            1, N, self.G, dev, self.tac_net, greedy=self.tac_greedy, nav_list=[nav_map], unit_height=unit_h,
+            widen_shooter_lord_targets=self.widen_shooter_lord_targets,
         )
         # Apply Strategist's initial groups to Tacticians so any group OperativeNet chooses to KEEP is immediately active!
         self.engine.apply_operative(
@@ -199,6 +221,9 @@ class HybridChain:
                         self.order = HR.command_vec(self.destroy, self.device)
             self.groups.drop_dead(r)
             inp = OIN.build(r, self.card, self.side, self.axes, self.groups, self.order, bounds=self.bounds, K=self.K)
+            if self.rel_backbone is not None:
+                inp["rel_h"] = self.rel_backbone(r, self.card, self.side, axes=self.axes, bounds=self.bounds)["h"]
+                inp["rel_mix"] = float(self.rel_mix)
             ctx = ONN.ctx_of(inp, r, self.axes, self.groups)
             g_ord = HR.cyclic_g_order(self.op_step_idx, self.G)
             o, _ = self.op_net(
@@ -252,6 +277,7 @@ class HybridChain:
         now_t = torch.full_like(u.born, float(sec))
         ord_u = u.script_order(raw_u, ar, now_t)
         intended = u.net.intend(raw_u, ord_u, live_u)
+        intended = HR.snap_passable_orders(intended, raw_u, live_u, ar, self.engine.tac._pos_nav)
         u.note_sent(intended, live_u, now_t)
         out = u.gate.apply(intended, live_u)
         out = self.engine.apply_blast_safety(out, r, self.card)

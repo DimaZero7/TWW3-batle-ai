@@ -74,20 +74,16 @@ def blast_allies_radius(card):
     """[..., N] float: shockwave blast radius (m) for missile_infantry units with ex_allies=True, else 0.0.
     Matches passport vectors strictly (max abs diff < 1e-3); guaranteed 0.0 for all non-blast shooters."""
     out = torch.zeros(card.shape[:-1], dtype=torch.float32, device=card.device)
-    mi = is_missile_infantry(card)
-    if not bool(mi.any()):
-        return out
     vecs, radii = _blast_allies_table(card.device)
     if vecs is None:
         return out
+    mi = is_missile_infantry(card)
     c69 = card[..., :vecs.shape[-1]]
     # [..., N, M] max abs diff against shockwave allies=True passport vectors
     diff = (c69[..., None, :] - vecs).abs().amax(-1)
     best_d, best_m = diff.min(-1)
     hit = mi & (best_d < 1e-3)
-    if bool(hit.any()):
-        out = torch.where(hit, radii[best_m], out)
-    return out
+    return torch.where(hit, radii[best_m], out)
 
 
 def is_missile_infantry(card):
@@ -157,33 +153,177 @@ def line_closed_raw(raw, own_mask, card=None):
     return blk.any(3)                                                    # [B, i, j]
 
 
-def blast_unsafe_targets(raw, card, shooters, own_all):
+_TERR_LOS_CFG = None
+
+
+def _sim_terrain_los_cfg():
+    """Cached exact terrain LOS parameters from `sim/config/sim.json` (1:1 with `sim/terrain.py:ground_closed`)."""
+    global _TERR_LOS_CFG
+    if _TERR_LOS_CFG is None:
+        from sim.params import load as _load_sim_params
+        P = _load_sim_params()
+        ms = P.sim["missile"]
+        fcfg = ms.get("friend_los") or {}
+        arc = ms.get("arc_los")
+        hm = float(arc["muzzle_m"]) if arc else float(fcfg.get("muzzle_m", 1.5))
+        aim_frac = float(fcfg.get("aim_frac", 0.75))
+        rays_clear = int(fcfg.get("rays_clear", 2))
+        samples = int(P.sim["terrain"].get("los_samples", 24))
+        _TERR_LOS_CFG = (hm, aim_frac, rays_clear, samples)
+    return _TERR_LOS_CFG
+
+
+def terrain_closed_raw(raw, card, cand_mask, nav_list=None, samples=None, rays=(-0.5, 0.0, 0.5), unit_height=None):
+    """[B, N, N] bool: physical intermediate-terrain LOS check for direct-fire `(i, j)` pairs in `cand_mask`.
+    Uses the exact 3-ray low-arc geometry of `sim/terrain.py:288-329` + `sim/geometry.py:half_extent` +
+    `sim/missile.py:_arc_tan` over `NavMap` `heights.npz` (1:1 identical in sim and WH3 companion; zero hardcoded
+    map names; returns all-False on flat maps)."""
+    B, N, _ = cand_mask.shape
+    dev = raw.device
+    out = torch.zeros((B, N, N), dtype=torch.bool, device=dev)
+    if nav_list is None or N == 0:
+        return out
+    # Fast check: any battle has a height map?
+    has_h = [nv is not None and getattr(nv, "_h_arr", None) is not None for nv in nav_list[:B]]
+    if not any(has_h):
+        return out
+    nz = cand_mask.nonzero(as_tuple=False)                               # [K, 3] (b, i, j)
+    if nz.numel() == 0:
+        return out
+
+    from sim import geometry as SG_GEO
+    from sim import missile as SG_MIS
+
+    hm, aim_frac, rays_clear, cfg_samples = _sim_terrain_los_cfg()
+    M_samp = int(samples) if samples is not None else cfg_samples
+
+    I = TR.I
+    bi, ii, ji = nz[:, 0], nz[:, 1], nz[:, 2]
+    x_s = raw[bi, ii, I["x"]].float()
+    z_s = raw[bi, ii, I["z"]].float()
+    b_s = raw[bi, ii, I["b"]].float() * (math.pi / 180.0)
+    fr_s = raw[bi, ii, I["front"]].float().clamp(min=1.0)
+    dp_s = raw[bi, ii, I["depth"]].float().clamp(min=1.0)
+
+    x_t = raw[bi, ji, I["x"]].float()
+    z_t = raw[bi, ji, I["z"]].float()
+    b_t = raw[bi, ji, I["b"]].float() * (math.pi / 180.0)
+    fr_t = raw[bi, ji, I["front"]].float().clamp(min=1.0)
+    dp_t = raw[bi, ji, I["depth"]].float().clamp(min=1.0)
+
+    v_raw = card[bi, ii, MUZZLE_VEL_COL].float() * 100.0
+    v = torch.where(v_raw > 0.0, v_raw, torch.full_like(v_raw, 100.0)).clamp(min=1.0)
+    if unit_height is not None:
+        h_unit_t = unit_height[bi, ji].float()
+    else:
+        # Passport-size fallback (small=1.5, medium=1.8, large=2.8, very_large=4.0) when unit_height not supplied
+        c_t = card[bi, ji]
+        h_unit_t = torch.full_like(x_s, 1.8)
+        h_unit_t = torch.where(c_t[:, 49] > 0.5, torch.full_like(x_s, 1.5), h_unit_t)   # SIZES[0] small
+        h_unit_t = torch.where(c_t[:, 51] > 0.5, torch.full_like(x_s, 2.8), h_unit_t)   # SIZES[2] large
+        h_unit_t = torch.where(c_t[:, 52] > 0.5, torch.full_like(x_s, 4.0), h_unit_t)   # SIZES[3] very_large
+    ha = aim_frac * h_unit_t
+
+    dx = x_t - x_s
+    dz = z_t - z_s
+    dist = torch.sqrt(dx * dx + dz * dz + 1e-9)
+    th = torch.atan2(dx, dz)
+    rel_j = SG_GEO.wrap(th + math.pi - b_t)
+    ext_j = SG_GEO.half_extent(fr_t, dp_t, rel_j)
+    reach = (dist - ext_j).clamp(min=1.0)
+    tx = x_s + torch.sin(th) * reach
+    tz = z_s + torch.cos(th) * reach
+
+    fx_s, fz_s = torch.sin(b_s), torch.cos(b_s)
+    sx_s, sz_s = torch.cos(b_s), -torch.sin(b_s)
+    k = torch.arange(1, M_samp + 1, device=dev, dtype=torch.float32) / float(M_samp + 1)
+
+    def _eval_nav(nv, mask_k):
+        if mask_k is None:
+            xs0, zs0, fxs, fzs, sxs, szs = x_s, z_s, fx_s, fz_s, sx_s, sz_s
+            frs, dps, tx_, tz_, ha_, v_ = fr_s, dp_s, tx, tz, ha, v
+        else:
+            xs0, zs0 = x_s[mask_k], z_s[mask_k]
+            fxs, fzs, sxs, szs = fx_s[mask_k], fz_s[mask_k], sx_s[mask_k], sz_s[mask_k]
+            frs, dps = fr_s[mask_k], dp_s[mask_k]
+            tx_, tz_, ha_, v_ = tx[mask_k], tz[mask_k], ha[mask_k], v[mask_k]
+        h_t = nv.height_at_torch(tx_, tz_) + ha_
+        clear = torch.zeros_like(h_t, dtype=torch.long)
+        for r in rays:
+            ox = xs0 + fxs * (dps * 0.5) + sxs * (float(r) * frs)
+            oz = zs0 + fzs * (dps * 0.5) + szs * (float(r) * frs)
+            h0 = nv.height_at_torch(ox, oz) + hm
+            L = torch.sqrt((tx_ - ox) ** 2 + (tz_ - oz) ** 2).clamp(min=1.0)
+            dh = h_t - h0
+            tan = SG_MIS._arc_tan(v_, L, dh)
+            a = ((tan * L - dh) / (L * L)).clamp(min=0.0)
+            xs = L[:, None] * k[None, :]
+            stop = xs < (L[:, None] - 0.1)
+            frac = xs / L[:, None]
+            px = ox[:, None] + (tx_ - ox)[:, None] * frac
+            pz = oz[:, None] + (tz_ - oz)[:, None] * frac
+            y = h0[:, None] + tan[:, None] * xs - a[:, None] * xs * xs
+            hit = (nv.height_at_torch(px, pz) > y) & stop
+            clear = clear + (~hit.any(dim=-1)).long()
+        return clear < rays_clear
+
+    uniq_nv = {id(nv): nv for nv in nav_list[:B] if nv is not None and getattr(nv, "_h_arr", None) is not None}
+    if len(uniq_nv) == 1 and all(has_h) and len(nav_list) >= B:
+        nv0 = next(iter(uniq_nv.values()))
+        blk_k = _eval_nav(nv0, None)
+        out[bi, ii, ji] = blk_k
+    else:
+        nv_ids = torch.tensor(
+            [id(nav_list[b]) if (b < len(nav_list) and has_h[b]) else 0 for b in range(B)],
+            device=dev, dtype=torch.long,
+        )
+        pair_nv = nv_ids[bi]
+        for nid, nv in uniq_nv.items():
+            mk = pair_nv == nid
+            if bool(mk.any()):
+                out[bi[mk], ii[mk], ji[mk]] = _eval_nav(nv, mk)
+    return out
+
+
+def blast_unsafe_targets(raw, card, shooters, own_all, blast_r=None, return_gap=False):
     """([B, N] is_blast_shooter, [B, N, N] unsafe_pair [i, j]) using formation bounding-box edge gap
     (geometry.rect_gap) between EVERY standing non-expendable own unit (including own Lord!) and enemy j.
     Fast-paths cleanly when no shockwave ex_allies=True shooter is present."""
     I = TR.I
-    blast_r = blast_allies_radius(card)
+    if blast_r is None:
+        blast_r = blast_allies_radius(card)
     alive = raw[..., I["alive"]] > 0
     stand = alive & ~(raw[..., I["r"]] > 0) & ~(raw[..., I["s"]] > 0)
     is_blast = shooters & stand & (blast_r > 0.0)
     B, N = shooters.shape
-    if not bool(is_blast.any()):
-        return is_blast, torch.zeros((B, N, N), dtype=torch.bool, device=raw.device)
+    has_b = is_blast.any(dim=1)
+    n_b = int(has_b.sum().item())
+    if n_b == 0:
+        unsafe = torch.zeros((B, N, N), dtype=torch.bool, device=raw.device)
+        return (is_blast, unsafe, None) if return_gap else (is_blast, unsafe)
     from sim import geometry
     x = raw[..., I["x"]].float()
     z = raw[..., I["z"]].float()
     b_ang = raw[..., I["b"]].float()
     front = raw[..., I["front"]].float()
     depth = raw[..., I["depth"]].float()
-    gap = geometry.rect_gap(x, z, b_ang, front, depth)                  # [B, f, j]
     ally_val = own_all & stand & (card[..., EXPENDABLE_COL] < 0.5)      # [B, f] non-expendable allies (incl. Lord)
-    inf = torch.full_like(gap, float("inf"))
-    min_ally_gap = torch.where(ally_val[:, :, None], gap, inf).amin(1)  # [B, j]
-    unsafe = is_blast[:, :, None] & (min_ally_gap[:, None, :] <= (blast_r[:, :, None] + BLAST_FF_MARGIN_M))
-    return is_blast, unsafe
+    if n_b == B:
+        gap = geometry.rect_gap(x, z, b_ang, front, depth)              # [B, f, j]
+        inf = torch.full_like(gap, float("inf"))
+        min_ally_gap = torch.where(ally_val[:, :, None], gap, inf).amin(1)  # [B, j]
+        unsafe = is_blast[:, :, None] & (min_ally_gap[:, None, :] <= (blast_r[:, :, None] + BLAST_FF_MARGIN_M))
+        return (is_blast, unsafe, gap) if return_gap else (is_blast, unsafe)
+    # Only a subset of battles has standing blast shooters: run rect_gap ONLY on those battles
+    gap_s = geometry.rect_gap(x[has_b], z[has_b], b_ang[has_b], front[has_b], depth[has_b])
+    inf_s = torch.full_like(gap_s, float("inf"))
+    min_ally_s = torch.where(ally_val[has_b, :, None], gap_s, inf_s).amin(1)
+    unsafe = torch.zeros((B, N, N), dtype=torch.bool, device=raw.device)
+    unsafe[has_b] = is_blast[has_b, :, None] & (min_ally_s[:, None, :] <= (blast_r[has_b, :, None] + BLAST_FF_MARGIN_M))
+    return (is_blast, unsafe, None) if return_gap else (is_blast, unsafe)
 
 
-def apply_blast_stop(out, raw, card, shooters, own_all, tac=None):
+def apply_blast_stop(out, raw, card, shooters, own_all, tac=None, has_blast=None, blast_r=None):
     """Dynamic per-second Blast FF stop for shockwave ex_allies=True missile infantry (sim + bridge parity):
     - If a blast shooter's active ATTACK order (or in-force tac target) targets an enemy j with a standing
       non-expendable own unit (including own Lord) within blast_r + 4.0 m box edge gap -> immediately release
@@ -191,7 +331,9 @@ def apply_blast_stop(out, raw, card, shooters, own_all, tac=None):
     - If a blast shooter is on HOLD/KEEP (fire-at-will) while ANY standing enemy in range is blast-unsafe ->
       set HOLD + hold_fire=True so fire-at-will cannot nuke allies walking into the blast zone!
     - Fast-paths with 0.0 diff whenever no blast shooter is present."""
-    is_blast, unsafe = blast_unsafe_targets(raw, card, shooters, own_all)
+    if has_blast is False:
+        return out
+    is_blast, unsafe = blast_unsafe_targets(raw, card, shooters, own_all, blast_r=blast_r)
     if not bool(is_blast.any()):
         return out
     from sim import orders as O
@@ -209,14 +351,19 @@ def apply_blast_stop(out, raw, card, shooters, own_all, tac=None):
     in_rng = foe[:, None, :] & (dist <= rng[:, :, None])
 
     # Determine effective active target (from out if ATTACK, else from tac order in force if KEEP)
+    # Direct 2-field gather (skill, tgt) matching tac.orders_of() 1:1 without gathering unused fields.
     eff_kind = out.kind
     eff_tgt = out.target
     if tac is not None:
-        tac_o = tac.orders_of()
-        is_keep = (out.kind == O.KEEP) & tac_o["on"]
-        tac_att = is_keep & (tac_o["skill"] == SC.ATTACK) & (tac_o["tgt"] >= 0)
+        mem = (tac.mine & tac.active[:, None]).view(tac.B, tac.G, tac.N)
+        any_m = mem.any(1)
+        g_idx = mem.float().argmax(1)[:, None]
+        t_sk = tac.skill.view(tac.B, tac.G, tac.N).gather(1, g_idx)[:, 0]
+        t_tg = tac.tgt.view(tac.B, tac.G, tac.N).gather(1, g_idx)[:, 0]
+        is_keep = (out.kind == O.KEEP) & any_m
+        tac_att = is_keep & (t_sk == SC.ATTACK) & (t_tg >= 0)
         eff_kind = torch.where(tac_att, torch.full_like(eff_kind, O.ATTACK), eff_kind)
-        eff_tgt = torch.where(tac_att, tac_o["tgt"], eff_tgt)
+        eff_tgt = torch.where(tac_att, t_tg, eff_tgt)
 
     has_att = is_blast & (eff_kind == O.ATTACK) & (eff_tgt >= 0)
     tc = eff_tgt.clamp(min=0)
@@ -227,8 +374,11 @@ def apply_blast_stop(out, raw, card, shooters, own_all, tac=None):
         return out
 
     out = out.clone()
-    out.kind = torch.where(stop, torch.full_like(out.kind, O.HOLD), out.kind)
-    out.target = torch.where(stop, torch.full_like(out.target, -1), out.target)
+    # Preserve MOVE/WITHDRAW when blast safety fires: hold fire while moving instead of freezing a retreating shooter in place!
+    moving = (out.kind == O.MOVE) | (out.kind == O.WITHDRAW)
+    stop_kind = stop & ~moving
+    out.kind = torch.where(stop_kind, torch.full_like(out.kind, O.HOLD), out.kind)
+    out.target = torch.where(stop_kind, torch.full_like(out.target, -1), out.target)
     hf = torch.zeros_like(stop) if out.hold_fire is None else out.hold_fire.clone()
     out.hold_fire = hf | stop
     if tac is not None and bool(att_unsafe.any()):
@@ -266,7 +416,7 @@ def is_small_lord(card):
     return (card[..., LORD_COL] > 0.5) & ~is_large_unit(card)
 
 
-def direct_melee_ff_enemies(raw, card, own_all, allow_shooter_rescue=False):
+def direct_melee_ff_enemies(raw, card, own_all, allow_shooter_rescue=False, gap=None):
     """[B, N] bool: small (non-large) standing enemy j locked in melee (m > 0) with a standing
     non-expendable own unit within <= DIRECT_MELEE_FF_GAP_M (14.0 m) formation edge gap.
     When `allow_shooter_rescue=True`, exempts enemies locked in melee (`m > 0`) with an own standing
@@ -277,26 +427,47 @@ def direct_melee_ff_enemies(raw, card, own_all, allow_shooter_rescue=False):
     stand = alive & ~(raw[..., I["r"]] > 0) & ~(raw[..., I["s"]] > 0)
     melee = raw[..., I["m"]] > 0
     small_melee = stand & melee & ~is_large_unit(card)
-    if not bool(small_melee.any()):
-        return torch.zeros_like(small_melee)
     ally_val = own_all & stand & (card[..., EXPENDABLE_COL] < 0.5)
-    if not bool(ally_val.any()):
+    has_b = small_melee.any(dim=1) & ally_val.any(dim=1)
+    n_b = int(has_b.sum().item())
+    if n_b == 0:
         return torch.zeros_like(small_melee)
+    B = small_melee.shape[0]
+    if gap is not None:
+        inf = torch.full_like(gap, float("inf"))
+        min_ally_gap = torch.where(ally_val[:, :, None], gap, inf).amin(1)  # [B, j]
+        res = small_melee & (min_ally_gap <= DIRECT_MELEE_FF_GAP_M)
+        if allow_shooter_rescue:
+            own_sh_m = own_all & stand & melee & is_missile_infantry(card)
+            min_sh_gap = torch.where(own_sh_m[:, :, None], gap, inf).amin(1)
+            res = res & ~(min_sh_gap <= DIRECT_MELEE_FF_GAP_M)
+        return res
     from sim import geometry
     x = raw[..., I["x"]].float()
     z = raw[..., I["z"]].float()
     b_ang = raw[..., I["b"]].float()
     front = raw[..., I["front"]].float()
     depth = raw[..., I["depth"]].float()
-    gap = geometry.rect_gap(x, z, b_ang, front, depth)                  # [B, f, j]
-    inf = torch.full_like(gap, float("inf"))
-    min_ally_gap = torch.where(ally_val[:, :, None], gap, inf).amin(1)  # [B, j]
-    res = small_melee & (min_ally_gap <= DIRECT_MELEE_FF_GAP_M)
-    if allow_shooter_rescue and bool(res.any()):
-        own_sh_m = own_all & stand & melee & is_missile_infantry(card)
-        if bool(own_sh_m.any()):
-            min_sh_gap = torch.where(own_sh_m[:, :, None], gap, inf).amin(1)
+    if n_b == B:
+        gap_f = geometry.rect_gap(x, z, b_ang, front, depth)                # [B, f, j]
+        inf = torch.full_like(gap_f, float("inf"))
+        min_ally_gap = torch.where(ally_val[:, :, None], gap_f, inf).amin(1)  # [B, j]
+        res = small_melee & (min_ally_gap <= DIRECT_MELEE_FF_GAP_M)
+        if allow_shooter_rescue:
+            own_sh_m = own_all & stand & melee & is_missile_infantry(card)
+            min_sh_gap = torch.where(own_sh_m[:, :, None], gap_f, inf).amin(1)
             res = res & ~(min_sh_gap <= DIRECT_MELEE_FF_GAP_M)
+        return res
+    gap_s = geometry.rect_gap(x[has_b], z[has_b], b_ang[has_b], front[has_b], depth[has_b])
+    inf_s = torch.full_like(gap_s, float("inf"))
+    min_ally_s = torch.where(ally_val[has_b, :, None], gap_s, inf_s).amin(1)
+    res_s = small_melee[has_b] & (min_ally_s <= DIRECT_MELEE_FF_GAP_M)
+    if allow_shooter_rescue:
+        own_sh_m_s = own_all[has_b] & stand[has_b] & melee[has_b] & is_missile_infantry(card[has_b])
+        min_sh_s = torch.where(own_sh_m_s[:, :, None], gap_s, inf_s).amin(1)
+        res_s = res_s & ~(min_sh_s <= DIRECT_MELEE_FF_GAP_M)
+    res = torch.zeros_like(small_melee)
+    res[has_b] = res_s
     return res
 
 
@@ -315,8 +486,23 @@ def high_priority_threats(card):
     return hp
 
 
-def legal_ranged(raw, card, shooters, own_all, cap_expendable=False, contextual_open=False, screen_open=False):
-    """([B, N, N] per-shooter legal [i, j], [B, N] group mask any_i) for ranged group 2.
+def legal_ranged(
+    raw,
+    card,
+    shooters,
+    own_all,
+    cap_expendable=False,
+    contextual_open=False,
+    screen_open=False,
+    return_cache=False,
+    has_blast=None,
+    blast_r=None,
+    has_direct=None,
+    nav_list=None,
+    unit_height=None,
+):
+    """([B, N, N] per-shooter legal [i, j], [B, N] group mask any_i) for ranged group 2
+    (plus `cache` dict as 3rd element when `return_cache=True`).
     For each shooter slot i in `shooters`:
       - shooter is alive, standing (not routing/shattered), not in melee, ammo > 0
       - enemy j is alive, seen (vis > 0), standing (~r & ~s), different side
@@ -337,6 +523,14 @@ def legal_ranged(raw, card, shooters, own_all, cap_expendable=False, contextual_
         priority masks (c, d) are lifted so the neural net decides target priority from battlefield context.
     """
     I = TR.I
+    B, N = shooters.shape
+    dev = raw.device
+    if N == 0:
+        empty_ok = torch.zeros((B, 0, 0), dtype=torch.bool, device=dev)
+        empty_any = torch.zeros((B, 0), dtype=torch.bool, device=dev)
+        if return_cache:
+            return empty_ok, empty_any, {}
+        return empty_ok, empty_any
     x = raw[..., I["x"]].float()
     z = raw[..., I["z"]].float()
     side = raw[..., I["side"]].round().long()
@@ -351,84 +545,108 @@ def legal_ranged(raw, card, shooters, own_all, cap_expendable=False, contextual_
     foe = (side != own_side[:, None]) & (side > 0) & stand & vis         # [B, j]
     dist = torch.sqrt((x[:, :, None] - x[:, None, :]) ** 2 + (z[:, :, None] - z[:, None, :]) ** 2)
     direct = is_direct_fire(card)                                        # [B, i]
-    closed = line_closed_raw(raw, own_all, card=card if cap_expendable else None)  # [B, i, j]
-    if cap_expendable:
-        # WH3 physics: direct-fire gunners shoot cleanly OVER friendly human infantry onto large/very_large monsters.
-        large_tgt = is_large_unit(card)                                  # [B, j]
-        eff_closed = closed & ~large_tgt[:, None, :]
-    else:
+    if has_direct is False:
+        closed = torch.zeros((B, N, N), dtype=torch.bool, device=dev)
         eff_closed = closed
+    else:
+        closed = line_closed_raw(raw, own_all, card=card if cap_expendable else None)  # [B, i, j]
+        if cap_expendable:
+            # WH3 physics: direct-fire gunners shoot cleanly OVER friendly human infantry onto large/very_large monsters.
+            large_tgt = is_large_unit(card)                              # [B, j]
+            eff_closed = closed & ~large_tgt[:, None, :]
+        else:
+            eff_closed = closed
     sh_ok = shooters & stand & ~melee & ammo_ok & (rng > 0)              # [B, i]
+    if has_direct is False or nav_list is None:
+        terr_closed = torch.zeros((B, N, N), dtype=torch.bool, device=dev)
+    else:
+        terr_cand = sh_ok[:, :, None] & direct[:, :, None] & foe[:, None, :] & (dist <= (rng[:, :, None] + CALM_RANGE_HYST_M))
+        terr_closed = terrain_closed_raw(raw, card, terr_cand, nav_list=nav_list, unit_height=unit_height)
     ok = (
         sh_ok[:, :, None]
         & foe[:, None, :]
         & (dist <= rng[:, :, None])
-        & (~direct[:, :, None] | ~eff_closed)
+        & (~direct[:, :, None] | (~eff_closed & ~terr_closed))
     )
-    _, unsafe = blast_unsafe_targets(raw, card, sh_ok, own_all)
+    if has_blast is False:
+        unsafe = torch.zeros((B, N, N), dtype=torch.bool, device=dev)
+        gap_bl = None
+    else:
+        _, unsafe, gap_bl = blast_unsafe_targets(raw, card, shooters, own_all, blast_r=blast_r, return_gap=True)
     ok = ok & ~unsafe
-    if cap_expendable and bool(ok.any()):
+
+    is_exp = is_hp = small_lord = shld = melee_ff = None
+    if cap_expendable:
         is_exp = card[..., EXPENDABLE_COL] > 0.5                         # [B, N]
         is_hp = high_priority_threats(card) & ~is_exp                    # [B, N]
         small_lord = is_small_lord(card)                                 # [B, N]
         shld = card[..., SHIELD_COL] > 0.05                              # [B, N]
-        melee_ff = direct_melee_ff_enemies(raw, card, own_all, allow_shooter_rescue=screen_open) if bool((sh_ok & direct).any()) else None
-        B, N = shooters.shape
-        ok = ok.clone()
-        for b in range(B):
-            sh_list = ok[b].any(1).nonzero()[:, 0].tolist()
-            if not sh_list:
-                continue
-            sm_lord_b = small_lord[b]
-            has_sm_lord = (not screen_open) and bool(sm_lord_b.any().item())
-            melee_ff_b = melee_ff[b] if melee_ff is not None else None
-            has_melee_ff = bool(melee_ff_b is not None and melee_ff_b.any().item())
-            hp_unexp = is_hp[b] & ~sm_lord_b
-            shld_non_hp = shld[b] & ~is_hp[b]
-            has_shld_non_hp = bool(shld_non_hp.any().item())
-            for i in sh_list:
-                # (a) Small foot enemy Lord mask (mounted/large lords remain legal!)
-                if has_sm_lord and bool((ok[b, i] & sm_lord_b).any().item()):
-                    if bool((ok[b, i] & ~sm_lord_b).any().item()):
-                        ok[b, i, sm_lord_b] = False
-                # (b) Direct-fire friendly-fire melee hygiene: avoid shooting small melee-locked
-                #     enemies in the backs of our own G0 infantry when any clear/large target is legal
-                if has_melee_ff and bool(direct[b, i].item()) and bool((ok[b, i] & melee_ff_b).any().item()):
-                    if bool((ok[b, i] & ~melee_ff_b).any().item()):
-                        ok[b, i, melee_ff_b] = False
-                # (c) High-priority vs shielded infantry hygiene (lifted when contextual_open=True so RL can stop breakthroughs!)
-                if (not contextual_open) and has_shld_non_hp and bool((ok[b, i] & hp_unexp).any().item()):
-                    ok[b, i, shld_non_hp] = False
-            if contextual_open:
-                continue
-            exp_enemies = (foe[b] & is_exp[b]).nonzero()[:, 0].tolist()
-            if not exp_enemies:
-                continue
-            for e in exp_enemies:
-                sh_for_e = ok[b, :, e].nonzero()[:, 0].tolist()
-                if not sh_for_e:
-                    continue
-                only_exp = []
-                val_no_hp = []
-                val_has_hp = []
-                for i in sh_for_e:
-                    has_non_exp = bool((ok[b, i] & ~is_exp[b]).any().item())
-                    if not has_non_exp:
-                        only_exp.append(i)
-                    elif bool((ok[b, i] & hp_unexp).any().item()):
-                        val_has_hp.append(i)
-                    else:
-                        val_no_hp.append(i)
+        if has_direct is False:
+            melee_ff = None
+        else:
+            melee_ff = (
+                direct_melee_ff_enemies(raw, card, own_all, allow_shooter_rescue=screen_open, gap=gap_bl)
+                if bool((sh_ok & direct).any())
+                else None
+            )
+        # (a) Small foot enemy Lord mask (mounted/large lords remain legal!)
+        if not screen_open:
+            has_non_sm = (ok & ~small_lord[:, None, :]).any(dim=2, keepdim=True)
+            ok = ok & ~(has_non_sm & small_lord[:, None, :])
+        # (b) Direct-fire friendly-fire melee hygiene: avoid shooting small melee-locked
+        #     enemies in the backs of our own G0 infantry when any clear/large target is legal
+        if melee_ff is not None:
+            has_non_mff = (ok & ~melee_ff[:, None, :]).any(dim=2, keepdim=True)
+            ok = ok & ~(direct[:, :, None] & has_non_mff & melee_ff[:, None, :])
+        # (c) High-priority vs shielded infantry hygiene & (d) Expendable cap (lifted when contextual_open=True)
+        if not contextual_open:
+            hp_unexp = is_hp & ~small_lord                               # [B, N]
+            shld_non_hp = shld & ~is_hp                                  # [B, N]
+            has_hp_unexp = (ok & hp_unexp[:, None, :]).any(dim=2, keepdim=True)
+            ok = ok & ~(has_hp_unexp & shld_non_hp[:, None, :])
+            if N > 0:
+                exp_en = foe & is_exp                                    # [B, N]
+                has_non_exp = (ok & ~is_exp[:, None, :]).any(dim=2)      # [B, i]
+                has_hp_i = has_hp_unexp.squeeze(2)                       # [B, i]
+                ok_exp = ok & exp_en[:, None, :]                         # [B, i, e]
+                only_exp_m = ok_exp & ~has_non_exp[:, :, None]
+                val_has_hp_m = ok_exp & has_non_exp[:, :, None] & has_hp_i[:, :, None]
+                val_no_hp_m = ok_exp & has_non_exp[:, :, None] & ~has_hp_i[:, :, None]
                 # Shooters with legal high-priority threats never waste fire on expendable trash
-                for i in val_has_hp:
-                    ok[b, i, e] = False
+                ok = ok & ~val_has_hp_m
                 # Cap total shooters allowed to target expendable e at EXPENDABLE_FOCUS_CAP
-                # (keeping only_exp untouched so no shooter ever goes idle)
-                allow_extra = max(0, EXPENDABLE_FOCUS_CAP - len(only_exp))
-                if len(val_no_hp) > allow_extra:
-                    val_no_hp.sort(key=lambda i: float(dist[b, i, e].item()))
-                    for i in val_no_hp[allow_extra:]:
-                        ok[b, i, e] = False
+                # (keeping only_exp untouched so no shooter ever goes idle; stable sort preserves ascending i on ties)
+                allow_extra = (EXPENDABLE_FOCUS_CAP - only_exp_m.sum(dim=1)).clamp(min=0)  # [B, e]
+                inf_d = torch.full_like(dist, float("inf"))
+                d_cand = torch.where(val_no_hp_m, dist, inf_d)           # [B, i, e]
+                order = d_cand.argsort(dim=1, stable=True)               # [B, rank, e]
+                ranks_sorted = torch.arange(N, device=dev, dtype=torch.long)[None, :, None].expand_as(order)
+                rank_of_i = torch.empty_like(order)
+                rank_of_i.scatter_(1, order, ranks_sorted)               # [B, i, e]
+                ok = ok & ~(val_no_hp_m & (rank_of_i >= allow_extra[:, None, :]))
+
+    if return_cache:
+        cache = {
+            "dist": dist,
+            "direct": direct,
+            "closed": closed,
+            "eff_closed": eff_closed,
+            "terr_closed": terr_closed,
+            "unsafe": unsafe,
+            "stand": stand,
+            "vis": vis,
+            "rng": rng,
+            "ammo_ok": ammo_ok,
+            "melee": melee,
+            "cap_expendable": bool(cap_expendable),
+            "screen_open": bool(screen_open),
+            "is_exp": is_exp,
+            "is_hp": is_hp,
+            "small_lord": small_lord,
+            "shld": shld,
+            "melee_ff": melee_ff,
+        }
+        return ok, ok.any(1), cache
     return ok, ok.any(1)
 
 
@@ -480,16 +698,167 @@ def _calm_target_scores(raw_b, card_b, shooter_i):
     return sc
 
 
+def _calm_target_scores_batch(raw, card, dist=None):
+    """[B, N, N] batched version of `_calm_target_scores` (zero CPU<->GPU syncs, exact multiplication order):
+    `scores[b, i, j]` is the priority score of enemy slot `j` for shooter slot `i` in battle `b`."""
+    I = TR.I
+    bl_r = blast_allies_radius(card)
+    lg = is_large_unit(card)
+    exp = card[..., EXPENDABLE_COL] > 0.5
+    wt = (card[..., CAST_MISSILE_COL] > 0.5) & ~exp & ((card[..., DIRECT_COL] > 0.5) | (bl_r > 0.0))
+    hp = (
+        (card[..., RUN_SPEED_COL] >= FAST_THREAT_RUN_NORM - 1e-4)
+        | (card[..., RANGE_COL] >= SNIPER_RANGE_NORM - 1e-4)
+        | (card[..., WARMACHINE_COL] > 0.5)
+        | wt
+        | lg
+    )
+    sm_lord = (card[..., LORD_COL] > 0.5) & ~lg
+    shld = card[..., SHIELD_COL] > 0.05
+    wav = (raw[..., I["w"]] > 0.5) & ~(raw[..., I["r"]] > 0)
+    is_sn_tgt = (card[..., CAST_MISSILE_COL] > 0.5) & (card[..., RANGE_COL] >= SNIPER_RANGE_NORM - 1e-4) & ~exp
+    is_arch_bl = (bl_r > 0.0) & ~(card[..., DIRECT_COL] > 0.5) & ~exp
+
+    log500 = math.log1p(500.0)
+    sh_md = torch.expm1(card[..., 31].double() * log500).clamp(min=0.0)
+    sh_ma = torch.expm1(card[..., 32].double() * log500).clamp(min=0.0)
+    sh_hi_ap = (sh_ma / (sh_md + sh_ma).clamp(min=1e-6)) >= 0.65
+    hi_arm_inf = (card[..., 16] >= 0.35 - 1e-4) & ~hp & ~exp & ~sm_lord
+    mel_d = torch.expm1(card[..., 10].float() * log500).clamp(min=0.0)
+    mel_ap = torch.expm1(card[..., 11].float() * log500).clamp(min=0.0)
+    mel_bvi = (card[..., 13].float() * 50.0).clamp(min=0.0)
+    hi_dps_unsh = (~shld) & (~exp) & (~hp) & (~sm_lord) & ((mel_d + 1.5 * mel_ap + 0.8 * mel_bvi) >= 36.0)
+
+    if dist is None:
+        x = raw[..., I["x"]].float()
+        z = raw[..., I["z"]].float()
+        dist = torch.sqrt((x[:, None, :] - x[:, :, None]) ** 2 + (z[:, None, :] - z[:, :, None]) ** 2)
+    rng = raw[..., I["range"]].float().clamp(min=50.0)
+    sc = 1.0 + 0.35 * (1.0 - (dist / rng[:, :, None]).clamp(0.0, 1.0))
+    sc = torch.where(exp[:, None, :], sc * 0.55, sc)
+    sc = torch.where(sm_lord[:, None, :], sc * 0.45, sc)
+    sc = torch.where((shld & ~hp)[:, None, :], sc * 0.80, sc)
+    sc = torch.where(sh_hi_ap[:, :, None] & hi_arm_inf[:, None, :], sc * 1.30, sc)
+    sc = torch.where(hi_dps_unsh[:, None, :], sc * 1.15, sc)
+    sc = torch.where((hp & ~exp)[:, None, :], sc * 2.10, sc)
+    sc = torch.where(wt[:, None, :], sc * 1.25, sc)
+    sc = torch.where(is_arch_bl[:, None, :], sc * 1.08, sc)
+    sc = torch.where(is_sn_tgt[:, None, :], sc * 1.18, sc)
+    sc = torch.where(wav[:, None, :], sc * 1.45, sc)
+    return sc
+
+
+def shooter_tac_rows(tac, B, N):
+    """[B, N] long: active Tacticians row index `b * G + g` owning slot `i` (exact 1:1 parity with `_shooter_tac_row`,
+    zero CPU<->GPU syncs): prefers `g=2` when `G >= 3 and active[b*G+2] & mine[b*G+2, i]`, else first active `g` where
+    `active & mine`, else `b*G + 2` when `G >= 3` or `-1` when `G < 3`."""
+    B = int(B)
+    N = int(N)
+    G = int(tac.G)
+    dev = tac.skill.device
+    r_base = torch.arange(B, device=dev, dtype=torch.long)[:, None] * G  # [B, 1]
+    active = getattr(tac, "active", None)
+    mine = getattr(tac, "mine", None)
+    if active is None or mine is None:
+        if G >= 3:
+            return (r_base + 2).expand(B, N).contiguous()
+        return torch.full((B, N), -1, dtype=torch.long, device=dev)
+    act_mine = (active[:B * G, None] & mine[:B * G, :N]).view(B, G, N)   # [B, G, N]
+    g_idx = torch.arange(G, device=dev, dtype=torch.long)[None, :, None]  # [1, G, 1]
+    first_g = torch.where(act_mine, g_idx, G).amin(dim=1)                # [B, N]
+    has_any = first_g < G                                                # [B, N]
+    if G >= 3:
+        fallback = r_base + 2
+        g2_hit = act_mine[:, 2, :]
+        return torch.where(g2_hit, fallback, torch.where(has_any, r_base + first_g, fallback))
+    return torch.where(has_any, r_base + first_g, torch.full((B, N), -1, dtype=torch.long, device=dev))
+
+
 def _shooter_tac_row(tac, b, i):
     """Find the active Tacticians row index `b * G + g` owning shooter slot `i` (works for both legacy G=3 g=2 and dynamic G=40)."""
     G = tac.G
     r_base = b * G
-    if G >= 3 and bool(tac.active[r_base + 2].item()) and bool(tac.mine[r_base + 2, i].item()):
+    active = getattr(tac, "active", None)
+    mine = getattr(tac, "mine", None)
+    if active is None or mine is None:
+        return (r_base + 2) if G >= 3 else -1
+    if G >= 3 and bool(active[r_base + 2].item()) and bool(mine[r_base + 2, i].item()):
         return r_base + 2
-    col = tac.active[r_base:r_base + G] & tac.mine[r_base:r_base + G, i]
+    col = active[r_base:r_base + G] & mine[r_base:r_base + G, i]
     if bool(col.any()):
         return r_base + int(col.nonzero()[0, 0].item())
     return (r_base + 2) if G >= 3 else -1
+
+
+class LosBlkState:
+    """Tensor-backed LOS-block hysteresis state [B, N] (zero CPU<->GPU sync on hot path,
+    duck-type compatible with legacy dict `{(b, i): (tgt, t0)}` for snapshots and tests)."""
+
+    def __init__(self, B, N, device):
+        self.B = int(B)
+        self.N = int(N)
+        self.tgt = torch.full((self.B, self.N), -1, dtype=torch.long, device=device)
+        self.t0 = torch.zeros((self.B, self.N), dtype=torch.float64, device=device)
+
+    @classmethod
+    def from_dict(cls, d, B, N, device):
+        st = cls(B, N, device)
+        if d:
+            bs, is_, tgts, t0s = [], [], [], []
+            for (bi, si), (tg, ts) in d.items():
+                bi_i, si_i = int(bi), int(si)
+                if 0 <= bi_i < st.B and 0 <= si_i < st.N:
+                    bs.append(bi_i)
+                    is_.append(si_i)
+                    tgts.append(int(tg))
+                    t0s.append(float(ts))
+            if bs:
+                st.tgt[bs, is_] = torch.tensor(tgts, dtype=torch.long, device=device)
+                st.t0[bs, is_] = torch.tensor(t0s, dtype=torch.float64, device=device)
+        return st
+
+    def __bool__(self):
+        return bool((self.tgt >= 0).any().item())
+
+    def __len__(self):
+        return int((self.tgt >= 0).sum().item())
+
+    def items(self):
+        pairs = (self.tgt >= 0).nonzero(as_tuple=False).tolist()
+        if not pairs:
+            return []
+        tgt_cpu = self.tgt.detach().cpu()
+        t0_cpu = self.t0.detach().cpu()
+        return [((b, i), (int(tgt_cpu[b, i]), float(t0_cpu[b, i]))) for b, i in pairs]
+
+    def get(self, key, default=None):
+        b, i = int(key[0]), int(key[1])
+        if 0 <= b < self.B and 0 <= i < self.N:
+            tg = int(self.tgt[b, i].item())
+            if tg >= 0:
+                return (tg, float(self.t0[b, i].item()))
+        return default
+
+    def pop(self, key, default=None):
+        b, i = int(key[0]), int(key[1])
+        if 0 <= b < self.B and 0 <= i < self.N:
+            tg = int(self.tgt[b, i].item())
+            if tg >= 0:
+                ts = float(self.t0[b, i].item())
+                self.tgt[b, i] = -1
+                self.t0[b, i] = 0.0
+                return (tg, ts)
+        return default
+
+    def __contains__(self, key):
+        b, i = int(key[0]), int(key[1])
+        if 0 <= b < self.B and 0 <= i < self.N:
+            return bool((self.tgt[b, i] >= 0).item())
+        return False
+
+    def clear(self):
+        self.tgt.fill_(-1)
+        self.t0.zero_()
 
 
 def apply_los_hysteresis(
@@ -505,6 +874,7 @@ def apply_los_hysteresis(
     cap_expendable=True,
     contextual_open=False,
     screen_open=False,
+    cache=None,
 ):
     """Calm mode LOS flicker tolerance: if a shooter's current live target is still alive, standing, visible,
     in range, ammo > 0, and blast-safe, and ONLY blocked by direct-fire `line_closed_raw` for < `block_s` (8s)
@@ -514,113 +884,168 @@ def apply_los_hysteresis(
     if tac is None or tac.G < 1 or shooters is None or unit_legal is None or los_blk_state is None:
         return unit_legal
     I = TR.I
-    B, G = tac.B, tac.G
+    B, N = shooters.shape
+    dev = raw.device
+    if N == 0:
+        return unit_legal
     now = float(now)
-    direct = is_direct_fire(card)
-    x = raw[..., I["x"]].float()
-    z = raw[..., I["z"]].float()
-    alive = raw[..., I["alive"]] > 0
-    stand = alive & ~(raw[..., I["r"]] > 0) & ~(raw[..., I["s"]] > 0)
-    vis = raw[..., I["vis"]] > 0
-    rng = raw[..., I["range"]].float()
-    ammo_ok = raw[..., I["ammo"]].float() > 0
-    melee = raw[..., I["m"]] > 0
-    _, unsafe = blast_unsafe_targets(raw, card, shooters, own_all)
-    closed = line_closed_raw(raw, own_all, card=card if cap_expendable else None)
-    if cap_expendable:
-        large_tgt = is_large_unit(card)
-        eff_closed = closed & ~large_tgt[:, None, :]
-        is_exp = card[..., EXPENDABLE_COL] > 0.5
-        is_hp = high_priority_threats(card) & ~is_exp
-        small_lord = is_small_lord(card)
-        shld = card[..., SHIELD_COL] > 0.05
-        melee_ff = direct_melee_ff_enemies(raw, card, own_all, allow_shooter_rescue=screen_open) if bool((shooters & direct).any()) else None
+    use_cache = (
+        cache is not None
+        and cache.get("cap_expendable") == bool(cap_expendable)
+        and cache.get("screen_open") == bool(screen_open)
+    )
+    if use_cache:
+        direct = cache["direct"]
+        dist = cache["dist"]
+        stand = cache["stand"]
+        vis = cache["vis"]
+        rng = cache["rng"]
+        ammo_ok = cache["ammo_ok"]
+        melee = cache["melee"]
+        unsafe = cache["unsafe"]
+        eff_closed = cache["eff_closed"]
+        terr_closed = cache.get("terr_closed")
+        if cap_expendable:
+            is_exp = cache["is_exp"]
+            is_hp = cache["is_hp"]
+            small_lord = cache["small_lord"]
+            shld = cache["shld"]
+            melee_ff = cache["melee_ff"]
+        else:
+            is_exp = is_hp = small_lord = shld = melee_ff = None
     else:
-        eff_closed = closed
-        is_exp = is_hp = small_lord = shld = melee_ff = None
-
-    out = unit_legal
-    cloned = False
-    for b in range(B):
-        sh_sl = shooters[b].nonzero()[:, 0].tolist()
-        for i in sh_sl:
-            key = (b, i)
-            r2 = _shooter_tac_row(tac, b, i)
-            if r2 < 0:
-                los_blk_state.pop(key, None)
-                continue
-            if int(tac.skill[r2, i].item()) != SC.ATTACK:
-                los_blk_state.pop(key, None)
-                continue
-            t_cur = int(tac.tgt[r2, i].item())
-            if t_cur < 0:
-                los_blk_state.pop(key, None)
-                continue
-            if bool(unit_legal[b, i, t_cur].item()):
-                los_blk_state.pop(key, None)
-                continue
-            # NEVER restore targets masked out by (a) small_lord, (b) direct-fire melee-FF,
-            # (c) shielded non-HP vs HP threat, or (d) cap_expendable when a valid target exists!
-            if cap_expendable and bool(unit_legal[b, i].any().item()):
-                sm_lord_b = small_lord[b]
-                hp_unexp = is_hp[b] & ~sm_lord_b
-                if (not screen_open) and bool(sm_lord_b[t_cur].item()) and bool((unit_legal[b, i] & ~sm_lord_b).any().item()):
-                    los_blk_state.pop(key, None)
-                    continue
-                if (
-                    melee_ff is not None
-                    and bool(direct[b, i].item())
-                    and bool(melee_ff[b, t_cur].item())
-                    and bool((unit_legal[b, i] & ~melee_ff[b]).any().item())
-                ):
-                    los_blk_state.pop(key, None)
-                    continue
-                if (
-                    (not contextual_open)
-                    and bool(shld[b, t_cur].item())
-                    and (not bool(is_hp[b, t_cur].item()))
-                    and bool((unit_legal[b, i] & hp_unexp).any().item())
-                ):
-                    los_blk_state.pop(key, None)
-                    continue
-                if (not contextual_open) and bool(is_exp[b, t_cur].item()) and bool((unit_legal[b, i] & ~is_exp[b]).any().item()):
-                    los_blk_state.pop(key, None)
-                    continue
-            # Restore when:
-            #   (a) existing target drifted 1..CALM_RANGE_HYST_M (12m) past range (matching scripts.py +12m hysteresis!), OR
-            #   (b) direct-fire LOS (`closed`) flickered for < block_s (8s) while within range + 12m!
-            sh_base_ok = (
-                bool(stand[b, i].item())
-                and (not bool(melee[b, i].item()))
-                and bool(ammo_ok[b, i].item())
+        direct = is_direct_fire(card)
+        x = raw[..., I["x"]].float()
+        z = raw[..., I["z"]].float()
+        dist = torch.sqrt((x[:, :, None] - x[:, None, :]) ** 2 + (z[:, :, None] - z[:, None, :]) ** 2)
+        alive = raw[..., I["alive"]] > 0
+        stand = alive & ~(raw[..., I["r"]] > 0) & ~(raw[..., I["s"]] > 0)
+        vis = raw[..., I["vis"]] > 0
+        rng = raw[..., I["range"]].float()
+        ammo_ok = raw[..., I["ammo"]].float() > 0
+        melee = raw[..., I["m"]] > 0
+        _, unsafe, gap_bl = blast_unsafe_targets(raw, card, shooters, own_all, return_gap=True)
+        closed = line_closed_raw(raw, own_all, card=card if cap_expendable else None)
+        if cap_expendable:
+            large_tgt = is_large_unit(card)
+            eff_closed = closed & ~large_tgt[:, None, :]
+            is_exp = card[..., EXPENDABLE_COL] > 0.5
+            is_hp = high_priority_threats(card) & ~is_exp
+            small_lord = is_small_lord(card)
+            shld = card[..., SHIELD_COL] > 0.05
+            melee_ff = (
+                direct_melee_ff_enemies(raw, card, own_all, allow_shooter_rescue=screen_open, gap=gap_bl)
+                if bool((shooters & direct).any())
+                else None
             )
-            t_valid = bool(stand[b, t_cur].item()) and bool(vis[b, t_cur].item()) and (not bool(unsafe[b, i, t_cur].item()))
-            if sh_base_ok and t_valid:
-                d_it = math.hypot(float(x[b, t_cur].item()) - float(x[b, i].item()),
-                                  float(z[b, t_cur].item()) - float(z[b, i].item()))
-                rng_i = float(rng[b, i].item())
-                is_closed = bool(direct[b, i].item()) and bool(eff_closed[b, i, t_cur].item())
-                if (not is_closed) and (rng_i < d_it <= rng_i + CALM_RANGE_HYST_M):
+        else:
+            eff_closed = closed
+            is_exp = is_hp = small_lord = shld = melee_ff = None
+        terr_closed = None
+
+    if N == 0:
+        return unit_legal
+
+    r2 = shooter_tac_rows(tac, B, N)                                     # [B, N]
+    r2_safe = r2.clamp(min=0)
+    i_idx = torch.arange(N, device=dev, dtype=torch.long)[None, :].expand(B, N)
+    sk_cur = tac.skill[r2_safe, i_idx]                                   # [B, N]
+    t_cur = tac.tgt[r2_safe, i_idx]                                      # [B, N]
+    has_cur = shooters & (r2 >= 0) & (sk_cur == SC.ATTACK) & (t_cur >= 0) & (t_cur < N)
+    tc = t_cur.clamp(0, N - 1)
+    already_leg = unit_legal.gather(2, tc[..., None])[..., 0]
+    cand = has_cur & ~already_leg
+
+    # NEVER restore targets masked out by (a) small_lord, (b) direct-fire melee-FF,
+    # (c) shielded non-HP vs HP threat, or (d) cap_expendable when a valid target exists!
+    if cap_expendable:
+        has_any_leg = unit_legal.any(dim=2)                              # [B, N]
+        forbid = torch.zeros_like(cand)
+        if not screen_open:
+            sm_cur = small_lord.gather(1, tc)
+            has_non_sm = (unit_legal & ~small_lord[:, None, :]).any(dim=2)
+            forbid = forbid | (sm_cur & has_non_sm)
+        if melee_ff is not None:
+            mff_cur = melee_ff.gather(1, tc)
+            has_non_mff = (unit_legal & ~melee_ff[:, None, :]).any(dim=2)
+            forbid = forbid | (direct & mff_cur & has_non_mff)
+        if not contextual_open:
+            hp_unexp = is_hp & ~small_lord
+            shld_cur = shld.gather(1, tc)
+            hp_cur = is_hp.gather(1, tc)
+            has_hp_leg = (unit_legal & hp_unexp[:, None, :]).any(dim=2)
+            forbid = forbid | (shld_cur & ~hp_cur & has_hp_leg)
+            exp_cur = is_exp.gather(1, tc)
+            has_non_exp = (unit_legal & ~is_exp[:, None, :]).any(dim=2)
+            forbid = forbid | (exp_cur & has_non_exp)
+        cand = cand & ~(has_any_leg & forbid)
+
+    sh_base_ok = stand & ~melee & ammo_ok
+    unsafe_cur = unsafe.gather(2, tc[..., None])[..., 0]
+    if terr_closed is not None:
+        terr_cur = direct & terr_closed.gather(2, tc[..., None])[..., 0]
+    else:
+        terr_cur = torch.zeros_like(unsafe_cur)
+    t_valid = stand.gather(1, tc) & vis.gather(1, tc) & ~unsafe_cur & ~terr_cur
+    ok_base = cand & sh_base_ok & t_valid
+
+    # Match legacy Python `math.hypot` double precision at the exact `rng + 12.0` hysteresis boundary
+    x64 = raw[..., I["x"]].double()
+    z64 = raw[..., I["z"]].double()
+    d_it = torch.hypot(x64.gather(1, tc) - x64, z64.gather(1, tc) - z64)
+    rng64 = rng.double()
+    is_closed = direct & eff_closed.gather(2, tc[..., None])[..., 0]
+    range_hyst = ok_base & (~is_closed) & (d_it > rng64) & (d_it <= (rng64 + CALM_RANGE_HYST_M))
+    los_hyst = ok_base & is_closed & (d_it <= (rng64 + CALM_RANGE_HYST_M))
+
+    is_tensor_state = isinstance(los_blk_state, LosBlkState)
+    if is_tensor_state:
+        prev_tgt = los_blk_state.tgt
+        prev_t0 = los_blk_state.t0
+    else:
+        prev_tgt = torch.full((B, N), -1, dtype=torch.long, device=dev)
+        prev_t0 = torch.zeros((B, N), dtype=torch.float64, device=dev)
+        if los_blk_state:
+            bs, is_, tgts, t0s = [], [], [], []
+            for (bi, si), (tg, ts) in los_blk_state.items():
+                bi_i, si_i = int(bi), int(si)
+                if 0 <= bi_i < B and 0 <= si_i < N:
+                    bs.append(bi_i)
+                    is_.append(si_i)
+                    tgts.append(int(tg))
+                    t0s.append(float(ts))
+            if bs:
+                prev_tgt[bs, is_] = torch.tensor(tgts, dtype=torch.long, device=dev)
+                prev_t0[bs, is_] = torch.tensor(t0s, dtype=torch.float64, device=dev)
+
+    same_prev = los_hyst & (prev_tgt == t_cur)
+    eff_t0 = torch.where(same_prev, prev_t0, torch.full_like(prev_t0, now))
+
+    if is_tensor_state:
+        # Pure GPU update (zero syncs): keep non-visited (~shooters) untouched, clear visited ~los_hyst, update los_hyst
+        new_tgt = torch.where(los_hyst, t_cur, torch.where(shooters, torch.full_like(prev_tgt, -1), prev_tgt))
+        new_t0 = torch.where(los_hyst, eff_t0, torch.where(shooters, torch.zeros_like(prev_t0), prev_t0))
+        los_blk_state.tgt.copy_(new_tgt)
+        los_blk_state.t0.copy_(new_t0)
+    else:
+        # Backward-compatible dict update (leaves non-visited keys untouched)
+        if los_blk_state:
+            sh_cpu = shooters.detach().cpu()
+            lh_cpu = los_hyst.detach().cpu()
+            for key in list(los_blk_state.keys()):
+                bi_i, si_i = int(key[0]), int(key[1])
+                if 0 <= bi_i < B and 0 <= si_i < N and bool(sh_cpu[bi_i, si_i]) and not bool(lh_cpu[bi_i, si_i]):
                     los_blk_state.pop(key, None)
-                    if not cloned:
-                        out = unit_legal.clone()
-                        cloned = True
-                    out[b, i, t_cur] = True
-                    continue
-                if is_closed and d_it <= rng_i + CALM_RANGE_HYST_M:
-                    prev = los_blk_state.get(key)
-                    if prev is None or prev[0] != t_cur:
-                        los_blk_state[key] = (t_cur, now)
-                        t0 = now
-                    else:
-                        t0 = float(prev[1])
-                    if (now - t0) < float(block_s):
-                        if not cloned:
-                            out = unit_legal.clone()
-                            cloned = True
-                        out[b, i, t_cur] = True
-                    continue
-            los_blk_state.pop(key, None)
+        lh_pairs = los_hyst.nonzero(as_tuple=False).tolist()
+        if lh_pairs:
+            tc_cpu = t_cur.detach().cpu()
+            t0_cpu = eff_t0.detach().cpu()
+            for bi_i, si_i in lh_pairs:
+                los_blk_state[(bi_i, si_i)] = (int(tc_cpu[bi_i, si_i]), float(t0_cpu[bi_i, si_i]))
+
+    restore = range_hyst | (los_hyst & ((now - eff_t0) < float(block_s)))
+    out = unit_legal.clone()
+    out.scatter_(2, tc[..., None], out.gather(2, tc[..., None]) | restore[..., None])
     return out
 
 
@@ -636,6 +1061,9 @@ def unlock_shooter_reeval(
     out_saved=None,
     contextual_open=False,
     ctx_reeval_s=10.0,
+    saved_out=None,
+    cache=None,
+    return_count=True,
 ):
     """Controlled Group 2 shooter target re-evaluation (breaking the permanent ~fx.striking lock on trash):
     Clears stale/low-priority shooter targets in `tac` BEFORE TacticNet ticks so `head_free(fx)` unlocks
@@ -647,106 +1075,125 @@ def unlock_shooter_reeval(
           (a) a legal wavering enemy (`TS-2`) exists while current target is not wavering, OR
           (b) a high-priority threat enters range while shooting an expendable/low-prio target AND
               new target score >= 1.35x current!
-      - Records unlocked targets in `out_saved[(b, i)]` so caller restores them if TacticNet chooses KEEP
-        (preventing 1-tick attack->hold->attack drops whenever a legal target exists!)."""
+      - Records unlocked targets in `out_saved[(b, i)]` (legacy dict) and/or `saved_out` (GPU tensor dict)
+        so caller restores them if TacticNet chooses KEEP (preventing 1-tick attack->hold->attack drops)."""
     if tac is None or tac.G < 1 or shooters is None or unit_legal is None:
         return 0
     I = TR.I
-    B, G = tac.B, tac.G
-    hp_all = high_priority_threats(card)
-    exp_all = card[..., EXPENDABLE_COL] > 0.5
-    shld_all = card[..., SHIELD_COL] > 0.05
-    wav_all = (raw[..., I["w"]] > 0.5) & ~(raw[..., I["r"]] > 0)
-    x = raw[..., I["x"]].float()
-    z = raw[..., I["z"]].float()
+    B, N = shooters.shape
+    G = int(tac.G)
+    if N == 0:
+        return 0
+    dev = raw.device
     now = float(now)
     hold_age_s = CALM_HOLD_S if calm else float(min_age_s)
-    unlocked = 0
-    for b in range(B):
-        sh_sl = shooters[b].nonzero()[:, 0].tolist()
-        hp_b = hp_all[b] & ~exp_all[b]
-        exp_b = exp_all[b]
-        shld_b = shld_all[b]
-        wav_b = wav_all[b]
-        for i in sh_sl:
-            r2 = _shooter_tac_row(tac, b, i)
-            if r2 < 0:
-                continue
-            if int(tac.skill[r2, i].item()) != SC.ATTACK:
-                continue
-            t_cur = int(tac.tgt[r2, i].item())
-            if t_cur < 0:
-                continue
-            leg_i = unit_legal[b, i]
-            if not bool(leg_i.any().item()):
-                continue
-            age = now - float(tac.born[r2, i].item())
-            cur_is_hp = bool(hp_b[t_cur].item())
-            cur_is_exp = bool(exp_b[t_cur].item())
-            cur_is_shld = bool(shld_b[t_cur].item())
-            hp_leg = leg_i & hp_b
-            has_hp = bool(hp_leg.any().item())
-            should_unlock = False
 
-            if calm:
-                if not bool(leg_i[t_cur].item()):
-                    continue
-                other_leg = leg_i.clone()
-                other_leg[t_cur] = False
-                if not bool(other_leg.any().item()):
-                    continue
-                scores = _calm_target_scores(raw[b], card[b], i)
-                cur_sc = float(scores[t_cur].item())
-                cur_is_wav = bool(wav_b[t_cur].item())
-                wav_other = other_leg & wav_b
-                hp_other = other_leg & hp_b
-                if (not cur_is_wav) and bool(wav_other.any().item()):
-                    # Exception (b): wavering TS-2 target available while current target is steady
-                    should_unlock = True
-                elif (not cur_is_hp) and bool(hp_other.any().item()):
-                    # Exception (c): high-prio threat enters range while shooting low-prio/expendable AND >= 1.35x score
-                    best_hp_sc = float(scores[hp_other].max().item())
-                    if best_hp_sc >= CALM_SCORE_RATIO * cur_sc:
-                        should_unlock = True
-                elif age >= hold_age_s:
-                    # After >= 12s hold: only unlock if another legal target is >= 1.35x higher priority
-                    best_other_sc = float(scores[other_leg].max().item())
-                    if best_other_sc >= CALM_SCORE_RATIO * cur_sc:
-                        should_unlock = True
-                # Independent contextual_open age gate (never swallowed by hp_other branch!)
-                if (not should_unlock) and contextual_open and age >= float(ctx_reeval_s):
-                    should_unlock = True
-            else:
-                # Legacy behavior (exact V_shoot parity when calm=False)
-                if (not cur_is_hp) and has_hp:
-                    should_unlock = True
-                elif age >= hold_age_s and (cur_is_exp or cur_is_shld):
-                    better = leg_i & ~exp_b & (~shld_b | hp_b)
-                    if bool(better.any().item()):
-                        should_unlock = True
-                elif age >= hold_age_s and cur_is_hp and has_hp:
-                    d_cur = math.hypot(float(x[b, t_cur].item()) - float(x[b, i].item()),
-                                       float(z[b, t_cur].item()) - float(z[b, i].item()))
-                    d_hp = min(
-                        math.hypot(float(x[b, j].item()) - float(x[b, i].item()),
-                                   float(z[b, j].item()) - float(z[b, i].item()))
-                        for j in hp_leg.nonzero()[:, 0].tolist()
-                    )
-                    if d_hp + 25.0 < d_cur:
-                        should_unlock = True
+    if cache is not None and cache.get("is_exp") is not None:
+        exp_all = cache["is_exp"]
+        hp_all = cache["is_hp"]                                          # already high_priority_threats & ~is_exp
+        shld_all = cache["shld"]
+        dist_c = cache.get("dist")
+    else:
+        exp_all = card[..., EXPENDABLE_COL] > 0.5
+        hp_all = high_priority_threats(card) & ~exp_all
+        shld_all = card[..., SHIELD_COL] > 0.05
+        dist_c = cache.get("dist") if cache is not None else None
+    wav_all = (raw[..., I["w"]] > 0.5) & ~(raw[..., I["r"]] > 0)
 
-            if should_unlock:
-                if out_saved is not None:
-                    out_saved[(b, i)] = (
-                        int(tac.skill[r2, i].item()),
-                        int(tac.tgt[r2, i].item()),
-                        int(tac.side[r2, i].item()),
-                        float(tac.born[r2, i].item()),
-                    )
-                tac.tgt[r2, i] = -1
-                tac.skill[r2, i] = SC.HOLD
-                unlocked += 1
-    return unlocked
+    r2 = shooter_tac_rows(tac, B, N)                                     # [B, N]
+    r2_safe = r2.clamp(min=0)
+    i_idx = torch.arange(N, device=dev, dtype=torch.long)[None, :].expand(B, N)
+    sk_cur = tac.skill[r2_safe, i_idx]                                   # [B, N]
+    t_cur = tac.tgt[r2_safe, i_idx]                                      # [B, N]
+    born_cur = tac.born[r2_safe, i_idx]                                  # [B, N]
+    need_side = (out_saved is not None) or (saved_out is not None)
+    side_cur = tac.side[r2_safe, i_idx] if need_side else None
+
+    has_leg = unit_legal.any(dim=2)                                      # [B, N]
+    cand = shooters & (r2 >= 0) & (sk_cur == SC.ATTACK) & (t_cur >= 0) & (t_cur < N) & has_leg
+    tc = t_cur.clamp(0, N - 1)
+    age = now - born_cur.double()                                        # [B, N] float64 matches Python float
+
+    cur_is_hp = hp_all.gather(1, tc)
+    cur_is_exp = exp_all.gather(1, tc)
+    cur_is_shld = shld_all.gather(1, tc)
+    hp_leg = unit_legal & hp_all[:, None, :]                             # [B, N, N]
+    has_hp = hp_leg.any(dim=2)                                           # [B, N]
+
+    if calm:
+        cur_leg = unit_legal.gather(2, tc[..., None])[..., 0]
+        j_idx = torch.arange(N, device=dev, dtype=torch.long)[None, None, :]
+        other_leg = unit_legal & (j_idx != tc[:, :, None])               # [B, N, N]
+        cand_c = cand & cur_leg & other_leg.any(dim=2)
+
+        scores = _calm_target_scores_batch(raw, card, dist=dist_c)       # [B, N, N]
+        cur_sc = scores.gather(2, tc[..., None])[..., 0]                 # [B, N]
+        cur_is_wav = wav_all.gather(1, tc)
+        wav_other = other_leg & wav_all[:, None, :]
+        hp_other = other_leg & hp_all[:, None, :]
+        has_wav_other = wav_other.any(dim=2)
+        has_hp_other = hp_other.any(dim=2)
+
+        # Exact if / elif / elif priority tree: wavering -> hp_other (1.35x) -> age >= hold_age_s (1.35x)
+        neg_inf = torch.full_like(scores, float("-inf"))
+        br1 = (~cur_is_wav) & has_wav_other
+        br2_enter = (~br1) & (~cur_is_hp) & has_hp_other
+        best_hp_sc = torch.where(hp_other, scores, neg_inf).amax(dim=2)
+        br2 = br2_enter & (best_hp_sc.double() >= (CALM_SCORE_RATIO * cur_sc.double()))
+        br3_enter = (~br1) & (~br2_enter) & (age >= hold_age_s)
+        best_other_sc = torch.where(other_leg, scores, neg_inf).amax(dim=2)
+        br3 = br3_enter & (best_other_sc.double() >= (CALM_SCORE_RATIO * cur_sc.double()))
+        # Independent contextual_open age gate (never swallowed by hp_other branch!)
+        br4 = (age >= float(ctx_reeval_s)) if contextual_open else torch.zeros_like(br1)
+        should_unlock = cand_c & (br1 | br2 | br3 | br4)
+    else:
+        # Legacy behavior (exact V_shoot parity when calm=False)
+        br1 = (~cur_is_hp) & has_hp
+        br2_enter = (~br1) & (age >= hold_age_s) & (cur_is_exp | cur_is_shld)
+        better = unit_legal & (~exp_all[:, None, :]) & ((~shld_all | hp_all)[:, None, :])
+        br2 = br2_enter & better.any(dim=2)
+        br3_enter = (~br1) & (~br2_enter) & (age >= hold_age_s) & cur_is_hp & has_hp
+        x64 = raw[..., I["x"]].double()
+        z64 = raw[..., I["z"]].double()
+        dist64 = torch.hypot(x64[:, :, None] - x64[:, None, :], z64[:, :, None] - z64[:, None, :])
+        d_cur = dist64.gather(2, tc[..., None])[..., 0]
+        d_hp = torch.where(hp_leg, dist64, torch.full_like(dist64, float("inf"))).amin(dim=2)
+        br3 = br3_enter & ((d_hp + 25.0) < d_cur)
+        should_unlock = cand & (br1 | br2 | br3)
+
+    # Collision-free in-place update on tac.tgt and tac.skill (zero CPU<->GPU syncs)
+    g_local = (r2 - torch.arange(B, device=dev, dtype=torch.long)[:, None] * G).clamp(min=0, max=max(G - 1, 0))
+    g_idx = torch.arange(G, device=dev, dtype=torch.long)[None, :, None]
+    unlock_3d = should_unlock[:, None, :] & (g_idx == g_local[:, None, :])  # [B, G, N]
+    unlock_2d = unlock_3d.reshape(B * G, N)
+    tac.tgt[:] = torch.where(unlock_2d, torch.full_like(tac.tgt, -1), tac.tgt)
+    tac.skill[:] = torch.where(unlock_2d, torch.full_like(tac.skill, SC.HOLD), tac.skill)
+
+    if saved_out is not None:
+        saved_out["mask"] = should_unlock
+        saved_out["row"] = r2
+        saved_out["sk"] = sk_cur
+        saved_out["tgt"] = t_cur
+        saved_out["side"] = side_cur
+        saved_out["born"] = born_cur
+        saved_out["unlock_3d"] = unlock_3d
+
+    if out_saved is not None:
+        pairs = should_unlock.nonzero(as_tuple=False).tolist()
+        if pairs:
+            sk_cpu = sk_cur.detach().cpu()
+            tg_cpu = t_cur.detach().cpu()
+            sd_cpu = side_cur.detach().cpu()
+            bn_cpu = born_cur.detach().cpu()
+            for b_i, s_i in pairs:
+                out_saved[(b_i, s_i)] = (
+                    int(sk_cpu[b_i, s_i]),
+                    int(tg_cpu[b_i, s_i]),
+                    int(sd_cpu[b_i, s_i]),
+                    float(bn_cpu[b_i, s_i]),
+                )
+
+    return int(should_unlock.sum().item()) if return_count else 0
 
 
 def _raw_rows(v, col):

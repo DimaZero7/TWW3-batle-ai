@@ -192,7 +192,7 @@ def _deploy_for_action(strat: DEP.StrategistS1Branch, start: Dict[str, Any], ctx
         "attacker": int(start["attacker"]),
         "sides": {
             1: {"faction": start["own_fac"], "units": u1_dep, "ai": False, "skirmish": False},
-            2: {"faction": start["en_fac"], "units": copy.deepcopy(start["u2"]), "ai": True, "skirmish": False},
+            2: {"faction": start["en_fac"], "units": copy.deepcopy(start["u2"]), "ai": True, "skirmish": True},
         },
     }
     return army, bp.to_dict()

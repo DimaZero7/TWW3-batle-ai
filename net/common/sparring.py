@@ -19,9 +19,9 @@ from sim import state as S
 BIG = 1e9
 
 
-def flank_hunter(st: S.State) -> O.Orders:
+def flank_hunter(st: S.State, sides: tuple[int, ...] = (1, 2)) -> O.Orders:
     """Stateless, BATTLE_ID-deterministic flank & sniper-hunting sparring opponent (West/East & Side 1/2 symmetric)."""
-    base = opponents.ai_train(st)
+    base = opponents.ai_train(st, sides=sides)
     u = st.u
     B, N = st.B, st.N
     dev = st.device
@@ -35,11 +35,7 @@ def flank_hunter(st: S.State) -> O.Orders:
     is_lord = u["lord"]
     is_mel = standing & ~is_rng & ~is_lord
 
-    kind = base.kind.clone()
-    tx = base.x.clone()
-    tz = base.z.clone()
-    target = base.target.clone()
-    run = base.run.clone()
+    kind, tx, tz, target, run = base.kind, base.x, base.z, base.target, base.run
 
     # Deterministic per-battle mode strictly from BATTLE_ID (survives batch permutation & CF cloning bit-exact!)
     bid = u[S.BATTLE_ID][:, 0].long()
@@ -55,7 +51,21 @@ def flank_hunter(st: S.State) -> O.Orders:
         mz_lo = float(st.bounds.min_z) + 25.0
         mz_hi = float(st.bounds.max_z) - 25.0
 
-    for my_s in (1, 2):
+    # Pairwise distances and shooter value scores (shared across active sides; 0 host syncs)
+    dx_u = x[:, None, :] - x[:, :, None]   # [B, i, j]
+    dz_u = z[:, None, :] - z[:, :, None]
+    d_ij = torch.sqrt(dx_u * dx_u + dz_u * dz_u)
+    sh_val = (u["cost"].float() / 1000.0) + 0.8 * (u["range"] >= 190.0).float()  # [B, j]
+    b_ar = torch.arange(B, device=dev)
+    k_l = torch.where(mode == 0, torch.full((B,), 2, device=dev),
+                      torch.where(mode == 2, torch.ones((B,), dtype=torch.long, device=dev),
+                                  torch.zeros((B,), dtype=torch.long, device=dev)))
+    k_r = torch.where(mode == 1, torch.full((B,), 2, device=dev),
+                      torch.where(mode == 2, torch.ones((B,), dtype=torch.long, device=dev),
+                                  torch.zeros((B,), dtype=torch.long, device=dev)))
+    swept_any = torch.zeros((B, N), dtype=torch.bool, device=dev)
+
+    for my_s in sides:
         en_s = 3 - my_s
         mine = standing & (side == my_s)
         foe = standing & (side == en_s) & seen
@@ -63,8 +73,6 @@ def flank_hunter(st: S.State) -> O.Orders:
         foe_mel = foe & ~is_rng & ~is_lord
 
         has_both = mine.any(dim=1) & foe_sh.any(dim=1)
-        if not bool(has_both.any()):
-            continue
 
         # Army centers & forward/right unit vectors (my army -> enemy army)
         m_cnt = mine.float().sum(dim=1, keepdim=True).clamp(min=1.0)
@@ -108,14 +116,6 @@ def flank_hunter(st: S.State) -> O.Orders:
         # Build flanker masks per battle deterministically from `mode`
         left_pick = torch.zeros((B, N), dtype=torch.bool, device=dev)
         right_pick = torch.zeros((B, N), dtype=torch.bool, device=dev)
-        b_ar = torch.arange(B, device=dev)
-        # Mode 0: 2 left flankers; Mode 1: 2 right flankers; Mode 2: 1 left + 1 right (total 2-3 with lord)
-        k_l = torch.where(mode == 0, torch.full((B,), 2, device=dev),
-                          torch.where(mode == 2, torch.ones((B,), dtype=torch.long, device=dev),
-                                      torch.zeros((B,), dtype=torch.long, device=dev)))
-        k_r = torch.where(mode == 1, torch.full((B,), 2, device=dev),
-                          torch.where(mode == 2, torch.ones((B,), dtype=torch.long, device=dev),
-                                      torch.zeros((B,), dtype=torch.long, device=dev)))
         for rank_i in range(min(2, N)):
             sl_l = ord_l[:, rank_i]
             ok_l = (rank_i < k_l) & free_mel[b_ar, sl_l]
@@ -127,16 +127,8 @@ def flank_hunter(st: S.State) -> O.Orders:
         # Lord hunts after t >= 25s (lets front engage slightly first, like WH3 VH AI!)
         lord_hunt = free_lord & (st.t[:, None] >= 25.0)
         lord_left = lord_hunt & (((mode == 0) | ((mode == 2) & ((bid & 1) == 0)))[:, None])
-        lord_right = lord_hunt & ~lord_left
 
         hunters = (left_pick | right_pick | lord_hunt) & has_both[:, None]
-        if not bool(hunters.any()):
-            continue
-
-        # Pairwise distances from hunters to all enemies
-        dx_u = x[:, None, :] - x[:, :, None]   # [B, i, j]
-        dz_u = z[:, None, :] - z[:, :, None]
-        d_ij = torch.sqrt(dx_u * dx_u + dz_u * dz_u)
 
         # If an opposing melee unit intercepts a hunter within <= 24m, let the hunter fight it honestly (no phasing!)
         d_fmel = torch.where(foe_mel[:, None, :], d_ij, torch.full_like(d_ij, BIG))
@@ -144,13 +136,10 @@ def flank_hunter(st: S.State) -> O.Orders:
         intercepted = hunters & (near_fmel_d <= 24.0)
 
         # Pick highest-value reachable visible shooter target: score = cost/1000 + 0.8*(range>=190) - dist/260
-        sh_val = (u["cost"].float() / 1000.0) + 0.8 * (u["range"] >= 190.0).float()  # [B, j]
         score_ij = sh_val[:, None, :] - d_ij / 260.0
         score_ij = torch.where(foe_sh[:, None, :], score_ij, torch.full_like(score_ij, -BIG))
         best_sh_i = score_ij.argmax(dim=2)                                          # [B, i]
         best_sh_d = d_ij.gather(2, best_sh_i[..., None])[..., 0]
-        sh_x = x.gather(1, best_sh_i)
-        sh_z = z.gather(1, best_sh_i)
         sh_fwd = fwd.gather(1, best_sh_i)
 
         # Flank sweep waypoint: outside enemy infantry lateral edge by 55m, pushing to shooter's fwd depth
@@ -164,6 +153,7 @@ def flank_hunter(st: S.State) -> O.Orders:
         past_line = (fwd >= fwd_line_mean - 15.0) | (best_sh_d <= 90.0)
         do_attack_sh = hunters & ~intercepted & past_line
         do_sweep = hunters & ~intercepted & ~past_line
+        swept_any = swept_any | do_sweep
 
         kind = torch.where(intercepted, torch.full_like(kind, O.ATTACK), kind)
         target = torch.where(intercepted, near_fmel_i, target)
@@ -179,13 +169,38 @@ def flank_hunter(st: S.State) -> O.Orders:
         target = torch.where(do_sweep, torch.full_like(target, -1), target)
         run = torch.where(do_sweep, torch.ones_like(run), run)
 
-    # Terrain obstacle avoidance around blocked rocks/cliffs (exact same helper as ai_train!)
-    ax_, az_ = opponents._around(u, kind, x, z, tx, tz)
-    tx = torch.where(kind == O.MOVE, ax_, tx)
-    tz = torch.where(kind == O.MOVE, az_, tz)
+    # Terrain obstacle avoidance ONLY on sweep-overridden MOVE points (base ai_train points are already _around-idempotent)
+    sweep_kind = torch.where(swept_any, torch.full_like(kind, O.MOVE), torch.full_like(kind, O.HOLD))
+    ax_, az_ = opponents._around(u, sweep_kind, x, z, tx, tz)
+    tx = torch.where(swept_any, ax_, tx)
+    tz = torch.where(swept_any, az_, tz)
     return O.Orders(kind=kind, x=tx, z=tz, target=target, run=run)
+
+
+flank_hunter._supports_sides = True
+
+
+AI_DEFEND_HOLD = opponents.Line(
+    step_around=True,
+    step_beyond=(1.5, 2.0, 3.0),
+    start_wait_s=0.0,
+    endgame_shooters=True,
+    advance_after_contact=False,
+    counter_m=65.0,
+    join_m=95.0,
+)
+
+
+def ai_defend_hold(st: S.State, sides: tuple[int, ...] = (1, 2)) -> O.Orders:
+    """WH3 VH Defender-like sparring opponent: holds its ridge/gunline and only counter-charges within 65m
+    (`advance_after_contact=False`), forcing our attacker to cross the field with coordinated infantry + shooters."""
+    return opponents.ai_like(st, AI_DEFEND_HOLD, sides=sides)
+
+
+ai_defend_hold._supports_sides = True
 
 
 EXTRA_SCRIPTS = {
     "flank_hunter": flank_hunter,
+    "ai_defend_hold": ai_defend_hold,
 }

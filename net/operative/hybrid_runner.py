@@ -104,6 +104,8 @@ def strategist_to_groups(
     own_side: int,
     destroy: torch.Tensor,
     plan_dicts: Optional[Sequence[Optional[Dict[str, Any]]]] = None,
+    *,
+    force_initial_destroy: bool = True,
 ) -> GR.Groups:
     """True Strategist -> Operative handoff (shared 1:1 by sim & WH3 HybridChain, zero crutches!).
 
@@ -250,7 +252,7 @@ def strategist_to_groups(
             mb = (math.degrees(math.atan2(s_sin, s_cos)) + 360.0) % 360.0
 
             # Initial verb directly follows Strategist's battle task & OBLIQUE doctrine
-            if not bool(des_np[b]):
+            if (not force_initial_destroy) or (not bool(des_np[b])):
                 vb = v_hld
             elif r_nm in ("shooter", "sniper", "art", "lord"):
                 vb = v_hld
@@ -305,10 +307,14 @@ class HybridTacticEngine:
         greedy: bool = True,
         nav_list: Optional[Sequence[Any]] = None,
         own_side: int = 1,
+        unit_height: Optional[torch.Tensor] = None,
+        widen_shooter_lord_targets: bool = True,
     ):
         self.B, self.N, self.G = int(B), int(N), int(G)
         self.device = device
         self.own_side_val = int(own_side)
+        self.unit_height = unit_height
+        self.widen_shooter_lord_targets = bool(widen_shooter_lord_targets)
         self.tac_net = tac_net
         self.player = PN.NetPlayer(tac_net, greedy=greedy)
         self.tac = LW.Tacticians(self.B, self.N, self.G, device, player=self.player, hygiene=True)
@@ -317,7 +323,29 @@ class HybridTacticEngine:
         self.pos_open = bool(getattr(tac_net, "pos_reposition_open", True))
         self.ctx_open = bool(getattr(tac_net, "contextual_open", False))
         self.screen_open = bool(getattr(tac_net, "shooter_screen_open", False))
-        self._sh_los_blk: Dict[Tuple[int, int], Tuple[int, float]] = {}
+        self._sh_los_blk: Any = SG.LosBlkState(self.B, self.N, device)
+        self._card_ref: Optional[torch.Tensor] = None
+        self._card_ver: int = -1
+        self._has_sh_card: bool = False
+        self._has_blast_card: bool = False
+        self._has_direct_sh_card: bool = False
+        self._blast_r_card: Optional[torch.Tensor] = None
+
+    def _ensure_card_cache(self, card: torch.Tensor):
+        """Cache static passport flags from `card` via strong identity ref + version (inference-mode safe)."""
+        is_inf = bool(torch.is_inference(card))
+        ver = -2 if is_inf else int(card._version)
+        if (not is_inf) and (getattr(self, "_card_ref", None) is card) and (getattr(self, "_card_ver", -1) == ver):
+            return
+        sh_card = SG.is_missile_infantry(card)
+        blast_r = SG.blast_allies_radius(card)
+        has_sh = bool(sh_card.any().item())
+        self._has_sh_card = has_sh
+        self._has_blast_card = bool((blast_r > 0.0).any().item())
+        self._has_direct_sh_card = bool((sh_card & SG.is_direct_fire(card)).any().item()) if has_sh else False
+        self._blast_r_card = blast_r
+        self._card_ref = None if is_inf else card
+        self._card_ver = ver
 
     def apply_operative(
         self,
@@ -350,8 +378,13 @@ class HybridTacticEngine:
             pure_sh_r = has_sh & ~has_non_sh
             lord_r = (mine_r & is_lord[self.tac.bi]).any(dim=1)
             widen = pure_sh_r | lord_r
-            if bool(widen.any()):
-                self.tac.target[widen] = en_vis[self.tac.bi[widen]]
+            en_vis_r = en_vis[self.tac.bi]
+            if self.widen_shooter_lord_targets:
+                self.tac.target[:] = torch.where(widen[:, None], en_vis_r, self.tac.target)
+            else:
+                empty_or_dead = ~(self.tac.target & en_vis_r).any(dim=1)
+                fallback_r = widen & empty_or_dead & en_vis_r.any(dim=1)
+                self.tac.target[:] = torch.where(fallback_r[:, None], en_vis_r, self.tac.target)
         return parcels, idx
 
     def tick_tactic(self, raw: torch.Tensor, card: torch.Tensor, bounds, now: float, sim=None):
@@ -360,12 +393,20 @@ class HybridTacticEngine:
         dev = self.device
         I = TR.I
 
+        # Lazily upgrade dict LOS state (e.g. from hybrid_snapshot._slice_engine) to GPU LosBlkState
+        if isinstance(self._sh_los_blk, dict):
+            self._sh_los_blk = SG.LosBlkState.from_dict(self._sh_los_blk, B, N, dev)
+        elif self._sh_los_blk is None:
+            self._sh_los_blk = SG.LosBlkState(B, N, dev)
+        self._ensure_card_cache(card)
+
         # 1. Update 10s observable (hp, mp) history ONCE per 5s tick
         self.tac.step_hist(raw, now)
 
         # 2. Identify own army & own missile infantry across all active groups
         alive = raw[..., I["alive"]] > 0
-        own_side = raw[..., I["side"]].round().long() == self.own_side_val
+        side_l = raw[..., I["side"]].round().long()
+        own_side = side_l == self.own_side_val
         own_all = own_side & alive
         is_sh = own_all & SG.is_missile_infantry(card)
         is_lord = own_all & (card[..., TS.LORD_CARD] > 0.5)
@@ -386,111 +427,115 @@ class HybridTacticEngine:
         #     (within 140m of nearest visible enemy to preserve parcel cohesion; never overrides explicit `target=none`
         #     nor touches `verb='hold'` groups!).
         en_vis = (
-            (raw[..., I["side"]].round().long() != self.own_side_val)
-            & (raw[..., I["side"]].round().long() > 0)
+            (side_l != self.own_side_val)
+            & (side_l > 0)
             & alive
             & ~(raw[..., I["r"]] > 0)
             & (raw[..., I["vis"]] > 0)
         )
         v_des = DC.VERBS.index("destroy")
+        en_vis_r = en_vis[self.tac.bi]                                                 # [R, N]
         des_rows = self.tac.active & (~pure_ranged) & (self.tac.order[:, v_des] > 0.5) & self.tac.target.any(dim=1)
-        if bool(des_rows.any()):
-            en_vis_r = en_vis[self.tac.bi]
-            no_live_tgt = des_rows & ~(self.tac.target & en_vis_r).any(dim=1) & en_vis_r.any(dim=1)
-            if bool(no_live_tgt.any()):
-                x_all = raw[..., I["x"]].float()
-                z_all = raw[..., I["z"]].float()
-                for r_idx in no_live_tgt.nonzero()[:, 0].tolist():
-                    bi_r = int(self.tac.bi[r_idx].item())
-                    ev_sl = en_vis[bi_r].nonzero()[:, 0]
-                    if ev_sl.numel() == 0:
-                        continue
-                    cx_r = float(self.tac.cx[r_idx].item())
-                    cz_r = float(self.tac.cz[r_idx].item())
-                    d_to_c = torch.sqrt((x_all[bi_r, ev_sl] - cx_r) ** 2 + (z_all[bi_r, ev_sl] - cz_r) ** 2)
-                    seed_e = int(ev_sl[int(d_to_c.argmin().item())].item())
-                    sx_e, sz_e = x_all[bi_r, seed_e], z_all[bi_r, seed_e]
-                    d_from_s = torch.sqrt((x_all[bi_r] - sx_e) ** 2 + (z_all[bi_r] - sz_e) ** 2)
-                    self.tac.target[r_idx] = en_vis[bi_r] & (d_from_s <= 140.0)
+        no_live_tgt = des_rows & ~(self.tac.target & en_vis_r).any(dim=1) & en_vis_r.any(dim=1)
+        x_all = raw[..., I["x"]].float()                                               # [B, N]
+        z_all = raw[..., I["z"]].float()                                               # [B, N]
+        xr = x_all[self.tac.bi]                                                        # [R, N]
+        zr = z_all[self.tac.bi]                                                        # [R, N]
+        if N > 0:
+            d_to_c = torch.sqrt((xr - self.tac.cx[:, None]) ** 2 + (zr - self.tac.cz[:, None]) ** 2)
+            d_masked = torch.where(en_vis_r, d_to_c, torch.full_like(d_to_c, float("inf")))
+            seed_e = d_masked.argmin(dim=1)                                            # [R]
+            sx_e = xr.gather(1, seed_e[:, None])                                       # [R, 1]
+            sz_e = zr.gather(1, seed_e[:, None])                                       # [R, 1]
+            d_from_s = torch.sqrt((xr - sx_e) ** 2 + (zr - sz_e) ** 2)                 # [R, N]
+            refreshed = en_vis_r & (d_from_s <= 140.0)
+            self.tac.target[:] = torch.where(no_live_tgt[:, None], refreshed, self.tac.target)
 
-        # 4. Compute full-army physical shooter legality (`legal_ranged` + calm LOS hysteresis)
+        # 4. Compute full-army physical shooter legality (`legal_ranged` + cached calm LOS hysteresis + calm unlock)
         u_leg = None
-        saved_prev: Dict[Tuple[int, int], Tuple[int, int, int, float]] = {}
-        if bool(is_sh.any()):
-            u_leg, _ = SG.legal_ranged(
+        saved_sh: Optional[Dict[str, torch.Tensor]] = None
+        if self._has_sh_card:
+            uh = self.unit_height
+            if uh is None and sim is not None and hasattr(sim, "u") and "height" in sim.u:
+                uh = sim.u["height"]
+            u_leg, _, leg_cache = SG.legal_ranged(
                 raw, card, is_sh, own_all,
                 cap_expendable=True, contextual_open=self.ctx_open, screen_open=self.screen_open,
+                return_cache=True,
+                has_blast=self._has_blast_card,
+                blast_r=self._blast_r_card,
+                has_direct=self._has_direct_sh_card,
+                nav_list=self.tac._pos_nav,
+                unit_height=uh,
             )
             u_leg = SG.apply_los_hysteresis(
                 u_leg, raw, card, self.tac, is_sh, own_all, now, self._sh_los_blk,
                 cap_expendable=True, contextual_open=self.ctx_open, screen_open=self.screen_open,
+                cache=leg_cache,
             )
+            saved_sh = {}
             SG.unlock_shooter_reeval(
                 self.tac, raw, card, is_sh, u_leg, now,
-                calm=True, out_saved=saved_prev,
+                calm=True, saved_out=saved_sh,
                 contextual_open=self.ctx_open,
                 ctx_reeval_s=20.0,
+                cache=leg_cache,
+                return_count=False,
             )
 
         # 4b. Calm long-march free-melee/lord re-evaluation (ONLY when `screen_open=True`):
         #     A free non-melee infantry/lord unit still on a LONG march (>55m from its target, >=20s old —
         #     never disrupting active <55m charges!) gets a neutral KEEP/SWITCH turn so reserves do not zombie-walk past flanks.
-        saved_prev_mel: List[Tuple[int, int, int, int, int, int]] = []
-        if self.screen_open:
+        cand_rm: Optional[torch.Tensor] = None
+        mel_sk_saved: Optional[torch.Tensor] = None
+        mel_tgt_saved: Optional[torch.Tensor] = None
+        mel_side_saved: Optional[torch.Tensor] = None
+        mel_born_saved: Optional[torch.Tensor] = None
+        if self.screen_open and N > 0:
             melee_u = raw[..., I["m"]] > 0
             free_mel_u = own_all & (~is_sh) & (~melee_u) & ~(raw[..., I["r"]] > 0) & ~(raw[..., I["s"]] > 0)
             act_m = self.tac.active & (~pure_ranged)
-            if bool(act_m.any()) and bool(free_mel_u.any()):
-                x_all = raw[..., I["x"]].float()
-                z_all = raw[..., I["z"]].float()
-                bi_m = self.tac.bi
-                tg_c = self.tac.tgt.clamp(min=0)
-                tg_vis = en_vis[bi_m].gather(1, tg_c)
-                dx_ut = x_all[bi_m].gather(1, tg_c) - x_all[bi_m]
-                dz_ut = z_all[bi_m].gather(1, tg_c) - z_all[bi_m]
-                d2_ut = dx_ut * dx_ut + dz_ut * dz_ut
-                cand_rm = (
-                    act_m[:, None]
-                    & self.tac.mine
-                    & free_mel_u[bi_m]
-                    & (self.tac.skill == SC.ATTACK)
-                    & (self.tac.tgt >= 0)
-                    & tg_vis
-                    & ((float(now) - self.tac.born) >= 20.0)
-                    & (d2_ut > (55.0 * 55.0))
-                )
-                if bool(cand_rm.any()):
-                    pairs_rm = cand_rm.nonzero(as_tuple=False).tolist()
-                    for r_i, s_i in pairs_rm:
-                        b_i = int(bi_m[r_i].item())
-                        tg = int(self.tac.tgt[r_i, s_i].item())
-                        saved_prev_mel.append((
-                            r_i, b_i, s_i,
-                            int(self.tac.skill[r_i, s_i].item()),
-                            tg,
-                            int(self.tac.side[r_i, s_i].item()),
-                        ))
-                    r_t = cand_rm.nonzero(as_tuple=False)[:, 0]
-                    s_t = cand_rm.nonzero(as_tuple=False)[:, 1]
-                    self.tac.tgt[r_t, s_t] = -1
-                    self.tac.skill[r_t, s_t] = SC.HOLD
+            bi_m = self.tac.bi
+            tg_c = self.tac.tgt.clamp(min=0)
+            tg_vis = en_vis_r.gather(1, tg_c)
+            dx_ut = xr.gather(1, tg_c) - xr
+            dz_ut = zr.gather(1, tg_c) - zr
+            d2_ut = dx_ut * dx_ut + dz_ut * dz_ut
+            cand_rm = (
+                act_m[:, None]
+                & self.tac.mine
+                & free_mel_u[bi_m]
+                & (self.tac.skill == SC.ATTACK)
+                & (self.tac.tgt >= 0)
+                & tg_vis
+                & ((float(now) - self.tac.born) >= 20.0)
+                & (d2_ut > (55.0 * 55.0))
+            )
+            mel_sk_saved = self.tac.skill.clone()
+            mel_tgt_saved = self.tac.tgt.clone()
+            mel_side_saved = self.tac.side.clone()
+            mel_born_saved = self.tac.born.clone()
+            self.tac.tgt[:] = torch.where(cand_rm, torch.full_like(self.tac.tgt, -1), self.tac.tgt)
+            self.tac.skill[:] = torch.where(cand_rm, torch.full_like(self.tac.skill, SC.HOLD), self.tac.skill)
 
         # 5. Track active reposition count BEFORE tick so we can arbitrate <= 1 shield advance per battle
         rep_before = (self.tac.reposition_on & self.tac.mine & (~pure_ranged)[:, None]).clone()
 
         # 6. Tick ALL active groups via `Tacticians._tick_player` (pure melee, pure ranged, lord, and mixed!)
-        if (self.ctx_open and saved_prev) or saved_prev_mel:
+        if (self.ctx_open and saved_sh) or (cand_rm is not None):
             ptgt = torch.full_like(self.tac.tgt, -1)
             page = torch.zeros_like(self.tac.born)
-            if self.ctx_open and saved_prev:
-                for (bi, si), (_, tg, _, bn) in saved_prev.items():
-                    r_sh = SG._shooter_tac_row(self.tac, bi, si)
-                    if r_sh >= 0:
-                        ptgt[r_sh, si] = int(tg)
-                        page[r_sh, si] = max(0.0, float(now) - float(bn))
-            for r_i, _bi, s_i, _sk, tg, _sd in saved_prev_mel:
-                ptgt[r_i, s_i] = int(tg)
-                page[r_i, s_i] = max(0.0, float(now) - float(self.tac.born[r_i, s_i].item()))
+            if self.ctx_open and saved_sh:
+                u3 = saved_sh["unlock_3d"]                                             # [B, G, N]
+                ptgt_v = ptgt.view(B, G, N)
+                page_v = page.view(B, G, N)
+                ptgt_v[:] = torch.where(u3, saved_sh["tgt"][:, None, :].to(ptgt.dtype), ptgt_v)
+                sh_age = (float(now) - saved_sh["born"].float()).clamp(min=0.0)
+                page_v[:] = torch.where(u3, sh_age[:, None, :].to(page.dtype), page_v)
+            if cand_rm is not None:
+                ptgt = torch.where(cand_rm, mel_tgt_saved, ptgt)
+                mel_age = (float(now) - mel_born_saved.float()).clamp(min=0.0).to(page.dtype)
+                page = torch.where(cand_rm, mel_age, page)
             self.tac._ctx_prev_tgt = ptgt
             self.tac._ctx_prev_age = page
         else:
@@ -502,7 +547,7 @@ class HybridTacticEngine:
         self.tac._pos_full_raw = raw if self.pos_open else None
         self.tac._ctx_open = self.ctx_open
         self.tac._shooter_screen_open = self.screen_open
-        self.tac._hybrid_destroy_leash_m = 600.0
+        self.tac._hybrid_destroy_leash_m = 160.0
         self.tac._hybrid_hold_leash_m = (130.0 if self.screen_open else None)
         try:
             self.tac.tick(raw, card, bounds, now=now, sim=sim, unit_legal=u_leg)
@@ -521,68 +566,170 @@ class HybridTacticEngine:
         # 7. Cross-group arbitration: cap newly triggered non-ranged MOVE_FRAME (W3C shield advance) at <= 1 per battle!
         if self.pos_open:
             rep_after = self.tac.reposition_on & self.tac.mine & (~pure_ranged)[:, None]
-            new_shd = (rep_after & ~rep_before).view(B, G, N)
-            if bool((new_shd.sum(dim=(1, 2)) > 1).any()):
-                for b in range(B):
-                    pairs = new_shd[b].nonzero(as_tuple=False).tolist()
-                    if len(pairs) > 1:
-                        # Keep only the first newly triggered shield advance in battle b
-                        for g_i, s_i in pairs[1:]:
-                            r_i = b * G + g_i
-                            self.tac.reposition_on[r_i, s_i] = False
-                            self.tac.reposition_until[r_i, s_i] = -1e9
-                            self.tac.reposition_cd_until[r_i, s_i] = -1e9
+            new_shd_flat = (rep_after & ~rep_before).view(B, G * N)
+            drop_shd = (new_shd_flat & (new_shd_flat.long().cumsum(dim=1) > 1)).view(B * G, N)
+            self.tac.reposition_on[:] = torch.where(drop_shd, torch.zeros_like(self.tac.reposition_on), self.tac.reposition_on)
+            self.tac.reposition_until[:] = torch.where(drop_shd, torch.full_like(self.tac.reposition_until, -1e9), self.tac.reposition_until)
+            self.tac.reposition_cd_until[:] = torch.where(drop_shd, torch.full_like(self.tac.reposition_cd_until, -1e9), self.tac.reposition_cd_until)
 
         # 8. Mixed-group shooter physical safety guard (if OperativeNet ever mixes melee + shooters in one group!)
-        if u_leg is not None and bool(mixed_ranged.any()):
-            for r_i in mixed_ranged.nonzero()[:, 0].tolist():
-                b = r_i // G
-                sh_in_r = (self.tac.mine[r_i] & is_sh[b]).nonzero()[:, 0].tolist()
-                for si in sh_in_r:
-                    tg = int(self.tac.tgt[r_i, si].item())
-                    if tg >= 0 and not bool(u_leg[b, si, tg].item()):
-                        self.tac.skill[r_i, si] = SC.HOLD
-                        self.tac.tgt[r_i, si] = -1
+        if u_leg is not None and N > 0:
+            mixed_sh = mixed_ranged[:, None] & self.tac.mine & sh_r                    # [R, N]
+            tg_cur = self.tac.tgt                                                      # [R, N]
+            tg_c_bng = tg_cur.clamp(0, N - 1).view(B, G, N).transpose(1, 2)            # [B, N, G]
+            leg_mixed = u_leg.gather(2, tg_c_bng).transpose(1, 2).reshape(B * G, N)    # [R, N]
+            bad_mixed = mixed_sh & (tg_cur >= 0) & (tg_cur < N) & ~leg_mixed
+            self.tac.skill[:] = torch.where(bad_mixed, torch.full_like(self.tac.skill, SC.HOLD), self.tac.skill)
+            self.tac.tgt[:] = torch.where(bad_mixed, torch.full_like(self.tac.tgt, -1), self.tac.tgt)
 
-        # 9. Restore previous legal target if calm re-evaluation returned HOLD (vectorized, zero per-shooter syncs!)
-        if u_leg is not None and saved_prev:
-            r_list, b_list, s_list, sk_list, tg_list, sd_list = [], [], [], [], [], []
-            for (bi, si), (sk, tg, sd, _bn) in saved_prev.items():
-                if tg < 0:
-                    continue
-                r_sh = SG._shooter_tac_row(self.tac, bi, si)
-                if r_sh < 0:
-                    continue
-                r_list.append(r_sh); b_list.append(bi); s_list.append(si)
-                sk_list.append(sk); tg_list.append(tg); sd_list.append(sd)
-            if r_list:
-                rt = torch.tensor(r_list, dtype=torch.long, device=dev)
-                bt = torch.tensor(b_list, dtype=torch.long, device=dev)
-                st_i = torch.tensor(s_list, dtype=torch.long, device=dev)
-                tgt_t = torch.tensor(tg_list, dtype=torch.long, device=dev)
-                ok = (self.tac.reposition_until[rt, st_i] <= now) & (self.tac.tgt[rt, st_i] < 0) & u_leg[bt, st_i, tgt_t]
-                if bool(ok.any()):
-                    rt_ok = rt[ok]; st_ok = st_i[ok]
-                    self.tac.skill[rt_ok, st_ok] = torch.tensor(sk_list, dtype=self.tac.skill.dtype, device=dev)[ok]
-                    self.tac.tgt[rt_ok, st_ok] = tgt_t[ok].to(self.tac.tgt.dtype)
-                    self.tac.side[rt_ok, st_ok] = torch.tensor(sd_list, dtype=self.tac.side.dtype, device=dev)[ok]
-                    self.tac.born[rt_ok, st_ok] = float(now)
+        # 9. Restore previous legal target if calm re-evaluation returned HOLD (100% vectorized, zero syncs!)
+        if u_leg is not None and saved_sh and N > 0:
+            u3 = saved_sh["unlock_3d"]                                                 # [B, G, N]
+            sh_tgt = saved_sh["tgt"]                                                   # [B, N]
+            sh_sk = saved_sh["sk"]                                                     # [B, N]
+            sh_sd = saved_sh["side"]                                                   # [B, N]
+            u_leg_sv = u_leg.gather(2, sh_tgt.clamp(0, N - 1)[..., None])[..., 0]      # [B, N]
+            rest_sh_3d = (
+                u3
+                & (sh_tgt[:, None, :] >= 0)
+                & (sh_tgt[:, None, :] < N)
+                & (self.tac.reposition_until.view(B, G, N) <= float(now))
+                & (self.tac.tgt.view(B, G, N) < 0)
+                & u_leg_sv[:, None, :]
+            )
+            sk_v = self.tac.skill.view(B, G, N)
+            tg_v = self.tac.tgt.view(B, G, N)
+            sd_v = self.tac.side.view(B, G, N)
+            bn_v = self.tac.born.view(B, G, N)
+            sk_v[:] = torch.where(rest_sh_3d, sh_sk[:, None, :].to(sk_v.dtype), sk_v)
+            tg_v[:] = torch.where(rest_sh_3d, sh_tgt[:, None, :].to(tg_v.dtype), tg_v)
+            sd_v[:] = torch.where(rest_sh_3d, sh_sd[:, None, :].to(sd_v.dtype), sd_v)
+            bn_v[:] = torch.where(rest_sh_3d, torch.full_like(bn_v, float(now)), bn_v)
 
         # 9b. Restore previous live target for free melee/lord units if neutral re-evaluation chose HOLD (`tgt < 0`)
-        if saved_prev_mel:
-            for r_i, b_i, s_i, sk, tg, sd in saved_prev_mel:
-                if int(self.tac.tgt[r_i, s_i].item()) < 0 and bool(en_vis[b_i, tg].item()):
-                    self.tac.skill[r_i, s_i] = sk
-                    self.tac.tgt[r_i, s_i] = tg
-                    self.tac.side[r_i, s_i] = sd
-                    self.tac.born[r_i, s_i] = float(now)
-                elif int(self.tac.tgt[r_i, s_i].item()) == tg:
-                    self.tac.born[r_i, s_i] = float(now)
+        if cand_rm is not None:
+            tg_still_vis = en_vis_r.gather(1, mel_tgt_saved.clamp(min=0))
+            rest_mel = cand_rm & (self.tac.tgt < 0) & tg_still_vis
+            same_mel = cand_rm & (~rest_mel) & (self.tac.tgt == mel_tgt_saved)
+            self.tac.skill[:] = torch.where(rest_mel, mel_sk_saved, self.tac.skill)
+            self.tac.tgt[:] = torch.where(rest_mel, mel_tgt_saved, self.tac.tgt)
+            self.tac.side[:] = torch.where(rest_mel, mel_side_saved, self.tac.side)
+            self.tac.born[:] = torch.where(rest_mel | same_mel, torch.full_like(self.tac.born, float(now)), self.tac.born)
 
     def apply_blast_safety(self, out_orders, raw: torch.Tensor, card: torch.Tensor):
-        """1s blast friendly-fire safety across ALL groups owning shooters."""
+        """1s blast friendly-fire safety across ALL groups owning shooters (0 syncs when no blast units in batch)."""
+        self._ensure_card_cache(card)
+        if not self._has_blast_card:
+            return out_orders
         own_all = (raw[..., TR.I["side"]].round().long() == self.own_side_val) & (raw[..., TR.I["alive"]] > 0)
         is_sh = own_all & SG.is_missile_infantry(card)
-        if bool(is_sh.any()):
-            return SG.apply_blast_stop(out_orders, raw, card, is_sh, own_all, tac=self.tac)
-        return out_orders
+        return SG.apply_blast_stop(
+            out_orders, raw, card, is_sh, own_all,
+            tac=self.tac, has_blast=True, blast_r=self._blast_r_card,
+        )
+
+
+def snap_passable_orders(
+    intended,
+    raw_u: torch.Tensor,
+    live_u: torch.Tensor,
+    ar: Dict[str, torch.Tensor],
+    nav_list: Optional[Sequence[Any]],
+    *,
+    r_m: float = 6.0,
+    margin: float = 16.0,
+    max_r: float = 64.0,
+    step_m: float = 4.0,
+):
+    """Shared 1:1 sim == WH3 map-physics projection of blocked MOVE/WITHDRAW destinations onto the nearest
+    quantized (0.1m) passable point BEFORE `note_sent` and `reissue.Gate`.
+
+    Fast-path: runs GPU `blocked_mask_torch` first; 0 CPU work when all MOVE/WITHDRAW points are passable.
+    """
+    if nav_list is None:
+        return intended
+    from sim import orders as _O
+    from net.unit import view as _V
+
+    B, N = intended.kind.shape
+    uniq_nv = {id(nv): nv for nv in nav_list[:B] if nv is not None and getattr(nv, "has_terrain", False)}
+    if not uniq_nv:
+        return intended
+
+    mv_mask = live_u & ((intended.kind == _O.MOVE) | (intended.kind == _O.WITHDRAW))
+    xs = intended.x
+    zs = intended.z
+    xs_q = torch.round(xs.to(torch.float64) * 10.0) / 10.0
+    zs_q = torch.round(zs.to(torch.float64) * 10.0) / 10.0
+
+    if len(uniq_nv) == 1 and all(b < len(nav_list) and nav_list[b] is not None and getattr(nav_list[b], "has_terrain", False) for b in range(B)):
+        nv0 = next(iter(uniq_nv.values()))
+        blk = mv_mask & (
+            nv0.is_blocked_pt_torch(xs, zs, r_m=r_m, margin=margin)
+            | nv0.is_blocked_pt_torch(xs_q, zs_q, r_m=r_m, margin=margin)
+        )
+    else:
+        blk = torch.zeros_like(mv_mask)
+        for b in range(min(B, len(nav_list))):
+            nv = nav_list[b]
+            if nv is None or not getattr(nv, "has_terrain", False):
+                continue
+            blk[b] = mv_mask[b] & (
+                nv.is_blocked_pt_torch(xs[b], zs[b], r_m=r_m, margin=margin)
+                | nv.is_blocked_pt_torch(xs_q[b], zs_q[b], r_m=r_m, margin=margin)
+            )
+
+    if not bool(blk.any()):
+        return intended
+
+    pairs = blk.nonzero(as_tuple=False).tolist()
+    xs_out = xs.clone()
+    zs_out = zs.clone()
+    xs_cpu = xs.detach().cpu().numpy()
+    zs_cpu = zs.detach().cpu().numpy()
+    ux_cpu = raw_u[..., _V.I["x"]].detach().cpu().numpy()
+    uz_cpu = raw_u[..., _V.I["z"]].detach().cpu().numpy()
+    ax_cpu = ar["x"].detach().cpu().numpy()
+    az_cpu = ar["z"].detach().cpu().numpy()
+    ab_cpu = ar["b"].detach().cpu().numpy()
+    af_cpu = ar["front"].detach().cpu().numpy()
+    ad_cpu = ar["depth"].detach().cpu().numpy()
+    changed = False
+
+    for b, i in pairs:
+        nv = nav_list[b] if b < len(nav_list) else None
+        if nv is None or not getattr(nv, "has_terrain", False):
+            continue
+        tx, tz = float(xs_cpu[b, i]), float(zs_cpu[b, i])
+        ux, uz = float(ux_cpu[b, i]), float(uz_cpu[b, i])
+        ax, az = float(ax_cpu[b, i]), float(az_cpu[b, i])
+        area_fn = None
+        if math.hypot(tx - ax, tz - az) <= 2.0:
+            ab = math.radians(float(ab_cpu[b, i]))
+            hf = 0.5 * float(af_cpu[b, i])
+            hd = 0.5 * float(ad_cpu[b, i])
+            ca, sa = math.cos(ab), math.sin(ab)
+
+            def _in_ar(px: float, pz: float, _ax=ax, _az=az, _ca=ca, _sa=sa, _hf=hf, _hd=hd) -> bool:
+                dx, dz = px - _ax, pz - _az
+                s_l = dx * _ca - dz * _sa
+                f_l = dx * _sa + dz * _ca
+                return (abs(s_l) <= _hf) and (abs(f_l) <= _hd)
+
+            area_fn = _in_ar
+        pt = nv.nearest_passable(
+            tx, tz, r_m=r_m, max_r=max_r, step_m=step_m, margin=margin,
+            toward_xy=(ux, uz), area_check=area_fn, quantize_decimals=1,
+        )
+        if pt is not None:
+            xs_out[b, i] = float(pt[0])
+            zs_out[b, i] = float(pt[1])
+            changed = True
+
+    if not changed:
+        return intended
+    return _O.Orders(
+        intended.kind, xs_out, zs_out, intended.target, intended.run,
+        intended.ability, intended.cast_target, intended.face, intended.width,
+        hold_fire=intended.hold_fire,
+    )

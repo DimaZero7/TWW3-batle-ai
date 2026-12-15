@@ -115,6 +115,7 @@ function M.start(opts)
     -- guard: a held unit's {pick, walk, block} (services.hold_target); stall: a unit's count of
     -- decisions standing under an order the engine dropped (services.order_stalled).
     local times, current, lost, duty, enemy_by_name, guard, stall = {}, {}, {}, {}, {}, {}, {}
+    local stall_retries = {}
     local down_at = {}
     local reaim = {}   -- targetless decisions, independent of network target changes / ranged duty
     local seen, seen_rows = {}, {}   -- the rows of the last decision, by unit name and as a list
@@ -259,7 +260,7 @@ function M.start(opts)
         return true
     end
 
-    local function give(it, order)
+    local function give(it, order, plain_move)
         local uc = it.uc
         if order.kind ~= 'attack' and order.kind ~= 'hold' then reaim[it.name] = nil end
         if order.kind ~= 'attack' then duty[it.name] = nil end
@@ -291,7 +292,7 @@ function M.start(opts)
                 end
             end
         end
-        if not skip_hold_form and (order.face or order.width) and order.kind ~= 'attack' and formation(it, order) then
+        if not plain_move and not skip_hold_form and (order.face or order.width) and order.kind ~= 'attack' and formation(it, order) then
             -- a held shooter is aimed as under any hold (not under the chain: the companion aims it)
             if order.kind == 'hold' and not handle.chain then guard[it.name] = {} end
             return 'given'
@@ -331,7 +332,7 @@ function M.start(opts)
             orders.set_fire_at_will(uc, true)
             guard[it.name] = {}       -- a held shooter is aimed by watch_shooters (services.hold_target)
         elseif order.kind == 'move' or order.kind == 'withdraw' then
-            orders.set_fire_at_will(uc, true)
+            orders.set_fire_at_will(uc, not order.stop_fire)
             orders.move(uc, opts.vector(order.x, order.z), order.kind == 'withdraw' or order.run)
         else
             local enemy = enemy_by_name[order.target]
@@ -460,6 +461,10 @@ function M.start(opts)
             reaim[it.name] = nil
             return false
         end
+        if order.stop_fire then
+            reaim[it.name] = nil
+            return false
+        end
         reaim[it.name] = reaim[it.name] or {}
         local limit = nil
         if handle.chain then
@@ -515,16 +520,26 @@ function M.start(opts)
             -- (services.order_stalled, event nn_stall).
             local skip_stall = handle.chain and order and order.kind == 'attack'
                 and empty_shooter(it.unit) and not in_melee(it.unit, seen[it.name])
+            local me_row = seen[it.name]
+            if me_row and (me_row.mv == true or services.down(me_row)) then
+                stall_retries[it.name] = nil
+            end
             if not skip_stall and order and (order.kind == 'move' or order.kind == 'withdraw' or (order.kind == 'attack' and not d)) then
                 stall[it.name] = stall[it.name] or {}
                 local tg = order.kind == 'attack' and seen[order.target] or nil
-                if services.order_stalled(stall[it.name], seen[it.name], order, tg) == 'regive' then
+                if services.order_stalled(stall[it.name], me_row, order, tg) == 'regive' then
+                    local skey = tostring(order.kind) .. ':' .. tostring(order.x or '') .. ':' .. tostring(order.z or '')
+                    local prev_r = stall_retries[it.name]
+                    local n_try = (prev_r and prev_r.key == skey) and (prev_r.n + 1) or 1
+                    stall_retries[it.name] = {key = skey, n = n_try}
+                    local plain = (order.kind == 'move' or order.kind == 'withdraw') and (n_try >= 2)
                     handle.stalls = handle.stalls + 1
-                    opts.emit('nn_stall', {t = opts.now_ms(), u = it.name, k = order.kind, tg = order.target})
-                    give(it, order)
+                    opts.emit('nn_stall', {t = opts.now_ms(), u = it.name, k = order.kind, tg = order.target, plain = plain})
+                    give(it, order, plain)
                 end
             else
                 stall[it.name] = nil
+                stall_retries[it.name] = nil
             end
         end
     end
@@ -570,6 +585,7 @@ function M.start(opts)
             if not standing(it.unit) then
                 if current[it.name] then lost[it.name] = current[it.name] end
                 current[it.name], duty[it.name], guard[it.name], stall[it.name] = nil, nil, nil, nil
+                stall_retries[it.name] = nil
                 reaim[it.name] = nil
             elseif lost[it.name] and not current[it.name] then
                 rally(it)
@@ -638,6 +654,7 @@ function M.start(opts)
             elseif order and not up then
                 row.skipped = row.skipped + 1
             elseif order and services.changed(current[it.name], order, shooter(it.unit)) then
+                stall_retries[it.name] = nil
                 local status, stored = give(it, order)
                 if status ~= 'unknown_target' then current[it.name], lost[it.name] = stored or order, nil end
                 if status ~= 'kept' then handle.given = handle.given + 1 end

@@ -137,8 +137,21 @@ def _plan_cost(act_keep_b: torch.Tensor, on_b: torch.Tensor) -> int:
     return cost
 
 
-def _can_replace_with_move_without_displacement(act_keep_b: torch.Tensor, on_b: torch.Tensor, g_sel: int, max_changes: int) -> bool:
-    """True iff setting `g_sel` to MOVE keeps TOTAL plan cost <= max_changes (never displaces other groups!)."""
+def _is_first_tick_groups(on_b: torch.Tensor, age_b: torch.Tensor) -> bool:
+    """Matches `net/operative/net.py:317` `first_b`: on t=0 (all active groups age <= 0.5), max_changes is lifted."""
+    return (not bool(on_b.any().item())) or (not bool((on_b & (age_b > 0.5)).any().item()))
+
+
+def _can_replace_with_move_without_displacement(
+    act_keep_b: torch.Tensor,
+    on_b: torch.Tensor,
+    g_sel: int,
+    max_changes: int,
+    age_b: Optional[torch.Tensor] = None,
+) -> bool:
+    """True iff setting `g_sel` to MOVE keeps TOTAL plan cost <= max_changes (or t=0 `first_b` lifts the cap)."""
+    if age_b is not None and _is_first_tick_groups(on_b, age_b):
+        return True
     cur_k = int(act_keep_b[g_sel].item())
     cur_cost = _plan_cost(act_keep_b, on_b)
     if cur_k == GR.MOVE:
@@ -146,6 +159,51 @@ def _can_replace_with_move_without_displacement(act_keep_b: torch.Tensor, on_b: 
     if cur_k == GR.REFORM:
         return (cur_cost - 1) <= int(max_changes)
     return (cur_cost + 1) <= int(max_changes)
+
+
+def _find_budget_swap_victim(
+    act_keep_b: torch.Tensor,
+    on_b: torch.Tensor,
+    groups: GR.Groups,
+    card_b: Optional[torch.Tensor],
+    b_idx: int,
+    g_sel: int,
+    g_ord: Sequence[int],
+    max_changes: int,
+    age_b: Optional[torch.Tensor] = None,
+) -> int:
+    """When `g_sel` is KEEP and total budget == max_changes, pick one MOVE group `g_vic` to demote to KEEP so
+    `g_sel` can legally try MOVE with ZERO cascading displacement! Returns `-1` if no swap is needed or legal."""
+    if _can_replace_with_move_without_displacement(act_keep_b, on_b, g_sel, max_changes, age_b=age_b):
+        return -1
+    if int(act_keep_b[g_sel].item()) != GR.KEEP:
+        return -1
+    cur_cost = _plan_cost(act_keep_b, on_b)
+    if cur_cost > int(max_changes):
+        return -1
+
+    ord_l = [int(x) for x in g_ord]
+    pos_sel = ord_l.index(int(g_sel)) if int(g_sel) in ord_l else len(ord_l)
+    cost_before = 0
+    for g in ord_l[:pos_sel]:
+        if not bool(on_b[g].item()):
+            continue
+        kv = int(act_keep_b[g].item())
+        cost_before += 1 if kv == GR.MOVE else (2 if kv == GR.REFORM else 0)
+
+    # If budget is already exhausted BEFORE `g_sel`, we MUST free a slot BEFORE `g_sel`;
+    # otherwise we free a slot AFTER `g_sel` so later groups keep exact budget legality.
+    search_slice = list(reversed(ord_l[:pos_sel])) if cost_before >= int(max_changes) else list(reversed(ord_l[pos_sel + 1:]))
+    move_cands = [g for g in search_slice if g != g_sel and bool(on_b[g].item()) and int(act_keep_b[g].item()) == GR.MOVE]
+    if not move_cands:
+        return -1
+    if card_b is not None:
+        sel_bkt = _group_role_bucket(groups, card_b, b_idx, g_sel)
+        if sel_bkt in ("shooter", "lord"):
+            melee_cands = [g for g in move_cands if _group_role_bucket(groups, card_b, b_idx, g) == "melee"]
+            if melee_cands:
+                return int(melee_cands[0])
+    return int(move_cands[0])
 
 
 def _pick_legal_cell_near(
@@ -184,11 +242,12 @@ def _build_op_branch_action(
     g_ord: List[int],
     rng_seed: int,
     card_1: Optional[torch.Tensor] = None,
-) -> Optional[Tuple[Dict[str, torch.Tensor], str]]:
-    """Construct a 100% legal counterfactual `act` dict for 1-battle `(inp_1, ctx_1)` altering ONLY `g_sel`."""
+) -> Optional[Tuple[Dict[str, torch.Tensor], str, int]]:
+    """Construct a 100% legal counterfactual `act` dict for 1-battle `(inp_1, ctx_1)` altering `g_sel`
+    (plus an optional single `swap_g` demoted MOVE->KEEP when budget is full)."""
     act = {k: v.clone() for k, v in o0_1["act"].items()}
     if branch_k == 0:
-        return act, "ctrl_greedy"
+        return act, "ctrl_greedy", -1
 
     dev = ctx_1.raw.device
     c = ocfg()
@@ -208,25 +267,38 @@ def _build_op_branch_action(
     cur_cz = float(old.cz[0, g_sel].item())
     cx_grid, cz_grid = ctx_1.cells()
 
-    # Branch 1: KEEP (if control moved) vs advance +2.5 cells forward (if control kept)
+    # Branch 1: KEEP (if control moved) vs advance +2.0 cells forward (if control kept)
     if branch_k == 1 and cur_keep == GR.MOVE:
         act["keep"][0, g_sel] = GR.KEEP
-        return act, "force_keep"
+        return act, "force_keep", -1
 
-    # For any MOVE branch, verify TOTAL budget <= max_changes so zero other groups get displaced!
-    if not _can_replace_with_move_without_displacement(o0_1["act"]["keep"][0], old.on[0], g_sel, HR.HYBRID_MAX_CHANGES):
-        return None
+    # For any MOVE branch: check direct budget fit (incl. t=0 `first_b`), or use clean 1-for-1 budget-swap!
+    swap_g = -1
+    if not _can_replace_with_move_without_displacement(
+        o0_1["act"]["keep"][0], old.on[0], g_sel, HR.HYBRID_MAX_CHANGES, age_b=old.age[0],
+    ):
+        swap_g = _find_budget_swap_victim(
+            o0_1["act"]["keep"][0], old.on[0], old, card_1, 0, g_sel, g_ord, HR.HYBRID_MAX_CHANGES, age_b=old.age[0],
+        )
+        if swap_g < 0:
+            return None
+        act["keep"][0, swap_g] = GR.KEEP
 
-    # Live `placed` mask matching `choose()` at group `g_sel`: kept groups + already-placed groups g < g_sel!
+    # Live `placed` mask matching `net.py:407` placement order `range(G)`: kept groups + placed `g < g_sel`!
     new0 = o0_1["new"]
-    placed_other = (old.on & (o0_1["act"]["keep"] == GR.KEEP)).clone()
+    placed_other = (old.on & (act["keep"] == GR.KEEP)).clone()
     for g_prev in range(g_sel):
-        if bool(o0_1["task"][0, g_prev].item()) and bool(new0.on[0, g_prev].item()):
+        if g_prev != swap_g and bool(o0_1["task"][0, g_prev].item()) and bool(new0.on[0, g_prev].item()):
             placed_other[0, g_prev] = True
     placed_other[0, g_sel] = False
-    # Also avoid stacking onto later groups g > g_sel if they are moving in o0 (stricter = safer!)
+    if swap_g >= 0:
+        # `swap_g` is checked separately against its `old` coordinates below (avoiding double-counting moved `new0`!)
+        placed_other[0, swap_g] = False
+    # Also avoid stacking onto later groups if they are moving in o0
     later_other = new0.on.clone()
     later_other[0, g_sel] = False
+    if swap_g >= 0:
+        later_other[0, swap_g] = False
 
     mem_rows = (ctx_1.row_group[0] == g_sel) & ctx_1.own[0]
     w_m = mem_rows.float()
@@ -258,6 +330,31 @@ def _build_op_branch_action(
         ds_c, df_c = 0.0, 2.0
         verb_pick = v_des if bucket == "melee" else cur_verb
         tag = "push_fwd"
+        # Echelon-support exploration proposal for lagging shooters/lord (100% observable, pure CF proposal):
+        # if own standing melee infantry median is >70m ahead, propose advancing to ~45m behind the infantry line!
+        if bucket in ("shooter", "lord") and card_1 is not None:
+            I = TR.I
+            sh_cm = SG.is_missile_infantry(card_1[0])
+            lord_cm = (card_1[0, :, OP_T.TS.LORD_CARD] > 0.5)
+            own_rows_l = ctx_1.own[0].nonzero(as_tuple=False)[:, 0].tolist()
+            inf_f_vals = []
+            for oi in own_rows_l:
+                oslot = int(ctx_1.slot[0, oi].item())
+                if oslot < 0 or bool(sh_cm[oslot].item()) or bool(lord_cm[oslot].item()):
+                    continue
+                if float(ctx_1.J[0, oi, I["alive"]].item()) <= 0.0 or float(ctx_1.J[0, oi, I["r"]].item()) > 0.0 or float(ctx_1.J[0, oi, I["s"]].item()) > 0.0:
+                    continue
+                _, fi = ctx_1.axes.local(
+                    torch.tensor([float(ctx_1.J[0, oi, I["x"]].item())], device=dev),
+                    torch.tensor([float(ctx_1.J[0, oi, I["z"]].item())], device=dev),
+                )
+                inf_f_vals.append(float(fi[0].item()))
+            if inf_f_vals:
+                _, f_cur_t = ctx_1.axes.local(torch.tensor([cur_cx], device=dev), torch.tensor([cur_cz], device=dev))
+                gap_f = float(np.median(inf_f_vals)) - float(f_cur_t[0].item())
+                if gap_f > 70.0:
+                    df_c = max(1.5, min(4.5, (gap_f - 45.0) / cell_m))
+                    tag = "echelon_support"
     elif branch_k == 2:
         ds_c, df_c = -2.5, 1.5
         verb_pick = v_des if bucket == "melee" else v_hold
@@ -271,9 +368,15 @@ def _build_op_branch_action(
         verb_pick = v_hold
         tag = "pull_back"
     elif branch_k == 5:
+        # Pure decoupled verb flip (Astra P1): if greedy already does MOVE, flip ONLY its verb and return directly!
+        if int(o0_1["act"]["keep"][0, g_sel].item()) == GR.MOVE:
+            g_v = int(o0_1["act"]["verb"][0, g_sel].item())
+            nv = v_hold if g_v == v_des else v_des
+            act["verb"][0, g_sel] = int(nv)
+            return act, ("verb_to_des_pure" if nv == v_des else "verb_to_hold_pure"), -1
         verb_pick = v_hold if cur_verb == v_des else v_des
-        ds_c, df_c = 0.0, (1.5 if verb_pick == v_des else -1.0)
-        tag = "verb_to_des" if verb_pick == v_des else "verb_to_hold"
+        ds_c, df_c = 0.0, 0.0
+        tag = "verb_to_des_inplace" if verb_pick == v_des else "verb_to_hold_inplace"
     elif branch_k == 6:
         # Battle-aware legal macro-branch 6 (100% observable, exploration proposal only):
         # - melee: screen_shooters (intercept closest enemy threatening a standing own shooter!)
@@ -435,13 +538,19 @@ def _build_op_branch_action(
     act["turn"][0, g_sel] = int(tr_pick)
 
     fok_live = ONN.sep_ok(cx_grid, cz_grid, new0, tgt_m, placed_other, sep)
+    if swap_g >= 0:
+        swap_m = torch.zeros_like(placed_other)
+        swap_m[0, swap_g] = True
+        fok_live = fok_live & ONN.sep_ok(cx_grid, cz_grid, old, tgt_m, swap_m, sep)
     fok_both = fok_live & ONN.sep_ok(cx_grid, cz_grid, new0, tgt_m, later_other, sep)
     fok_use = fok_both if bool(fok_both.any()) else fok_live
     cell_pick = _pick_legal_cell_near(ctx_1.axes, cx_grid, cz_grid, fok_use, cur_cx, cur_cz, ds_c, df_c, cell_m)
     act["cell"][0, g_sel] = int(cell_pick)
     act["verb"][0, g_sel] = int(verb_pick)
     act["pace"][0, g_sel] = int(old.pace[0, g_sel].item())
-    return act, tag
+    if swap_g >= 0:
+        tag = f"{tag}+swap"
+    return act, tag, swap_g
 
 
 def _group_full_exec_sig(o_exec: Dict[str, Any], b: int, g_sel: int) -> Tuple[Any, ...]:
@@ -462,8 +571,8 @@ def _group_full_exec_sig(o_exec: Dict[str, Any], b: int, g_sel: int) -> Tuple[An
     )
 
 
-def _other_groups_identical(o_exec: Dict[str, Any], b_k: int, b_0: int, g_sel: int) -> bool:
-    """Verify ZERO side-effects on any group `g != g_sel` (task, member, cx, cz, heading, verb, line, target)."""
+def _other_groups_identical(o_exec: Dict[str, Any], b_k: int, b_0: int, g_sel: int, swap_g: int = -1) -> bool:
+    """Verify ZERO side-effects on any group `g not in (g_sel, swap_g)`; if `swap_g >= 0`, verify `swap_g` kept."""
     ng = o_exec["new"]
     G = int(ng.G)
     # Check unit-to-group membership identical
@@ -471,6 +580,10 @@ def _other_groups_identical(o_exec: Dict[str, Any], b_k: int, b_0: int, g_sel: i
         return False
     for g in range(G):
         if g == g_sel:
+            continue
+        if g == swap_g:
+            if bool(o_exec["task"][b_k, g].item()):
+                return False
             continue
         if bool(o_exec["task"][b_k, g].item()) != bool(o_exec["task"][b_0, g].item()):
             return False
@@ -590,6 +703,7 @@ def collect_op_cf_round(
     spec = OP_T.build_stage4_batch(
         B_batch, 20, map_name, P, device, seed=seed, destroy_prob=-1.0,
         enemy_scripts_pool=tuple(opp_pool), pad_per_side=20, strat_pool=strat_pool,
+        shuffle_pool=True, strict_pool=bool(strat_pool),
     )
     base_rollout = HS.HybridRollout(spec, op_net, tac_net, P, device, greedy_op=True, greedy_tac=True)
     max_snap_sec = snap_set[-1]
@@ -610,7 +724,7 @@ def collect_op_cf_round(
             inp, ctx, greedy=True, verbs_open=HR.HYBRID_VERBS_OPEN,
             max_changes=HR.HYBRID_MAX_CHANGES, g_order=g_ord,
         )
-        pools: Dict[str, List[Dict[str, Any]]] = {"melee": [], "shooter": []}
+        pools: Dict[str, List[Dict[str, Any]]] = {"melee": [], "shooter": [], "lord": []}
         for bi in range(r_obj.B):
             if bool(done_eff[bi].item()):
                 continue
@@ -622,7 +736,16 @@ def collect_op_cf_round(
                 bkt = _group_role_bucket(r_obj.groups, r_obj.card, bi, gi)
                 if bkt not in pools:
                     continue
-                if _can_replace_with_move_without_displacement(o["act"]["keep"][bi], r_obj.groups.on[bi], gi, HR.HYBRID_MAX_CHANGES):
+                can_direct = _can_replace_with_move_without_displacement(
+                    o["act"]["keep"][bi], r_obj.groups.on[bi], gi, HR.HYBRID_MAX_CHANGES, age_b=r_obj.groups.age[bi],
+                )
+                can_swap = (not can_direct) and (
+                    _find_budget_swap_victim(
+                        o["act"]["keep"][bi], r_obj.groups.on[bi], r_obj.groups, r_obj.card, bi, gi, g_ord,
+                        HR.HYBRID_MAX_CHANGES, age_b=r_obj.groups.age[bi],
+                    ) >= 0
+                )
+                if can_direct or can_swap:
                     pools[bkt].append({"bi": bi, "gi": gi, "bucket": bkt})
         captured_pools[r_obj.sec] = pools
         new = o["new"]
@@ -644,7 +767,7 @@ def collect_op_cf_round(
         done_eff = base_rollout.step_second(sim_step, op_override=_base_inspect_op if sec in snap_set else None)
         if snap_before is not None:
             pools_s = captured_pools.get(sec)
-            if pools_s and (pools_s["melee"] or pools_s["shooter"]):
+            if pools_s and (pools_s["melee"] or pools_s["shooter"] or pools_s["lord"]):
                 raw_phases.append((sec, snap_before, pools_s))
         # Track shooter-crisis seconds (look-back only tags WHICH past snaps to branch on; zero causal leak!)
         if lookback_s > 0 and sec % 5 == 0 and getattr(base_rollout, "last_raw", None) is not None:
@@ -676,7 +799,7 @@ def collect_op_cf_round(
         picked: List[Dict[str, Any]] = []
         picked_b: set = set()
         want_crisis = int(round(snaps_per_phase * float(crisis_frac))) if crisis_set else 0
-        order = ["shooter", "melee", "shooter", "melee", "shooter", "melee", "shooter", "melee"]
+        order = ["shooter", "melee", "shooter", "melee", "lord", "shooter", "melee", "shooter"]
         rng.shuffle(order)
 
         def _pick_from(only_crisis: Optional[bool], limit: int) -> None:
@@ -704,7 +827,7 @@ def collect_op_cf_round(
             _pick_from(None, snaps_per_phase)
         if len(picked) < snaps_per_phase:
             rest = [
-                it for it in (pools_s["melee"] + pools_s["shooter"])
+                it for it in (pools_s["melee"] + pools_s["shooter"] + pools_s["lord"])
                 if it["bi"] not in used_battles and it["bi"] not in picked_b
             ]
             rng.shuffle(rest)
@@ -791,14 +914,15 @@ def collect_op_cf_round(
                         tag = "rejected_budget"
                         act_1 = {k: v[b_i:b_i + 1].clone() for k, v in o0["act"].items()}
                         valid_prop = False
+                        swap_g = -1
                     else:
-                        act_1, tag = built
+                        act_1, tag, swap_g = built
                         valid_prop = True
                     for hk in act_all:
                         act_all[hk][b_i] = act_1[hk][0]
                     if s_id < n_real:
                         branch_acts[(s_id, bk)] = {
-                            "b_i": b_i, "gi": gi, "tag": tag, "valid_prop": valid_prop,
+                            "b_i": b_i, "gi": gi, "tag": tag, "valid_prop": valid_prop, "swap_g": int(swap_g),
                         }
 
                 # Full batched OperativeNet execution WITH `collect_group_steps=True` to verify legality of ALL groups!
@@ -824,9 +948,11 @@ def collect_op_cf_round(
                             continue
                         bi_k = ba["b_i"]
                         open_ok = _all_choices_open_for_battle(gsteps, bi_k)
-                        iso_ok = True if bk == 0 else _other_groups_identical(o_exec, bi_k, b0, ba["gi"])
+                        iso_ok = True if bk == 0 else _other_groups_identical(
+                            o_exec, bi_k, b0, ba["gi"], swap_g=int(ba.get("swap_g", -1)),
+                        )
                         ba["exec_ok"] = bool(ba["valid_prop"] and open_ok and iso_ok)
-                        ba["exec_sig"] = _group_full_exec_sig(o_exec, bi_k, ba["gi"])
+                        ba["exec_sig"] = _group_full_exec_sig(o_exec, bi_k, ba["gi"]) + (int(ba.get("swap_g", -1)),)
                         ba["exec_task"] = bool(o_exec["task"][bi_k, ba["gi"]].item())
                         ba["exec_act"] = {k: o_exec["act"][k][bi_k:bi_k + 1].detach().cpu() for k in ONN.HEADS}
                 return True
@@ -861,7 +987,8 @@ def collect_op_cf_round(
 
         sh_ov_acc = torch.zeros(cf_rollout.B, device=device)
         sh_ov_cnt = torch.zeros(cf_rollout.B, device=device)
-        for step_k in range(rollout_s):
+        rollout_eff = max(15, min(int(rollout_s), max(15, 900 - int(cf_rollout.sec))))
+        for step_k in range(rollout_eff):
             done_cf = cf_rollout.step_second(sim_step, op_override=_op_override)
             # Reuse `cf_rollout.last_raw` (ZERO double `seer.raw()` calls!) and per-battle live denominator!
             if (step_k + 1) % 15 == 0 and getattr(cf_rollout, "last_raw", None) is not None:
@@ -882,9 +1009,9 @@ def collect_op_cf_round(
         sh_ov_mean = sh_ov_acc / sh_ov_cnt.clamp(min=1.0)
         out = cf_rollout.finalize_outcome(win_bonus=1.5, stall_pen=0.85, timeout_on_horizon=False)
         if pure_outcome:
-            r_long = out["trade"] + 0.30 * out["bonus"]
+            r_long = out["trade"] + 0.85 * out["bonus"]
         else:
-            r_long = out["trade"] + 0.30 * out["bonus"] + 0.08 * out["lord_up"].float() - 0.04 * sh_ov_mean
+            r_long = out["trade"] + 0.85 * out["bonus"] + 0.08 * out["lord_up"].float() - 0.04 * sh_ov_mean
         r_tot = float(w_short) * trade_short + r_long
 
         # Collect raw phase candidates (MOVE/alt winners AND contrastive KEEP wins) for multi-seed CRN confirmation
@@ -970,6 +1097,7 @@ def collect_op_cf_round(
                         "tag": tag,
                         "opens_move": (not task0) and task_k,
                         "contrast_keep": False,
+                        "swap_g": int(ak.get("swap_g", -1)),
                     })
                 if adv_k > best_adv:
                     best_adv = adv_k
@@ -992,7 +1120,10 @@ def collect_op_cf_round(
                         "challenger_act": top_w["act"], "winner": top_w, "adv1": float(top_w["adv"]),
                         "tag": top_w["tag"],
                     })
-            elif (not task0) and len(best_by_sig) >= 3 and best_adv <= 0.035:
+            elif (
+                (not task0) and len(best_by_sig) >= 3 and best_adv <= 0.035
+                and all(int(ak.get("swap_g", -1)) < 0 for _, _, ak in best_by_sig.values())
+            ):
                 # Unbiased Contrastive KEEP win: staying KEEP beats typical MOVE branches (median < -0.010)
                 # and no MOVE branch clearly won (best <= +0.035). Challenge against median MOVE on fresh seeds!
                 ranked_alts = sorted(best_by_sig.values(), key=lambda x: x[0])
@@ -1115,7 +1246,8 @@ def collect_op_cf_round(
 
             sh_ov_acc_c = torch.zeros(cf_conf.B, device=device)
             sh_ov_cnt_c = torch.zeros(cf_conf.B, device=device)
-            for step_k in range(rollout_s):
+            rollout_eff_c = max(15, min(int(rollout_s), max(15, 900 - int(cf_conf.sec))))
+            for step_k in range(rollout_eff_c):
                 done_c = cf_conf.step_second(sim_step, op_override=_conf_op_override)
                 if (step_k + 1) % 15 == 0 and getattr(cf_conf, "last_raw", None) is not None:
                     live_ov = (~cf_conf.term_paid).float()
@@ -1135,9 +1267,9 @@ def collect_op_cf_round(
             sh_ov_mean_c = sh_ov_acc_c / sh_ov_cnt_c.clamp(min=1.0)
             out_c = cf_conf.finalize_outcome(win_bonus=1.5, stall_pen=0.85, timeout_on_horizon=False)
             if pure_outcome:
-                r_long_c = out_c["trade"] + 0.30 * out_c["bonus"]
+                r_long_c = out_c["trade"] + 0.85 * out_c["bonus"]
             else:
-                r_long_c = out_c["trade"] + 0.30 * out_c["bonus"] + 0.08 * out_c["lord_up"].float() - 0.04 * sh_ov_mean_c
+                r_long_c = out_c["trade"] + 0.85 * out_c["bonus"] + 0.08 * out_c["lord_up"].float() - 0.04 * sh_ov_mean_c
             r_tot_c = float(w_short) * trade_short_c + r_long_c
 
             # Require ALL 2/2 fresh seeds positive when confirm_seeds==2, or >= (confirm_seeds - 1) for >=3!
@@ -1291,19 +1423,22 @@ def update_op_cf(
     if not discoveries:
         return {"pi_loss": 0.0, "kl_after": 0.0, "disc": 0, "anch": len(anchors), "epochs_done": 0}
 
-    # Compute ACTUAL effective `keep`-head weights (accounting for `/ len(target_heads)` averaging!)
-    # so KEEP reinforcement never has a 6:1 head-averaging bias over 6-head KEEP->MOVE discoveries!
+    # Compute ACTUAL effective `keep`-head weights (accounting for `/ n_heads_eff` averaging and swap_g KEEP!)
+    # so KEEP reinforcement never has a bias over multi-head KEEP->MOVE discoveries!
+    def _n_h_eff(w: Dict[str, Any]) -> int:
+        return max(len(w["target_heads"]) + (1 if int(w.get("swap_g", -1)) >= 0 else 0), 1)
+
     move_open_keep_eff = sum(
-        float(w["weight"]) / max(len(w["target_heads"]), 1)
+        float(w["weight"]) / _n_h_eff(w)
         for it in discoveries for w in it["winners"] if bool(w.get("opens_move", False))
     )
     force_keep_eff = sum(
-        float(w["weight"]) / max(len(w["target_heads"]), 1)
+        float(w["weight"]) / _n_h_eff(w)
         for it in discoveries for w in it["winners"]
-        if (not bool(w.get("contrast_keep", False))) and (w.get("tag") == "force_keep")
+        if (not bool(w.get("contrast_keep", False))) and ((w.get("tag") == "force_keep") or int(w.get("swap_g", -1)) >= 0)
     )
     ctrl_keep_eff = sum(
-        float(w["weight"]) / max(len(w["target_heads"]), 1)
+        float(w["weight"]) / _n_h_eff(w)
         for it in discoveries for w in it["winners"] if bool(w.get("contrast_keep", False))
     )
     # Budget for synthetic `ctrl_keep_wins`: remaining gap after real `force_keep` wins, capped <= `move_open_keep_eff`
@@ -1359,13 +1494,16 @@ def update_op_cf(
                     max_changes=HR.HYBRID_MAX_CHANGES, g_order=g_ord,
                     collect_kl=(float(beta_kl) > 0.0), collect_group_steps=True,
                 )
-                # Supervise STRICTLY `(group_id == gi, name in want_h)` where `use & chosen_ok`!
+                # Supervise STRICTLY `(group_id == gi, name in want_h)` (+ `(swap_g, "keep")` on budget-swap) where `use & chosen_ok`!
                 head_losses = []
                 cell_steps = o_cur.get("cell_steps") or {}
+                swap_g = int(win_b.get("swap_g", -1))
                 if w_val > 0.0:
                     for nm, gid, lp_g, use_g, ok_g in o_cur["group_steps"]:
-                        if gid == gi and nm in want_h and bool((use_g & ok_g).any()):
-                            if nm == "cell" and float(cell_sigma) > 0.0 and gi in cell_steps:
+                        is_sel = (gid == gi and nm in want_h)
+                        is_swap = (swap_g >= 0 and gid == swap_g and nm == "keep")
+                        if (is_sel or is_swap) and bool((use_g & ok_g).any()):
+                            if is_sel and nm == "cell" and float(cell_sigma) > 0.0 and gi in cell_steps:
                                 c_lg, c_x, c_use, c_ok = cell_steps[gi]
                                 sc_l = _soft_cell_3x3_nll(c_lg, c_x, c_use & c_ok, sigma=float(cell_sigma), knee=6.0)
                                 if sc_l is not None:
@@ -1434,16 +1572,19 @@ def update_op_cf(
 
 
 def _eval_with_parcel_check(
-    op_net, tac_net, P, dev, *, n_battles: int, horizon_s: int, sim_step, compiled_b: int, strat_pool, seed: int = 88001,
+    op_net, tac_net, P, dev, *, n_battles: int, horizon_s: int, sim_step, compiled_b: int, strat_pool,
+    seed: int = 88000, opponents: Optional[Sequence[str]] = None,
 ) -> Dict[str, Any]:
     ev = OP_T.eval_suite(
         op_net, tac_net, P, dev, n_battles=n_battles, per_side=20,
-        horizon_s=horizon_s, seed=seed, sim_step=sim_step, compiled_b=compiled_b, strat_pool=strat_pool,
+        horizon_s=horizon_s, seed=seed, sim_step=sim_step, compiled_b=compiled_b,
+        strat_pool=strat_pool, opponents=opponents,
     )
-    # Explicit fast 16-battle parcel legality audit (since eval_suite skips check_parcels when per_map > 16!)
+    # Explicit fast 16-battle parcel legality audit (even offset +504 preserves val/confirm parity!)
     p_chk = OP_T.eval_suite(
         op_net, tac_net, P, dev, n_battles=16, per_side=20,
-        horizon_s=180, seed=seed + 503, sim_step=None, compiled_b=0, strat_pool=strat_pool,
+        horizon_s=180, seed=seed + 504, sim_step=None, compiled_b=0,
+        strat_pool=strat_pool, opponents=opponents,
     )
     ev["parcel_errors"] = int(ev.get("parcel_errors", 0)) + int(p_chk.get("parcel_errors", 0))
     return ev
@@ -1554,13 +1695,16 @@ def run_train(args) -> None:
         flush=True,
     )
 
+    snap_secs = tuple(int(x) for x in args.snap_secs.split(",") if x.strip())
+    opp_pool = tuple(s.strip() for s in args.opponents.split(",") if s.strip())
+
     if args.skip_start_eval:
         best_score = float(args.base_score)
         print(f"  [OP CF SKIP START EVAL] using base_score={best_score:+.4f}", flush=True)
     else:
         ev0 = _eval_with_parcel_check(
             op_net, tac_net, P, dev, n_battles=args.eval_battles, horizon_s=args.eval_horizon_s,
-            sim_step=sim_step, compiled_b=args.battles, strat_pool=eval_pool,
+            sim_step=sim_step, compiled_b=args.battles, strat_pool=eval_pool, seed=88000, opponents=opp_pool,
         )
         best_score = (
             ev0["trade_mean"] + 0.50 * (ev0["win_rate"] - ev0["loss_rate"])
@@ -1573,8 +1717,6 @@ def run_train(args) -> None:
             f.write(json.dumps({"round": 0, "eval": ev0_s, "score": round(best_score, 4)}) + "\n")
 
     t0 = time.time()
-    snap_secs = tuple(int(x) for x in args.snap_secs.split(",") if x.strip())
-    opp_pool = tuple(s.strip() for s in args.opponents.split(",") if s.strip())
     best_sd = copy.deepcopy(op_net.state_dict())
     best_opt_sd = copy.deepcopy(opt.state_dict())
     best_upd = 0
@@ -1632,7 +1774,7 @@ def run_train(args) -> None:
         if r_idx % args.eval_every == 0:
             ev = _eval_with_parcel_check(
                 op_net, tac_net, P, dev, n_battles=args.eval_battles, horizon_s=args.eval_horizon_s,
-                sim_step=sim_step, compiled_b=args.battles, strat_pool=eval_pool,
+                sim_step=sim_step, compiled_b=args.battles, strat_pool=eval_pool, seed=88000, opponents=opp_pool,
             )
             sc = (
                 ev["trade_mean"] + 0.50 * (ev["win_rate"] - ev["loss_rate"])
@@ -1661,7 +1803,7 @@ def run_train(args) -> None:
         with log_p.open("a", encoding="utf-8") as f:
             f.write(json.dumps(rec) + "\n")
 
-    if len(disc_buf) >= 12:
+    if len(disc_buf) >= 4:
         up = update_op_cf(
             op_net, ref_net, opt, disc_buf, anch_buf, dev,
             epochs=args.epochs, beta_kl=args.beta_kl,
@@ -1674,7 +1816,7 @@ def run_train(args) -> None:
     if updated_since_eval:
         ev = _eval_with_parcel_check(
             op_net, tac_net, P, dev, n_battles=args.eval_battles, horizon_s=args.eval_horizon_s,
-            sim_step=sim_step, compiled_b=args.battles, strat_pool=eval_pool,
+            sim_step=sim_step, compiled_b=args.battles, strat_pool=eval_pool, seed=88000, opponents=opp_pool,
         )
         sc = (
             ev["trade_mean"] + 0.50 * (ev["win_rate"] - ev["loss_rate"])
@@ -1694,7 +1836,7 @@ def run_train(args) -> None:
     op_net.load_state_dict(best_sd)
     conf_ev = _eval_with_parcel_check(
         op_net, tac_net, P, dev, n_battles=args.eval_battles, horizon_s=args.eval_horizon_s,
-        seed=99107, sim_step=sim_step, compiled_b=args.battles, strat_pool=eval_pool,
+        seed=99107, sim_step=sim_step, compiled_b=args.battles, strat_pool=eval_pool, opponents=opp_pool,
     )
     conf_s = {k: v for k, v in conf_ev.items() if k != "by_map"}
     print(f"  [OP CONFIRM FRESH-SEED 99107] {json.dumps(conf_s)}", flush=True)

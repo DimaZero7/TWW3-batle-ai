@@ -330,7 +330,11 @@ class Unit:
         if last is not None:
             lt = torch.where(last.kind == O.ATTACK, last.target, torch.full_like(last.target, -1))
             c_t = torch.where(f.valid(lt) & (f.gap_to(lt) <= KEEP_M), lt, c_t)
-            after = cnt & ~in_frame & (c_t < 0) & ((last.kind == O.ATTACK) | (last.kind == O.HOLD))
+            frame_arrived = order.get("arrived")
+            if frame_arrived is not None:
+                after = cnt & ~in_frame & (c_t < 0) & ((last.kind == O.ATTACK) | ((last.kind == O.HOLD) & frame_arrived))
+            else:
+                after = cnt & ~in_frame & (c_t < 0) & ((last.kind == O.ATTACK) | (last.kind == O.HOLD))
             o = _set(o, after, O.HOLD, x=x, z=z, run=False, face=-1.0)
         charge = cnt & (c_t >= 0)
         o = _set(o, charge, O.ATTACK, target=c_t, run=True, face=-1.0)
@@ -351,7 +355,7 @@ class Unit:
             o = _set(o, att & ~att_go & ~quiet_lost, O.HOLD, x=x, z=z, run=False, face=-1.0)
         else:
             o = _set(o, att & ~att_go, O.HOLD, x=x, z=z, run=False, face=-1.0)
-        if bool((att_go & is_rng & ammo_ok & ~f.melee).any()):
+        if True:
             tc = tgt.clamp(min=0)
             d_tgt = torch.sqrt((x.gather(1, tc) - x) ** 2 + (z.gather(1, tc) - z) ** 2)
             if self.shooter_calm and last is not None:
@@ -436,7 +440,7 @@ class Unit:
         # - only FREE (not already engaged in melee) enemies threaten shooters (pinned melee enemies don't trigger retreat)
         # - hysteresis deadband: legacy 38m..48m; shooter_calm=True widens to full 15m deadband (38m..53m, 45m pull-back)
         #   and suppresses premature withdraw when safely screened behind standing friendly melee!
-        if bool((own & is_rng & ammo_ok & ~f.melee).any()):
+        if True:
             foe_free = f.foe & ~f.melee[:, None, :]
             too_fast = None
             if self.shooter_calm:
@@ -450,9 +454,18 @@ class Unit:
                 foe_free = foe_free & ~too_fast
             n_r = f.nearest(foe_free)
             can_wd = own & is_rng & ammo_ok & ~f.melee & (n_r >= 0) & (f.gap_to(n_r) > TOUCH_M)
-            r_enter = 38.0
-            r_exit = 53.0 if self.shooter_calm else 48.0
-            wd_dist = 45.0 if self.shooter_calm else 35.0
+            if self.shooter_calm:
+                # Scale retreat reflex radius proportionally for short-range weapons (70-85m Warpfire/Runners),
+                # while keeping >=129m shooters (Handgunners/Archers/Jezzails/Ratling) bit-exact at 38/53/45/42m!
+                r_enter = torch.clamp(0.30 * rng_val, min=18.0, max=38.0)
+                r_exit = torch.clamp(0.42 * rng_val, min=26.0, max=53.0)
+                wd_dist = torch.clamp(0.35 * rng_val, min=22.0, max=45.0)
+                hold_wd_lim = torch.clamp(0.33 * rng_val, min=20.0, max=42.0)
+            else:
+                r_enter = 38.0
+                r_exit = 48.0
+                wd_dist = 35.0
+                hold_wd_lim = 42.0
             gap_nr = f.gap_to(n_r)
             screened = torch.zeros_like(own)
             if self.shooter_calm and bool(can_wd.any()):
@@ -472,11 +485,11 @@ class Unit:
             stay_wd = can_wd & ~screened & was_wd & (gap_nr < r_exit)
             if self.shooter_calm and last is not None:
                 # Anti-flicker withdraw commitment: if shooter is mid-withdraw and ANY standing slow foe is still
-                # <= 42m (even if briefly touching an ally `m=1`) and shooter hasn't reached last withdraw point,
+                # <= hold_wd_lim (even if briefly touching an ally `m=1`) and shooter hasn't reached last withdraw point,
                 # finish the withdraw smoothly instead of ping-ponging WITHDRAW <-> ATTACK every second!
                 n_any = f.nearest(f.foe & ~too_fast)
                 still_moving_wd = ((last.x - x) ** 2 + (last.z - z) ** 2) > (10.0 ** 2)
-                hold_wd = own & is_rng & ammo_ok & ~f.melee & was_wd & still_moving_wd & (n_any >= 0) & (f.gap_to(n_any) <= 42.0)
+                hold_wd = own & is_rng & ammo_ok & ~f.melee & was_wd & still_moving_wd & (n_any >= 0) & (f.gap_to(n_any) <= hold_wd_lim)
                 stay_wd = stay_wd | hold_wd
             threat = enter_wd | stay_wd
             if bool(threat.any()):
@@ -511,7 +524,7 @@ class Unit:
         # idle ranged facing reflex: after WITHDRAW / target loss / zone shift, turn stationary non-firing shooter
         # on HOLD toward the nearest live seen enemy whenever off-front >= threshold (30 deg legacy; 45 deg in
         # shooter_calm, and ALWAYS turn if facing >= 60 deg backwards regardless of distance!).
-        if bool((own & is_rng & ~f.melee & (o.kind == O.HOLD) & (o.face < 0)).any()):
+        if True:
             n_s = f.nearest(f.foe)
             turn_deg = 45.0 if self.shooter_calm else 30.0
             off_s = f.off_front(n_s)
@@ -532,24 +545,23 @@ class Unit:
         if self.idle_face_infantry:
             inf_cand = (own & ~is_rng & (skill == HOLD) & ~f.melee
                         & (o.kind == O.HOLD) & (o.face < 0) & ~(_c(raw, "mv") > 0) & (j < 0))
-            if bool(inf_cand.any()):
-                n_s = f.nearest(f.foe)
-                closing_near = (n_s >= 0) & f.coming(n_s) & (f.gap_to(n_s) <= f.reach(n_s, TURN_S))
-                can_turn = inf_cand & ~closing_near
-                ff = order.get("forest_face")
-                ff_turn = torch.zeros_like(can_turn)
-                if ff is not None:
-                    no_close_vis = (n_s < 0) | (f.gap_to(n_s) > 120.0)
-                    ff_off = (torch.remainder(ff - _c(raw, "b") + 180.0, 360.0) - 180.0).abs()
-                    ff_turn = can_turn & (ff >= 0.0) & no_close_vis & (ff_off >= FRONT_DEG)
-                    o = _set(o, ff_turn, O.HOLD, x=x, z=z, run=False, face=torch.remainder(ff, 360.0))
-                vis_turn = can_turn & ~ff_turn & (n_s >= 0) & (f.off_front(n_s) >= FRONT_DEG)
-                o = _set(o, vis_turn, O.HOLD, x=x, z=z, run=False, face=f.bearing(n_s))
+            n_s = f.nearest(f.foe)
+            closing_near = (n_s >= 0) & f.coming(n_s) & (f.gap_to(n_s) <= f.reach(n_s, TURN_S))
+            can_turn = inf_cand & ~closing_near
+            ff = order.get("forest_face")
+            ff_turn = torch.zeros_like(can_turn)
+            if ff is not None:
+                no_close_vis = (n_s < 0) | (f.gap_to(n_s) > 120.0)
+                ff_off = (torch.remainder(ff - _c(raw, "b") + 180.0, 360.0) - 180.0).abs()
+                ff_turn = can_turn & (ff >= 0.0) & no_close_vis & (ff_off >= FRONT_DEG)
+                o = _set(o, ff_turn, O.HOLD, x=x, z=z, run=False, face=torch.remainder(ff, 360.0))
+            vis_turn = can_turn & ~ff_turn & (n_s >= 0) & (f.off_front(n_s) >= FRONT_DEG)
+            o = _set(o, vis_turn, O.HOLD, x=x, z=z, run=False, face=f.bearing(n_s))
         # Exclude chase_ord from busy so an intercepted chaser IMMEDIATELY fights back via strike (Astra Blocker #4)!
         busy = (att & main_ok & ~is_rng & ~chase_ord) | wd
         hit = own & (j >= 0) & ~busy & (~is_rng | f.melee)
         o = _set(o, hit, O.ATTACK, target=j, run=True, face=-1.0)
-        if self.shooter_calm and bool((own & is_rng & f.melee & ~wd).any()):
+        if self.shooter_calm:
             # Melee-engaged shooter hygiene (sim.json contact.fresh_why): never reset to HOLD or redirect onto a
             # distant ranged target while locked in melee; keep an active nearby melee attack (<=20m), else KEEP
             # when nobody new is touching (j < 0), and only issue a new ATTACK when a new touching foe arrives.

@@ -32,13 +32,20 @@ def restore(path, device="cpu"):
         own, sd = mod.state_dict(), dict(ck[key])
         for name, p in own.items():
             if name not in sd or sd[name].shape != p.shape:
-                # 0-init channel expansion for Conv2d layers (e.g., where_a 68 -> 69 occ_map channel: exact zero_diff == 0.0!)
+                # 0-init channel expansion for Conv2d layers (e.g., where_a 68 -> 69 -> 70: exact zero_diff == 0.0!)
                 if (name in sd and sd[name].ndim == 4 and p.ndim == 4
                         and sd[name].shape[0] == p.shape[0]
                         and sd[name].shape[2:] == p.shape[2:]
                         and sd[name].shape[1] < p.shape[1]):
                     w_new = torch.zeros_like(p)
                     w_new[:, :sd[name].shape[1], :, :] = sd[name]
+                    sd[name] = w_new
+                # 0-init input-column expansion for Linear layers (e.g., enc.token, heads.keep_in +8 combat_numbers)
+                elif (name in sd and sd[name].ndim == 2 and p.ndim == 2
+                        and sd[name].shape[0] == p.shape[0]
+                        and sd[name].shape[1] < p.shape[1]):
+                    w_new = torch.zeros_like(p)
+                    w_new[:, :sd[name].shape[1]] = sd[name]
                     sd[name] = w_new
                 else:
                     # a checkpoint from before a head's change (net.Heads where_a, join, cmd): this layer starts afresh

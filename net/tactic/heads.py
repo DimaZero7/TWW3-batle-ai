@@ -937,7 +937,7 @@ def build_shooter_screen_static(
     return static * h_m[..., None], screen_crisis_base * h_m, has_sh
 
 
-def _direct_los_open_frac(px, pz, gh_g, v_g, rng_g, g_slot, S_full, own_stand, en_in_rng):
+def _direct_los_open_frac(px, pz, gh_g, v_g, rng_g, g_slot, S_full, own_stand, en_in_rng, nav_list=None):
     """[M, G] float in [0, 1]: fraction of `en_in_rng` ([M, G, N] bool) that are within `rng_g + 10.0` of candidate
     world point `(px, pz)` AND NOT direct-fire LOS-blocked by any standing own unit `own_stand` ([M, N], excluding
     `g_slot` itself). Uses exact `shootgrp.line_closed_raw` ballistic arc + ground-height clearance (100% sim==bridge)."""
@@ -999,7 +999,54 @@ def _direct_los_open_frac(px, pz, gh_g, v_g, rng_g, g_slot, S_full, own_stand, e
             arc_low = arc_low | (y_arc <= gh_f_top)
         blk = blk & arc_low
     unblk = in_r & ~blk.any(dim=-1)                                            # [M, G, N]
+    if nav_list is not None and bool(unblk.any()):
+        has_h = [nv is not None and getattr(nv, "_h_arr", None) is not None for nv in nav_list[:M]]
+        if any(has_h):
+            nz = unblk.nonzero(as_tuple=False)                                 # [K, 3] (m, g, j)
+            mi_k, gi_k, ji_k = nz[:, 0], nz[:, 1], nz[:, 2]
+            ox_k = px[mi_k, gi_k].float()
+            oz_k = pz[mi_k, gi_k].float()
+            tx_k = x_n[mi_k, ji_k]
+            tz_k = z_n[mi_k, ji_k]
+            from sim import missile as _SIM_MIS
+            from net.tactic import shootgrp as _SG_MOD
+            hm_c, aim_f_c, _, samp_c = _SG_MOD._sim_terrain_los_cfg()
+            h0_k = gh_g[mi_k, gi_k].float() + hm_c
+            ht_k = gh_n[mi_k, ji_k] + (aim_f_c * 1.8)
+            v_k = v_g[mi_k, gi_k].float().clamp(min=1.0)
+            L_k = torch.sqrt((tx_k - ox_k) ** 2 + (tz_k - oz_k) ** 2).clamp(min=1.0)
+            dh_k = ht_k - h0_k
+            tan_k = _SIM_MIS._arc_tan(v_k, L_k, dh_k)
+            a_k = ((tan_k * L_k - dh_k) / (L_k * L_k)).clamp(min=0.0)
+            ks = torch.arange(1, int(samp_c) + 1, device=dev, dtype=torch.float32) / float(int(samp_c) + 1)
+            xs_k = L_k[:, None] * ks[None, :]
+            stop_k = xs_k < (L_k[:, None] - 0.1)
+            sx_k = ox_k[:, None] + (tx_k - ox_k)[:, None] * ks[None, :]
+            sz_k = oz_k[:, None] + (tz_k - oz_k)[:, None] * ks[None, :]
+            y_k = h0_k[:, None] + tan_k[:, None] * xs_k - a_k[:, None] * xs_k * xs_k
+
+            uniq_nv = {id(nv): nv for nv in nav_list[:M] if nv is not None and getattr(nv, "_h_arr", None) is not None}
+            if len(uniq_nv) == 1 and all(has_h) and len(nav_list) >= M:
+                nv0 = next(iter(uniq_nv.values()))
+                hit_k = ((nv0.height_at_torch(sx_k, sz_k) > y_k) & stop_k).any(dim=-1)
+                unblk = unblk.clone()
+                unblk[mi_k, gi_k, ji_k] = ~hit_k
+            else:
+                unblk = unblk.clone()
+                nv_ids = torch.tensor(
+                    [id(nav_list[m]) if (m < len(nav_list) and has_h[m]) else 0 for m in range(M)],
+                    device=dev, dtype=torch.long,
+                )
+                pair_nv = nv_ids[mi_k]
+                for nid, nv in uniq_nv.items():
+                    mk = pair_nv == nid
+                    if bool(mk.any()):
+                        hit_k = ((nv.height_at_torch(sx_k[mk], sz_k[mk]) > y_k[mk]) & stop_k[mk]).any(dim=-1)
+                        unblk[mi_k[mk], gi_k[mk], ji_k[mk]] = ~hit_k
     return (unblk.float().sum(dim=-1) / n_en.clamp(min=1.0)).to(dt)
+
+
+OPEN_FLANK_POS: bool = False
 
 
 def pos_reposition_feats(
@@ -1111,28 +1158,26 @@ def pos_reposition_feats(
             in_bounds[:, :, 1:] = (tx[:, :, 1:].abs() <= lim) & (tz[:, :, 1:].abs() <= lim)
     if nav_list is not None:
         # Fast path: when all non-None entries share a single NavMap object (standard training batch),
-        # run ONE batched blocked_mask call instead of M per-row GPU->CPU syncs!
+        # run ONE batched GPU blocked_mask_torch call (0 GPU->CPU->NumPy roundtrips, exact float64/rint parity!).
         uniq_nv = {id(nv): nv for nv in nav_list[:M] if nv is not None and getattr(nv, "has_terrain", False)}
         if len(uniq_nv) == 1 and all(mi < len(nav_list) and nav_list[mi] is not None and getattr(nav_list[mi], "has_terrain", False) for mi in range(M)):
             nv0 = next(iter(uniq_nv.values()))
-            xs_c = tx[:, :, 1:].detach().cpu().numpy().reshape(-1)
-            zs_c = tz[:, :, 1:].detach().cpu().numpy().reshape(-1)
-            xm_c = (0.5 * (ux[:, :, None] + tx[:, :, 1:])).detach().cpu().numpy().reshape(-1)
-            zm_c = (0.5 * (uz[:, :, None] + tz[:, :, 1:])).detach().cpu().numpy().reshape(-1)
-            blk_c = nv0.blocked_mask(xs_c, zs_c, r_m=6.0, margin=28.0) | nv0.blocked_mask(xm_c, zm_c, r_m=6.0, margin=28.0)
-            blk_t = torch.from_numpy(blk_c.reshape(M, G, POS_ACTIONS - 1)).to(dev)
+            xs_g = tx[:, :, 1:]
+            zs_g = tz[:, :, 1:]
+            xm_g = 0.5 * (ux[:, :, None] + xs_g)
+            zm_g = 0.5 * (uz[:, :, None] + zs_g)
+            blk_t = nv0.blocked_mask_torch(xs_g, zs_g, r_m=6.0, margin=28.0) | nv0.blocked_mask_torch(xm_g, zm_g, r_m=6.0, margin=28.0)
             in_bounds[:, :, 1:] = in_bounds[:, :, 1:] & ~blk_t
         elif uniq_nv:
             for mi in range(M):
                 nv = nav_list[mi] if mi < len(nav_list) else None
                 if nv is None or not getattr(nv, "has_terrain", False):
                     continue
-                xs_c = tx[mi, :, 1:].detach().cpu().numpy().reshape(-1)
-                zs_c = tz[mi, :, 1:].detach().cpu().numpy().reshape(-1)
-                xm_c = (0.5 * (ux[mi, :, None] + tx[mi, :, 1:])).detach().cpu().numpy().reshape(-1)
-                zm_c = (0.5 * (uz[mi, :, None] + tz[mi, :, 1:])).detach().cpu().numpy().reshape(-1)
-                blk_c = nv.blocked_mask(xs_c, zs_c, r_m=6.0, margin=28.0) | nv.blocked_mask(xm_c, zm_c, r_m=6.0, margin=28.0)
-                blk_t = torch.from_numpy(blk_c.reshape(G, POS_ACTIONS - 1)).to(dev)
+                xs_g = tx[mi, :, 1:]
+                zs_g = tz[mi, :, 1:]
+                xm_g = 0.5 * (ux[mi, :, None] + xs_g)
+                zm_g = 0.5 * (uz[mi, :, None] + zs_g)
+                blk_t = nv.blocked_mask_torch(xs_g, zs_g, r_m=6.0, margin=28.0) | nv.blocked_mask_torch(xm_g, zm_g, r_m=6.0, margin=28.0)
                 in_bounds[mi, :, 1:] = in_bounds[mi, :, 1:] & ~blk_t
 
     # Relative local coordinates (ds, df) from unit g to EVERY unit n in zone axes [M, G, N]
@@ -1150,12 +1195,24 @@ def pos_reposition_feats(
     # --- 1) Direct-fire LOS blockage & candidate LOS gain (W3A) ---
     en_in_rng = en_stand[:, None, :] & (d_gn <= (urng_m[:, :, None] + 20.0)) & is_direct_g[:, :, None]
     has_en_in_rng = en_in_rng.any(dim=-1)                                      # [M, G]
-    open_curr = _direct_los_open_frac(ux, uz, ugh, uv, urng_m, sl_c, S_full, own_stand, en_in_rng)
+    open_curr = _direct_los_open_frac(ux, uz, ugh, uv, urng_m, sl_c, S_full, own_stand, en_in_rng, nav_list=nav_list)
     direct_los_blk_frac = torch.where(has_en_in_rng, (1.0 - open_curr).clamp(0.0, 1.0), torch.zeros_like(open_curr))
     if bool(has_en_in_rng.any()):
-        open_ret = _direct_los_open_frac(tx[:, :, 1], tz[:, :, 1], ugh, uv, urng_m, sl_c, S_full, own_stand, en_in_rng)
-        open_fl = _direct_los_open_frac(tx[:, :, 2], tz[:, :, 2], ugh, uv, urng_m, sl_c, S_full, own_stand, en_in_rng)
-        open_fr = _direct_los_open_frac(tx[:, :, 3], tz[:, :, 3], ugh, uv, urng_m, sl_c, S_full, own_stand, en_in_rng)
+        # True candidate ground heights from NavMap heights.npz (never stale current ugh!)
+        cand_gh = ugh[:, :, None].expand(M, G, 3).clone()
+        if nav_list is not None:
+            has_h_n = [nv is not None and getattr(nv, "_h_arr", None) is not None for nv in nav_list[:M]]
+            uniq_h = {id(nv): nv for nv in nav_list[:M] if nv is not None and getattr(nv, "_h_arr", None) is not None}
+            if len(uniq_h) == 1 and all(has_h_n) and len(nav_list) >= M:
+                nv0 = next(iter(uniq_h.values()))
+                cand_gh = nv0.height_at_torch(tx[:, :, 1:4], tz[:, :, 1:4])
+            elif uniq_h:
+                for mi in range(M):
+                    if mi < len(nav_list) and has_h_n[mi]:
+                        cand_gh[mi] = nav_list[mi].height_at_torch(tx[mi, :, 1:4], tz[mi, :, 1:4])
+        open_ret = _direct_los_open_frac(tx[:, :, 1], tz[:, :, 1], cand_gh[:, :, 0], uv, urng_m, sl_c, S_full, own_stand, en_in_rng, nav_list=nav_list)
+        open_fl = _direct_los_open_frac(tx[:, :, 2], tz[:, :, 2], cand_gh[:, :, 1], uv, urng_m, sl_c, S_full, own_stand, en_in_rng, nav_list=nav_list)
+        open_fr = _direct_los_open_frac(tx[:, :, 3], tz[:, :, 3], cand_gh[:, :, 2], uv, urng_m, sl_c, S_full, own_stand, en_in_rng, nav_list=nav_list)
         retreat_los_gain = torch.where(has_en_in_rng, (open_ret - open_curr).clamp(0.0, 1.0), torch.zeros_like(open_curr))
         flank_l_los_gain = torch.where(has_en_in_rng, (open_fl - open_curr).clamp(0.0, 1.0), torch.zeros_like(open_curr))
         flank_r_los_gain = torch.where(has_en_in_rng, (open_fr - open_curr).clamp(0.0, 1.0), torch.zeros_like(open_curr))
@@ -1269,10 +1326,15 @@ def pos_reposition_feats(
     # (Direct-fire W3A LOS branch & forward-flank actions 2/3 intentionally closed in Wave 3 after simulator truth
     # showed negative payoff on hills and forward-flank (+10m) colliding with enemy `taken` 65m rule.)
     scr_crisis_gate = has_scr & (scr_hp < 0.65)
-    sh_gate = can_move & is_ranged_g & uammo_ok & (scr_crisis_gate | unscreened_gate_g)
+    los_blk_retreat_gate = is_direct_g & has_en_in_rng & (direct_los_blk_frac >= 0.95) & (retreat_los_gain >= 0.25)
+    sh_gate = can_move & is_ranged_g & uammo_ok & (scr_crisis_gate | unscreened_gate_g | los_blk_retreat_gate)
     pos_legal[:, :, 1] = sh_gate & in_bounds[:, :, 1]
-    pos_legal[:, :, 2] = False
-    pos_legal[:, :, 3] = False
+    if OPEN_FLANK_POS:
+        pos_legal[:, :, 2] = can_move & in_bounds[:, :, 2]
+        pos_legal[:, :, 3] = can_move & in_bounds[:, :, 3]
+    else:
+        pos_legal[:, :, 2] = False
+        pos_legal[:, :, 3] = False
 
     # G0 shielded melee (action 4): outranged sniper duel & no friendly melee already >=25m ahead of shooters
     shield_gate = (
@@ -1873,6 +1935,14 @@ def pad_subtype_state(state_dict, module, prefix=""):
         ck = f"{prefix}enc.chase_row_lin.weight" if hasattr(module, "enc") else f"{prefix}chase_row_lin.weight"
         if ck not in sd:
             sd[ck] = torch.zeros_like(enc_mod.chase_row_lin.weight)
+    if enc_mod is not None and hasattr(enc_mod, "rel_proj"):
+        rk = f"{prefix}enc.rel_proj.proj.weight" if hasattr(module, "enc") else f"{prefix}rel_proj.proj.weight"
+        if rk not in sd:
+            sd[rk] = torch.zeros_like(enc_mod.rel_proj.proj.weight)
+        if enc_mod.rel_proj.proj.bias is not None:
+            rbk = f"{prefix}enc.rel_proj.proj.bias" if hasattr(module, "enc") else f"{prefix}rel_proj.proj.bias"
+            if rbk not in sd:
+                sd[rbk] = torch.zeros_like(enc_mod.rel_proj.proj.bias)
     if ptr is not None and hasattr(ptr, "l1_chase"):
         pk = f"{prefix}ptr.l1_chase.weight" if hasattr(module, "ptr") else f"{prefix}l1_chase.weight"
         if pk not in sd:
@@ -2038,6 +2108,8 @@ class EncoderV3(EncoderV2):
         W = int(cfg()["council"]["width"])
         self.own_ap = nn.Linear(OWN2 - OWN, W)
         self.side_rows = nn.Linear(len(CL.SIDE_ROW), W)
+        from net.common.rel_backbone import ZeroInitRelProj
+        self.rel_proj = ZeroInitRelProj(128, W)
         for layer in (self.own_ap, self.side_rows):
             with torch.no_grad():
                 layer.weight.zero_()
@@ -2048,6 +2120,9 @@ class EncoderV3(EncoderV2):
         s = self.summary(torch.cat([o["map_vec"], o["numbers"], order], 1))
         sub = subtype_feats(inp["rows"], o["mask"])
         x = o["cards"] + self.cols(cols) + _apply_subtype(self.subtype, sub) + self.side_rows(s2)
+        rel_h = inp.get("rel_h")
+        if rel_h is not None:
+            x = x + self.rel_proj(rel_h, o["slot"], o["mask"], bi=inp.get("rel_bi"))
         sv = None
         if CH.chase_on():
             sv = CH.strategic_value_from_rows(inp["rows"], mask=o["mask"])
@@ -2147,7 +2222,7 @@ class TacticNet3(nn.Module):
     def frozen(self):
         return list(self.enc.inp.analysis.parameters()) + list(self.enc.inp.squeeze.parameters())
 
-    NEW = ("enc.own_ap.", "enc.side_rows.", "enc.subtype.", "enc.chase_row_lin.",
+    NEW = ("enc.own_ap.", "enc.side_rows.", "enc.subtype.", "enc.chase_row_lin.", "enc.rel_proj.",
            "ptr.l1_ap.", "ptr.null_ap.", "ptr.l1_chase.", "ptr.chase_mlp1.", "ptr.chase_mlp2.",
            "ptr.chase_mlp_out.", "ptr.chase_bias", "ptr.ctx_mlp1.", "ptr.ctx_mlp2.", "ptr.ctx_mlp_out.",
            "ptr.lord_mlp1.", "ptr.lord_mlp2.", "ptr.lord_mlp_out.",

@@ -123,10 +123,16 @@ def _assault_fill(fx, skill, tgt, side, command, exempt=None):
     elig = destroy[:, None] & fx.able & ~fx.g_m & (tgt < 0) & is_melee_inf
     if exempt is not None:
         elig = elig & ~exempt
-    if not bool(elig.any()):
+    e_valid_mask = fx.valid
+    inf_leash = getattr(fx, "inf_leash_ok", None)
+    if inf_leash is not None:
+        e_valid_mask = e_valid_mask & (inf_leash & elig[:, :, None]).any(dim=1)
+    row_active = elig.any(dim=1) & e_valid_mask.any(dim=1)
+    if not bool(row_active.any()):
         return skill
 
     out = skill.clone()
+    dev = out.device
     t_row_init = fx.row_of_slot(tgt)
     sd_init = side.clone() if side is not None else fx.order["side"].clone()
     w = Walk(fx, skill=out.clone(), t_row=t_row_init, side=sd_init)
@@ -137,65 +143,76 @@ def _assault_fill(fx, skill, tgt, side, command, exempt=None):
     for col in RANGED_E_COLS:
         e_is_ranged = e_is_ranged | (x[..., col] > 0.5)
 
-    for r in destroy.nonzero()[:, 0].tolist():
-        u_list = elig[r].nonzero()[:, 0].tolist()
-        if not u_list:
-            continue
-        e_valid_mask = fx.valid[r]
-        if getattr(fx, "inf_leash_ok", None) is not None:
-            e_valid_mask = e_valid_mask & fx.inf_leash_ok[r, u_list].any(dim=0)
-        e_valid = e_valid_mask.nonzero()[:, 0].tolist()
-        if not e_valid:
-            continue
-        # Restrict LM assault targets to front-band enemies (fx.f points toward the enemy, so smaller fx.f is closer
-        # to our line!) to prevent center infantry sprinting through the enemy frontline toward rear archers/artillery.
-        frontmost_f = min(float(fx.f[r, k].item()) for k in e_valid)
-        e_front = [k for k in e_valid if float(fx.f[r, k].item()) <= frontmost_f + 45.0] or e_valid
-        e_front_melee = [k for k in e_front if not bool(e_is_ranged[r, k].item())]
-        e_front_rng = [k for k in e_front if bool(e_is_ranged[r, k].item())]
-        if e_front_melee and (
-            not e_front_rng
-            or min(float(fx.f[r, k].item()) for k in e_front_melee)
-            <= min(float(fx.f[r, k].item()) for k in e_front_rng) + 15.0
-        ):
-            e_pool = e_front_melee
-        else:
-            e_pool = e_front
-        pool_mask = torch.zeros_like(fx.valid[r])
-        pool_mask[e_pool] = True
+    # Restrict LM assault targets to front-band enemies (fx.f points toward the enemy, so smaller fx.f is closer
+    # to our line!) to prevent center infantry sprinting through the enemy frontline toward rear archers/artillery.
+    f64 = fx.f.double()
+    inf64 = torch.full_like(f64, INF)
+    frontmost_f = torch.where(e_valid_mask, f64, inf64).amin(dim=1, keepdim=True)
+    e_front_mask = e_valid_mask & (f64 <= (frontmost_f + 45.0))
+    e_front_mask = torch.where(e_front_mask.any(dim=1, keepdim=True), e_front_mask, e_valid_mask)
+    e_fm = e_front_mask & ~e_is_ranged
+    e_fr = e_front_mask & e_is_ranged
+    has_fm = e_fm.any(dim=1)
+    has_fr = e_fr.any(dim=1)
+    min_fm_f = torch.where(e_fm, f64, inf64).amin(dim=1)
+    min_fr_f = torch.where(e_fr, f64, inf64).amin(dim=1)
+    use_fm = has_fm & (~has_fr | (min_fm_f <= (min_fr_f + 15.0)))
+    pool_mask = torch.where(use_fm[:, None], e_fm, e_front_mask)
 
-        # Across-the-front rank pairing (left-to-right in zone s axis, matching Human.attack)
-        u_sorted = sorted(u_list, key=lambda g: float(gs[r, g].item()))
-        e_sorted = sorted(e_pool, key=lambda k: float(fx.s[r, k].item()))
-        nu = len(u_sorted)
-        ne = len(e_sorted)
-        for rank_i, g in enumerate(u_sorted):
-            op_r = w.open_standing(g)[r]  # [K] standing enemies ONLY — never chase routers in _assault_fill!
-            if not bool(op_r.any()):
-                continue
-            pref_idx = int(round(rank_i * (ne - 1) / max(nu - 1, 1))) if nu > 1 else (ne // 2)
-            pref_k = e_sorted[min(max(pref_idx, 0), ne - 1)]
-            if bool(op_r[pref_k].item()):
-                chosen_k = pref_k
-            elif bool((op_r & pool_mask).any()):
-                d_r = torch.where(op_r & pool_mask, fx.g_dist[r, g], torch.full_like(fx.g_dist[r, g], INF))
-                chosen_k = int(d_r.argmin().item())
-            else:
-                d_r = torch.where(op_r, fx.g_dist[r, g], torch.full_like(fx.g_dist[r, g], INF))
-                chosen_k = int(d_r.argmin().item())
-            on_r = torch.zeros((fx.R,), dtype=torch.bool, device=out.device)
-            on_r[r] = True
-            k_t = torch.zeros((fx.R,), dtype=torch.long, device=out.device)
-            k_t[r] = chosen_k
-            w.give(g, k_t, on_r)
-            out[r, g] = SC.ATTACK
-            tgt[r, g] = fx.slot[r, chosen_k]
-            if side is not None:
-                side[r, g] = w.side[r, g]
+    # Across-the-front rank pairing (left-to-right in zone s axis, matching Human.attack; stable sort preserves ties)
+    u_sorted = torch.where(elig, gs, torch.full_like(gs, INF)).argsort(dim=1, stable=True)            # [R, G]
+    nu = elig.sum(dim=1)                                                                               # [R]
+    e_sorted = torch.where(pool_mask, fx.s, torch.full_like(fx.s, INF)).argsort(dim=1, stable=True)   # [R, K]
+    ne = pool_mask.sum(dim=1)                                                                          # [R]
+
+    r_ar = torch.arange(fx.R, device=dev, dtype=torch.long)
+    ne_m1 = (ne - 1).clamp(min=0)
+    nu_m1 = (nu - 1).clamp(min=1).double()
+    ne_half = torch.div(ne, 2, rounding_mode="floor")
+    inf_dist = torch.full((fx.R, fx.K), INF, dtype=fx.g_dist.dtype, device=dev)
+
+    # Batched rank walk over ALL destroy rows in parallel (O(G) instead of O(R^2), zero per-row syncs!)
+    for rank_i in range(fx.G):
+        step_active = row_active & (rank_i < nu)                                                       # [R]
+        g_r = u_sorted[:, rank_i]                                                                      # [R]
+        sd_r = fx.g_side[r_ar, g_r]                                                                    # [R, K]
+        held_r = w.held.gather(2, sd_r.clamp(min=0)[..., None])[..., 0]                                # [R, K]
+        # Standing enemies ONLY — never chase routers in _assault_fill! (destroy already excludes fx.ranged)
+        op = fx.valid & (w.count < w.cap) & ((sd_r == AXIS) | ~held_r)                                 # [R, K]
+        if inf_leash is not None:
+            op = op & inf_leash[r_ar, g_r]
+        do_assign = step_active & op.any(dim=1)                                                        # [R]
+
+        pref_gt1 = torch.round((float(rank_i) * (ne - 1).double()) / nu_m1).long()
+        pref_idx = torch.where(nu > 1, pref_gt1, ne_half).clamp(min=0)
+        pref_idx = torch.minimum(pref_idx, ne_m1)
+        pref_k = e_sorted.gather(1, pref_idx[:, None])[:, 0]                                           # [R]
+
+        dist_r = fx.g_dist[r_ar, g_r]                                                                  # [R, K]
+        pref_ok = op.gather(1, pref_k[:, None])[:, 0]
+        op_pool = op & pool_mask
+        k_pool = torch.where(op_pool, dist_r, inf_dist).argmin(dim=1)
+        k_any = torch.where(op, dist_r, inf_dist).argmin(dim=1)
+        chosen_k = torch.where(pref_ok, pref_k, torch.where(op_pool.any(dim=1), k_pool, k_any))        # [R]
+
+        sd_chosen = sd_r.gather(1, chosen_k[:, None])[:, 0]                                            # [R]
+        add_on = do_assign & w.holder[r_ar, g_r]
+        w.count[r_ar, chosen_k] = w.count[r_ar, chosen_k] + add_on.float()
+        hs = add_on & (sd_chosen > AXIS)
+        sd_c = sd_chosen.clamp(min=0)
+        w.held[r_ar, chosen_k, sd_c] = w.held[r_ar, chosen_k, sd_c] | hs
+
+        out[r_ar, g_r] = torch.where(do_assign, torch.full_like(out[r_ar, g_r], SC.ATTACK), out[r_ar, g_r])
+        tgt[r_ar, g_r] = torch.where(do_assign, fx.slot[r_ar, chosen_k].to(tgt.dtype), tgt[r_ar, g_r])
+        if side is not None:
+            side[r_ar, g_r] = torch.where(do_assign, sd_chosen.to(side.dtype), side[r_ar, g_r])
     return out
 
 
-def fill_default(fx, skill, tgt, idle, back=False, cdl_brace=None, command=None, side=None):
+DISABLE_ASSAULT_FILL: bool = False
+
+
+def fill_default(fx, skill, tgt, idle, back=False, cdl_brace=None, command=None, side=None, assault_fill=None):
     """[r, G] skill with the level's default idle (a unit/scripts.SKILLS index; None: no fill) handed to every able unit
     of mine left without a target under 'hold' - and, with back, under an attack whose target ended (attack, no target:
     config orders.back_default). One function for the teacher (pin.Teacher), the default player C (pin.Counter) and the
@@ -207,7 +224,8 @@ def fill_default(fx, skill, tgt, idle, back=False, cdl_brace=None, command=None,
     use_brace = bool(c_orders().get("cdl_brace", True)) if cdl_brace is None else bool(cdl_brace)
     br = cdl_brace_mask(fx) if use_brace else None
     out = skill
-    if command is not None and bool((command[:, VERB_DESTROY_IDX] > 0.5).any()):
+    use_assault = (not DISABLE_ASSAULT_FILL) if assault_fill is None else bool(assault_fill)
+    if use_assault and command is not None and bool((command[:, VERB_DESTROY_IDX] > 0.5).any()):
         out = _assault_fill(fx, out, tgt, side, command, exempt=br)
     if idle is None:
         if br is not None and bool(br.any()):
@@ -408,11 +426,16 @@ class Walk:
             self._add(g, self.holder[:, g] & (self.skill[:, g] == SC.ATTACK) & (self.t_row[:, g] >= 0), 1.0)
 
     def _add(self, g, on, sign):
+        if self.fx.K == 0:
+            return
         k = self.t_row[:, g].clamp(min=0)
         self.count[self.k, k] += sign * on.float()
         sd = self.side[:, g].clamp(min=0)
         hs = on & (self.side[:, g] > AXIS)
-        self.held[self.k[hs], k[hs], sd[hs]] = sign > 0
+        if sign > 0:
+            self.held[self.k, k, sd] = self.held[self.k, k, sd] | hs
+        else:
+            self.held[self.k, k, sd] = self.held[self.k, k, sd] & ~hs
 
     def open_standing(self, g):
         """[R, K] standing enemies open for my unit g now: valid, under the cap, its side free (or the axis).

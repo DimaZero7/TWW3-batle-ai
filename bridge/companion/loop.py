@@ -264,10 +264,20 @@ def load_chain(op="formula", tactic="formula", unit=None, greedy=False, plans=No
                     op_net, _, _ = OC.restore(op_full, device)
                     op_net.eval()
                     tac_net.eval()
+                    rel_bb = None
+                    rel_mix = float(op_ck.get("rel_mix", 0.0))
+                    widen_sh = bool(op_ck.get("widen_shooter_lord_targets", True))
+                    if "rel_backbone" in op_ck and op_ck["rel_backbone"] is not None:
+                        from net.common import rel_backbone as RB
+                        rel_bb = RB.RelEntityBackbone().to(device)
+                        rel_bb.load_state_dict(op_ck["rel_backbone"])
+                        rel_bb.eval()
                     return HybridChain(
                         op_net, tac_net, op_greedy=greedy, tac_greedy=True,
                         plans=plans, task=task, device=device,
-                    ), f"hybrid_v1: operative {op_kind} ({op_path}, greedy={greedy}, task={task}), tactic {path}, unit script"
+                        rel_backbone=rel_bb, rel_mix=rel_mix,
+                        widen_shooter_lord_targets=widen_sh,
+                    ), f"hybrid_v1: operative {op_kind} ({op_path}, rel={rel_bb is not None}, widen={widen_sh}, greedy={greedy}, task={task}), tactic {path}, unit script"
                 if op_kind == O1B.KIND_O1_BRANCH:
                     op_net, _ = O1B.restore_o1_branch(op_full, device)
                 elif op_kind == O4.KIND_O4:

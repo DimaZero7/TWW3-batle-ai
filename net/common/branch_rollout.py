@@ -17,6 +17,7 @@ Captures BOTH `sim.state.State.clone()` AND complete Python/Tensor controller st
 from __future__ import annotations
 
 import copy
+import inspect
 import json
 import math
 from pathlib import Path
@@ -476,7 +477,7 @@ class BranchSnapshot:
         w.lord_rescue_open = bool(getattr(w_src, "lord_rescue_open", False))
         w.pos_reposition_open = bool(getattr(w_src, "pos_reposition_open", False))
         src_los = getattr(w_src, "_sh_los_blk", None)
-        if isinstance(src_los, dict):
+        if src_los is not None and hasattr(src_los, "items"):
             w._sh_los_blk = {
                 (nb, si): tuple(val)
                 for nb, ob in enumerate(idx_list)
@@ -851,20 +852,134 @@ def _resolve_enemy_script(name: str) -> Callable[[S.State], O.Orders]:
     return getattr(opponents, name)
 
 
-def make_enemy_fn(names: Sequence[str]) -> Callable[[S.State], O.Orders]:
-    """Mixed per-battle enemy script callable (supports sim.scripts + net.common.sparring.EXTRA_SCRIPTS)."""
-    unique = list(dict.fromkeys(names))
-    if len(unique) == 1:
-        return _resolve_enemy_script(unique[0])
+class _LazySliceDict:
+    """Read-only lazy view over `st.u`: slices `src[key][idx]` only on first access and caches per call.
+    Writes via `__setitem__` go strictly to the local cache and never mutate the underlying `st.u`."""
+    __slots__ = ("_src", "_idx", "_cache")
 
-    fns = {nm: _resolve_enemy_script(nm) for nm in unique}
+    def __init__(self, src: Dict[str, Any], idx: torch.Tensor):
+        self._src = src
+        self._idx = idx
+        self._cache: Dict[str, Any] = {}
+
+    def __getitem__(self, key: str) -> Any:
+        cache = self._cache
+        if key in cache:
+            return cache[key]
+        v = self._src[key][self._idx]
+        cache[key] = v
+        return v
+
+    def __setitem__(self, key: str, val: Any) -> None:
+        self._cache[key] = val
+
+    def __contains__(self, key: object) -> bool:
+        return key in self._cache or key in self._src
+
+    def get(self, key: str, default: Any = None) -> Any:
+        cache = self._cache
+        if key in cache:
+            return cache[key]
+        if key in self._src:
+            v = self._src[key][self._idx]
+            cache[key] = v
+            return v
+        return default
+
+    def __iter__(self):
+        if not self._cache:
+            return iter(self._src)
+        src = self._src
+        keys = list(src.keys())
+        for k in self._cache:
+            if k not in src:
+                keys.append(k)
+        return iter(keys)
+
+    def keys(self):
+        return list(self)
+
+    def values(self):
+        return [self[k] for k in self]
+
+    def items(self):
+        return [(k, self[k]) for k in self]
+
+    def __len__(self) -> int:
+        if not self._cache:
+            return len(self._src)
+        src = self._src
+        return len(src) + sum(1 for k in self._cache if k not in src)
+
+    def copy(self) -> Dict[str, Any]:
+        return {k: self[k] for k in self}
+
+
+def _supports_sides(fn: Callable[..., Any]) -> bool:
+    if getattr(fn, "_supports_sides", False):
+        return True
+    try:
+        return "sides" in inspect.signature(fn).parameters
+    except (TypeError, ValueError):
+        return False
+
+
+def _slice_state_readonly(st: S.State, idx: torch.Tensor, idx_list: Sequence[int]) -> S.State:
+    """Lightweight read-only slice of `st` for pure-functional enemy scripts (lazy `u` view, no `.clone()`, no `deepcopy(cfg)`)."""
+    return S.State(
+        u=_LazySliceDict(st.u, idx),
+        t=st.t[idx],
+        attacker=st.attacker[idx],
+        done=st.done[idx],
+        winner=st.winner[idx],
+        lord_dead_s=st.lord_dead_s[idx],
+        bounds=st.bounds,
+        keys=[st.keys[i] for i in idx_list],
+        cfg=st.cfg,
+    )
+
+
+def make_enemy_fn(names: Sequence[str], *, sides: Tuple[int, ...] = (2,)) -> Callable[[S.State], O.Orders]:
+    """Mixed per-battle enemy script callable (supports sim.scripts + net.common.sparring.EXTRA_SCRIPTS).
+    Runs each unique script ONLY on its own battle indices (avoids Nx redundant compute on mixed batches!)
+    and passes `sides=(2,)` when supported so Side 1 is not computed in vain."""
+    names_t = tuple(names)
+    unique = list(dict.fromkeys(names_t))
+    if len(unique) == 1:
+        fn = _resolve_enemy_script(unique[0])
+        if _supports_sides(fn):
+            def single(st: S.State) -> O.Orders:
+                return fn(st, sides=sides)
+            return single
+        return fn
+
+    groups = []
+    for nm in unique:
+        idx_l = [i for i, x in enumerate(names_t) if x == nm]
+        fn = _resolve_enemy_script(nm)
+        groups.append((nm, fn, _supports_sides(fn), idx_l))
+    idx_cache: Dict[Tuple[str, Any], torch.Tensor] = {}
 
     def mixed(st: S.State) -> O.Orders:
+        if int(st.B) != len(names_t):
+            raise ValueError(f"make_enemy_fn batch size mismatch: st.B={st.B} != len(names)={len(names_t)}")
+
         out = O.hold(st.B, st.N, st.device)
-        for nm, fn in fns.items():
-            o = fn(st)
-            m = torch.tensor([x == nm for x in names], dtype=torch.bool, device=st.device)[:, None]
-            out = O.merge(out, o, m)
+        dev = st.device
+        for nm, fn, has_sides, idx_l in groups:
+            ck = (nm, dev)
+            idx_t = idx_cache.get(ck)
+            if idx_t is None:
+                idx_t = torch.tensor(idx_l, dtype=torch.long, device=dev)
+                idx_cache[ck] = idx_t
+            sub_st = _slice_state_readonly(st, idx_t, idx_l)
+            sub_o = fn(sub_st, sides=sides) if has_sides else fn(sub_st)
+            for fld in O.FIELDS:
+                getattr(out, fld)[idx_t] = getattr(sub_o, fld)
+            if getattr(sub_o, "hold_fire", None) is not None:
+                if out.hold_fire is None:
+                    out.hold_fire = torch.zeros((st.B, st.N), dtype=torch.bool, device=dev)
+                out.hold_fire[idx_t] = sub_o.hold_fire
         return out
 
     return mixed

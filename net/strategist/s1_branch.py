@@ -394,6 +394,9 @@ def legal_plans_for_names(
             k = int(pname.rsplit("_", 1)[1]) - 1
             legal.append(k < len(cands) and bool(cands[k].get("valid", False)))
         elif pname.startswith("REVERSE_SLOPE_"):
+            if str(task) == "destroy":
+                legal.append(False)
+                continue
             k = int(pname.rsplit("_", 1)[1]) - 1
             if not (k < len(cands) and bool(cands[k].get("valid", False))):
                 legal.append(False)

@@ -258,21 +258,25 @@ class Tacticians:
         last = torch.where(able[..., None], torch.stack([x, z], -1), last)
         out = self.out[idx]
         tile = self.tile[idx]
-        for j in range(self.N):
-            new = mine[:, j] & ~able[:, j] & ~out[:, j]
-            if bool(new.any()):
-                before = tiles.mask.clone()
-                tiles.drop(new, last[:, j, 0], last[:, j, 1])
-                gone = before & ~tiles.mask
-                tile[:, j] = torch.where(new, gone.float().argmax(1), tile[:, j])
-                out[:, j] = out[:, j] | new
-            back = mine[:, j] & able[:, j] & out[:, j]
-            if bool(back.any()):
-                m = tiles.mask.clone()
-                k = torch.arange(idx.shape[0], device=self.dev)
-                m[k[back], tile[back, j]] = True
-                tiles.mask = m
-                out[:, j] = out[:, j] & ~back
+        new_all = mine & ~able & ~out
+        back_all = mine & able & out
+        col_ev = (new_all | back_all).any(0)
+        if bool(col_ev.any()):
+            k_ar = torch.arange(idx.shape[0], device=self.dev)
+            for j in col_ev.nonzero()[:, 0].tolist():
+                new = new_all[:, j]
+                if bool(new.any()):
+                    before = tiles.mask.clone()
+                    tiles.drop(new, last[:, j, 0], last[:, j, 1])
+                    gone = before & ~tiles.mask
+                    tile[:, j] = torch.where(new, gone.float().argmax(1), tile[:, j])
+                    out[:, j] = out[:, j] | new
+                back = back_all[:, j]
+                if bool(back.any()):
+                    m = tiles.mask.clone()
+                    m[k_ar[back], tile[back, j]] = True
+                    tiles.mask = m
+                    out[:, j] = out[:, j] & ~back
         self.last[idx], self.out[idx], self.tile[idx] = last, out, tile
         self.tmask[idx] = tiles.mask
         return tiles
@@ -830,7 +834,10 @@ class Tacticians:
             nav_all = getattr(self, "_pos_nav", None)
             nav_r = None
             if nav_all is not None:
-                nav_r = [nav_all[int(b_i)] if int(b_i) < len(nav_all) else None for b_i in bi_idx.tolist()]
+                if len(nav_all) >= self.B and len({id(nv) for nv in nav_all[:self.B]}) == 1:
+                    nav_r = [nav_all[0]] * r
+                else:
+                    nav_r = [nav_all[int(b_i)] if int(b_i) < len(nav_all) else None for b_i in bi_idx.tolist()]
             pf_pos, pl_pos, pxy_pos = _HD.pos_reposition_feats(
                 S_pos, card[bi_idx], rr["rows"], fx.g_row, my, fx.able, fx.g_m, fx.striking,
                 self.heading[idx], bounds, self._cur_dhp[bi_idx],
@@ -1068,10 +1075,11 @@ class Units:
         any_on = on.any(1)
         gsel = on.float().argmax(1)                                           # [B, N] the row of each unit's frame
         moved = torch.zeros((B, N), dtype=torch.bool, device=self.setup.device)
+        dx_m = w["x"].view(B, G, N).gather(1, gsel[:, None])[:, 0] - self.area["x"]
+        dz_m = w["z"].view(B, G, N).gather(1, gsel[:, None])[:, 0] - self.area["z"]
+        moved = any_on & ((dx_m * dx_m + dz_m * dz_m) > (15.0 * 15.0))
         for key in ("x", "z", "b", "front", "depth", "sb"):
             v = w[key].view(B, G, N).gather(1, gsel[:, None])[:, 0]
-            if key in ("x", "z", "front", "depth"):
-                moved = moved | (any_on & ((v - self.area[key]).abs() > 1e-3))
             self.area[key] = torch.where(any_on, v, self.area[key])
         self.area["sw"] = torch.where(any_on & self.setup.shooter, torch.full_like(self.area["sw"], sector),
                                       self.area["sw"])
@@ -1365,6 +1373,7 @@ class Units:
             self.fresh = torch.zeros_like(self.fresh)
         return {"skill": self.skill, "area": ar, "target": self.prio, "pace": self.pace,
                 "last": self.intended,           # (its own order in force: the last one given)
+                "arrived": self.arrived,         # (True once unit has reached its current frame; reset on frame move)
                 "approach": self.approach, "chase": self.chase, "age": now - self.born, "walk_s": self.walk_s,
                 "face0": self.face0, "move_s": now - self.move_t}
 

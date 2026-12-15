@@ -30,6 +30,9 @@ class NavMap:
         self.blocked = blocked
         self.heights = heights
         self.map_half = float(map_half)
+        self._b_arr_torch: Dict[str, Any] = {}
+        self._b_dilated_torch: Dict[Tuple[str, int], Any] = {}
+        self._h_arr_torch: Dict[str, Any] = {}
         if blocked is not None:
             B, x0, z0, st = blocked
             self._b_arr = np.asarray(B, dtype=np.uint8)
@@ -86,6 +89,35 @@ class NavMap:
         iz = min(max(int(round((float(z) - self._hz0) / self._hst)), 0), self._hh - 1)
         return float(self._h_arr[iz, ix])
 
+    def height_at_torch(self, xs, zs):
+        """Exact GPU/Torch bilinear height lookup matching `sim/terrain.py:165-180` (zero host sync!)."""
+        import torch
+
+        xs_f = xs.float()
+        if self._h_arr is None:
+            return torch.zeros_like(xs_f)
+        zs_f = zs.float()
+        dev = xs_f.device
+        dk = str(dev)
+        h_t = self._h_arr_torch.get(dk)
+        if h_t is None:
+            h_t = torch.from_numpy(self._h_arr).to(device=dev, dtype=torch.float32)
+            self._h_arr_torch[dk] = h_t
+        fx = ((xs_f - self._hx0) / self._hst).clamp(0.0, float(self._hw - 1))
+        fz = ((zs_f - self._hz0) / self._hst).clamp(0.0, float(self._hh - 1))
+        i0 = fx.floor().long().clamp(max=max(self._hw - 2, 0))
+        j0 = fz.floor().long().clamp(max=max(self._hh - 2, 0))
+        i1 = (i0 + 1).clamp(max=self._hw - 1)
+        j1 = (j0 + 1).clamp(max=self._hh - 1)
+        ax = fx - i0.float()
+        az = fz - j0.float()
+        return (
+            h_t[j0, i0] * (1.0 - ax) * (1.0 - az)
+            + h_t[j0, i1] * ax * (1.0 - az)
+            + h_t[j1, i0] * (1.0 - ax) * az
+            + h_t[j1, i1] * ax * az
+        )
+
     def blocked_mask(self, xs: np.ndarray, zs: np.ndarray, r_m: float = 4.0, margin: float = SAFE_EDGE_MARGIN_M) -> np.ndarray:
         """Vectorized bool mask: True where (xs, zs) is OOB or within r_m of blocked terrain."""
         xs = np.asarray(xs, dtype=np.float64)
@@ -106,6 +138,127 @@ class NavMap:
             for dx, dz in ((-dr, 0), (dr, 0), (0, -dr), (0, dr), (-dr, -dr), (-dr, dr), (dr, -dr), (dr, dr)):
                 blk = blk | (self._b_arr[np.clip(izc + dz, 0, self._bh - 1), np.clip(ixc + dx, 0, self._bw - 1)] > 0)
         return oob | (~in_g) | blk
+
+    def blocked_mask_torch(self, xs, zs, r_m: float = 4.0, margin: float = SAFE_EDGE_MARGIN_M):
+        """Exact GPU/Torch twin of `blocked_mask` (float64, round-to-even, 8-way disk taps, zero GPU->CPU sync!)."""
+        import torch
+
+        dev = xs.device
+        xs64 = xs.to(torch.float64)
+        zs64 = zs.to(torch.float64)
+        x0, x1, z0, z1 = self.bounds(margin)
+        oob = (xs64 < x0) | (xs64 > x1) | (zs64 < z0) | (zs64 > z1)
+        if self._b_arr is None:
+            return oob
+        dk = str(dev)
+        b_t = self._b_arr_torch.get(dk)
+        if b_t is None:
+            b_t = torch.from_numpy(self._b_arr).to(device=dev)
+            self._b_arr_torch[dk] = b_t
+        ix = torch.round((xs64 - self._bx0) / self._bst).to(torch.long)
+        iz = torch.round((zs64 - self._bz0) / self._bst).to(torch.long)
+        in_g = (ix >= 0) & (ix < self._bw) & (iz >= 0) & (iz < self._bh)
+        ixc = ix.clamp(0, self._bw - 1)
+        izc = iz.clamp(0, self._bh - 1)
+        blk = b_t[izc, ixc] > 0
+        if r_m >= self._bst:
+            dr = int(math.ceil(r_m / self._bst))
+            for dx, dz in ((-dr, 0), (dr, 0), (0, -dr), (0, dr), (-dr, -dr), (-dr, dr), (dr, -dr), (dr, dr)):
+                blk = blk | (b_t[(izc + dz).clamp(0, self._bh - 1), (ixc + dx).clamp(0, self._bw - 1)] > 0)
+        return oob | (~in_g) | blk
+
+    def is_blocked_pt_torch(self, xs, zs, r_m: float = 6.0, margin: float = SAFE_EDGE_MARGIN_M):
+        """Exact GPU/Torch twin of `is_blocked_pt` (full `(2*r+1)x(2*r+1)` square via cached `max_pool2d`)."""
+        import torch
+        import torch.nn.functional as F
+
+        dev = xs.device
+        xs64 = xs.to(torch.float64)
+        zs64 = zs.to(torch.float64)
+        x0, x1, z0, z1 = self.bounds(margin)
+        oob = (xs64 < x0) | (xs64 > x1) | (zs64 < z0) | (zs64 > z1)
+        if self._b_arr is None:
+            return oob
+        dk = str(dev)
+        b_t = self._b_arr_torch.get(dk)
+        if b_t is None:
+            b_t = torch.from_numpy(self._b_arr).to(device=dev)
+            self._b_arr_torch[dk] = b_t
+        r = int(math.ceil(float(r_m) / self._bst))
+        dil_key = (dk, r)
+        dil = self._b_dilated_torch.get(dil_key)
+        if dil is None:
+            if r > 0:
+                dil = (F.max_pool2d((b_t > 0).float()[None, None], kernel_size=2 * r + 1, stride=1, padding=r)[0, 0] > 0.5)
+            else:
+                dil = b_t > 0
+            self._b_dilated_torch[dil_key] = dil
+        ix = torch.round((xs64 - self._bx0) / self._bst).to(torch.long)
+        iz = torch.round((zs64 - self._bz0) / self._bst).to(torch.long)
+        in_g = (ix >= 0) & (ix < self._bw) & (iz >= 0) & (iz < self._bh)
+        ixc = ix.clamp(0, self._bw - 1)
+        izc = iz.clamp(0, self._bh - 1)
+        return oob | (~in_g) | dil[izc, ixc]
+
+    def nearest_passable(
+        self,
+        x: float,
+        z: float,
+        r_m: float = 6.0,
+        max_r: float = 64.0,
+        step_m: float = 4.0,
+        margin: float = SAFE_EDGE_MARGIN_M,
+        toward_xy: Optional[Tuple[float, float]] = None,
+        area_check=None,
+        quantize_decimals: Optional[int] = 1,
+    ) -> Optional[Tuple[float, float]]:
+        """Deterministic ring search for the nearest passable world point when `(x, z)` is blocked.
+        When `quantize_decimals` is set (default 1, matching WH3 bridge 0.1m serialization), every candidate
+        is quantized BEFORE checking `is_blocked_pt` and `area_check` so the emitted float/JSON coordinate
+        can never flip back onto a blocked grid cell. Returns `(x, z)` unchanged if already passable."""
+        xf, zf = float(x), float(z)
+        xq = round(xf, quantize_decimals) if quantize_decimals is not None else xf
+        zq = round(zf, quantize_decimals) if quantize_decimals is not None else zf
+        if (not self.is_blocked_pt(xf, zf, r_m=r_m, margin=margin)) and (not self.is_blocked_pt(xq, zq, r_m=r_m, margin=margin)):
+            return (xf, zf)
+        if self._b_arr is None:
+            cx, cz = self.clamp_xy(xf, zf, margin=margin)
+            if quantize_decimals is not None:
+                cx, cz = round(cx, quantize_decimals), round(cz, quantize_decimals)
+            return (cx, cz)
+        tx_ref = float(toward_xy[0]) if toward_xy is not None else xf
+        tz_ref = float(toward_xy[1]) if toward_xy is not None else zf
+        best_in: Optional[Tuple[float, float, float, float]] = None
+        best_any: Optional[Tuple[float, float, float, float]] = None
+        n_ang = 24
+        st = max(float(step_m), 2.0)
+        rad = st
+        while rad <= float(max_r) + 1e-6:
+            for ai in range(n_ang):
+                ang = (2.0 * math.pi * ai) / n_ang
+                cx = xf + rad * math.sin(ang)
+                cz = zf + rad * math.cos(ang)
+                if quantize_decimals is not None:
+                    cx = round(cx, quantize_decimals)
+                    cz = round(cz, quantize_decimals)
+                if self.is_blocked_pt(cx, cz, r_m=r_m, margin=margin):
+                    continue
+                d_orig = math.hypot(cx - xf, cz - zf)
+                d_ref = math.hypot(cx - tx_ref, cz - tz_ref)
+                cand = (round(d_orig, 3), round(d_ref, 3), cx, cz)
+                if area_check is not None and area_check(cx, cz):
+                    if best_in is None or cand[:2] < best_in[:2]:
+                        best_in = cand
+                if best_any is None or cand[:2] < best_any[:2]:
+                    best_any = cand
+            if best_in is not None:
+                return (best_in[2], best_in[3])
+            if area_check is None and best_any is not None:
+                return (best_any[2], best_any[3])
+            rad += st
+        if best_any is not None:
+            return (best_any[2], best_any[3])
+        return None
 
     def is_blocked_pt(self, x: float, z: float, r_m: float = 6.0, margin: float = SAFE_EDGE_MARGIN_M) -> bool:
         x0, x1, z0, z1 = self.bounds(margin)
