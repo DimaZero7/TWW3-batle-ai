@@ -24,24 +24,110 @@ from net.operative import groups as GR
 from net.operative import inputs as OIN
 from net.operative import lower as LW
 from net.operative import net as ONN
+from net.operative import target as TG
 from net.tactic import cfg as tcfg
 from net.tactic import decide as DC
+from net.tactic import orders as OR
 from net.tactic import parcel as PC
 from net.tactic import pin as PN
 from net.tactic import raw as TR
 from net.tactic import shootgrp as SG
 from net.tactic import side as TS
+from net.tactic import zone as ZN
 from net.unit import scripts as SC
 
 HYBRID_VERBS_OPEN = ("destroy", "hold")
 HYBRID_MAX_CHANGES = 4
 
 
-def cyclic_g_order(step_idx: int, G: int) -> List[int]:
-    """Deterministic cyclic rotation over active slots [0..11] first so early melee slots never starve shooters/lord."""
-    span = min(int(G), 12)
-    off = (int(step_idx) * 3) % max(span, 1)
-    return [(off + i) % span for i in range(span)] + list(range(span, int(G)))
+def cyclic_g_order(step_idx: int, G: int, active_mask: Optional[torch.Tensor] = None) -> Any:
+    """Deterministic cyclic rotation over group slots `0..G-1`.
+
+    - O1 rotates only slots 0..11 with stride 3 and keeps the remaining slots in order.
+    - Stage 2 (`active_mask` 1D `[G]` or 2D `[B, G]`): per-battle rotation of active groups with stride `+1`
+      followed by inactive slots (zero cross-battle mixing via `.any(dim=0)`).
+    """
+    if active_mask is None:
+        span = min(int(G), 12)
+        off = (int(step_idx) * 3) % max(span, 1)
+        return [(off + i) % span for i in range(span)] + list(range(span, int(G)))
+    n_g = max(int(G), 1)
+    if active_mask.ndim == 1 or (active_mask.ndim == 2 and active_mask.shape[0] == 1):
+        m1 = active_mask[0] if active_mask.ndim == 2 else active_mask
+        act_ids = [int(i) for i in m1.nonzero(as_tuple=False).view(-1).tolist()]
+        if not act_ids:
+            off = int(step_idx) % n_g
+            return [(off + i) % n_g for i in range(int(G))]
+        act_set = set(act_ids)
+        inact_ids = [i for i in range(int(G)) if i not in act_set]
+        off = int(step_idx) % len(act_ids)
+        return act_ids[off:] + act_ids[:off] + inact_ids
+    B_m = int(active_mask.shape[0])
+    rows_out: List[List[int]] = []
+    for b_i in range(B_m):
+        act_ids = [int(i) for i in active_mask[b_i].nonzero(as_tuple=False).view(-1).tolist()]
+        if not act_ids:
+            off = int(step_idx) % n_g
+            rows_out.append([(off + i) % n_g for i in range(int(G))])
+        else:
+            act_set = set(act_ids)
+            inact_ids = [i for i in range(int(G)) if i not in act_set]
+            off = int(step_idx) % len(act_ids)
+            rows_out.append(act_ids[off:] + act_ids[:off] + inact_ids)
+    return torch.tensor(rows_out, dtype=torch.long, device=active_mask.device)
+
+
+def movement_destinations(intended, own_mask):
+    """Order3 observes only our previous post-gate MOVE/WITHDRAW destinations."""
+    from sim import orders as O
+
+    moving = own_mask & ((intended.kind == O.MOVE) | (intended.kind == O.WITHDRAW))
+    missing = torch.full_like(intended.x, float("nan"))
+    return torch.where(moving, intended.x, missing), torch.where(moving, intended.z, missing)
+
+
+def _compact_grow_target(
+    raw: torch.Tensor,
+    bi: torch.Tensor,
+    seed: torch.Tensor,
+    cand: torch.Tensor,
+    gx: torch.Tensor,
+    gz: torch.Tensor,
+    near: torch.Tensor,
+    heading: Optional[torch.Tensor] = None,
+) -> torch.Tensor:
+    """Grow a connected compact target around `seed` via `TG.grow`; never dumps unconnected enemies (empty if none fits)."""
+    if int(bi.numel()) == 0:
+        return torch.zeros((0, raw.shape[1]), dtype=torch.bool, device=raw.device)
+    cand_clean = cand & (raw[bi][..., TR.I["alive"]] > 0) & (raw[bi][..., TR.I["vis"]] > 0)
+    seed_ok = (seed >= 0) & cand_clean.gather(1, seed.clamp(min=0)[:, None])[:, 0]
+    seed_eff = torch.where(seed_ok, seed, torch.full_like(seed, -1))
+    tgt = TG.grow(raw, bi, seed_eff, cand_clean, gx, gz, near)
+    if heading is not None and bool(tgt.any()):
+        h_r = heading * (torch.pi / 180.0)
+        z_f = torch.zeros_like(seed_ok)
+        p_chk = PC.Parcel(
+            bi, torch.zeros_like(tgt), tgt, gx, gz, torch.sin(h_r), torch.cos(h_r),
+            z_f, torch.zeros_like(bi),
+        )
+        s, f, hs, hf, on = PC.target_boxes(raw, p_chk)
+        ok_c = PC.connected(s, f, hs, hf, on)
+        w, d = PC.frame_size(s, f, hs, hf, on)
+        fits = ok_c & (w <= near + 1e-3) & (d <= near + 1e-3)
+        if not bool(fits.all()):
+            # Fallback to single-unit seed if it fits under group's heading, else strictly empty
+            tgt_seed = torch.zeros_like(tgt)
+            ar_r = torch.arange(tgt.shape[0], device=raw.device)
+            tgt_seed[ar_r[seed_ok], seed_eff[seed_ok]] = True
+            p_s = PC.Parcel(
+                bi, torch.zeros_like(tgt_seed), tgt_seed, gx, gz, torch.sin(h_r), torch.cos(h_r),
+                z_f, torch.zeros_like(bi),
+            )
+            ss, sf, shs, shf, son = PC.target_boxes(raw, p_s)
+            ws, ds = PC.frame_size(ss, sf, shs, shf, son)
+            s_fits = seed_ok & (ws <= near + 1e-3) & (ds <= near + 1e-3)
+            tgt = torch.where(fits[:, None], tgt, torch.where(s_fits[:, None], tgt_seed, torch.zeros_like(tgt)))
+    return tgt & cand_clean
 
 
 def command_vec(destroy: torch.Tensor, device: str | torch.device) -> torch.Tensor:
@@ -106,6 +192,7 @@ def strategist_to_groups(
     plan_dicts: Optional[Sequence[Optional[Dict[str, Any]]]] = None,
     *,
     force_initial_destroy: bool = True,
+    is_v2: bool = False,
 ) -> GR.Groups:
     """True Strategist -> Operative handoff (shared 1:1 by sim & WH3 HybridChain, zero crutches!).
 
@@ -298,14 +385,31 @@ def strategist_to_groups(
             groups.n0[b, gi] = len(sls)
             groups.age[b, gi] = 0.0
             groups.seed[b, gi] = seed_e
-            if en_sl:
+            if en_sl and not is_v2:
                 groups.target[b, gi, en_sl] = True
+            elif en_sl and seed_e >= 0:
+                gr_rows, gr_cols = ZN.grid(len(sls), bool(groups.line[b, gi]))
+                tile_m = float(tcfg()["tile_m"])
+                margin_m = float(tcfg()["margin_m"])
+                near_val = max(gr_rows, gr_cols) * tile_m + 2.0 * margin_m
+                cand_t = torch.zeros((1, N), dtype=torch.bool, device=dev)
+                cand_t[0, en_sl] = True
+                groups.target[b, gi] = _compact_grow_target(
+                    raw,
+                    torch.tensor([b], dtype=torch.long, device=dev),
+                    torch.tensor([seed_e], dtype=torch.long, device=dev),
+                    cand_t,
+                    torch.tensor([mx], dtype=torch.float32, device=dev),
+                    torch.tensor([mz], dtype=torch.float32, device=dev),
+                    torch.tensor([near_val], dtype=torch.float32, device=dev),
+                    heading=torch.tensor([mb], dtype=torch.float32, device=dev),
+                )[0]
 
     return groups
 
 
 class HybridTacticEngine:
-    """Drives `LW.Tacticians` with modern `s4_rl_p3` across ALL G dynamic groups (shared 1:1 by sim and WH3 bridge)."""
+    """Drives `LW.Tacticians` with `s4_rl_p3` (`tactic_v2/v3`) OR Stage-2 `TacticNet4` (`tactic_v4`, shared Rel v2)."""
 
     def __init__(
         self,
@@ -320,6 +424,13 @@ class HybridTacticEngine:
         own_side: int = 1,
         unit_height: Optional[torch.Tensor] = None,
         widen_shooter_lord_targets: bool = True,
+        rel_backbone: Optional[Any] = None,
+        card75: Optional[torch.Tensor] = None,
+        veg_m: Optional[torch.Tensor] = None,
+        reload_s: Optional[torch.Tensor] = None,
+        keys_batch: Optional[Sequence[Sequence[str]]] = None,
+        tactic_rel_backbone: Optional[Any] = None,
+        is_op_v2: bool = False,
     ):
         self.B, self.N, self.G = int(B), int(N), int(G)
         self.device = device
@@ -327,13 +438,44 @@ class HybridTacticEngine:
         self.unit_height = unit_height
         self.widen_shooter_lord_targets = bool(widen_shooter_lord_targets)
         self.tac_net = tac_net
+        self._is_tactic_v4 = getattr(tac_net, "kind", "") == "tactic_v4"
+        self.is_v2 = is_op_v2 or self._is_tactic_v4
+        self.rel_backbone = rel_backbone
+        self.tactic_rel_backbone = tactic_rel_backbone
+        if self._is_tactic_v4 and self.tactic_rel_backbone is None:
+            from net.common import rel_backbone_v2 as RB2
+            if isinstance(self.rel_backbone, RB2.RelEntityBackboneV2):
+                self.tactic_rel_backbone = self.rel_backbone
+            elif isinstance(getattr(tac_net, "_bundled_rel_backbone", None), dict):
+                sd = tac_net._bundled_rel_backbone
+                d_n = int(sd["node_in.0.weight"].shape[1]) if "node_in.0.weight" in sd else None
+                t_bb = (RB2.RelEntityBackboneV2(d_node=d_n) if d_n is not None else RB2.RelEntityBackboneV2()).to(device).eval()
+                t_bb.load_state_dict(sd, strict=True)
+                for p_bb in t_bb.parameters():
+                    p_bb.requires_grad_(False)
+                self.tactic_rel_backbone = t_bb
+        self.card75 = card75
+        self.veg_m = veg_m
+        self.reload_s = reload_s
+        if keys_batch is not None and self.card75 is None:
+            from net.common import vision_v2 as V2
+            pext = V2.build_passport_ext_batch(keys_batch, device=device)
+            self.card75 = pext["card75"]
+            if self.unit_height is None:
+                self.unit_height = pext["unit_h"]
+            if self.veg_m is None:
+                self.veg_m = pext["veg_m"]
+            if self.reload_s is None:
+                self.reload_s = pext["reload_s"]
+        self._rel_cache_now: Optional[float] = None
+        self._rel_cache_out: Optional[Dict[str, torch.Tensor]] = None
         self.player = PN.NetPlayer(tac_net, greedy=greedy)
         self.tac = LW.Tacticians(self.B, self.N, self.G, device, player=self.player, hygiene=True)
         self.tac._pos_nav = list(nav_list) if nav_list is not None else None
-        self.lr_open = bool(getattr(tac_net, "lord_rescue_open", True))
-        self.pos_open = bool(getattr(tac_net, "pos_reposition_open", True))
-        self.ctx_open = bool(getattr(tac_net, "contextual_open", False))
-        self.screen_open = bool(getattr(tac_net, "shooter_screen_open", False))
+        self.lr_open = True if self._is_tactic_v4 else bool(getattr(tac_net, "lord_rescue_open", True))
+        self.pos_open = True if self._is_tactic_v4 else bool(getattr(tac_net, "pos_reposition_open", True))
+        self.ctx_open = True if self._is_tactic_v4 else bool(getattr(tac_net, "contextual_open", False))
+        self.screen_open = True if self._is_tactic_v4 else bool(getattr(tac_net, "shooter_screen_open", False))
         self._sh_los_blk: Any = SG.LosBlkState(self.B, self.N, device)
         self._card_ref: Optional[torch.Tensor] = None
         self._card_ver: int = -1
@@ -342,7 +484,52 @@ class HybridTacticEngine:
         self._has_direct_sh_card: bool = False
         self._blast_r_card: Optional[torch.Tensor] = None
         self.audit_errors: int = 0
+        self.contract_errors: int = 0
+        self.keep_drift_episodes: int = 0
         self.audit_issues: List[Dict[str, Any]] = []
+
+    def compute_backbone(
+        self,
+        raw: torch.Tensor,
+        card: Optional[torch.Tensor],
+        axes: Optional[FR.Axes],
+        bounds: Any,
+        *,
+        now: Optional[float] = None,
+        ox: Optional[torch.Tensor] = None,
+        oz: Optional[torch.Tensor] = None,
+        hist5: Optional[torch.Tensor] = None,
+        sim: Optional[Any] = None,
+    ) -> Optional[Dict[str, torch.Tensor]]:
+        """Compute `RelEntityBackboneV2` strictly ONCE per 5s tick and reuse on coinciding 15s Operative ticks."""
+        from net.common import rel_backbone_v2 as RB2
+        bb_v2 = self.tactic_rel_backbone if isinstance(self.tactic_rel_backbone, RB2.RelEntityBackboneV2) else (
+            self.rel_backbone if isinstance(self.rel_backbone, RB2.RelEntityBackboneV2) else None
+        )
+        if bb_v2 is None:
+            if self.rel_backbone is None:
+                return None
+            return self.rel_backbone(raw, card, torch.full((self.B,), self.own_side_val, dtype=torch.long, device=raw.device), axes=axes, bounds=bounds)
+        if now is not None and self._rel_cache_now == float(now) and self._rel_cache_out is not None:
+            return self._rel_cache_out
+        side_t = torch.full((self.B,), self.own_side_val, dtype=torch.long, device=raw.device)
+        c75 = self.card75
+        if c75 is None and card is not None:
+            from net.common import vision_v2 as V2
+            c75 = V2.resolve_card75(card)
+            self.card75 = c75
+        uh = self.unit_height
+        if uh is None and sim is not None and hasattr(sim, "u") and "height" in sim.u:
+            uh = sim.u["height"]
+        out = bb_v2(
+            raw, c75, side_t,
+            axes=axes, bounds=bounds, ox=ox, oz=oz, hist5=hist5,
+            unit_h=uh, veg_m=self.veg_m, nav_list=self.tac._pos_nav,
+        )
+        if now is not None:
+            self._rel_cache_now = float(now)
+            self._rel_cache_out = out
+        return out
 
     def _ensure_card_cache(self, card: torch.Tensor):
         """Cache static passport flags from `card` via strong identity ref + version (inference-mode safe)."""
@@ -398,12 +585,60 @@ class HybridTacticEngine:
             else:
                 empty_or_dead = ~(self.tac.target & en_vis_r).any(dim=1)
                 fallback_r = widen & empty_or_dead & en_vis_r.any(dim=1)
-                self.tac.target[:] = torch.where(fallback_r[:, None], en_vis_r, self.tac.target)
+                if not self.is_v2:
+                    self.tac.target[:] = torch.where(fallback_r[:, None], en_vis_r, self.tac.target)
+                    return parcels, idx
+                if bool(fallback_r.any()):
+                    fb_idx = fallback_r.nonzero(as_tuple=False).view(-1)
+                    x_r = raw[self.tac.bi[fb_idx], :, I["x"]].float()
+                    z_r = raw[self.tac.bi[fb_idx], :, I["z"]].float()
+                    d_fb = torch.sqrt((x_r - self.tac.cx[fb_idx, None]) ** 2 + (z_r - self.tac.cz[fb_idx, None]) ** 2)
+                    cand_fb = en_vis_r[fb_idx]
+                    seed_fb = torch.where(cand_fb, d_fb, torch.full_like(d_fb, 1e9)).argmin(dim=1)
+                    near_fb = ZN.Tiles.of(self.tac.parcel(fb_idx)).near_size()
+                    grown_fb = _compact_grow_target(
+                        raw, self.tac.bi[fb_idx], seed_fb, cand_fb,
+                        self.tac.cx[fb_idx], self.tac.cz[fb_idx], near_fb,
+                        heading=self.tac.heading[fb_idx],
+                    )
+                    self.tac.target[fb_idx] = grown_fb
+
+                # Trim/re-compact any active row (e.g. KEEP) whose assigned enemies walked apart/disconnected
+                chk_rows = self.tac.active & self.tac.target.any(dim=1)
+                if bool(chk_rows.any()):
+                    c_idx = chk_rows.nonzero(as_tuple=False).view(-1)
+                    p_chk = self.tac.parcel(c_idx)
+                    sc, fc, shs, shf, son = PC.target_boxes(raw, p_chk)
+                    ok_cc = PC.connected(sc, fc, shs, shf, son)
+                    wc, dc = PC.frame_size(sc, fc, shs, shf, son)
+                    near_c = ZN.Tiles.of(p_chk).near_size()
+                    bad_c = (~ok_cc) | (wc > near_c + 1e-3) | (dc > near_c + 1e-3)
+                    if bool(bad_c.any()):
+                        dr_idx = c_idx[bad_c]
+                        cand_sub = self.tac.target[dr_idx] & en_vis_r[dr_idx]
+                        cand_use = torch.where(cand_sub.any(dim=1, keepdim=True), cand_sub, en_vis_r[dr_idx])
+                        xr_d = raw[self.tac.bi[dr_idx], :, I["x"]].float()
+                        zr_d = raw[self.tac.bi[dr_idx], :, I["z"]].float()
+                        d_dr = torch.sqrt((xr_d - self.tac.cx[dr_idx, None]) ** 2 + (zr_d - self.tac.cz[dr_idx, None]) ** 2)
+                        seed_dr = torch.where(cand_use, d_dr, torch.full_like(d_dr, 1e9)).argmin(dim=1)
+                        self.tac.target[dr_idx] = _compact_grow_target(
+                            raw, self.tac.bi[dr_idx], seed_dr, cand_use,
+                            self.tac.cx[dr_idx], self.tac.cz[dr_idx], near_c[bad_c],
+                            heading=self.tac.heading[dr_idx],
+                        )
         return parcels, idx
 
-    def audit_parcels(self, raw: torch.Tensor, field=None, *, is_t0: bool = False, pre_widen_parcels=None, near_rule: bool = True):
-        """Read-only strict diagnostic audit of ALL active tactician parcels (covers t=0, post-widen targets,
-        member==-1 orphans, and dead slots in KEEP tac.mine without mutating combat state)."""
+    def audit_parcels(
+        self,
+        raw: torch.Tensor,
+        field=None,
+        *,
+        is_t0: bool = False,
+        pre_widen_parcels=None,
+        near_rule: bool = True,
+        live_mask: Optional[torch.Tensor] = None,
+    ):
+        """Read-only strict diagnostic audit of active tactician parcels (filtered by `live_mask` / `~done_eff` if given)."""
         pre = getattr(self, "_last_pre_widen_parcels", None) if pre_widen_parcels is None else pre_widen_parcels
         return self.tac.audit_active(
             raw,
@@ -412,30 +647,64 @@ class HybridTacticEngine:
             pre_widen_parcel=pre,
             is_t0=is_t0,
             near_rule=near_rule,
+            battle_mask=live_mask,
         )
 
-    def record_audit(self, raw: torch.Tensor, field=None, *, is_t0: bool = False, pre_widen_parcels=None, near_rule: bool = True):
-        """Run read-only `audit_parcels()` and accumulate diagnostic counters (`audit_errors`, `audit_issues`)
-        without mutating combat state or `parcel_errors`."""
-        if not hasattr(self, "audit_errors"):
-            self.audit_errors = 0
+    def record_audit(
+        self,
+        raw: torch.Tensor,
+        field=None,
+        *,
+        is_t0: bool = False,
+        pre_widen_parcels=None,
+        near_rule: bool = True,
+        live_mask: Optional[torch.Tensor] = None,
+    ):
+        """Run read-only `audit_parcels()` and separately log `contract_errors`, `keep_drift_episodes`, and `audit_errors`."""
+        for attr in ("audit_errors", "contract_errors", "keep_drift_episodes"):
+            if not hasattr(self, attr):
+                setattr(self, attr, 0)
         if not hasattr(self, "audit_issues"):
             self.audit_issues = []
         aud = self.audit_parcels(
-            raw, field=field, is_t0=is_t0, pre_widen_parcels=pre_widen_parcels, near_rule=near_rule,
+            raw, field=field, is_t0=is_t0, pre_widen_parcels=pre_widen_parcels,
+            near_rule=near_rule, live_mask=live_mask,
         )
+        n_all_defects = int(aud["total_defects"]) + int(aud["n_widen_errors"])
+        n_dead_mine = int(aud["n_dead_in_mine"])
+        n_contract = int(aud.get("n_structural_errors", n_all_defects + n_dead_mine))
+        n_drift = int(aud.get("n_keep_drift_rows", 0))
+        if n_contract > 0:
+            self.contract_errors += n_contract
+        if n_drift > 0:
+            self.keep_drift_episodes += n_drift
         if not aud["ok"]:
-            n_iss = int(aud["total_defects"]) + int(aud["n_dead_in_mine"]) + int(aud["n_widen_errors"])
+            n_iss = n_all_defects + n_dead_mine
             self.audit_errors += max(1, n_iss)
             if len(self.audit_issues) < 16:
                 self.audit_issues.append({
                     k: aud[k]
-                    for k in ("is_t0", "n_parcel_error_rows", "n_orphans", "n_dead_in_mine", "n_widen_errors")
+                    for k in ("is_t0", "n_structural_errors", "n_keep_drift_rows", "n_parcel_error_rows", "n_orphans", "n_dead_in_mine", "n_widen_errors")
                     if aud.get(k)
                 })
+        assert self.audit_errors == self.contract_errors + self.keep_drift_episodes, (
+            f"audit invariant violated: audit={self.audit_errors}, contract={self.contract_errors}, drift={self.keep_drift_episodes}"
+        )
         return aud
 
-    def tick_tactic(self, raw: torch.Tensor, card: torch.Tensor, bounds, now: float, sim=None):
+    def tick_tactic(
+        self,
+        raw: torch.Tensor,
+        card: torch.Tensor,
+        bounds,
+        now: float,
+        sim=None,
+        *,
+        axes: Optional[FR.Axes] = None,
+        ox: Optional[torch.Tensor] = None,
+        oz: Optional[torch.Tensor] = None,
+        hist5: Optional[torch.Tensor] = None,
+    ):
         """Run one 5-second tactic tick across ALL active dynamic groups with full `s4_rl_p3` role semantics."""
         B, G, N = self.B, self.G, self.N
         dev = self.device
@@ -491,15 +760,30 @@ class HybridTacticEngine:
         z_all = raw[..., I["z"]].float()                                               # [B, N]
         xr = x_all[self.tac.bi]                                                        # [R, N]
         zr = z_all[self.tac.bi]                                                        # [R, N]
-        if N > 0:
+        if N > 0 and not self.is_v2:
             d_to_c = torch.sqrt((xr - self.tac.cx[:, None]) ** 2 + (zr - self.tac.cz[:, None]) ** 2)
             d_masked = torch.where(en_vis_r, d_to_c, torch.full_like(d_to_c, float("inf")))
-            seed_e = d_masked.argmin(dim=1)                                            # [R]
-            sx_e = xr.gather(1, seed_e[:, None])                                       # [R, 1]
-            sz_e = zr.gather(1, seed_e[:, None])                                       # [R, 1]
-            d_from_s = torch.sqrt((xr - sx_e) ** 2 + (zr - sz_e) ** 2)                 # [R, N]
+            seed_e = d_masked.argmin(dim=1)
+            sx_e = xr.gather(1, seed_e[:, None])
+            sz_e = zr.gather(1, seed_e[:, None])
+            d_from_s = torch.sqrt((xr - sx_e) ** 2 + (zr - sz_e) ** 2)
             refreshed = en_vis_r & (d_from_s <= 140.0)
             self.tac.target[:] = torch.where(no_live_tgt[:, None], refreshed, self.tac.target)
+        elif N > 0 and bool(no_live_tgt.any()):
+            nl_idx = no_live_tgt.nonzero(as_tuple=False).view(-1)
+            d_to_c = torch.sqrt((xr[nl_idx] - self.tac.cx[nl_idx, None]) ** 2 + (zr[nl_idx] - self.tac.cz[nl_idx, None]) ** 2)
+            d_masked = torch.where(en_vis_r[nl_idx], d_to_c, torch.full_like(d_to_c, float("inf")))
+            seed_e = d_masked.argmin(dim=1)
+            near_nl = ZN.Tiles.of(self.tac.parcel(nl_idx)).near_size()
+            refreshed_nl = _compact_grow_target(
+                raw, self.tac.bi[nl_idx], seed_e, en_vis_r[nl_idx],
+                self.tac.cx[nl_idx], self.tac.cz[nl_idx], near_nl,
+                heading=self.tac.heading[nl_idx],
+            )
+            n_empty_ref = int((~refreshed_nl.any(dim=1)).sum().item())
+            if n_empty_ref > 0:
+                self.empty_refresh_count = int(getattr(self, "empty_refresh_count", 0)) + n_empty_ref
+            self.tac.target[nl_idx] = refreshed_nl
 
         # 4. Compute full-army physical shooter legality (`legal_ranged` + cached calm LOS hysteresis + calm unlock)
         u_leg = None
@@ -540,6 +824,7 @@ class HybridTacticEngine:
         mel_sk_saved: Optional[torch.Tensor] = None
         mel_tgt_saved: Optional[torch.Tensor] = None
         mel_side_saved: Optional[torch.Tensor] = None
+        mel_ap_saved: Optional[torch.Tensor] = None
         mel_born_saved: Optional[torch.Tensor] = None
         if self.screen_open and N > 0:
             melee_u = raw[..., I["m"]] > 0
@@ -564,14 +849,48 @@ class HybridTacticEngine:
             mel_sk_saved = self.tac.skill.clone()
             mel_tgt_saved = self.tac.tgt.clone()
             mel_side_saved = self.tac.side.clone()
+            if self.is_v2:
+                mel_ap_saved = self.tac.approach.clone()
             mel_born_saved = self.tac.born.clone()
             self.tac.tgt[:] = torch.where(cand_rm, torch.full_like(self.tac.tgt, -1), self.tac.tgt)
             self.tac.skill[:] = torch.where(cand_rm, torch.full_like(self.tac.skill, SC.HOLD), self.tac.skill)
 
-        # 5. Track active reposition count BEFORE tick so we can arbitrate <= 1 shield advance per battle
-        rep_before = (self.tac.reposition_on & self.tac.mine & (~pure_ranged)[:, None]).clone()
+        # O1 + T3 counts the entire mixed row. V2 exempts individual shooters.
+        rep_mask = (~pure_ranged)[:, None]
+        if self.is_v2:
+            rep_mask = rep_mask & ~sh_r
+        rep_before = (self.tac.reposition_on & self.tac.mine & rep_mask).clone()
 
         # 6. Tick ALL active groups via `Tacticians._tick_player` (pure melee, pure ranged, lord, and mixed!)
+        uh_pos = self.unit_height
+        if uh_pos is None and sim is not None and hasattr(sim, "u") and "height" in sim.u:
+            uh_pos = sim.u["height"]
+        if self._is_tactic_v4 and (self.tactic_rel_backbone is not None or self.rel_backbone is not None):
+            rel_out = self.compute_backbone(
+                raw, card, axes, bounds, now=float(now), ox=ox, oz=oz, hist5=hist5, sim=sim,
+            )
+            if rel_out is not None and "edge" in rel_out:
+                self.tac._rel_h = rel_out["h"]
+                self.tac._rel_edge = rel_out["edge"]
+                self.tac._card75 = self.card75
+                self.tac._unit_h = uh_pos
+                self.tac._veg_m = self.veg_m
+                self.tac._rel_raw = raw
+            else:
+                self.tac._rel_h = None
+                self.tac._rel_edge = None
+                self.tac._card75 = None
+                self.tac._unit_h = None
+                self.tac._veg_m = None
+                self.tac._rel_raw = None
+        else:
+            self.tac._rel_h = None
+            self.tac._rel_edge = None
+            self.tac._card75 = None
+            self.tac._unit_h = None
+            self.tac._veg_m = None
+            self.tac._rel_raw = None
+
         if (self.ctx_open and saved_sh) or (cand_rm is not None):
             ptgt = torch.full_like(self.tac.tgt, -1)
             page = torch.zeros_like(self.tac.born)
@@ -617,10 +936,17 @@ class HybridTacticEngine:
             self.tac._hybrid_hold_leash_m = None
             self.tac._ctx_prev_tgt = None
             self.tac._ctx_prev_age = None
+            self.tac._rel_h = None
+            self.tac._rel_edge = None
+            self.tac._card75 = None
+            self.tac._unit_h = None
+            self.tac._veg_m = None
+            self.tac._rel_raw = None
 
-        # 7. Cross-group arbitration: cap newly triggered non-ranged MOVE_FRAME (W3C shield advance) at <= 1 per battle!
+        # 7. Cross-group arbitration: cap newly triggered shield-advance (`ADVANCE_SHIELD`, non-ranged) at <= 1 per battle,
+        #    NEVER dropping shooter `FLANK_LEFT/RIGHT` or `RETREAT_SAFE`!
         if self.pos_open:
-            rep_after = self.tac.reposition_on & self.tac.mine & (~pure_ranged)[:, None]
+            rep_after = self.tac.reposition_on & self.tac.mine & rep_mask
             new_shd_flat = (rep_after & ~rep_before).view(B, G * N)
             drop_shd = (new_shd_flat & (new_shd_flat.long().cumsum(dim=1) > 1)).view(B * G, N)
             if bool(drop_shd.any()):
@@ -637,7 +963,7 @@ class HybridTacticEngine:
             self.tac.skill[:] = torch.where(bad_mixed, torch.full_like(self.tac.skill, SC.HOLD), self.tac.skill)
             self.tac.tgt[:] = torch.where(bad_mixed, torch.full_like(self.tac.tgt, -1), self.tac.tgt)
 
-        # 9. Restore previous legal target if calm re-evaluation returned HOLD (100% vectorized, zero syncs!)
+        # 9. Restore previous legal target if calm re-evaluation kept (`ACT_KEEP` in T4, or HOLD in legacy T3)
         if u_leg is not None and saved_sh and N > 0:
             u3 = saved_sh["unlock_3d"]                                                 # [B, G, N]
             sh_tgt = saved_sh["tgt"]                                                   # [B, N]
@@ -652,6 +978,11 @@ class HybridTacticEngine:
                 & (self.tac.tgt.view(B, G, N) < 0)
                 & u_leg_sv[:, None, :]
             )
+            if self._is_tactic_v4:
+                from net.tactic import net_v4 as _TV4
+                t4_act_3d = getattr(self.tac, "last_t4_action", torch.full_like(self.tac.tgt, -1)).view(B, G, N)
+                did_rep_3d = getattr(self.tac, "did_reposition", torch.zeros_like(self.tac.mine)).view(B, G, N)
+                rest_sh_3d = rest_sh_3d & (~did_rep_3d) & ((t4_act_3d == _TV4.ACT_KEEP) | (t4_act_3d < 0))
             sk_v = self.tac.skill.view(B, G, N)
             tg_v = self.tac.tgt.view(B, G, N)
             sd_v = self.tac.side.view(B, G, N)
@@ -661,14 +992,56 @@ class HybridTacticEngine:
             sd_v[:] = torch.where(rest_sh_3d, sh_sd[:, None, :].to(sd_v.dtype), sd_v)
             bn_v[:] = torch.where(rest_sh_3d, torch.full_like(bn_v, float(now)), bn_v)
 
-        # 9b. Restore previous live target for free melee/lord units if neutral re-evaluation chose HOLD (`tgt < 0`)
+        # 9b. Only V2 rechecks the strikers cap and flank lock on restoration.
         if cand_rm is not None:
             tg_still_vis = en_vis_r.gather(1, mel_tgt_saved.clamp(min=0))
-            rest_mel = cand_rm & (self.tac.tgt < 0) & tg_still_vis
+            want_mel = cand_rm & (self.tac.tgt < 0) & tg_still_vis
+            if self._is_tactic_v4:
+                from net.tactic import net_v4 as _TV4
+                t4_act_r = getattr(self.tac, "last_t4_action", torch.full_like(self.tac.tgt, -1))
+                did_rep_r = getattr(self.tac, "did_reposition", torch.zeros_like(self.tac.mine))
+                want_mel = want_mel & (~did_rep_r) & ((t4_act_r == _TV4.ACT_KEEP) | (t4_act_r < 0))
+            rest_mel = want_mel
+            mel_side_eff = mel_side_saved
+            if self.is_v2 and N > 0 and bool(want_mel.any()):
+                st_cap = int(OR.c_orders()["strikers"])
+                rest_mel = torch.zeros_like(want_mel)
+                mel_ap_eff = mel_ap_saved
+                cur_atk_cnt = torch.zeros((B, N), dtype=torch.long, device=raw.device)
+                flank_held = torch.zeros((B, N, 3), dtype=torch.bool, device=raw.device)
+                atk_now = self.tac.active[:, None] & (self.tac.skill == SC.ATTACK) & (self.tac.tgt >= 0)
+                for r_a, n_a in atk_now.nonzero(as_tuple=False).tolist():
+                    b_a = int(self.tac.bi[r_a].item())
+                    t_a = int(self.tac.tgt[r_a, n_a].item())
+                    if 0 <= t_a < N:
+                        cur_atk_cnt[b_a, t_a] += 1
+                        sd_a = int(self.tac.side[r_a, n_a].item())
+                        ap_a = int(self.tac.approach[r_a, n_a].item())
+                        fl_a = ap_a if ap_a > 0 else sd_a
+                        if 1 <= fl_a <= 2:
+                            flank_held[b_a, t_a, fl_a] = True
+                for r_i, n_i in want_mel.nonzero(as_tuple=False).tolist():
+                    b_i = int(self.tac.bi[r_i].item())
+                    t_i = int(mel_tgt_saved[r_i, n_i].item())
+                    if 0 <= t_i < N and int(cur_atk_cnt[b_i, t_i].item()) < st_cap:
+                        rest_mel[r_i, n_i] = True
+                        cur_atk_cnt[b_i, t_i] += 1
+                        sd_i = int(mel_side_eff[r_i, n_i].item())
+                        ap_i = int(mel_ap_eff[r_i, n_i].item())
+                        fl_i = ap_i if ap_i > 0 else sd_i
+                        if 1 <= fl_i <= 2:
+                            if bool(flank_held[b_i, t_i, fl_i].item()):
+                                if 1 <= ap_i <= 2:
+                                    mel_ap_eff[r_i, n_i] = 0
+                                if 1 <= sd_i <= 2:
+                                    mel_side_eff[r_i, n_i] = 0
+                            else:
+                                flank_held[b_i, t_i, fl_i] = True
+                self.tac.approach[:] = torch.where(rest_mel, mel_ap_eff, self.tac.approach)
             same_mel = cand_rm & (~rest_mel) & (self.tac.tgt == mel_tgt_saved)
             self.tac.skill[:] = torch.where(rest_mel, mel_sk_saved, self.tac.skill)
             self.tac.tgt[:] = torch.where(rest_mel, mel_tgt_saved, self.tac.tgt)
-            self.tac.side[:] = torch.where(rest_mel, mel_side_saved, self.tac.side)
+            self.tac.side[:] = torch.where(rest_mel, mel_side_eff, self.tac.side)
             self.tac.born[:] = torch.where(rest_mel | same_mel, torch.full_like(self.tac.born, float(now)), self.tac.born)
 
     def apply_blast_safety(self, out_orders, raw: torch.Tensor, card: torch.Tensor):

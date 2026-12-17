@@ -1158,7 +1158,7 @@ def clear_shot(u, pw, target, can_shoot, order_target, order_attack, params, wit
             else torch.zeros_like(bad)
         )
         exclude = torch.zeros_like(pw["enemy"]).scatter_(2, target.clamp(min=0)[:, :, None], True) & bad[:, :, None]
-        if bool((can_shoot & bad & is_blast_ff).any()):
+        if "ex_r" in u and "ex_allies" in u:
             gap = geometry.rect_gap(u["x"], u["z"], u["b"], pw["front"], pw["depth"])
             ally_val = (u["men"] > 0) & ~u["gone"] & ~u["r"] & (~u["expendable"] if "expendable" in u else True)
             inf = torch.full_like(gap, float("inf"))
@@ -1169,7 +1169,7 @@ def clear_shot(u, pw, target, can_shoot, order_target, order_attack, params, wit
                 torch.where((u["side"] == 2)[:, :, None], min_s2[:, None, :], inf),
             )
             blast_unsafe = is_blast_ff[:, :, None] & (min_ally_gap <= (u["ex_r"][:, :, None] + 4.0))
-            exclude = exclude | (blast_unsafe & bad[:, :, None])
+            exclude = torch.where((can_shoot & bad & is_blast_ff)[:, :, None], exclude | blast_unsafe, exclude)
         again = choose_target(u, pw, can_shoot & bad, order_target, order_attack, exclude=exclude,
                               per_man=per_man, reach=reach)
         target = torch.where(bad, again, target)

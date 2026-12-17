@@ -532,6 +532,13 @@ class NetPlayer:
         skill = torch.where(att, torch.full_like(v.order["skill"], SC.ATTACK), v.order["skill"])
         tgt = torch.where(att, fx.slot_of_row(k), v.order["tgt"])
         side = torch.where(att, fx.g_side.gather(2, kc[..., None])[..., 0], v.order["side"])
+        exp_hold = o.get("explicit_hold")
+        if exp_hold is not None:
+            eh = exp_hold & ~att
+            skill = torch.where(eh, torch.full_like(skill, SC.HOLD), skill)
+            tgt = torch.where(eh, torch.full_like(tgt, -1), tgt)
+            side = torch.where(eh, torch.full_like(side, -1), side)
+        # Skip legacy fill_default only when TacticNet4 explicitly handles action selection cleanly? No: fill_default with DISABLE_ASSAULT_FILL=True only runs counter/cdl_brace when configured; if exp_hold, keep explicit HOLD unless idle!
         skill = OR.fill_default(fx, skill, tgt, self.idle, self.back, command=v.command, side=side)
         cause = pinned(fx, touch=self.touch) & (fx.mt >= 2)
         cause = torch.where(att, torch.where(cause.gather(1, kc), 1, 3), 0)
@@ -541,6 +548,8 @@ class NetPlayer:
         if "pos_action" in o:
             res["pos_action"] = o["pos_action"]
             res["pos_logits"] = o["pos_logits"]
+        if "action" in o:
+            res["action"] = o["action"]
         if "approach" not in o:
             return res
         ap = torch.where(att, o["approach"], torch.zeros_like(o["approach"]))

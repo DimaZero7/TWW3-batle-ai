@@ -1,15 +1,21 @@
 """The operative's checkpoint without the training (the bridge loads the network through this file).
 
-    restore(path, device) -> (net, critic, ck)   an operative_v1 checkpoint of config groups (another number: ValueError)
+    restore(path, device) -> (net, critic, ck)   operative_v1 or operative_v2 checkpoint
     save(path, net, critic, opt, cfg, updates)
-The forward pass: net.OperativeNet (its input: inputs.build, frame; groups / step / target decode its choices).
+    save_v2_bundle(path, net, critic, opt, ..., rel_backbone=...)
+    restore_bundle(path, device) -> {net, critic, ck, rel_backbone, rel_mix, widen_shooter_lord_targets}
 """
+import hashlib
+import os
+from pathlib import Path
+
 import torch
 
 from net.operative import cfg
 from net.operative import net as NN
 
 KIND = "operative_v1"
+KIND_V2 = "operative_v2"
 
 # Explicitly documented 0-init schema upgrades allowed during restore():
 # - Optional 0-init modules absent in pre-rel checkpoints (zero-filled deterministically).
@@ -24,15 +30,120 @@ ZERO_INIT_EXPANDABLE_KEYS = frozenset(ZERO_INIT_EXPANDABLE_WIDTHS)
 CHAMPION_EXTRA_KEYS = ("rel_backbone", "rel_mix", "widen_shooter_lord_targets", "exported_from")
 
 
+def _ckpt_sha256(path) -> str:
+    h = hashlib.sha256()
+    with open(path, "rb") as f:
+        for chunk in iter(lambda: f.read(1 << 20), b""):
+            h.update(chunk)
+    return h.hexdigest()
+
+
+def _verify_sidecar_if_present(path) -> None:
+    if not isinstance(path, (str, os.PathLike)):
+        return
+    sc = Path(str(path) + ".sha256")
+    if not sc.is_file():
+        return
+    parts = sc.read_text(encoding="utf-8", errors="ignore").strip().split()
+    expected = parts[0].lower() if parts else ""
+    actual = _ckpt_sha256(path).lower()
+    if actual != expected:
+        raise RuntimeError(f"{path}: checkpoint sidecar .sha256 mismatch (expected={expected}, actual={actual})")
+
+
+def _atomic_save_obj(obj, path, write_sha256: bool = True):
+    p = Path(path)
+    tmp = p.with_name(p.name + ".part")
+    with open(tmp, "wb") as f:
+        torch.save(obj, f)
+        f.flush()
+        os.fsync(f.fileno())
+    os.replace(tmp, p)
+    if write_sha256:
+        sha = _ckpt_sha256(p)
+        sc_path = Path(str(p) + ".sha256")
+        sc_tmp = sc_path.with_name(sc_path.name + ".part")
+        sc_tmp.write_text(f"{sha}  {p.name}\n", encoding="utf-8")
+        os.replace(sc_tmp, sc_path)
+
+
+def save_v2_bundle(
+    path,
+    net,
+    critic=None,
+    opt=None,
+    cfg_=None,
+    updates=0,
+    *,
+    rel_backbone=None,
+    widen_shooter_lord_targets: bool = False,
+    write_sha256: bool = True,
+    **extra,
+):
+    """Save an `operative_v2` (`OperativeNet2`) bundle atomically with `rel_backbone` v2 & optional `.sha256` sidecar."""
+    rel_sd = None
+    if rel_backbone is not None:
+        raw_sd = rel_backbone.state_dict() if hasattr(rel_backbone, "state_dict") else dict(rel_backbone)
+        rel_sd = {k: (v.detach().cpu() if torch.is_tensor(v) else v) for k, v in raw_sd.items()}
+    obj = {
+        "kind": KIND_V2,
+        "groups": int(cfg()["groups"]),
+        "d_model": int(getattr(net, "d_model", 128)),
+        "with_v_rem": getattr(net, "v_rem", None) is not None,
+        "net": {k: (v.detach().cpu() if torch.is_tensor(v) else v) for k, v in net.state_dict().items()},
+        "critic": None if critic is None else {k: (v.detach().cpu() if torch.is_tensor(v) else v) for k, v in critic.state_dict().items()},
+        "opt": None if opt is None else opt.state_dict(),
+        "cfg": cfg_ if cfg_ is not None else cfg(),
+        "updates": int(updates),
+        "rel_backbone": rel_sd,
+        "rel_backbone_kind": "rel_v2",
+        "rel_mix": 1.0,
+        "widen_shooter_lord_targets": bool(widen_shooter_lord_targets),
+        **extra,
+    }
+    _atomic_save_obj(obj, path, write_sha256=write_sha256)
+
+
+def _restore_v2(ck, path, device="cpu"):
+    from net.operative.net_v2 import OperativeCriticV2, OperativeNet2
+    G = int(cfg()["groups"])
+    ck_groups = int(ck.get("groups", G))
+    if ck_groups != G:
+        raise ValueError(f"{path}: operative_v2 checkpoint built for groups={ck_groups}, config groups={G}")
+    d_model = int(ck.get("d_model", 128))
+    with_v_rem = bool(ck.get("with_v_rem", True))
+    net = OperativeNet2(d_model=d_model, with_v_rem=with_v_rem).to(device)
+    own_n, sd_n = net.state_dict(), ck.get("net") or {}
+    miss_n = sorted(k for k in own_n if k not in sd_n)
+    unexp_n = sorted(k for k in sd_n if k not in own_n)
+    shape_n = [(k, tuple(sd_n[k].shape), tuple(own_n[k].shape)) for k in own_n if k in sd_n and sd_n[k].shape != own_n[k].shape]
+    if miss_n or unexp_n or shape_n:
+        raise RuntimeError(f"{path}: incompatible operative_v2 net (missing={miss_n}, unexpected={unexp_n}, shape={shape_n})")
+    net.load_state_dict(sd_n, strict=True)
+
+    critic = None
+    if isinstance(ck.get("critic"), dict) and ck["critic"]:
+        critic = OperativeCriticV2(d_model=d_model).to(device)
+        critic.load_state_dict(ck["critic"], strict=True)
+    ck["padded"] = False
+    ck["padded_keys"] = []
+    if isinstance(path, (str, os.PathLike)):
+        ck["ckpt_sha256"] = _ckpt_sha256(path)
+    return net, critic, ck
+
+
 def save(path, net, critic, opt, cfg_, updates):
     torch.save({"kind": KIND, "net": net.state_dict(), "critic": critic.state_dict(), "opt": opt.state_dict(),
                 "cfg": cfg_, "updates": updates}, path)
 
 
 def restore(path, device="cpu"):
+    _verify_sidecar_if_present(path)
     ck = torch.load(path, map_location=device, weights_only=False)
+    if ck.get("kind") == KIND_V2:
+        return _restore_v2(ck, path, device)
     if ck.get("kind") != KIND:
-        raise ValueError(f"not a {KIND} checkpoint: {path}")
+        raise ValueError(f"not a {KIND} or {KIND_V2} checkpoint: {path}")
     net, critic = NN.OperativeNet().to(device), NN.OperativeCritic().to(device)
     G = int(cfg()["groups"])
     have = tuple(ck["net"]["enc.number"].shape)
@@ -104,30 +215,42 @@ def restore(path, device="cpu"):
 
 
 def extract_runtime_extras(ck, device="cpu"):
-    """Extract `(rel_backbone, rel_mix, widen_shooter_lord_targets)` from a loaded operative_v1 checkpoint.
-
-    Shared 1:1 by WH3 bridge (`bridge/companion/loop.py`) and all hybrid trainers:
-      - `rel_backbone`: `RelEntityBackbone` on `device` in `.eval()` (strict=True, frozen) when present and non-empty, else `None`.
-      - `rel_mix`: `float(ck.get("rel_mix") or 0.0)`.
-      - `widen_shooter_lord_targets`: `bool(ck["widen_shooter_lord_targets"])` when explicitly set, else `True`.
-    """
+    """Extract `(rel_backbone, rel_mix, widen_shooter_lord_targets)` from an operative_v1 or operative_v2 checkpoint."""
     rel_bb = None
     rel_sd = ck.get("rel_backbone") if isinstance(ck, dict) else None
+    is_v2 = isinstance(ck, dict) and (ck.get("kind") == KIND_V2 or ck.get("rel_backbone_kind") == "rel_v2")
     if isinstance(rel_sd, dict) and len(rel_sd) > 0:
-        from net.common import rel_backbone as RB
-        rel_bb = RB.RelEntityBackbone().to(device)
+        if is_v2:
+            from net.common import rel_backbone_v2 as RB2
+            from net.common import vision_v2 as V2
+            d_node = int(rel_sd["node_in.0.weight"].shape[1]) if "node_in.0.weight" in rel_sd else V2.NODE_V2_DIM
+            if d_node not in (V2.NODE_V2_DIM, V2.NODE_V2_DIM_BASE):
+                raise RuntimeError(f"Incompatible V2 backbone node dim={d_node}")
+            inc_thr = (d_node == V2.NODE_V2_DIM)
+            d_model = int(ck.get("d_model", 128))
+            d_edge = int(rel_sd["edge_in.weight"].shape[1]) if "edge_in.weight" in rel_sd else V2.EDGE_V2_DIM
+            if d_edge != V2.EDGE_V2_DIM:
+                raise RuntimeError(f"Incompatible V2 backbone edge dim={d_edge} (expected {V2.EDGE_V2_DIM})")
+            rel_bb = RB2.RelEntityBackboneV2(
+                d_node=d_node, d_edge=d_edge, d_model=d_model, include_threat=inc_thr,
+            ).to(device)
+        else:
+            from net.common import rel_backbone as RB
+            rel_bb = RB.RelEntityBackbone().to(device)
         rel_bb.load_state_dict(rel_sd, strict=True)
         rel_bb.eval()
         for p in rel_bb.parameters():
             p.requires_grad_(False)
-    rel_mix = float(ck.get("rel_mix") or 0.0) if isinstance(ck, dict) else 0.0
+    elif is_v2:
+        raise RuntimeError("operative_v2 checkpoint missing required rel_backbone v2 weights")
+    rel_mix = 1.0 if is_v2 else (float(ck.get("rel_mix") or 0.0) if isinstance(ck, dict) else 0.0)
     widen_val = ck.get("widen_shooter_lord_targets", None) if isinstance(ck, dict) else None
-    widen_sh = True if widen_val is None else bool(widen_val)
+    widen_sh = (not is_v2) if widen_val is None else bool(widen_val)
     return rel_bb, rel_mix, widen_sh
 
 
 def restore_bundle(path, device="cpu"):
-    """Unified operative_v1 loader returning `{net, critic, ck, rel_backbone, rel_mix, widen_shooter_lord_targets}`."""
+    """Unified operative_v1 / operative_v2 loader returning `{net, critic, ck, rel_backbone, rel_mix, widen_shooter_lord_targets}`."""
     net, critic, ck = restore(path, device)
     rel_bb, rel_mix, widen_sh = extract_runtime_extras(ck, device=device)
     return {
@@ -138,6 +261,9 @@ def restore_bundle(path, device="cpu"):
         "rel_mix": rel_mix,
         "widen_shooter_lord_targets": widen_sh,
     }
+
+
+restore_v2_bundle = restore_bundle
 
 
 KIND_O1 = "operative_o1_v1"           # (heads.OpNet1: drill O0-1's network, tmp/engine/design_merged.md 5)

@@ -288,9 +288,9 @@ def choose(enc, inp, ctx, heads, act=None, greedy=False, labels=None,
 
     def score(name, lg, x, use, q=None, hard=None, group_id=-1):
         nonlocal lp, n_choices, masked_given
-        l, e = _lp_ent(lg, x)
         in_rng = (x >= 0) & (x < lg.shape[-1])
         x_safe = x.clamp(0, lg.shape[-1] - 1)
+        l, e = _lp_ent(lg, x_safe)
         chosen_lg = lg.gather(1, x_safe[:, None])[:, 0]
         chosen_ok = in_rng & torch.isfinite(chosen_lg) & (chosen_lg > (NEG * 0.5))
         masked_given = masked_given | (use.bool() & (~chosen_ok | ~torch.isfinite(l)))
@@ -346,38 +346,77 @@ def choose(enc, inp, ctx, heads, act=None, greedy=False, labels=None,
         # MOVE costs 1, REFORM costs 2; once exhausted, MOVE/REFORM are masked to NEG and forced KEEP contributes 0.0 to lp!
         first_b = (~on.any(dim=1)) | (~(on & (old.age > 0.5)).any(dim=1))  # [B] true on t=0 even after strategist_to_groups!
         used_ch = torch.zeros(B, dtype=torch.long, device=dev)
-        order = list(range(G)) if g_order is None else [int(x) for x in g_order]
         k = torch.full((B, G), GR.REFORM, dtype=torch.long, device=dev)
-        on_any = on.any(0).tolist()
-        for g in order:
-            if not on_any[g]:
-                continue
-            act_g = on[:, g]
-            can_move = first_b | (used_ch < int(max_changes))
-            can_ref = first_b | (used_ch + 2 <= int(max_changes))
-            if force_keep is not None:
-                fk_g = force_keep[:, g]
-                can_move = can_move & ~fk_g
-                can_ref = can_ref & ~fk_g
-            lk_g = lk[:, g].clone()
-            lk_g[:, GR.MOVE] = torch.where(can_move, lk_g[:, GR.MOVE], torch.full_like(lk_g[:, GR.MOVE], NEG))
-            lk_g[:, GR.REFORM] = torch.where(can_ref, lk_g[:, GR.REFORM], torch.full_like(lk_g[:, GR.REFORM], NEG))
-            given_g = None
-            if A["keep"] is not None:
-                given_g = A["keep"][:, g]
-                if strict_given:
-                    masked_given = masked_given | (act_g & (~can_move) & (given_g != GR.KEEP))
-                else:
-                    given_g = torch.where(~can_move, torch.zeros_like(given_g), given_g)
-                    given_g = torch.where(~can_ref & (given_g == GR.REFORM), torch.zeros_like(given_g), given_g)
-            kg = _pick(lk_g, given_g, greedy, strict=strict_given)
-            kg = torch.where(act_g, kg, torch.full_like(kg, GR.REFORM))
-            k[:, g] = kg
-            use_g = act_g & can_move
-            score("keep", lk_g, kg, use_g, hard=None if labels is None else labels["keep"][:, g], group_id=g)
-            cost_g = torch.where(use_g & (kg == GR.MOVE), torch.ones_like(used_ch),
-                                 torch.where(use_g & (kg == GR.REFORM), torch.full_like(used_ch, 2), torch.zeros_like(used_ch)))
-            used_ch = used_ch + cost_g
+        is_2d_order = (
+            torch.is_tensor(g_order) and g_order.ndim == 2
+        ) or (
+            isinstance(g_order, (list, tuple)) and len(g_order) > 0 and isinstance(g_order[0], (list, tuple))
+        )
+        if is_2d_order:
+            ord_t = torch.as_tensor(g_order, dtype=torch.long, device=dev)
+            b_ar = torch.arange(B, device=dev)
+            for step_s in range(int(ord_t.shape[1])):
+                gs = ord_t[:, step_s]
+                act_g = on[b_ar, gs]
+                if not bool(act_g.any()):
+                    continue
+                can_move = first_b | (used_ch < int(max_changes))
+                can_ref = first_b | (used_ch + 2 <= int(max_changes))
+                if force_keep is not None:
+                    fk_g = force_keep[b_ar, gs]
+                    can_move = can_move & ~fk_g
+                    can_ref = can_ref & ~fk_g
+                lk_g = lk[b_ar, gs].clone()
+                lk_g[:, GR.MOVE] = torch.where(can_move, lk_g[:, GR.MOVE], torch.full_like(lk_g[:, GR.MOVE], NEG))
+                lk_g[:, GR.REFORM] = torch.where(can_ref, lk_g[:, GR.REFORM], torch.full_like(lk_g[:, GR.REFORM], NEG))
+                given_g = None
+                if A["keep"] is not None:
+                    given_g = A["keep"][b_ar, gs]
+                    if strict_given:
+                        masked_given = masked_given | (act_g & (~can_move) & (given_g != GR.KEEP))
+                    else:
+                        given_g = torch.where(~can_move, torch.zeros_like(given_g), given_g)
+                        given_g = torch.where(~can_ref & (given_g == GR.REFORM), torch.zeros_like(given_g), given_g)
+                kg = _pick(lk_g, given_g, greedy, strict=strict_given)
+                kg = torch.where(act_g, kg, torch.full_like(kg, GR.REFORM))
+                k[b_ar, gs] = kg
+                use_g = act_g & can_move
+                score("keep", lk_g, kg, use_g, hard=None if labels is None else labels["keep"][b_ar, gs], group_id=step_s)
+                cost_g = torch.where(use_g & (kg == GR.MOVE), torch.ones_like(used_ch),
+                                     torch.where(use_g & (kg == GR.REFORM), torch.full_like(used_ch, 2), torch.zeros_like(used_ch)))
+                used_ch = used_ch + cost_g
+        else:
+            order = list(range(G)) if g_order is None else [int(x) for x in g_order]
+            on_any = on.any(0).tolist()
+            for g in order:
+                if not on_any[g]:
+                    continue
+                act_g = on[:, g]
+                can_move = first_b | (used_ch < int(max_changes))
+                can_ref = first_b | (used_ch + 2 <= int(max_changes))
+                if force_keep is not None:
+                    fk_g = force_keep[:, g]
+                    can_move = can_move & ~fk_g
+                    can_ref = can_ref & ~fk_g
+                lk_g = lk[:, g].clone()
+                lk_g[:, GR.MOVE] = torch.where(can_move, lk_g[:, GR.MOVE], torch.full_like(lk_g[:, GR.MOVE], NEG))
+                lk_g[:, GR.REFORM] = torch.where(can_ref, lk_g[:, GR.REFORM], torch.full_like(lk_g[:, GR.REFORM], NEG))
+                given_g = None
+                if A["keep"] is not None:
+                    given_g = A["keep"][:, g]
+                    if strict_given:
+                        masked_given = masked_given | (act_g & (~can_move) & (given_g != GR.KEEP))
+                    else:
+                        given_g = torch.where(~can_move, torch.zeros_like(given_g), given_g)
+                        given_g = torch.where(~can_ref & (given_g == GR.REFORM), torch.zeros_like(given_g), given_g)
+                kg = _pick(lk_g, given_g, greedy, strict=strict_given)
+                kg = torch.where(act_g, kg, torch.full_like(kg, GR.REFORM))
+                k[:, g] = kg
+                use_g = act_g & can_move
+                score("keep", lk_g, kg, use_g, hard=None if labels is None else labels["keep"][:, g], group_id=g)
+                cost_g = torch.where(use_g & (kg == GR.MOVE), torch.ones_like(used_ch),
+                                     torch.where(use_g & (kg == GR.REFORM), torch.full_like(used_ch, 2), torch.zeros_like(used_ch)))
+                used_ch = used_ch + cost_g
     out["keep"] = k
     # 2. the members: free units in slot order, pointing at the open groups
     rg = ctx.row_group

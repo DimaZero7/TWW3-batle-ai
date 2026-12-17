@@ -242,12 +242,13 @@ def load_chain(op="formula", tactic="formula", unit=None, greedy=False, plans=No
     if tactic != "formula":
         path = scfg()["tactic_ckpt"] if tactic == "net" else tactic
         tac_net, _, ck = TC.restore(str(_path(path)), device)
-        if ck.get("kind") in (TC.KIND2, TC.KIND3):
-            # the chain 'tactic_v2 / tactic_v3' (bridge/companion/tactic_chain.py): the trained tactic level, the unit's
-            # script, and an optional O0-1/O0-2/O0-3 trained operative network (--chain-op <o1/o2/o3 ckpt>)
+        if ck.get("kind") in (TC.KIND2, TC.KIND3, TC.KIND4):
+            # tactic_v2 / tactic_v3 / tactic_v4 checkpoints run with unit scripts (and HybridChain with operative_v1/v2)
             from bridge.companion.tactic_chain import TacticChain
             if unit is not None:
-                raise ValueError("a tactic_v2 / tactic_v3 checkpoint runs with the unit script (no --chain-unit)")
+                raise ValueError(f"a {ck.get('kind')} checkpoint runs with the unit script (no --chain-unit)")
+            if ck.get("kind") == TC.KIND4 and op == "formula":
+                raise ValueError("tactic_v4 cannot use --chain-op formula. Specify an operative_v1 or operative_v2 checkpoint.")
             op_net, op_kind, op_desc = None, None, "no operative"
             if op != "formula":
                 import torch
@@ -259,20 +260,57 @@ def load_chain(op="formula", tactic="formula", unit=None, greedy=False, plans=No
                 op_full = str(_path(op_path))
                 op_ck = torch.load(op_full, map_location=device, weights_only=False)
                 op_kind = op_ck.get("kind")
-                if op_kind == OC.KIND:
+                if op_kind in (OC.KIND, OC.KIND_V2):
                     from bridge.companion.hybrid_chain import HybridChain
                     op_bun = OC.restore_bundle(op_full, device)
                     op_net = op_bun["net"].eval()
                     tac_net.eval()
                     rel_bb = op_bun["rel_backbone"]
+                    tac_bb2 = None
+                    if ck.get("kind") == TC.KIND4:
+                        from net.common import rel_backbone_v2 as RB2
+                        from net.common import vision_v2 as V2
+                        if isinstance(rel_bb, RB2.RelEntityBackboneV2):
+                            tac_bb2 = rel_bb
+                            tac_sd_b = getattr(tac_net, "_bundled_rel_backbone", None)
+                            if isinstance(tac_sd_b, dict):
+                                op_sd_b = tac_bb2.state_dict()
+                                for k_bb, v_bb in op_sd_b.items():
+                                    if k_bb not in tac_sd_b or tuple(v_bb.shape) != tuple(tac_sd_b[k_bb].shape) or not torch.allclose(v_bb.float(), tac_sd_b[k_bb].to(device=v_bb.device).float(), atol=1e-4, rtol=1e-4):
+                                        raise RuntimeError(f"Mismatched RelEntityBackboneV2 weights between O2 and T4 on key={k_bb!r}")
+                        elif isinstance(getattr(tac_net, "_bundled_rel_backbone", None), dict):
+                            rel_sd = tac_net._bundled_rel_backbone
+                            d_node = int(rel_sd["node_in.0.weight"].shape[1]) if "node_in.0.weight" in rel_sd else V2.NODE_V2_DIM
+                            if d_node not in (V2.NODE_V2_DIM, V2.NODE_V2_DIM_BASE):
+                                raise RuntimeError(f"Incompatible tactic_v4 bundled backbone d_node={d_node}")
+                            tac_bb2 = RB2.RelEntityBackboneV2(
+                                d_node=d_node,
+                                d_model=int(getattr(tac_net, "d_model", 128)),
+                                d_edge=int(getattr(tac_net, "d_edge", V2.EDGE_V2_DIM)),
+                                include_threat=(d_node == V2.NODE_V2_DIM),
+                            ).to(device)
+                            tac_bb2.load_state_dict(rel_sd, strict=True)
+                            tac_bb2.eval()
+                            for p_bb in tac_bb2.parameters():
+                                p_bb.requires_grad_(False)
+                            if rel_bb is None:
+                                rel_bb = tac_bb2
+                        elif op_kind == OC.KIND_V2:
+                            raise RuntimeError("O2 + T4 chain requires RelEntityBackboneV2")
+                        if op_kind == OC.KIND_V2 and isinstance(tac_bb2, RB2.RelEntityBackboneV2) and int(tac_bb2.d_model) != int(getattr(op_net, "d_model", 128)):
+                            raise RuntimeError("Incompatible d_model between OperativeNet2 and RelEntityBackboneV2")
                     rel_mix = op_bun["rel_mix"]
                     widen_sh = op_bun["widen_shooter_lord_targets"]
+                    overrides = op_bun["ck"] if op_kind == OC.KIND_V2 else {}
+                    tag = "hybrid_v2" if (op_kind == OC.KIND_V2 or ck.get("kind") == TC.KIND4) else "hybrid_v1"
                     return HybridChain(
                         op_net, tac_net, op_greedy=greedy, tac_greedy=True,
                         plans=plans, task=task, device=device,
-                        rel_backbone=rel_bb, rel_mix=rel_mix,
+                        rel_backbone=rel_bb, tactic_rel_backbone=tac_bb2, rel_mix=rel_mix,
                         widen_shooter_lord_targets=widen_sh,
-                    ), f"hybrid_v1: operative {op_kind} ({op_path}, rel={rel_bb is not None}, widen={widen_sh}, greedy={greedy}, task={task}), tactic {path}, unit script"
+                        wave1_retreat_safe=overrides.get("wave1_retreat_safe"),
+                        disable_assault_fill=overrides.get("disable_assault_fill"),
+                    ), f"{tag}: operative {op_kind} ({op_path}, rel={rel_bb is not None}, widen={widen_sh}, greedy={greedy}, task={task}), tactic {path}, unit script"
                 if op_kind == O1B.KIND_O1_BRANCH:
                     op_net, _ = O1B.restore_o1_branch(op_full, device)
                 elif op_kind == O4.KIND_O4:

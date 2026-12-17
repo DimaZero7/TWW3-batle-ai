@@ -44,7 +44,9 @@ def centre(raw, sel):
     I = TR.I
     w = sel.float()
     k = w.sum(1)
-    return (raw[..., I["x"]] * w).sum(1) / k.clamp(min=1), (raw[..., I["z"]] * w).sum(1) / k.clamp(min=1), k > 0
+    xs = torch.where(sel, torch.nan_to_num(raw[..., I["x"]].float(), nan=0.0, posinf=0.0, neginf=0.0), torch.zeros((), dtype=torch.float32, device=raw.device))
+    zs = torch.where(sel, torch.nan_to_num(raw[..., I["z"]].float(), nan=0.0, posinf=0.0, neginf=0.0), torch.zeros((), dtype=torch.float32, device=raw.device))
+    return xs.sum(1) / k.clamp(min=1), zs.sum(1) / k.clamp(min=1), k > 0
 
 
 def sides(raw, side):

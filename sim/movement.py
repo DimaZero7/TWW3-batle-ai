@@ -114,8 +114,8 @@ def clamp_to_map(u, bounds):
     |x| or |z| = bounds of the MAP's coordinates (the game's routers run on past the field: Crossroads' field reaches
     768 m, its routers left at 1020); a flat battle: the square +-bounds of its own frame, as before."""
     from sim import terrain
-    on_map = "tpx" in u and "terr" in u and bool((u["terr"][:, 0] >= 0).any())
-    if not on_map:
+    has_place = ("tpx" in u) and ("terr" in u)
+    if not has_place:
         out = (u["x"].abs() > bounds) | (u["z"].abs() > bounds)
         leave = out & u["r"]
         u["gone"] = u["gone"] | leave

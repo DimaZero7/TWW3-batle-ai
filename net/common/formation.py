@@ -37,6 +37,7 @@ MELEE_GAP_M = 6.0
 SHOOTER_GAP_M = 6.0
 SHOOTER_MIN_STEP_M = 36.0
 ANCHOR_CLEARANCE_M = 10.0
+BOX_GAP_M = 2.0
 
 
 def unit_passport_attrs(key: str, passports: Mapping[str, Any]) -> Dict[str, Any]:
@@ -382,6 +383,13 @@ def _fit_row_within_span(
     return [x - mid for x in out]
 
 
+def projected_half_sizes(front: float, depth: float, db: float) -> Tuple[float, float]:
+    """Half spans across and along the layout axes, for a relative bearing in degrees."""
+    angle = math.radians(db)
+    c, s = abs(math.cos(angle)), abs(math.sin(angle))
+    return 0.5 * (front * c + depth * s), 0.5 * (front * s + depth * c)
+
+
 def _resolve_overlaps_local(
     items: List[Dict[str, Any]],
     max_half_s: float,
@@ -389,42 +397,41 @@ def _resolve_overlaps_local(
     lat_gap_m: float = 4.5,
     min_center_dist_m: float = 10.0,
 ) -> None:
-    """Fast pairwise local (s, f) overlap guard ensuring ZERO unit box overlaps (DP.errors == 0)
-    and pairwise center separation >= `min_center_dist_m` (10 m)."""
-    def _pair_depth_clear(a: Mapping[str, Any], b: Mapping[str, Any]) -> float:
-        dba = abs(float(a.get("db", 0.0)))
-        dbb = abs(float(b.get("db", 0.0)))
-        extra = 0.0
-        if dba > 1e-3:
-            extra += 0.5 * float(a["w"]) * math.sin(math.radians(dba))
-        if dbb > 1e-3:
-            extra += 0.5 * float(b["w"]) * math.sin(math.radians(dbb))
-        return depth_clear_m + extra
+    """Resolve local overlaps using measured front/depth when available. Keep ordered w for output."""
+    spans = []
+    for it in items:
+        db = float(it.get("db", 0.0))
+        if "depth" in it:
+            spans.append(projected_half_sizes(float(it.get("front", it["w"])), float(it["depth"]), db))
+        else:
+            # Layout templates without a simulator state supply a nominal centre spacing.
+            hw = 0.5 * float(it["w"])
+            spans.append((hw, 0.5 * depth_clear_m + hw * abs(math.sin(math.radians(db)))))
 
-    def _collides_other(idx_t: int, s_c: float, f_c: float, w_t: float) -> bool:
-        t_it = items[idx_t]
-        for k, c in enumerate(items):
-            if k == idx_t:
-                continue
-            df_c = abs(f_c - c["f"])
-            ds_c = abs(s_c - c["s"])
-            need_c = max(0.5 * (w_t + c["w"]) + lat_gap_m, min_center_dist_m)
-            d_clr = _pair_depth_clear(t_it, c)
-            if (df_c < d_clr and ds_c < need_c) or (math.hypot(ds_c, df_c) < min_center_dist_m):
-                return True
-        return False
+    def _pair_depth_clear(i: int, j: int) -> float:
+        gap = BOX_GAP_M if "depth" in items[i] or "depth" in items[j] else 0.0
+        return spans[i][1] + spans[j][1] + gap
+
+    def _pair_side_clear(i: int, j: int) -> float:
+        return max(spans[i][0] + spans[j][0] + lat_gap_m, min_center_dist_m)
+
+    def _collides(i: int, j: int, s: float, f: float) -> bool:
+        ds, df = abs(s - items[j]["s"]), abs(f - items[j]["f"])
+        # A centre computed at exactly the clearance boundary can round just inside it.
+        return ((df + 1e-6 < _pair_depth_clear(i, j) and ds + 1e-6 < _pair_side_clear(i, j))
+                or math.hypot(ds, df) + 1e-6 < min_center_dist_m)
+
+    def _collides_other(i: int, s: float, f: float) -> bool:
+        return any(_collides(i, k, s, f) for k in range(len(items)) if k != i)
 
     for _ in range(16):
         moved = False
         for i in range(len(items)):
             for j in range(i + 1, len(items)):
                 a, b = items[i], items[j]
-                df = abs(a["f"] - b["f"])
-                ds = abs(a["s"] - b["s"])
-                need_s = max(0.5 * (a["w"] + b["w"]) + lat_gap_m, min_center_dist_m)
-                d_clr = _pair_depth_clear(a, b)
-                too_close = (df < d_clr and ds < need_s) or (math.hypot(ds, df) < min_center_dist_m)
-                if too_close:
+                if _collides(i, j, a["s"], a["f"]):
+                    need_s = _pair_side_clear(i, j)
+                    d_clr = _pair_depth_clear(i, j)
                     pa, pb = a.get("prio", 2), b.get("prio", 2)
                     t_idx = j if pb >= pa else i
                     target = items[t_idx]
@@ -432,12 +439,13 @@ def _resolve_overlaps_local(
                     sgn = 1.0 if target["s"] >= other["s"] else -1.0
                     c1 = other["s"] + sgn * need_s
                     c2 = other["s"] - sgn * need_s
-                    if abs(c1) + 0.5 * target["w"] <= max_half_s and not _collides_other(t_idx, c1, target["f"], target["w"]):
+                    hs = spans[t_idx][0]
+                    if abs(c1) + hs <= max_half_s and not _collides_other(t_idx, c1, target["f"]):
                         target["s"] = c1
-                    elif abs(c2) + 0.5 * target["w"] <= max_half_s and not _collides_other(t_idx, c2, target["f"], target["w"]):
+                    elif abs(c2) + hs <= max_half_s and not _collides_other(t_idx, c2, target["f"]):
                         target["s"] = c2
                     else:
-                        target["f"] = min(a["f"], b["f"]) - max(d_clr, min_center_dist_m)
+                        target["f"] = other["f"] - max(d_clr, min_center_dist_m)
                     moved = True
         if not moved:
             break
