@@ -229,9 +229,30 @@ def audit(
     n_orphans = sum(len(v) for v in orphans.values())
     n_dead_in_mine = sum(len(v) for v in dead_in_mine.values())
     total_defects = n_err_rows + n_orphans
+    _drift_prefixes = (
+        "target not connected",
+        "target not compact:",
+        "the zone farther than half the window from the group",
+    )
+    n_structural_rows = 0
+    n_keep_drift_rows = 0
+    keep_drift_rows = []
+    for r, e in enumerate(errs):
+        if not e:
+            continue
+        if (not is_t0) and (r not in dead_in_mine) and all(msg.startswith(_drift_prefixes) for msg in e):
+            n_keep_drift_rows += 1
+            keep_drift_rows.append(int(r))
+        else:
+            n_structural_rows += 1
+    n_structural_errors = n_structural_rows + n_orphans + n_dead_in_mine + len(widen_errors)
     return {
         "ok": total_defects == 0 and n_dead_in_mine == 0 and len(widen_errors) == 0,
         "total_defects": total_defects,
+        "n_structural_errors": n_structural_errors,
+        "n_structural_rows": n_structural_rows,
+        "n_keep_drift_rows": n_keep_drift_rows,
+        "keep_drift_rows": keep_drift_rows,
         "n_parcels": R,
         "parcel_errors": errs,
         "n_parcel_error_rows": n_err_rows,

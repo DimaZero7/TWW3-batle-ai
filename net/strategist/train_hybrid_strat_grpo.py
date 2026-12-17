@@ -162,6 +162,7 @@ def _deploy_for_action(strat: DEP.StrategistS1Branch, start: Dict[str, Any], ctx
         G=ctx["G"],
         archetype=pre_plan.archetype,
     )
+    strat._finalize_places(ctx["laid"], places, ctx["mz"], nav_map)
     escort_names = list(getattr(strat, "_last_escort", []) or [])
     bp = BP.plan_from_s1_action(plan_name, ctx["own_all_units"], ctx["enemy_all_units"], strat.P.units, task=eff_task, escort_names=escort_names)
     if getattr(strat, "_last_oblique_meta", None):

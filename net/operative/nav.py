@@ -26,13 +26,16 @@ class NavMap:
         blocked: Optional[Tuple[np.ndarray, float, float, float]] = None,
         heights: Optional[Tuple[np.ndarray, float, float, float]] = None,
         map_half: float = 512.0,
+        ground_cls: Optional[Tuple[np.ndarray, float, float, float]] = None,
     ):
         self.blocked = blocked
         self.heights = heights
+        self.ground_cls = ground_cls
         self.map_half = float(map_half)
         self._b_arr_torch: Dict[str, Any] = {}
         self._b_dilated_torch: Dict[Tuple[str, int], Any] = {}
         self._h_arr_torch: Dict[str, Any] = {}
+        self._g_arr_torch: Dict[str, Any] = {}
         if blocked is not None:
             B, x0, z0, st = blocked
             self._b_arr = np.asarray(B, dtype=np.uint8)
@@ -56,6 +59,29 @@ class NavMap:
         else:
             self._h_arr = None
             self._h_mean = 0.0
+
+        if ground_cls is not None:
+            GC, gx0, gz0, gst = ground_cls
+            self._g_arr = np.asarray(GC, dtype=np.int8)
+            self._gx0, self._gz0, self._gst = float(gx0), float(gz0), float(gst)
+            self._gh, self._gw = self._g_arr.shape
+        else:
+            self._g_arr = None
+
+    def ground_class_torch(self, xs, zs):
+        """Return integer normalized ground classes (`GROUND_CLASS` via `sim.ground.classes_of`) on cached grid."""
+        import torch
+
+        if self._g_arr is None:
+            return torch.zeros_like(xs, dtype=torch.int64)
+        dk = str(xs.device)
+        g_t = self._g_arr_torch.get(dk)
+        if g_t is None:
+            g_t = torch.from_numpy(self._g_arr).to(device=xs.device, dtype=torch.int64)
+            self._g_arr_torch[dk] = g_t
+        ix = torch.floor((xs.to(torch.float32) - float(self._gx0)) / float(self._gst)).to(torch.long).clamp(0, self._gw - 1)
+        iz = torch.floor((zs.to(torch.float32) - float(self._gz0)) / float(self._gst)).to(torch.long).clamp(0, self._gh - 1)
+        return g_t[iz, ix]
 
     @property
     def has_terrain(self) -> bool:
@@ -672,17 +698,26 @@ def load_nav_map(terrain_path: Optional[str]) -> Optional[NavMap]:
             return None
         blocked = None
         heights = None
+        ground_cls = None
         p_path = folder / "passable.npz"
         h_path = folder / "heights.npz"
+        m_path = folder / "meta.json"
         if p_path.exists():
             d = np.load(p_path)
             blocked = (np.array(d["blocked"], dtype=np.uint8), float(d["x0"]), float(d["z0"]), float(d["step"]))
         if h_path.exists():
             h = np.load(h_path)
             arr_key = "height" if "height" in h else ("h" if "h" in h else list(h.keys())[0])
-            heights = (np.array(h[arr_key], dtype=np.float32), float(h["x0"]), float(h["z0"]), float(h["step"]))
-        if blocked is None and heights is None:
+            hx0, hz0, hst = float(h["x0"]), float(h["z0"]), float(h["step"])
+            heights = (np.array(h[arr_key], dtype=np.float32), hx0, hz0, hst)
+            if "ground" in h and m_path.exists():
+                import json as _json
+                from sim import ground as _GRD
+                names = _json.loads(m_path.read_text(encoding="utf-8")).get("ground_names")
+                if names:
+                    ground_cls = (_GRD.classes_of(h["ground"], names), hx0, hz0, hst)
+        if blocked is None and heights is None and ground_cls is None:
             return None
-        return NavMap(blocked=blocked, heights=heights)
+        return NavMap(blocked=blocked, heights=heights, ground_cls=ground_cls)
     except Exception:
         return None

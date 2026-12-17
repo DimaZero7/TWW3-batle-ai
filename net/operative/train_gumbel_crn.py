@@ -128,14 +128,24 @@ def run_packed_crn_pack(
     cmd_t = HR.command_vec(destroy_t, roll.device) if esc_t else roll.cmd_t
     groups_t = roll.groups.clone()
     groups_t.drop_dead(raw_t)
+    is_op_v2 = getattr(op_net, "kind", "") == "operative_v2"
     inp = OIN.build(raw_t, roll.card, roll.side_t, roll.axes, groups_t, cmd_t,
-                    bounds=roll.st.bounds, K=roll.K)
+                    bounds=roll.st.bounds, K=roll.K, card_layers=not is_op_v2)
     if roll.rel_backbone is not None:
-        inp["rel_h"] = roll.rel_backbone(raw_t, roll.card, roll.side_t, axes=roll.axes, bounds=roll.st.bounds)["h"]
-        inp["rel_mix"] = float(roll.rel_mix)
+        from net.common import rel_backbone_v2 as _RB2
+        if isinstance(roll.rel_backbone, _RB2.RelEntityBackboneV2):
+            ox_c, oz_c = roll._current_ox_oz()
+            h5_c = roll.history.features(roll.reload_s, roll.has_miss)
+            inp["rel_h"] = roll.engine.compute_backbone(
+                raw_t, roll.card, roll.axes, roll.st.bounds, now=float(roll.sec),
+                ox=ox_c, oz=oz_c, hist5=h5_c, sim=roll.st,
+            )["h"]
+        else:
+            inp["rel_h"] = roll.rel_backbone(raw_t, roll.card, roll.side_t, axes=roll.axes, bounds=roll.st.bounds)["h"]
+        inp["rel_mix"] = float(1.0 if is_op_v2 else roll.rel_mix)
     ctx = ONN.ctx_of(inp, raw_t, roll.axes, groups_t)
-    g_ord = HR.cyclic_g_order(roll.op_step_idx, roll.G)
-    enc_all = op_net.enc(inp)
+    g_ord = HR.cyclic_g_order(roll.op_step_idx, roll.G, active_mask=groups_t.on if is_op_v2 else None)
+    enc_all = op_net.enc(op_net._with_group_oh(inp, ctx) if is_op_v2 else inp)
     phi_fork = trk.potential(roll.st)
     econ_fork = RV.extract_economy_features(roll.st, roll.st_root, roll.sec, card=roll.card)
 
@@ -147,9 +157,10 @@ def run_packed_crn_pack(
     tot_mc_viols = 0
 
     for s_i, b in enumerate(sel_snaps):
+        g_ord_b = g_ord[b].tolist() if (torch.is_tensor(g_ord) and g_ord.ndim == 2) else g_ord
         inp1, ctx1, enc1 = _slice_single_inp_ctx(inp, ctx, enc_all, b)
         gres = generate_gumbel_branches_b1(
-            op_net, enc1, inp1, ctx1, cfg=g_cfg, g_order=g_ord,
+            op_net, enc1, inp1, ctx1, cfg=g_cfg, g_order=g_ord_b,
             check_parcels=check_parcels, rng_seed=int(seed_base) + s_i * 131 + b,
         )
         uniq_rates.append(gres["unique_rate"])
@@ -171,6 +182,7 @@ def run_packed_crn_pack(
             "ctx1": ctx1,
             "enc1": enc1,
             "gres": gres,
+            "g_order": g_ord_b,
             "raw_b": raw_t[b],
             "card_b": roll.card[b],
             "side_b": roll.side_t[b],
@@ -197,13 +209,23 @@ def run_packed_crn_pack(
         if did_fork[0]:
             return False
         did_fork[0] = True
+        is_op_v2_f = getattr(r_obj.op_net, "kind", "") == "operative_v2"
         inp_f = OIN.build(rw, r_obj.card, r_obj.side_t, r_obj.axes, r_obj.groups, r_obj.cmd_t,
-                          bounds=r_obj.st.bounds, K=r_obj.K)
+                          bounds=r_obj.st.bounds, K=r_obj.K, card_layers=not is_op_v2_f)
         if r_obj.rel_backbone is not None:
-            inp_f["rel_h"] = r_obj.rel_backbone(rw, r_obj.card, r_obj.side_t, axes=r_obj.axes, bounds=r_obj.st.bounds)["h"]
-            inp_f["rel_mix"] = float(r_obj.rel_mix)
+            from net.common import rel_backbone_v2 as _RB2
+            if isinstance(r_obj.rel_backbone, _RB2.RelEntityBackboneV2):
+                ox_f, oz_f = r_obj._current_ox_oz()
+                h5_f = r_obj.history.features(r_obj.reload_s, r_obj.has_miss)
+                inp_f["rel_h"] = r_obj.engine.compute_backbone(
+                    rw, r_obj.card, r_obj.axes, r_obj.st.bounds, now=float(r_obj.sec),
+                    ox=ox_f, oz=oz_f, hist5=h5_f, sim=r_obj.st,
+                )["h"]
+            else:
+                inp_f["rel_h"] = r_obj.rel_backbone(rw, r_obj.card, r_obj.side_t, axes=r_obj.axes, bounds=r_obj.st.bounds)["h"]
+            inp_f["rel_mix"] = float(1.0 if is_op_v2_f else r_obj.rel_mix)
         ctx_f = ONN.ctx_of(inp_f, rw, r_obj.axes, r_obj.groups)
-        go = HR.cyclic_g_order(r_obj.op_step_idx, r_obj.G)
+        go = HR.cyclic_g_order(r_obj.op_step_idx, r_obj.G, active_mask=r_obj.groups.on if is_op_v2_f else None)
         r_obj.op_step_idx += 1
         o_f, _ = r_obj.op_net(
             inp_f, ctx_f, act=act_packed, greedy=True, verbs_open=HR.HYBRID_VERBS_OPEN,
@@ -235,12 +257,22 @@ def run_packed_crn_pack(
     phi_end = t_br.potential(r_br.st)
     raw_end = r_br.seer.peek(r_br.st)
     inp_end = OIN.build(raw_end, r_br.card, r_br.side_t, r_br.axes, r_br.groups, r_br.cmd_t,
-                        bounds=r_br.st.bounds, K=r_br.K)
+                        bounds=r_br.st.bounds, K=r_br.K, card_layers=not is_op_v2)
     if r_br.rel_backbone is not None:
-        inp_end["rel_h"] = r_br.rel_backbone(raw_end, r_br.card, r_br.side_t, axes=r_br.axes, bounds=r_br.st.bounds)["h"]
-        inp_end["rel_mix"] = float(r_br.rel_mix)
+        from net.common import rel_backbone_v2 as _RB2
+        if isinstance(r_br.rel_backbone, _RB2.RelEntityBackboneV2):
+            ox_e, oz_e = r_br._current_ox_oz()
+            h5_e = r_br.history.features(r_br.reload_s, r_br.has_miss)
+            inp_end["rel_h"] = r_br.engine.compute_backbone(
+                raw_end, r_br.card, r_br.axes, r_br.st.bounds, now=float(r_br.sec),
+                ox=ox_e, oz=oz_e, hist5=h5_e, sim=r_br.st,
+            )["h"]
+        else:
+            inp_end["rel_h"] = r_br.rel_backbone(raw_end, r_br.card, r_br.side_t, axes=r_br.axes, bounds=r_br.st.bounds)["h"]
+        inp_end["rel_mix"] = float(1.0 if is_op_v2 else r_br.rel_mix)
     econ_end = RV.extract_economy_features(r_br.st, r_br.st_root, r_br.sec, card=r_br.card)
-    enc_end = op_net.enc(inp_end)
+    ctx_end = ONN.ctx_of(inp_end, raw_end, r_br.axes, r_br.groups)
+    enc_end = op_net.enc(op_net._with_group_oh(inp_end, ctx_end) if is_op_v2 else inp_end)
     v_out = v_rem(enc_end["summary"], econ_end, done=t_br.frozen)
     v_next_all = v_out["v_mean"] if use_v_rem_bootstrap else torch.zeros_like(phi_end)
 
@@ -264,7 +296,7 @@ def run_packed_crn_pack(
             "act_k": stack_branch_acts(gres["acts"]),
             "outs": gres["outs"],
             "returns": q_b,
-            "g_order": g_ord,
+            "g_order": meta["g_order"],
             "raw_b": meta["raw_b"],
             "card_b": meta["card_b"],
             "side_b": meta["side_b"],
@@ -338,13 +370,23 @@ def eval_val_fixed_batch(
 
             def _chk_op(r_obj: HS.HybridRollout, rw: torch.Tensor, de: torch.Tensor) -> bool:
                 nonlocal m_pe
+                is_v2_ev = getattr(r_obj.op_net, "kind", "") == "operative_v2"
                 inp = OIN.build(rw, r_obj.card, r_obj.side_t, r_obj.axes, r_obj.groups, r_obj.cmd_t,
-                                bounds=r_obj.st.bounds, K=r_obj.K)
+                                bounds=r_obj.st.bounds, K=r_obj.K, card_layers=not is_v2_ev)
                 if r_obj.rel_backbone is not None:
-                    inp["rel_h"] = r_obj.rel_backbone(rw, r_obj.card, r_obj.side_t, axes=r_obj.axes, bounds=r_obj.st.bounds)["h"]
-                    inp["rel_mix"] = float(r_obj.rel_mix)
+                    from net.common import rel_backbone_v2 as _RB2
+                    if isinstance(r_obj.rel_backbone, _RB2.RelEntityBackboneV2):
+                        ox_c, oz_c = r_obj._current_ox_oz()
+                        h5_c = r_obj.history.features(r_obj.reload_s, r_obj.has_miss)
+                        inp["rel_h"] = r_obj.engine.compute_backbone(
+                            rw, r_obj.card, r_obj.axes, r_obj.st.bounds, now=float(r_obj.sec),
+                            ox=ox_c, oz=oz_c, hist5=h5_c, sim=r_obj.st,
+                        )["h"]
+                    else:
+                        inp["rel_h"] = r_obj.rel_backbone(rw, r_obj.card, r_obj.side_t, axes=r_obj.axes, bounds=r_obj.st.bounds)["h"]
+                    inp["rel_mix"] = float(1.0 if is_v2_ev else r_obj.rel_mix)
                 ctx = ONN.ctx_of(inp, rw, r_obj.axes, r_obj.groups)
-                go = HR.cyclic_g_order(r_obj.op_step_idx, r_obj.G)
+                go = HR.cyclic_g_order(r_obj.op_step_idx, r_obj.G, active_mask=r_obj.groups.on if is_v2_ev else None)
                 r_obj.op_step_idx += 1
                 o, _ = r_obj.op_net(
                     inp, ctx, greedy=True, verbs_open=HR.HYBRID_VERBS_OPEN,

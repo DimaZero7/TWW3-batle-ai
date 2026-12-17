@@ -8,6 +8,7 @@ live dynamic groups (up to G=40)!
 """
 from __future__ import annotations
 
+import math
 import os
 import time
 import warnings
@@ -20,6 +21,8 @@ from bridge.companion import tactic_input as TI
 from bridge.companion import unit_input as UI
 from bridge.companion.chain import GameUnits
 from bridge.companion.tactic_chain import DOC_EVERY_S, DOC_MAX_S, DUMP_TICKS, _frame0
+from net.common import reissue
+from net.common import vision_v2 as V2
 from net.operative import cfg as ocfg
 from net.operative import env as OEN
 from net.operative import frame as FR
@@ -30,10 +33,10 @@ from net.operative import nav as NAV
 from net.operative import net as ONN
 from net.tactic import cfg as tcfg
 from net.tactic import decide as DC
+from net.tactic import orders as OR
 from net.tactic import parcel as PC
 from net.tactic import raw as TR
 from net.tactic import side as TS
-from net.common import reissue
 from net.unit import decode as Dc
 from net.unit import scripts as SC
 from net.unit import view as V
@@ -65,6 +68,9 @@ class HybridChain:
         rel_mix: float = 0.0,
         widen_shooter_lord_targets: bool = True,
         dump_ticks: int = DUMP_TICKS,
+        wave1_retreat_safe: Optional[bool] = None,
+        tactic_rel_backbone=None,
+        disable_assault_fill: Optional[bool] = None,
     ):
         assert own == 1, "HybridChain commands side 1"
         lord_script_env = os.environ.get("BAI_LORD_SCRIPT")
@@ -83,8 +89,15 @@ class HybridChain:
         self.bounds = self.P.map_half
         self.op_net = op_net
         self.tac_net = tac_net
+        self._is_op_v2 = getattr(op_net, "kind", "") == "operative_v2"
+        self._is_tac_v4 = getattr(tac_net, "kind", "") == "tactic_v4"
+        tac_w1 = getattr(tac_net, "wave1_retreat_safe", None)
+        tac_daf = getattr(tac_net, "disable_assault_fill", None)
+        self.wave1_retreat_safe = (self._is_tac_v4 if tac_w1 is None else bool(tac_w1)) if wave1_retreat_safe is None else bool(wave1_retreat_safe)
+        self.disable_assault_fill = (self._is_tac_v4 if tac_daf is None else bool(tac_daf)) if disable_assault_fill is None else bool(disable_assault_fill)
         self.rel_backbone = rel_backbone
-        self.rel_mix = float(rel_mix)
+        self.tactic_rel_backbone = tactic_rel_backbone
+        self.rel_mix = float(1.0 if self._is_op_v2 else rel_mix)
         self.widen_shooter_lord_targets = bool(widen_shooter_lord_targets)
         self.dump_ticks = int(dump_ticks)
         self.op_greedy = bool(op_greedy)
@@ -136,6 +149,7 @@ class HybridChain:
         # & BattlePlan so OperativeNet continues Strategist's plan via KEEP / MOVE / REFORM (zero t=0 scramble!).
         self.groups = HR.strategist_to_groups(
             r, self.card, self.G, self.own, self.destroy, plan_dicts=[plan_b],
+            is_v2=self._is_op_v2 or self._is_tac_v4,
         )
         self.K = OEN.rows_of(N)
         self.op_step_idx = 0
@@ -151,14 +165,28 @@ class HybridChain:
             )
         else:
             print(f"[HYBRID_CHAIN] map={map_name!r} nav_heights=NONE (flat or missing heights.npz)", flush=True)
-        unit_h = torch.tensor(
+        pext = V2.build_passport_ext(self.keys, device=dev)
+        self.card75 = pext["card75"][None]
+        self.unit_h = pext["unit_h"][None]
+        self.veg_m = pext["veg_m"][None]
+        self.reload_s = pext["reload_s"][None]
+        self.has_miss = self.card75[..., 28] > 0.5
+        self.history = V2.HistoryRing1s(1, N, device=dev)
+
+        unit_h = self.unit_h if (self.rel_backbone is not None or self._is_tac_v4) else torch.tensor(
             [[float(self.P.static(k)["height"]) if k else 1.8 for k in self.keys]],
             dtype=torch.float32,
             device=dev,
         )
         self.engine = HR.HybridTacticEngine(
             1, N, self.G, dev, self.tac_net, greedy=self.tac_greedy, nav_list=[nav_map], unit_height=unit_h,
+            is_op_v2=self._is_op_v2,
             widen_shooter_lord_targets=self.widen_shooter_lord_targets,
+            rel_backbone=self.rel_backbone,
+            tactic_rel_backbone=self.tactic_rel_backbone,
+            card75=self.card75,
+            veg_m=self.veg_m,
+            reload_s=self.reload_s,
         )
         # Apply Strategist's initial groups to Tacticians so any group OperativeNet chooses to KEEP is immediately active!
         self.engine.apply_operative(
@@ -174,7 +202,10 @@ class HybridChain:
 
         self.units = GameUnits(
             r[..., :TR.BASE], self.keys, self.card, self.P,
-            SC.Unit(idle_face_infantry=True, no_shooter_stack=True, shooter_calm=True),
+            SC.Unit(
+                idle_face_infantry=True, no_shooter_stack=True, shooter_calm=True,
+                wave1_retreat_safe=self.wave1_retreat_safe,
+            ),
             targets=False, still=True, aim=True, lords=lords,
         )
         self.units.gate = reissue.Gate(1, N, dev)
@@ -223,7 +254,38 @@ class HybridChain:
         if doc["batch"] != self.batch:
             self.start(doc, r)
 
-        sec = round(float(doc.get("t", 0.0)) / 1000.0)
+        # Check missing history fields before NaN replacement.
+        raw_rows = {u["n"]: u for u in doc["units"]}
+        N_u = len(self.names)
+        raw_miss = torch.zeros((1, N_u), dtype=torch.bool, device=self.device)
+        ox_vals, oz_vals = HR.movement_destinations(self.units.intended, self.units.setup.own)
+        for i_u, nm_u in enumerate(self.names):
+            ur = raw_rows.get(nm_u) or {}
+            for fld in ("a", "hp", "mp"):
+                fv = ur.get(fld)
+                if not isinstance(fv, (int, float)) or isinstance(fv, bool) or not math.isfinite(float(fv)):
+                    raw_miss[0, i_u] = True
+                    break
+
+        t_sec = float(doc.get("t", 0.0)) / 1000.0
+        I_r = TR.I
+        obs_hist = (r[..., I_r["alive"]] > 0) & (
+            (r[..., I_r["side"]].round().long() == self.own) | (r[..., I_r["vis"]] > 0)
+        )
+        self.history.push(
+            r[..., I_r["ammo"]],
+            r[..., I_r["hp"]],
+            r[..., I_r["mp"]],
+            r[..., I_r["fire"]] > 0.5,
+            obs_hist,
+            t_sec=t_sec,
+            raw_missing_mask=raw_miss,
+        )
+        from net.common import rel_backbone_v2 as _RB2
+        need_v2 = isinstance(self.rel_backbone, _RB2.RelEntityBackboneV2) or isinstance(getattr(self, "tactic_rel_backbone", None), _RB2.RelEntityBackboneV2)
+        hist5_cur = self.history.features(self.reload_s, self.has_miss) if (need_v2 or self._is_tac_v4 or self._is_op_v2) else None
+
+        sec = round(t_sec)
         if self.next_op is None:
             self.next_op = float(sec)
         if self.next_tac is None:
@@ -251,12 +313,25 @@ class HybridChain:
                         self.destroy = torch.tensor([True], dtype=torch.bool, device=self.device)
                         self.order = HR.command_vec(self.destroy, self.device)
             self.groups.drop_dead(r)
-            inp = OIN.build(r, self.card, self.side, self.axes, self.groups, self.order, bounds=self.bounds, K=self.K)
+            inp = OIN.build(
+                r, self.card, self.side, self.axes, self.groups, self.order,
+                bounds=self.bounds, K=self.K, card_layers=not self._is_op_v2,
+            )
             if self.rel_backbone is not None:
-                inp["rel_h"] = self.rel_backbone(r, self.card, self.side, axes=self.axes, bounds=self.bounds)["h"]
+                if isinstance(self.rel_backbone, _RB2.RelEntityBackboneV2):
+                    bb_out = self.engine.compute_backbone(
+                        r, self.card, self.axes, self.bounds, now=float(sec),
+                        ox=ox_vals, oz=oz_vals, hist5=hist5_cur,
+                    )
+                    inp["rel_h"] = bb_out["h"]
+                else:
+                    inp["rel_h"] = self.rel_backbone(r, self.card, self.side, axes=self.axes, bounds=self.bounds)["h"]
                 inp["rel_mix"] = float(self.rel_mix)
             ctx = ONN.ctx_of(inp, r, self.axes, self.groups)
-            g_ord = HR.cyclic_g_order(self.op_step_idx, self.G)
+            g_ord = HR.cyclic_g_order(
+                self.op_step_idx, self.G,
+                active_mask=self.groups.on if self._is_op_v2 else None,
+            )
             o, _ = self.op_net(
                 inp, ctx, greedy=self.op_greedy,
                 verbs_open=HR.HYBRID_VERBS_OPEN,
@@ -301,7 +376,15 @@ class HybridChain:
             prev_view = self.engine.tac.view
             prev_view_ranged = self.engine.tac.view_ranged
             prev_view_lord = getattr(self.engine.tac, "view_lord", None)
-            self.engine.tick_tactic(r, self.card, self.bounds, now=float(sec))
+            old_daf = bool(OR.DISABLE_ASSAULT_FILL)
+            OR.DISABLE_ASSAULT_FILL = bool(self.disable_assault_fill)
+            try:
+                self.engine.tick_tactic(
+                    r, self.card, self.bounds, now=float(sec),
+                    axes=self.axes, ox=ox_vals, oz=oz_vals, hist5=hist5_cur,
+                )
+            finally:
+                OR.DISABLE_ASSAULT_FILL = old_daf
             self.units.write(self.engine.tac)
             self.stats["tactic_ticks"] += 1
             while self.next_tac <= sec:

@@ -621,7 +621,7 @@ class StrategistS3:
         zb = float(own_zone["b"])
         is_rev = float(reverse_slope_back_m) > 0.0
         rank_m = 24.0 if is_rev else 28.0
-        sh_row_step = 20.0 if is_rev else 22.0
+        min_sh_row_step = 20.0 if is_rev else 22.0
         edge_pad = 3.0
         max_half_s_zone = max(zf / 2.0 - 16.0, 40.0)  # exact parity with s1_branch: half_f - 12.0 = zf/2 - 16.0
         gap_m = float(DP.GAP_M)
@@ -643,6 +643,12 @@ class StrategistS3:
                 "range_m": at["range_m"],
                 "slot_no": _slot_no(u["n"]),
             }
+
+        def formation_dims(places):
+            st, _, index = state_with(laid, places, self.P, self.device)
+            front, depth = geometry.dims(st.u, self.P.sim["formation"]["spacing_m"])
+            return {u["n"]: (float(front[0, k]), float(depth[0, k]))
+                    for u, k in zip(laid["units"], index) if int(u["side"]) == 1}
 
         def build_at(cx, cz, heading):
             b_eng = float(DP.round_bearing(torch.tensor(float(heading))).item())
@@ -808,25 +814,36 @@ class StrategistS3:
             if corridor_shooters:
                 max_sh_half = max(max_sh_half, max(abs(cs["s"]) + 0.5 * cs["w"] for cs in corridor_shooters))
 
-            # 3. Assign compact forward offsets (100% synced with s1_branch._deploy_plan_units!)
-            placed_rows = []   # [(f_off, row, xs, dbs)]
-            cur_f = 0.0
+            # Width caps change the number of ranks. Measure after assigning corridor widths too.
+            for cs in corridor_shooters:
+                sh_widths[cs["unit"]["u"]["n"]] = float(cs["w"])
+            dims = formation_dims({u["n"]: (cx, cz, b_eng, sh_widths.get(u["n"], u["ow"]))
+                                   for u in melee + shooters + lords})
+
+            local_items = []
+
+            def add_unit(u, s, f, bearing, prio=2):
+                nm = u["n"]
+                front, depth = dims[nm]
+                local_items.append({
+                    "id": nm, "s": float(s), "f": float(f), "b": bearing, "db": bearing - b_eng,
+                    "w": float(sh_widths.get(nm, u["ow"])), "front": front, "depth": depth, "prio": prio,
+                })
+
+            def bearing_for(db):
+                return float(DP.round_bearing(torch.tensor(float(b_eng + db)))) if abs(db) > 1e-3 else b_eng
+
             for ri, (row, (xs, _)) in enumerate(zip(m_rows, m_coords)):
-                if ri > 0:
-                    cur_f -= rank_m
                 dbs = r1_dbs if ri == 0 else [0.0] * len(row)
-                placed_rows.append((cur_f, row, xs, dbs))
+                for u, x, db in zip(row, xs, dbs):
+                    add_unit(u, x, -ri * rank_m, bearing_for(db), prio=min(ri, 1))
 
             s_f_vals = []
-            if corridor_shooters:
-                for cs in corridor_shooters:
-                    u = cs["unit"]["u"]
-                    sh_widths[u["n"]] = float(cs["w"])
-                    f_cs = -20.0 if is_rev else float(cs["f_rel_r1"])
-                    s_f_vals.append(f_cs)
-                    placed_rows.append((f_cs, [u], [float(cs["s"])], [float(cs["db"])]))
+            for cs in corridor_shooters:
+                f_cs = -20.0 if is_rev else float(cs["f_rel_r1"])
+                s_f_vals.append(f_cs)
+                add_unit(cs["unit"]["u"], cs["s"], f_cs, bearing_for(cs["db"]))
 
-            lord_f = None
             if lords:
                 if len(m_rows) >= 2:
                     lord_f = -0.5 * rank_m
@@ -838,34 +855,30 @@ class StrategistS3:
                 if corridor_shooters and any(abs(l_s - float(cs["s"])) < 20.0 for cs in corridor_shooters):
                     l_s = float(m_coords[0][0][0]) if (m_coords and m_coords[0][0]) else -30.0
                 l_xs = [l_s + (i - (len(lords) - 1) / 2.0) * 12.0 for i in range(len(lords))]
-                placed_rows.append((lord_f, lords, l_xs, [0.0] * len(lords)))
+                for u, x in zip(lords, l_xs):
+                    add_unit(u, x, lord_f, b_eng)
 
-            if s_rows:
-                if is_rev:
-                    if len(m_rows) > 1:
-                        cur_f = -rank_m - 20.0
-                    elif corridor_shooters:
-                        cur_f = -40.0
-                    elif m_rows:
-                        cur_f = -24.0
-                    else:
-                        cur_f = 0.0
-                else:
-                    if len(m_rows) > 1:
-                        cur_f = -rank_m - 22.0
-                    elif corridor_shooters:
-                        cur_f = -44.0
-                    elif m_rows:
-                        cur_f = -32.0
-                    else:
-                        cur_f = 0.0
-                for ri, (row, (xs, _)) in enumerate(zip(s_rows, s_coords)):
-                    if ri > 0:
-                        cur_f -= sh_row_step
-                    s_f_vals.append(cur_f)
-                    placed_rows.append((cur_f, row, xs, [0.0] * len(row)))
+            if len(m_rows) > 1:
+                cur_f = -rank_m - min_sh_row_step
+            elif corridor_shooters:
+                cur_f = -40.0 if is_rev else -44.0
+            elif m_rows:
+                cur_f = -24.0 if is_rev else -32.0
+            else:
+                cur_f = 0.0
+            for row, (xs, _) in zip(s_rows, s_coords):
+                # Keep the whole row aligned. Only pairs with overlapping lateral spans constrain its depth.
+                for prev in local_items:
+                    hs, hf = FM.projected_half_sizes(prev["front"], prev["depth"], prev["db"])
+                    for u, x in zip(row, xs):
+                        front, depth = dims[u["n"]]
+                        if abs(x - prev["s"]) < hs + front / 2 + FM.BOX_GAP_M:
+                            cur_f = min(cur_f, prev["f"] - hf - depth / 2 - FM.BOX_GAP_M)
+                s_f_vals.append(cur_f)
+                for u, x in zip(row, xs):
+                    add_unit(u, x, cur_f, b_eng)
+                cur_f -= min_sh_row_step
 
-            escort_spec = []   # [(f_off, u, s_c, b_u)]
             if len(escort) == 2 and s_f_vals:
                 max_esc_w = max(float(u.get("ow") or 30.0) for u in escort)
                 esc_s = max_sh_half + max(ESC.CORNER_MARGIN_M, 0.5 * max_esc_w + gap_m)
@@ -874,33 +887,10 @@ class StrategistS3:
                 if esc_s > max_zone_s:
                     esc_s = max(0.0, min(max_sh_half, max_zone_s))
                     f_esc = min(s_f_vals) - 24.0
-                escort_spec = [
-                    (f_esc, escort[0], -esc_s, (b_eng - ESC.OUTWARD_DEG) % 360.0),
-                    (f_esc, escort[1], +esc_s, (b_eng + ESC.OUTWARD_DEG) % 360.0),
-                ]
+                add_unit(escort[0], -esc_s, f_esc, (b_eng - ESC.OUTWARD_DEG) % 360.0, prio=3)
+                add_unit(escort[1], +esc_s, f_esc, (b_eng + ESC.OUTWARD_DEG) % 360.0, prio=3)
 
-            # Guard against any local overlap (e.g. tight passable corridor squeezing Row 2 near a corridor shooter),
-            # matching s1_branch._deploy_plan_units 100%!
-            r1_names = {u["n"] for u in (m_rows[0] if m_rows else [])}
-            r2_names = {u["n"] for row in m_rows[1:] for u in row}
-            local_items = []
-            for f_off, row, xs, dbs in placed_rows:
-                for u, s_c, db in zip(row, xs, dbs):
-                    nm = u["n"]
-                    pr = 0 if nm in r1_names else (1 if nm in r2_names else 2)
-                    bu = float(DP.round_bearing(torch.tensor(float(b_eng + db))).item()) if abs(db) > 1e-3 else b_eng
-                    local_items.append({
-                        "id": nm, "s": float(s_c), "f": float(f_off), "b": bu,
-                        "w": float(sh_widths.get(nm, u["ow"])), "prio": pr,
-                    })
-            for f_off, u, s_c, b_u in escort_spec:
-                local_items.append({
-                    "id": u["n"], "s": float(s_c), "f": float(f_off), "b": float(b_u),
-                    "w": float(u["ow"]), "prio": 3,
-                })
-            FM._resolve_overlaps_local(
-                local_items, max_half_s=max_half_s_zone, depth_clear_m=13.0 if is_rev else 21.0
-            )
+            FM._resolve_overlaps_local(local_items, max_half_s=max_half_s_zone)
 
             # Center forward span around anchor
             if local_items:
@@ -1052,13 +1042,14 @@ class StrategistS3:
                         if cnt_b == 0 and cnt_sp == 0 and cnt_lw == 0 and back_pen == 0.0:
                             break
                 places = best_p
+                dims = formation_dims(places)
+                spans = {nm: FM.projected_half_sizes(*dims[nm], p[2] - zb) for nm, p in places.items()}
                 # Step 2: if 1-2 isolated units still touch a rock/tree inside own_zone,
                 # nudge ONLY those units to the nearest passable point inside own_zone (matching s1_branch.py)!
                 if _n_blk_p(places) > 0:
                     zrad = math.radians(zb)
                     cz_z, sz_z = math.cos(zrad), math.sin(zrad)
                     zx0, zz0 = float(own_zone["x"]), float(own_zone["z"])
-                    hs_n, hf_n = zf / 2.0 - edge_pad - 10.0, zd / 2.0 - edge_pad - 10.0
                     nudge_steps = sorted(
                         ((ds * ds + df * df, ds, df)
                          for df in (0.0, -10.0, 10.0, -20.0, 20.0, -30.0, 30.0, -40.0, 40.0, -50.0, 50.0, -60.0, 60.0)
@@ -1072,18 +1063,14 @@ class StrategistS3:
                         if not nav_map.is_blocked_pt(ux0, uz0, r_m=0.0, margin=4.0):
                             continue
                         placed_ok = False
+                        hs_u, hf_u = spans[nm]
+                        hs_n, hf_n = zf / 2.0 - edge_pad - hs_u, zd / 2.0 - edge_pad - hf_u
                         if nm in g2_names:
                             # Displaced G2 shooter: search covered passable slot behind local G0 front within
                             # G0 flank span & closest to original row depth (36m -> 25m -> 12m with non-overlap).
                             def _box_hf_hs(u_nm, p_tup):
-                                px_, pz_, pb_, pw_ = p_tup
-                                db_ = math.radians(float(pb_) - zb)
-                                d_half_ = 1.0 if u_nm.endswith("_lord") else 4.0
-                                hs_ = 0.5 * float(pw_) * abs(math.cos(db_)) + d_half_ * abs(math.sin(db_))
-                                hf_ = 0.5 * float(pw_) * abs(math.sin(db_)) + d_half_ * abs(math.cos(db_))
-                                return (float(px_), float(pz_), hs_, hf_)
+                                return (*p_tup[:2], *spans[u_nm])
 
-                            _, _, hs_u, hf_u = _box_hf_hs(nm, places[nm])
                             g0_b = [_box_hf_hs(gn, places[gn]) for gn in g0_names if gn in places]
                             oth_b = [_box_hf_hs(onm, op) for onm, op in places.items() if onm != nm]
                             cov_pt = FM.nudge_displaced_shooter(
@@ -1094,7 +1081,7 @@ class StrategistS3:
                                 places[nm] = (cov_pt[0], cov_pt[1], ub0, uw0)
                                 placed_ok = True
                         if not placed_ok:
-                            for min_d2, chk_box in ((1444.0, True), (1296.0, True), (625.0, True), (196.0, True), (144.0, False)):
+                            for min_d2 in (1444.0, 1296.0, 625.0, 196.0, 144.0):
                                 for _, ds, df in nudge_steps:
                                     nx = ux0 + ds * cz_z + df * sz_z
                                     nz = uz0 - ds * sz_z + df * cz_z
@@ -1112,12 +1099,12 @@ class StrategistS3:
                                         if ddx * ddx + ddz * ddz < min_d2:
                                             bad_o = True
                                             break
-                                        if chk_box:
-                                            dso = abs(ddx * cz_z - ddz * sz_z)
-                                            dfo = abs(ddx * sz_z + ddz * cz_z)
-                                            if dfo < 21.0 and dso < 0.5 * (float(uw0) + float(op[3])) + 3.0:
-                                                bad_o = True
-                                                break
+                                        dso = abs(ddx * cz_z - ddz * sz_z)
+                                        dfo = abs(ddx * sz_z + ddz * cz_z)
+                                        hs_o, hf_o = spans[onm]
+                                        if dfo < hf_u + hf_o + FM.BOX_GAP_M and dso < hs_u + hs_o + FM.BOX_GAP_M:
+                                            bad_o = True
+                                            break
                                     if bad_o:
                                         continue
                                     places[nm] = (nx, nz, ub0, uw0)
@@ -1133,24 +1120,10 @@ class StrategistS3:
                     g0_pts = [(places[nm][0], places[nm][1]) for nm in g0_names if nm in places]
                     g2_specs = []
                     all_pts = {}
-                    # Compute actual per-unit depth via geometry.dims (matching sim) instead of hardcoded 6m!
-                    depth_by_name = {}
-                    try:
-                        st_d, _, index_d = state_with(laid, places, self.P, self.device)
-                        sp_d = self.P.sim["formation"]["spacing_m"]
-                        _, dep_d = geometry.dims(st_d.u, sp_d)
-                        for idx_u, u_d in enumerate(laid["units"]):
-                            slot_u = index_d[idx_u]
-                            if slot_u < dep_d.shape[1]:
-                                depth_by_name[u_d["n"]] = float(dep_d[0, slot_u].item())
-                    except Exception:
-                        pass
                     for nm, (px, pz, pb, pw) in places.items():
-                        db = math.radians(float(pb) - zb)
-                        d_est = depth_by_name.get(nm, 2.0 if nm.endswith("_lord") else 8.0)
-                        d_half = 0.5 * max(float(d_est), 1.5 if nm.endswith("_lord") else 4.0)
-                        hs_u = 0.5 * float(pw) * abs(math.cos(db)) + d_half * abs(math.sin(db))
-                        hf_u = 0.5 * float(pw) * abs(math.sin(db)) + d_half * abs(math.cos(db))
+                        # Cliff repair keeps the ordered frontage as its clearance envelope.
+                        depth = max(dims[nm][1], 1.5 if nm.endswith("_lord") else 4.0)
+                        hs_u, hf_u = FM.projected_half_sizes(pw, depth, pb - zb)
                         all_pts[nm] = (float(px), float(pz), hs_u, hf_u)
                         if nm in g2_names:
                             g2_specs.append((nm, float(px), float(pz), hs_u, hf_u))
@@ -1164,6 +1137,71 @@ class StrategistS3:
                         places[nm] = (nx, nz, pb, pw)
         return places
 
+    def _finalize_places(self, laid, places, own_zone, nav_map):
+        """Repair final centres in place for both simulation and bridge after all terrain shifts."""
+        from sim import geometry
+
+        st, own_st, index = state_with(laid, places, self.P, self.device)
+        slots = {u["n"]: k for u, k in zip(laid["units"], index) if int(u["side"]) == 1 and u["n"] in places}
+        member = torch.full(own_st.shape, -1, dtype=torch.long, device=self.device)
+        member[0, list(slots.values())] = 0
+        zone = SI.zone_of(own_zone, self.device)
+        spacing = self.P.sim["formation"]["spacing_m"]
+        front, depth = geometry.dims(st.u, spacing)
+        errors = int(DP.errors(st, own_st, member, zone, spacing).sum())
+        if errors:
+            self._separate_pairs(st.u, slots, places, zone, front, depth, nav_map)
+            errors = int(DP.errors(st, own_st, member, zone, spacing).sum())
+        return slots, depth, st.u["men0"], errors
+
+    def _checked_teleports(self, laid, places, own_zone, nav_map):
+        slots, depth, men0, errors = self._finalize_places(laid, places, own_zone, nav_map)
+        sent = {}
+        for nm, k in slots.items():
+            x, z, b, _ = places[nm]
+            px, pz = teleport_point(x, z, b, depth[0, k], men0[0, k])
+            sent[nm] = (float(px), float(pz))
+        return sent, errors
+
+    @staticmethod
+    def _separate_pairs(u, slots, places, zone, front, depth, nav_map):
+        """Move only SAT-confirmed overlaps to free positions inside the rotated deployment zone."""
+        from net.common import formation as FM
+        from net.unit import zmap as Z
+
+        frame = zone["x"], zone["z"], zone["b"]
+        bounds = torch.stack((zone["front"], zone["depth"]), -1) / 2
+        corners = DP.corners(u["x"], u["z"], u["b"], front, depth)[0]
+        ids = list(slots.values())
+        boxes = corners[ids]
+        centres = torch.stack(Z.local(u["x"][0, ids], u["z"][0, ids], *frame), -1)
+        local = torch.stack(Z.local(boxes[..., 0], boxes[..., 1], *frame), -1)
+        half = (local.amax(1) - local.amin(1)) / 2
+        for i, (nm, k) in reversed(list(enumerate(slots.items()))):
+            others = torch.arange(len(ids), device=boxes.device) != i
+            if not DP._overlap(boxes[i], boxes[others]).any():
+                continue
+
+            # Candidate centres lie on the clearance boundaries of the other boxes or the zone.
+            clear = half[others] + half[i] + FM.BOX_GAP_M
+            limit = bounds - half[i] - 0.05
+            edges = torch.cat((centres[i:i+1], centres[others] - clear, centres[others] + clear, -limit, limit))
+            candidates = torch.cartesian_prod(edges[:, 0].unique(), edges[:, 1].unique())
+            inside = (candidates.abs() <= limit).all(-1)
+            delta = (candidates[:, None] - centres[others]).abs()
+            free = (delta >= clear - 1e-4).any(-1).all(-1)
+            valid = candidates[inside & free]
+            order = (valid - centres[i]).square().sum(-1).argsort()
+            xs, zs = Z.world(valid[order, 0], valid[order, 1], *frame)
+            for idx, x, z in zip(order, xs.tolist(), zs.tolist()):
+                if nav_map is not None and nav_map.has_terrain and nav_map.is_blocked_pt(x, z, r_m=2.0, margin=8.0):
+                    continue
+                centres[i] = valid[idx]
+                boxes[i] += boxes.new_tensor([x, z]) - boxes[i].mean(0)
+                u["x"][0, k], u["z"][0, k] = x, z
+                places[nm] = (x, z, *places[nm][2:])
+                break
+
     @torch.no_grad()
     def decide(self, doc):
         from net.operative import heads as HD
@@ -1172,7 +1210,6 @@ class StrategistS3:
         from net.strategist import s2_forest as S2
         from net.strategist import s3_cover as S3
         from net.tactic import side as TS
-        from sim import geometry
 
         t0 = time.perf_counter()
         laid = SI.laid_out(doc, self.P, self.device)
@@ -1299,23 +1336,7 @@ class StrategistS3:
         battle_plan.crest_xy = best_crest
         self.chain_plan = battle_plan.to_dict()
         self.plans[doc["batch"]] = self.chain_plan
-        st, own_st, index = state_with(laid, places, self.P, self.device)
-        names = [u["n"] for u in laid["units"]]
-        member = torch.full(own_st.shape, -1, dtype=torch.long, device=self.device)
-        for i, nm in enumerate(names):
-            if nm in places:
-                member[0, index[i]] = 0
-        zone = SI.zone_of(doc["zones"]["own"], self.device)
-        spacing = self.P.sim["formation"]["spacing_m"]
-        errors = int(DP.errors(st, own_st, member, zone, spacing).sum())
-        _, depth = geometry.dims(st.u, spacing)
-        sent = {}
-        for i, nm in enumerate(names):
-            if nm in places:
-                k = index[i]
-                x, z, b, _ = places[nm]
-                px, pz = teleport_point(x, z, b, depth[0, k], st.u["men0"][0, k])
-                sent[nm] = (float(px), float(pz))
+        sent, errors = self._checked_teleports(laid, places, mz, nav_map)
 
         think_ms = (time.perf_counter() - t0) * 1000
         rows = [(nm, *sent[nm], p[2], p[3], p[0], p[1]) for nm, p in places.items()]
@@ -1365,7 +1386,6 @@ class StrategistS1Branch(StrategistS3):
         from net.strategist import crest as CR
         from net.strategist import s1_branch as S1B
         from net.tactic import side as TS
-        from sim import geometry
 
         t0 = time.perf_counter()
         laid = SI.laid_out(doc, self.P, self.device)
@@ -1460,23 +1480,7 @@ class StrategistS1Branch(StrategistS3):
         self.chain_plan = battle_plan.to_dict()
         self.plans[doc["batch"]] = self.chain_plan
 
-        st, own_st, index = state_with(laid, places, self.P, self.device)
-        names = [u["n"] for u in laid["units"]]
-        member = torch.full(own_st.shape, -1, dtype=torch.long, device=self.device)
-        for i, nm in enumerate(names):
-            if nm in places:
-                member[0, index[i]] = 0
-        zone = SI.zone_of(doc["zones"]["own"], self.device)
-        spacing = self.P.sim["formation"]["spacing_m"]
-        errors = int(DP.errors(st, own_st, member, zone, spacing).sum())
-        _, depth = geometry.dims(st.u, spacing)
-        sent = {}
-        for i, nm in enumerate(names):
-            if nm in places:
-                k = index[i]
-                x, z, b, _ = places[nm]
-                px, pz = teleport_point(x, z, b, depth[0, k], st.u["men0"][0, k])
-                sent[nm] = (float(px), float(pz))
+        sent, errors = self._checked_teleports(laid, places, mz, nav_map)
 
         think_ms = (time.perf_counter() - t0) * 1000
         rows = [(nm, *sent[nm], p[2], p[3], p[0], p[1]) for nm, p in places.items()]

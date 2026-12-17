@@ -36,6 +36,7 @@ from net.tactic import inputs as TIN
 from net.tactic import parcel as PC
 from net.tactic import raw as TR
 from net.tactic import rows as RW
+from net.tactic import shootgrp as SG
 from net.tactic import teacher as TC
 from net.tactic import uzone as U
 from net.tactic import zone as ZN
@@ -145,6 +146,9 @@ class Tacticians:
         self.reposition_z = torch.zeros((R, N), device=device)
         self.reposition_until = torch.full((R, N), -1e9, device=device)
         self.reposition_cd_until = torch.full((R, N), -1e9, device=device)
+        self.in_transit = torch.zeros((R, N), dtype=torch.bool, device=device)
+        self.did_reposition = torch.zeros((R, N), dtype=torch.bool, device=device)
+        self.last_t4_action = torch.full((R, N), -1, dtype=torch.long, device=device)
         self._pos_reposition_open = False
         self._pos_full_raw = None
         self._pos_nav = None
@@ -197,10 +201,11 @@ class Tacticians:
         return PC.Parcel(self.bi[idx], self.mine[idx], self.target[idx], self.cx[idx], self.cz[idx], torch.sin(h),
                          torch.cos(h), self.line[idx], self.gi[idx])
 
-    def audit_active(self, raw, field=None, *, own_side=None, pre_widen_parcel=None, is_t0=False, near_rule=True):
-        """Read-only diagnostic audit of ALL currently active tactician rows (including KEEP rows with task=False)."""
-        act_idx = self.active.nonzero()[:, 0]
-        return PC.audit(
+    def audit_active(self, raw, field=None, *, own_side=None, pre_widen_parcel=None, is_t0=False, near_rule=True, battle_mask=None):
+        """Read-only diagnostic audit of active tactician rows (optionally filtered by `~done_eff` `battle_mask`)."""
+        act_m = self.active if battle_mask is None else (self.active & battle_mask.to(self.dev).bool()[self.bi])
+        act_idx = act_m.nonzero()[:, 0]
+        res = PC.audit(
             raw,
             self.parcel(act_idx),
             field=field,
@@ -210,6 +215,21 @@ class Tacticians:
             pre_widen_parcel=pre_widen_parcel,
             is_t0=is_t0,
         )
+        if battle_mask is not None and res.get("orphans"):
+            bm = battle_mask.to(torch.bool).tolist()
+            filt = {bi_k: v for bi_k, v in res["orphans"].items() if 0 <= int(bi_k) < len(bm) and bm[int(bi_k)]}
+            if len(filt) != len(res["orphans"]):
+                res["orphans"] = filt
+                res["n_orphans"] = sum(len(v) for v in filt.values())
+                res["n_structural_errors"] = (
+                    int(res["n_structural_rows"])
+                    + int(res["n_orphans"])
+                    + int(res["n_dead_in_mine"])
+                    + int(res["n_widen_errors"])
+                )
+                res["total_defects"] = int(res["n_parcel_error_rows"]) + int(res["n_orphans"])
+                res["ok"] = (res["total_defects"] == 0 and int(res["n_dead_in_mine"]) == 0 and int(res["n_widen_errors"]) == 0)
+        return res
 
     def tiles(self, idx):
         return ZN.Tiles(self.cx[idx], self.cz[idx], self.heading[idx], self.rows[idx], self.cols[idx], self.tmask[idx])
@@ -271,6 +291,9 @@ class Tacticians:
         self.reposition_on = self.reposition_on & ~reset_rep[:, None]
         self.reposition_until = torch.where(reset_rep[:, None], torch.full_like(self.reposition_until, -1e9), self.reposition_until)
         self.reposition_cd_until = torch.where(reset_rep[:, None], torch.full_like(self.reposition_cd_until, -1e9), self.reposition_cd_until)
+        self.in_transit = self.in_transit & ~reset_rep[:, None]
+        self.did_reposition = self.did_reposition & ~reset_rep[:, None]
+        self.last_t4_action = torch.where(fresh[:, None], torch.full_like(self.last_t4_action, -1), self.last_t4_action)
         self.pace = torch.where(
             reset_rep[:, None] & (self.pace == Nt.PACE_FAST),
             torch.full_like(self.pace, Nt.PACE_ANY),
@@ -401,7 +424,8 @@ class Tacticians:
         has_prev = bool(prev["on"].any())
         K = min(int(tcfg()["rows"]), self.N)
         inp = None
-        if getattr(self.player, "needs_input", False):
+        is_v4_player = getattr(getattr(self.player, "net", None), "kind", "") == "tactic_v4"
+        if getattr(self.player, "needs_input", False) and not is_v4_player:
             # a player reading the level's whole input (pin.NetPlayer): inputs.build with the battle's bounds and the
             # personal areas of the frames in force, as the net path above; its rows are rows.build's (the same call)
             areas = U.world(prev, tiles) if has_prev else None
@@ -862,35 +886,37 @@ class Tacticians:
         fx.pos_feats = None
         fx.pos_legal = None
         fx.pos_cand_xy = None
+        nav_r = None
+        already_adv_b = None
         if pos_open_f and card is not None:
-            from net.tactic import heads as _HD
             S_pos_src = getattr(self, "_pos_full_raw", None)
             S_pos = S_pos_src[bi_idx] if S_pos_src is not None else S
-            # Check if battle b already has ANY standing non-ranged unit anchored on a tactical reposition (1-shield cap across ALL groups!)
             stand_pos = (S_pos[..., TR.I["alive"]] > 0) & ~(S_pos[..., TR.I["r"]] > 0) & ~(S_pos[..., TR.I["s"]] > 0)
+            sh_u_mask = SG.is_missile_infantry(card)[bi_idx]
             rep_all = (self.reposition_on & self.mine & (~self.ranged_row)[:, None]).view(self.B, self.G, self.N)
-            rep_any_b = rep_all[bi_idx].any(dim=1)
+            rep_any_b = rep_all[bi_idx].any(dim=1) & (~sh_u_mask)
             already_adv_b = (rep_any_b & stand_pos).any(dim=1)
-            w_pos = OR.Walk(fx)
-            has_open_tgt = torch.stack([w_pos.open(gg).any(dim=-1) for gg in range(fx.G)], dim=1)
             nav_all = getattr(self, "_pos_nav", None)
-            nav_r = None
             if nav_all is not None:
                 if len(nav_all) >= self.B and len({id(nv) for nv in nav_all[:self.B]}) == 1:
                     nav_r = [nav_all[0]] * r
                 else:
                     nav_r = [nav_all[int(b_i)] if int(b_i) < len(nav_all) else None for b_i in bi_idx.tolist()]
-            uh_pos = getattr(self, "_pos_unit_height", None)
-            pf_pos, pl_pos, pxy_pos = _HD.pos_reposition_feats(
-                S_pos, card[bi_idx], rr["rows"], fx.g_row, my, fx.able, fx.g_m, fx.striking,
-                self.heading[idx], bounds, self._cur_dhp[bi_idx],
-                in_transit_g, cd_active_g, already_adv_b, has_open_tgt,
-                mask=rr["mask"], nav_list=nav_r,
-                unit_height=uh_pos[bi_idx] if uh_pos is not None else None,
-            )
-            fx.pos_feats = pf_pos
-            fx.pos_legal = pl_pos
-            fx.pos_cand_xy = pxy_pos
+            if not is_v4_player:
+                from net.tactic import heads as _HD
+                w_pos = OR.Walk(fx)
+                has_open_tgt = torch.stack([w_pos.open(gg).any(dim=-1) for gg in range(fx.G)], dim=1)
+                uh_pos = getattr(self, "_pos_unit_height", None)
+                pf_pos, pl_pos, pxy_pos = _HD.pos_reposition_feats(
+                    S_pos, card[bi_idx], rr["rows"], fx.g_row, my, fx.able, fx.g_m, fx.striking,
+                    self.heading[idx], bounds, self._cur_dhp[bi_idx],
+                    in_transit_g, cd_active_g, already_adv_b, has_open_tgt,
+                    mask=rr["mask"], nav_list=nav_r,
+                    unit_height=uh_pos[bi_idx] if uh_pos is not None else None,
+                )
+                fx.pos_feats = pf_pos
+                fx.pos_legal = pl_pos
+                fx.pos_cand_xy = pxy_pos
         cause = U.Seq(tiles, my.shape[1]).causes(ctx.prev, ctx.able)
         hole = not bool(tcfg()["orders"]["hole_fits"])
         must = cause["first"] | cause["zone"] | (cause["hole"] if hole else torch.zeros_like(cause["hole"]))
@@ -917,6 +943,25 @@ class Tacticians:
         view.row = idx
         if self.by_battle:
             view.grp = self.gi[idx]
+        if is_v4_player:
+            view.rel_h = getattr(self, "_rel_h", None)
+            view.rel_edge = getattr(self, "_rel_edge", None)
+            view.card75 = getattr(self, "_card75", None)
+            view.unit_h = getattr(self, "_unit_h", None)
+            view.veg_m = getattr(self, "_veg_m", None)
+            view.rel_raw = getattr(self, "_rel_raw", raw)
+            view.rel_bi = bi_idx
+        if nav_r is None:
+            nav_all = getattr(self, "_pos_nav", None)
+            if nav_all is not None:
+                if len(nav_all) >= self.B and len({id(nv) for nv in nav_all[:self.B]}) == 1:
+                    nav_r = [nav_all[0]] * r
+                else:
+                    nav_r = [nav_all[int(b_i)] if int(b_i) < len(nav_all) else None for b_i in bi_idx.tolist()]
+        view.nav_list = nav_r
+        view.in_transit = in_transit_g
+        view.cd_active = cd_active_g
+        view.already_adv = already_adv_b
         out = self.player(view)
         skill, tgt, side, change, cnt, approach = OR.masks(view, out, getattr(self.player, "allow", (0, 2)),
                                                            with_approach=True)
@@ -968,6 +1013,7 @@ class Tacticians:
                     ("hunt_lock", hunt_pre), ("hunt_tgt", hunt_tgt_pre),
                     ("reposition_on", rep_on_g), ("reposition_x", rx_g), ("reposition_z", rz_g),
                     ("reposition_until", rep_until_g), ("reposition_cd_until", rep_cd_g),
+                    ("in_transit", in_transit_g), ("did_reposition", in_transit_g),
                 ):
                     buf = getattr(self, name).clone()
                     cur_b = buf[idx]
@@ -985,6 +1031,9 @@ class Tacticians:
                 rep_until_g = torch.where(do_pos, torch.full_like(rep_until_g, now + 15.0), rep_until_g)
                 rep_cd_g = torch.where(do_pos, torch.full_like(rep_cd_g, now + 25.0), rep_cd_g)
         moving_pos = do_pos | in_transit_g
+        in_transit_post = (rep_on_g & (now < rep_until_g) & fx.able & ~fx.g_m & (do_pos | in_transit_g))
+        did_rep_post = moving_pos
+        t4_act_g = out["action"].to(self.dev).long() if torch.is_tensor(out.get("action")) else torch.full_like(skill, -1)
         if bool(moving_pos.any()):
             skill = torch.where(moving_pos, torch.zeros_like(skill), skill)
             tgt = torch.where(moving_pos, torch.full_like(tgt, -1), tgt)
@@ -1030,12 +1079,15 @@ class Tacticians:
         for name, v in (("skill", skill), ("tgt", tgt), ("side", side), ("born", born), ("approach", approach),
                         ("pace", pace_new), ("chase", chase_new), ("hunt_lock", hunt_new), ("hunt_tgt", hunt_tgt_new),
                         ("reposition_on", rep_on_g), ("reposition_x", rx_g), ("reposition_z", rz_g),
-                        ("reposition_until", rep_until_g), ("reposition_cd_until", rep_cd_g)):
+                        ("reposition_until", rep_until_g), ("reposition_cd_until", rep_cd_g),
+                        ("in_transit", in_transit_post), ("did_reposition", did_rep_post),
+                        ("last_t4_action", t4_act_g)):
             cur = getattr(self, name)[idx]
             cur[sel] = v[on_my]
             getattr(self, name)[idx] = cur
         rec = {"view": view, "skill": skill, "tgt": tgt, "side": side, "change": change, "new_attack": new_att, "bi": bi,
-               "my": my, "approach": approach, "chase": chase_new, "pos_action": pos_act}
+               "my": my, "approach": approach, "chase": chase_new, "pos_action": pos_act,
+               "did_reposition": did_rep_post, "in_transit": in_transit_post, "action": out.get("action")}
         if bool(ranged.all()):
             self.view_ranged = rec            # (a tick of ranged rows only: infantry and lord views stay untouched)
         elif bind is not None and bool(bind.all()):
@@ -1053,6 +1105,7 @@ class Tacticians:
                 "chase", "hunt_lock", "hunt_tgt",
                 "reposition_on", "reposition_x", "reposition_z",
                 "reposition_until", "reposition_cd_until",
+                "in_transit", "did_reposition",
             ):
                 t_arr = getattr(self, nm)
                 t_arr[:] = torch.where(rb_m, rb[nm], t_arr)
@@ -1078,10 +1131,16 @@ class Tacticians:
                             rec[r_k] = torch.where(rb_g, rb[rb_k], rec[r_k])
                     if torch.is_tensor(rec.get("pos_action")):
                         rec["pos_action"] = torch.where(rb_g, torch.zeros_like(rec["pos_action"]), rec["pos_action"])
+                    if torch.is_tensor(rec.get("did_reposition")):
+                        rec["did_reposition"] = torch.where(rb_g, torch.zeros_like(rec["did_reposition"]), rec["did_reposition"])
+                    if torch.is_tensor(rec.get("in_transit")):
+                        rec["in_transit"] = torch.where(rb_g, torch.zeros_like(rec["in_transit"]), rec["in_transit"])
         rem = drop_mask & ~rb_m
         if bool(rem.any()):
             self.reposition_on[:] = torch.where(rem, torch.zeros_like(self.reposition_on), self.reposition_on)
             self.reposition_until[:] = torch.where(rem, torch.full_like(self.reposition_until, -1e9), self.reposition_until)
+            self.in_transit[:] = self.in_transit & ~rem
+            self.did_reposition[:] = self.did_reposition & ~rem
             self.pace[:] = torch.where(
                 rem & (self.pace == Nt.PACE_FAST),
                 torch.full_like(self.pace, Nt.PACE_ANY),

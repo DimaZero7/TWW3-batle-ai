@@ -98,7 +98,7 @@ def arrays(doc, names, slots=None, own=1):
         out["target"][0, i] = index.get(u.get("t") or "", -1)
         out["fat"][0, i] = fatigue.get(u.get("fat"), np.nan)
         v_vis = u.get("v")
-        if v_vis is False or (isinstance(v_vis, (int, float)) and v_vis == 0):
+        if v_vis is None or v_vis is False or (isinstance(v_vis, (int, float)) and v_vis == 0):
             out["vis"][0, i] = False
     out["men"] = np.nan_to_num(out["men"], nan=0.0)
     out["t"] = np.array([doc.get("t", 0) / 1000.0])

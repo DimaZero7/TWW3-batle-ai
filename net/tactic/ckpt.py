@@ -23,6 +23,7 @@ import hashlib
 import os
 import warnings
 from pathlib import Path
+from typing import Optional
 
 import torch
 
@@ -34,6 +35,7 @@ from net.unit import ckpt as UT
 KIND = "tactic_v1"
 KIND2 = "tactic_v2"
 KIND3 = "tactic_v3"
+KIND4 = "tactic_v4"
 
 # Documented optional 0-init bypass submodules that may be absent as a complete group in older checkpoints
 # (e.g. s4_rl_p13 and s4_rl_p6 lack enc.rel_proj.proj.{weight,bias}). Any core working head key or
@@ -301,6 +303,95 @@ def _sidecar_sha256(path) -> str | None:
     return parts[0].lower() if parts else ""
 
 
+def save_v4(
+    path,
+    net,
+    opt=None,
+    *,
+    rel_backbone=None,
+    drills=(),
+    unit_commit="",
+    sim_commit="",
+    write_sha256=True,
+    disable_assault_fill: Optional[bool] = None,
+    wave1_retreat_safe: Optional[bool] = None,
+    **more,
+):
+    """Save a Stage-2 `tactic_v4` (`TacticNet4`) checkpoint atomically, optionally bundling `rel_backbone` & `.sha256` sidecar."""
+    from net.stage0 import cfg as scfg
+    rel_sd = None
+    if rel_backbone is not None:
+        raw_sd = rel_backbone.state_dict() if hasattr(rel_backbone, "state_dict") else dict(rel_backbone)
+        rel_sd = {k: (v.detach().cpu() if torch.is_tensor(v) else v) for k, v in raw_sd.items()}
+    daf_val = getattr(net, "disable_assault_fill", True) if disable_assault_fill is None else bool(disable_assault_fill)
+    w1_val = getattr(net, "wave1_retreat_safe", True) if wave1_retreat_safe is None else bool(wave1_retreat_safe)
+    obj = {
+        "kind": KIND4,
+        "net": {k: v.detach().cpu() if torch.is_tensor(v) else v for k, v in net.state_dict().items()},
+        "opt": None if opt is None else opt.state_dict(),
+        "d_model": int(getattr(net, "d_model", 128)),
+        "d_edge": int(getattr(net, "d_edge", 18)),
+        "d_pair": int(getattr(net, "d_pair", 64)),
+        "d_walk": int(getattr(net, "d_walk", 7)),
+        "d_order": int(getattr(net, "d_order", 4)),
+        "d_held": int(getattr(net, "d_held", 2)),
+        "rel_backbone": rel_sd,
+        "disable_assault_fill": bool(daf_val),
+        "wave1_retreat_safe": bool(w1_val),
+        "drills": list(drills),
+        "unit_commit": unit_commit,
+        "sim_commit": sim_commit,
+        "orders": copy.deepcopy(cfg()["orders"]),
+        "attack": copy.deepcopy(scfg()["drills"]["attack"]),
+        "contextual_open": bool(getattr(net, "contextual_open", True)),
+        "lord_rescue_open": bool(getattr(net, "lord_rescue_open", True)),
+        "pos_reposition_open": bool(getattr(net, "pos_reposition_open", True)),
+        "shooter_screen_open": bool(getattr(net, "shooter_screen_open", True)),
+        **more,
+    }
+    _atomic_save(obj, path)
+    if write_sha256 and isinstance(path, (str, os.PathLike)):
+        sha = ckpt_sha256(path)
+        sc_path = Path(str(path) + ".sha256")
+        sc_tmp = sc_path.with_name(sc_path.name + ".part")
+        sc_tmp.write_text(f"{sha}  {Path(path).name}\n", encoding="utf-8")
+        os.replace(sc_tmp, sc_path)
+
+
+def _restore_v4(ck, path, device):
+    from net.tactic.net_v4 import TacticNet4
+    net = TacticNet4(
+        d_model=int(ck.get("d_model", 128)),
+        d_edge=int(ck.get("d_edge", 18)),
+        d_pair=int(ck.get("d_pair", 64)),
+        d_walk=int(ck.get("d_walk", 3)),
+        d_order=int(ck.get("d_order", 0)),
+        d_held=int(ck.get("d_held", 0)),
+    ).to(device)
+    own = net.state_dict()
+    sd = ck.get("net") or {}
+    missing = sorted(k for k in own if k not in sd)
+    unexpected = sorted(k for k in sd if k not in own)
+    shape_bad = [(k, tuple(sd[k].shape), tuple(own[k].shape)) for k in own if k in sd and sd[k].shape != own[k].shape]
+    if missing or unexpected or shape_bad:
+        raise RuntimeError(
+            f"{path}: incompatible tactic_v4 checkpoint "
+            f"(missing={missing}, unexpected={unexpected}, shape_mismatch={shape_bad})"
+        )
+    net.load_state_dict(sd, strict=True)
+    net.contextual_open = bool(ck.get("contextual_open", True))
+    net.lord_rescue_open = bool(ck.get("lord_rescue_open", True))
+    net.pos_reposition_open = bool(ck.get("pos_reposition_open", True))
+    net.shooter_screen_open = bool(ck.get("shooter_screen_open", True))
+    net.disable_assault_fill = bool(ck.get("disable_assault_fill", True))
+    net.wave1_retreat_safe = bool(ck.get("wave1_retreat_safe", True))
+    if isinstance(ck.get("rel_backbone"), dict) and ck["rel_backbone"]:
+        net._bundled_rel_backbone = ck["rel_backbone"]
+    if isinstance(path, (str, os.PathLike)) or hasattr(path, "getvalue"):
+        ck["ckpt_sha256"] = ckpt_sha256(path)
+    return net, None, ck
+
+
 def restore(path, device="cpu", expected_sha256: str | None = None):
     sidecar_sha = _sidecar_sha256(path)
     if expected_sha256 is not None or sidecar_sha is not None:
@@ -318,8 +409,10 @@ def restore(path, device="cpu", expected_sha256: str | None = None):
         return _restore_v2(ck, path, device)
     if ck.get("kind") == KIND3:
         return _restore_v3(ck, path, device)
+    if ck.get("kind") == KIND4:
+        return _restore_v4(ck, path, device)
     if ck.get("kind") != KIND:
-        raise ValueError(f"not a {KIND}, {KIND2} or {KIND3} checkpoint: {path}")
+        raise ValueError(f"not a {KIND}, {KIND2}, {KIND3} or {KIND4} checkpoint: {path}")
     net, critic = DC.TacticNet().to(device), DC.TacticCritic().to(device)
     ck["padded"] = False
     sd, own = dict(ck["net"]), net.state_dict()

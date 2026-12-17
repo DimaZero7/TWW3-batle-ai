@@ -59,7 +59,7 @@ def select(raw, side, K=None):
     return slot, torch.where(slot >= 0, who, torch.full_like(who, RW.NONE))
 
 
-def build_map(J, mask, who, axes, ground, zones, bounds=None):
+def build_map(J, mask, who, axes, ground, zones, bounds=None, card_layers=True):
     """(map [B, L, C, C], cover [B, K, C, C]). ground {terr, ...} [B, 1]; zones: groups.zones()."""
     c = cfg()
     C = int(c["cells"])
@@ -69,23 +69,25 @@ def build_map(J, mask, who, axes, ground, zones, bounds=None):
     cx, cz, hd = axes.cx, axes.cz, axes.heading
     mine = mask & (who == RW.OWN_GROUP)
     enemy = mask & (who == RW.ENEMY_OTHER)
-    m = torch.zeros((B, len(LAYERS), C, C), device=dev)
+    layer_names = LAYERS if card_layers else layers(card=0)
+    li = LI if card_layers else {n: i for i, n in enumerate(layer_names)}
+    m = torch.zeros((B, len(layer_names), C, C), device=dev)
     roles = torch.where(mine, Z.OWN, torch.where(enemy, Z.ENEMY, Z.NONE))
     dn = W.densities(J, roles, cx, cz, hd, cell, C)
-    m[:, LI["mine"]:LI["mine"] + 3] = dn[:, 3:6]
-    m[:, LI["enemy"]:LI["enemy"] + 3] = dn[:, 0:3]
-    m[:, LI["zones"]] = W.area_layer(zones, cx, cz, hd, cell, C)
+    m[:, li["mine"]:li["mine"] + 3] = dn[:, 3:6]
+    m[:, li["enemy"]:li["enemy"] + 3] = dn[:, 0:3]
+    m[:, li["zones"]] = W.area_layer(zones, cx, cz, hd, cell, C)
     h0 = FR.ground_at_g(ground, cx, cz)
     fld = axes.field if bool(axes.field["on"].any()) else None
-    t0 = LI[W.TERRAIN[0]]
+    t0 = li[W.TERRAIN[0]]
     m[:, t0:t0 + 6] = W.terrain_layers(cx, cz, hd, cell, C, ground, h0, fld, bounds)
-    f0 = LI[W.FIRE[0]]
+    f0 = li[W.FIRE[0]]
     m[:, f0:f0 + 4] = W.fire_layers(J, enemy, mine, cx, cz, hd, cell, C)
     cover = W.covers(J, mine | enemy, cx, cz, hd, cell, C)
     return m, cover
 
 
-def build(raw, card, side, axes, groups, command, bounds=None, K=None):
+def build(raw, card, side, axes, groups, command, bounds=None, K=None, card_layers=True):
     """raw [B, N, RAW] (tactic.raw), card [B, N, 69], side [B] long, axes (frame.Axes), groups (groups.Groups),
     command [B, 7]. Returns the dict of the module doc."""
     slot, who = select(raw, side, K)
@@ -104,7 +106,7 @@ def build(raw, card, side, axes, groups, command, bounds=None, K=None):
     place = FR.place(raw, axes).gather(1, s0[..., None].expand(B, Kk, 3)) * mask[..., None]
     prev = groups.prev(slot, own_rows, enemy_rows)
     ground = TR.ground_of(raw)
-    mp, cover = build_map(J, mask, who, axes, ground, groups.zones(), bounds)
+    mp, cover = build_map(J, mask, who, axes, ground, groups.zones(), bounds, card_layers=card_layers)
     mem = groups.members().gather(2, s0[:, None, :].expand(B, groups.G, Kk)) & own_rows[:, None, :]
     tgt = groups.target.gather(2, s0[:, None, :].expand(B, groups.G, Kk)) & enemy_rows[:, None, :] & \
         groups.on[..., None]

@@ -22,6 +22,7 @@ import torch
 
 from net.common import branch_rollout as BR
 from net.common import reissue
+from net.common import vision_v2 as V2
 from net.operative import cfg as ocfg
 from net.operative import env as OEN
 from net.operative import frame as FR
@@ -77,6 +78,7 @@ def _slice_tacticians(t_src: LW.Tacticians, idx: torch.Tensor, idx_list: Sequenc
         "fr_on", "out", "last", "tile", "anchor", "lord_ok", "ranged_row", "lm_breakout",
         "chase", "chase_cd_until", "hunt_lock", "hunt_tgt",
         "reposition_on", "reposition_x", "reposition_z", "reposition_until", "reposition_cd_until",
+        "in_transit", "did_reposition", "last_t4_action",
     ):
         setattr(t, name, BR._slice_rg_tensor(getattr(t_src, name), B_src, G, idx))
 
@@ -115,6 +117,7 @@ def _clone_unit_script(u_net: Any) -> Any:
             idle_face_infantry=bool(getattr(u_net, "idle_face_infantry", True)),
             no_shooter_stack=bool(getattr(u_net, "no_shooter_stack", True)),
             shooter_calm=bool(getattr(u_net, "shooter_calm", True)),
+            wave1_retreat_safe=bool(getattr(u_net, "wave1_retreat_safe", False)),
         )
     return u_net
 
@@ -170,6 +173,7 @@ def _slice_engine(
     idx: torch.Tensor,
     idx_list: Sequence[int],
     tac_net: Any,
+    is_op_v2: bool,
     player_factory: Optional[Callable[[Any], Any]] = None,
     greedy: bool = True,
 ) -> HR.HybridTacticEngine:
@@ -180,6 +184,15 @@ def _slice_engine(
     dst.device = e_src.device
     dst.own_side_val = int(e_src.own_side_val)
     dst.tac_net = tac_net
+    dst._is_tactic_v4 = getattr(tac_net, "kind", "") == "tactic_v4"
+    dst.is_v2 = is_op_v2 or dst._is_tactic_v4
+    dst.rel_backbone = getattr(e_src, "rel_backbone", None)
+    dst.tactic_rel_backbone = getattr(e_src, "tactic_rel_backbone", None)
+    dst.card75 = None if getattr(e_src, "card75", None) is None else e_src.card75.index_select(0, idx)
+    dst.veg_m = None if getattr(e_src, "veg_m", None) is None else e_src.veg_m.index_select(0, idx)
+    dst.reload_s = None if getattr(e_src, "reload_s", None) is None else e_src.reload_s.index_select(0, idx)
+    dst._rel_cache_now = None
+    dst._rel_cache_out = None
     dst.player = player_factory(tac_net) if player_factory is not None else PN.NetPlayer(tac_net, greedy=greedy)
     dst.tac = _slice_tacticians(e_src.tac, idx, idx_list, dst.player)
     dst.lr_open = bool(e_src.lr_open)
@@ -194,6 +207,8 @@ def _slice_engine(
     dst._has_sh_card = dst._has_blast_card = dst._has_direct_sh_card = False
     dst._blast_r_card = None
     dst.audit_errors = 0
+    dst.contract_errors = 0
+    dst.keep_drift_episodes = 0
     dst.audit_issues = []
 
     # No truthiness check or items() on LosBlkState: both synchronize the GPU.
@@ -217,7 +232,7 @@ class HybridRollout:
     def __init__(
         self,
         batch_spec: Dict[str, Any],
-        op_net: ONN.OperativeNet,
+        op_net: Any,
         tac_net: Any,
         P: Any,
         device: str | torch.device,
@@ -226,20 +241,29 @@ class HybridRollout:
         greedy_tac: bool = True,
         player_factory: Optional[Callable[[Any], Any]] = None,
         check_parcels: bool = False,
-        widen_shooter_lord_targets: bool = True,
+        widen_shooter_lord_targets: Optional[bool] = None,
         rel_backbone: Optional[Any] = None,
         rel_mix: float = 0.0,
+        wave1_retreat_safe: Optional[bool] = None,
+        tactic_rel_backbone: Optional[Any] = None,
     ):
         self.P = P
         self.device = device
         self.op_net = op_net
         self.tac_net = tac_net
+        self._is_op_v2 = getattr(op_net, "kind", "") == "operative_v2"
+        self._is_tac_v4 = getattr(tac_net, "kind", "") == "tactic_v4"
         self.rel_backbone = rel_backbone
+        self.tactic_rel_backbone = tactic_rel_backbone
         self.rel_mix = float(rel_mix)
+        widen_eff = not (self._is_op_v2 or self._is_tac_v4)
+        if widen_shooter_lord_targets is not None:
+            widen_eff = bool(widen_shooter_lord_targets)
         self.greedy_op = bool(greedy_op)
         self.greedy_tac = bool(greedy_tac)
         self.check_parcels = bool(check_parcels)
         self.parcels = self.parcel_errors = self.audit_errors = 0
+        self.contract_errors = self.keep_drift_episodes = 0
         self.audit_issues: List[Dict[str, Any]] = []
 
         self.st: S.State = batch_spec["st"]
@@ -264,10 +288,28 @@ class HybridRollout:
         self.own_mask = self.st.u["side"] == 1
         self.en_mask = self.st.u["side"] == 2
 
+        pext = V2.passport_75_from_state(self.st, device=device) if hasattr(self.st, "keys") else None
+        self.card75 = pext["card75"] if pext is not None else V2.resolve_card75(self.card)
+        self.unit_h = pext["unit_h"] if pext is not None else self.st.u.get("height")
+        self.veg_m = pext["veg_m"] if pext is not None else torch.zeros((self.B, self.N), dtype=torch.float32, device=device)
+        self.reload_s = pext["reload_s"] if pext is not None else torch.zeros((self.B, self.N), dtype=torch.float32, device=device)
+        self.has_miss = self.card75[..., 28] > 0.5
+        self.history = V2.HistoryRing1s(self.B, self.N, device=device)
+        self._history_sec = -1
+        self.last_done_eff = torch.zeros(self.B, dtype=torch.bool, device=device)
+        self.skip_op_once: bool = False
+
         self.engine = HR.HybridTacticEngine(
             self.B, self.N, self.G, device, tac_net,
+            is_op_v2=self._is_op_v2,
             greedy=greedy_tac, nav_list=self.nav_list, own_side=1,
-            widen_shooter_lord_targets=widen_shooter_lord_targets,
+            widen_shooter_lord_targets=widen_eff,
+            rel_backbone=rel_backbone,
+            tactic_rel_backbone=tactic_rel_backbone,
+            card75=self.card75,
+            unit_height=None,
+            veg_m=self.veg_m,
+            reload_s=self.reload_s,
         )
         if player_factory is not None:
             pl = player_factory(tac_net)
@@ -278,7 +320,11 @@ class HybridRollout:
             st=self.st, P=P, device=device, own=self.own_mask, own_side=1,
             shooter=(self.st.u["range"] > 0) & self.own_mask, card=self.card,
         )
-        unit_script = SC.Unit(idle_face_infantry=True, no_shooter_stack=True, shooter_calm=True)
+        w1_ret = self._is_tac_v4 if wave1_retreat_safe is None else bool(wave1_retreat_safe)
+        unit_script = SC.Unit(
+            idle_face_infantry=True, no_shooter_stack=True, shooter_calm=True,
+            wave1_retreat_safe=w1_ret,
+        )
         self.units = LW.Units(setup_u, unit_script, False, targets=False, still=True, aim=True, own=1)
         self.units.gate = reissue.Gate(self.B, self.N, device)
         _ar0 = self.units.area
@@ -332,18 +378,31 @@ class HybridRollout:
         dst.device = dev
         dst.op_net = self.op_net if op_net is None else op_net
         dst.tac_net = self.tac_net if tac_net is None else tac_net
+        dst._is_op_v2 = getattr(dst.op_net, "kind", "") == "operative_v2"
+        dst._is_tac_v4 = getattr(dst.tac_net, "kind", "") == "tactic_v4"
         dst.rel_backbone = self.rel_backbone
+        dst.tactic_rel_backbone = getattr(self, "tactic_rel_backbone", None)
         dst.rel_mix = float(self.rel_mix)
+        dst.skip_op_once = bool(getattr(self, "skip_op_once", False))
         dst.greedy_op = self.greedy_op if greedy_op is None else bool(greedy_op)
         dst.greedy_tac = self.greedy_tac if greedy_tac is None else bool(greedy_tac)
         dst.check_parcels = self.check_parcels
         # Audit counts cover this continuation only. Gathering must not recount the prefix.
         dst.parcels = dst.parcel_errors = dst.audit_errors = 0
+        dst.contract_errors = dst.keep_drift_episodes = 0
         dst.audit_issues = []
 
         dst.st = BR._slice_state(self.st, idx_list, battle_id_offsets=battle_id_offsets)
         dst.st_root = BR._slice_state(self.st_root, idx_list, battle_id_offsets=battle_id_offsets)
         dst.card = self.card[idx].clone()
+        dst.card75 = self.card75[idx].clone()
+        dst.unit_h = None if self.unit_h is None else self.unit_h[idx].clone()
+        dst.veg_m = self.veg_m[idx].clone()
+        dst.reload_s = self.reload_s[idx].clone()
+        dst.has_miss = self.has_miss[idx].clone()
+        dst.history = self.history.gather(idx_list)
+        dst._history_sec = self._history_sec
+        dst.last_done_eff = self.last_done_eff[idx].clone()
         dst.destroy = self.destroy[idx].clone()
         dst.en_scripts = [self.en_scripts[i] for i in idx_list]
         dst.nav_list = [self.nav_list[i] for i in idx_list]
@@ -364,7 +423,7 @@ class HybridRollout:
 
         dst.engine = _slice_engine(
             self.engine, idx, idx_list, dst.tac_net,
-            player_factory=player_factory, greedy=dst.greedy_tac,
+            is_op_v2=dst._is_op_v2, player_factory=player_factory, greedy=dst.greedy_tac,
         )
         dst.units = _slice_units(self.units, dst.st, dst.card, self.P, idx, own_side=1)
         if any(s == "selfplay" for s in dst.en_scripts):
@@ -382,7 +441,42 @@ class HybridRollout:
             setattr(dst, name, getattr(self, name)[idx].clone())
         return dst
 
-    def apply_op(self, new: GR.Groups, task: torch.Tensor, moved: torch.Tensor, raw: torch.Tensor):
+    def _current_ox_oz(self):
+        return HR.movement_destinations(self.units.intended, self.own_mask)
+
+    def push_history_once(self, raw_t: torch.Tensor) -> None:
+        """A snapshot can observe this second before step_second, including on a gathered fork."""
+        if self._history_sec == self.sec:
+            return
+        i = TR.I
+        observed = (raw_t[..., i["alive"]] > 0) & (
+            (raw_t[..., i["side"]].round().long() == 1) | (raw_t[..., i["vis"]] > 0)
+        )
+        self.history.push(
+            raw_t[..., i["ammo"]], raw_t[..., i["hp"]], raw_t[..., i["mp"]],
+            raw_t[..., i["fire"]] > 0.5, observed, t_sec=float(self.sec),
+        )
+        self._history_sec = self.sec
+
+    def _build_op_input(self, raw_t: torch.Tensor, sec: int, hist5: Optional[torch.Tensor] = None,
+                        *, groups: Optional[GR.Groups] = None) -> Dict[str, torch.Tensor]:
+        inp = OIN.build(
+            raw_t, self.card, self.side_t, self.axes, self.groups if groups is None else groups, self.cmd_t,
+            bounds=self.st.bounds, K=self.K, card_layers=not self._is_op_v2,
+        )
+        if self.rel_backbone is not None:
+            from net.common import rel_backbone_v2 as _RB2
+            if isinstance(self.rel_backbone, _RB2.RelEntityBackboneV2):
+                ox, oz = self._current_ox_oz()
+                h5 = self.history.features(self.reload_s, self.has_miss) if hist5 is None else hist5
+                bb_out = self.engine.compute_backbone(raw_t, self.card, self.axes, self.st.bounds, now=float(sec), ox=ox, oz=oz, hist5=h5, sim=self.st)
+                inp["rel_h"] = bb_out["h"]
+            else:
+                inp["rel_h"] = self.rel_backbone(raw_t, self.card, self.side_t, axes=self.axes, bounds=self.st.bounds)["h"]
+            inp["rel_mix"] = float(1.0 if self._is_op_v2 else self.rel_mix)
+        return inp
+
+    def apply_op(self, new: GR.Groups, task: torch.Tensor, moved: torch.Tensor, raw: torch.Tensor, *, done_eff: Optional[torch.Tensor] = None):
         """Commit one decoded decision. The caller masks task by the battles still in play."""
         self.op_step_idx += 1
         new.age = torch.where(new.on, new.age + self.op_every, new.age)
@@ -395,8 +489,11 @@ class HybridRollout:
             self.parcels += len(errs)
             self.parcel_errors += sum(bool(e) for e in errs)
         if self.check_parcels:
-            self.engine.record_audit(raw, OEN.field_dict(self.axes, None), is_t0=False)
+            d_eff = self.last_done_eff if done_eff is None else done_eff
+            self.engine.record_audit(raw, OEN.field_dict(self.axes, None), is_t0=False, live_mask=~d_eff)
             self.audit_errors = int(self.engine.audit_errors)
+            self.contract_errors = int(getattr(self.engine, "contract_errors", 0))
+            self.keep_drift_episodes = int(getattr(self.engine, "keep_drift_episodes", 0))
             self.audit_issues = list(self.engine.audit_issues)
         self.groups = new
         return parcels, idx
@@ -433,6 +530,7 @@ class HybridRollout:
                 self.stalled = self.stalled | ((~fin_now) & (~self.stalled) & ((float(sec) - self.last_dmg_sec) >= st_lim))
 
         done_eff = self.term_paid | fin_now | self.stalled
+        self.last_done_eff = done_eff
         just_fin = done_eff & ~self.term_paid
         if bool(just_fin.any()):
             cur_trade = BR.trade_score(self.st, self.st_root)
@@ -457,44 +555,61 @@ class HybridRollout:
 
         raw_t = self.seer.raw(self.st)
         self.last_raw = raw_t
+        self.push_history_once(raw_t)
         if self.axes is None:
             self.axes = FR.Axes.of(raw_t, self.side_t, self.st.bounds)
             self.groups = HR.strategist_to_groups(
                 raw_t, self.card, self.G, 1, self.destroy, plan_dicts=self.plans,
+                is_v2=self.engine.is_v2,
             )
             self.engine.apply_operative(
                 self.groups, self.groups.on.clone(), torch.zeros_like(self.groups.on), raw_t, card=self.card,
             )
             if self.check_parcels:
-                self.engine.record_audit(raw_t, OEN.field_dict(self.axes, None), is_t0=True)
+                self.engine.record_audit(raw_t, OEN.field_dict(self.axes, None), is_t0=True, live_mask=~done_eff)
                 self.audit_errors = int(self.engine.audit_errors)
+                self.contract_errors = int(getattr(self.engine, "contract_errors", 0))
+                self.keep_drift_episodes = int(getattr(self.engine, "keep_drift_episodes", 0))
                 self.audit_issues = list(self.engine.audit_issues)
 
         own_m = (raw_t[..., TR.I["side"]].round().long() == 1) & (raw_t[..., TR.I["alive"]] > 0) & (raw_t[..., TR.I["m"]] > 0)
         self.had_contact = self.had_contact | own_m.any(dim=1)
 
+        from net.common import rel_backbone_v2 as _RB2
+        need_v2_feats = isinstance(self.rel_backbone, _RB2.RelEntityBackboneV2) or isinstance(getattr(self, "tactic_rel_backbone", None), _RB2.RelEntityBackboneV2)
+        hist5_cur = None
+        if (sec % self.tac_every == 0 or sec % self.op_every == 0) and (need_v2_feats or self._is_tac_v4 or self._is_op_v2):
+            hist5_cur = self.history.features(self.reload_s, self.has_miss)
+
         if sec % self.op_every == 0:
-            self.destroy, esc_now = HR.maybe_escalate_attacker(self.st.attacker, raw_t, self.destroy, sec, own_side=1)
-            if esc_now:
-                self.cmd_t = HR.command_vec(self.destroy, self.device)
-            self.groups.drop_dead(raw_t)
-            handled = False if op_override is None else bool(op_override(self, raw_t, done_eff))
-            if not handled:
-                inp = OIN.build(raw_t, self.card, self.side_t, self.axes, self.groups, self.cmd_t, bounds=self.st.bounds, K=self.K)
-                if self.rel_backbone is not None:
-                    inp["rel_h"] = self.rel_backbone(raw_t, self.card, self.side_t, axes=self.axes, bounds=self.st.bounds)["h"]
-                    inp["rel_mix"] = float(self.rel_mix)
-                ctx = ONN.ctx_of(inp, raw_t, self.axes, self.groups)
-                g_ord = HR.cyclic_g_order(self.op_step_idx, self.G)
-                o, _ = self.op_net(
-                    inp, ctx, greedy=self.greedy_op, verbs_open=HR.HYBRID_VERBS_OPEN,
-                    max_changes=HR.HYBRID_MAX_CHANGES, g_order=g_ord,
-                )
-                live = ~done_eff & ctx.own.any(1)
-                self.apply_op(o["new"], o["task"] & live[:, None], o["moved"], raw_t)
+            if getattr(self, "skip_op_once", False):
+                self.skip_op_once = False
+            else:
+                self.destroy, esc_now = HR.maybe_escalate_attacker(self.st.attacker, raw_t, self.destroy, sec, own_side=1)
+                if esc_now:
+                    self.cmd_t = HR.command_vec(self.destroy, self.device)
+                self.groups.drop_dead(raw_t)
+                handled = False if op_override is None else bool(op_override(self, raw_t, done_eff))
+                if not handled:
+                    inp = self._build_op_input(raw_t, sec, hist5=hist5_cur)
+                    ctx = ONN.ctx_of(inp, raw_t, self.axes, self.groups)
+                    g_ord = HR.cyclic_g_order(
+                        self.op_step_idx, self.G,
+                        active_mask=self.groups.on if self._is_op_v2 else None,
+                    )
+                    o, _ = self.op_net(
+                        inp, ctx, greedy=self.greedy_op, verbs_open=HR.HYBRID_VERBS_OPEN,
+                        max_changes=HR.HYBRID_MAX_CHANGES, g_order=g_ord,
+                    )
+                    live = ~done_eff & ctx.own.any(1)
+                    self.apply_op(o["new"], o["task"] & live[:, None], o["moved"], raw_t, done_eff=done_eff)
 
         if sec % self.tac_every == 0:
-            self.engine.tick_tactic(raw_t, self.card, self.st.bounds, now=float(sec), sim=self.st)
+            ox_c, oz_c = self._current_ox_oz() if (need_v2_feats or self._is_tac_v4) else (None, None)
+            self.engine.tick_tactic(
+                raw_t, self.card, self.st.bounds, now=float(sec), sim=self.st,
+                axes=self.axes, ox=ox_c, oz=oz_c, hist5=hist5_cur,
+            )
             if post_tactic_hook is not None:
                 post_tactic_hook(self, raw_t)
             self.units.write(self.engine.tac)
@@ -610,10 +725,20 @@ def _parity_fields(r: HybridRollout, issued: Sequence[O.Orders], full: bool):
     fields["los.t0"] = r.engine._sh_los_blk.t0
     for k in ("hist_hp", "hist_mp", "hist_ok", "_cur_dhp", "_cur_dmp"):
         fields[f"tac.{k}"] = getattr(t, k)
+    if getattr(r, "history", None) is not None:
+        hr = r.history
+        for k in ("buf_a", "buf_hp", "buf_mp", "buf_fire", "buf_valid", "buf_step_ok"):
+            fields[f"history.{k}"] = getattr(hr, k).transpose(0, 1)
+        fields["history.steps"] = hr.steps
+        fields["history.buf_t_missing"] = hr.buf_t.transpose(0, 1).isnan()
+        fields["history.buf_t"] = hr.buf_t.transpose(0, 1).masked_fill(fields["history.buf_t_missing"], 0.0)
+        fields["history.last_t_missing"] = hr.last_t.isnan()
+        fields["history.last_t"] = hr.last_t.masked_fill(fields["history.last_t_missing"], 0.0)
     for k in ("skill", "tgt", "side", "approach", "born", "pace", "mt", "active", "mine", "target",
               "seed", "cx", "cz", "heading", "line", "order", "tile", "fr_on", "reposition_on",
               "hunt_lock", "hunt_tgt", "chase", "chase_cd_until", "reposition_x", "reposition_z",
-              "reposition_until", "reposition_cd_until", "rows", "cols", "tmask", "last", "out"):
+              "reposition_until", "reposition_cd_until", "in_transit", "did_reposition", "last_t4_action",
+              "rows", "cols", "tmask", "last", "out"):
         v = getattr(t, k)
         fields[f"tac.{k}"] = v.reshape(r.B, r.G, *v.shape[1:])
     for k, v in t.fr.items():
@@ -664,7 +789,7 @@ def _assert_exact(expected, actual, idx, label):
 
 @torch.no_grad()
 def verify_clone_parity(
-    op_net: ONN.OperativeNet,
+    op_net: Any,
     tac_net: Any,
     P: Any,
     device: str | torch.device,
@@ -674,6 +799,8 @@ def verify_clone_parity(
     report: Optional[Dict[str, Any]] = None,
     snap_sec: int = 90,
     after_sec: int = 60,
+    rel_backbone: Optional[Any] = None,
+    rel_mix: float = 0.0,
 ) -> float:
     """Fail on any mismatch in ordinary greedy, permuted/duplicated greedy, or explicit action replay."""
     spec = batch_spec if batch_spec is not None else OP_T.build_stage4_batch(
@@ -699,7 +826,10 @@ def verify_clone_parity(
         if spec.get(k) is not None:
             warm[k] = [spec[k][i] for i in base]
     sim_step = sim_battle.stepper(device, compile=False)
-    r_orig = HybridRollout(warm, op_net, tac_net, P, device, check_parcels=True)
+    r_orig = HybridRollout(
+        warm, op_net, tac_net, P, device, check_parcels=True,
+        rel_backbone=rel_backbone, rel_mix=rel_mix,
+    )
     for _ in range(snap_sec):
         r_orig.step_second(sim_step)
 
@@ -743,13 +873,14 @@ def verify_clone_parity(
 
     def replay(r, raw, done):
         nonlocal replay_ticks
-        inp = OIN.build(raw, r.card, r.side_t, r.axes, r.groups, r.cmd_t, bounds=r.st.bounds, K=r.K)
+        inp = r._build_op_input(raw, r.sec)
         ctx = ONN.ctx_of(inp, raw, r.axes, r.groups)
+        g_ord = HR.cyclic_g_order(r.op_step_idx, r.G, active_mask=r.groups.on if r._is_op_v2 else None)
         o, _ = op_net(inp, ctx, act=recorded, greedy=True, verbs_open=HR.HYBRID_VERBS_OPEN,
-                      max_changes=HR.HYBRID_MAX_CHANGES, g_order=HR.cyclic_g_order(r.op_step_idx, r.G))
+                      max_changes=HR.HYBRID_MAX_CHANGES, g_order=g_ord)
         _assert_exact(recorded, o["act"], None, f"choose(act) at {r.sec}s")
         live = ~done & ctx.own.any(1)
-        r.apply_op(o["new"], o["task"] & live[:, None], o["moved"], raw)
+        r.apply_op(o["new"], o["task"] & live[:, None], o["moved"], raw, done_eff=done)
         replay_ticks += 1
         return True
 
@@ -787,10 +918,21 @@ def verify_clone_parity(
         raise AssertionError("parcel audit mismatch")
     parcels = r_orig.parcels + r_clone.parcels + r_replay.parcels
     errors = r_orig.parcel_errors + r_clone.parcel_errors + r_replay.parcel_errors
+    c_errs = (
+        int(getattr(r_orig, "contract_errors", 0))
+        + int(getattr(r_clone, "contract_errors", 0))
+        + int(getattr(r_replay, "contract_errors", 0))
+    )
+    k_drift = (
+        int(getattr(r_orig, "keep_drift_episodes", 0))
+        + int(getattr(r_clone, "keep_drift_episodes", 0))
+        + int(getattr(r_replay, "keep_drift_episodes", 0))
+    )
     if report is not None:
         report.update(max_diff=0.0, n_shooters=int(shooters.sum()), mixed_rows=int(mixed.sum()),
                       orders_checked=orders_checked, replay_ticks=replay_ticks, parcels=parcels,
-                      parcel_errors=errors, snap_sec=snap_sec, after_sec=after_sec, clone_rows=idx_list)
+                      parcel_errors=errors, contract_errors=c_errs, keep_drift_episodes=k_drift,
+                      snap_sec=snap_sec, after_sec=after_sec, clone_rows=idx_list)
     if errors:
         raise AssertionError(f"{errors} illegal operative parcels out of {parcels}")
     return 0.0

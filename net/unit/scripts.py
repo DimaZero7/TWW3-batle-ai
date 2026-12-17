@@ -234,12 +234,13 @@ class Unit:
     the enemy: stop' (both on)."""
     name = "unit"
 
-    def __init__(self, turn=True, taken=True, idle_face_infantry=False, no_shooter_stack=False, shooter_calm=False):
+    def __init__(self, turn=True, taken=True, idle_face_infantry=False, no_shooter_stack=False, shooter_calm=False, wave1_retreat_safe=False):
         self.turn = turn
         self.taken = taken
         self.idle_face_infantry = bool(idle_face_infantry)
         self.no_shooter_stack = bool(no_shooter_stack)
         self.shooter_calm = bool(shooter_calm)
+        self.wave1_retreat_safe = bool(wave1_retreat_safe)
         self.trace = None
         self.comer = None
 
@@ -424,7 +425,11 @@ class Unit:
                 own_run_t = _c(raw, "run")
                 n_run_t = own_run_t.gather(1, nc_t)
                 n_is_melee_foe = ~(_c(raw, "range").gather(1, nc_t) > 0)
-                n_faster = (own_run_t > 0.1) & (own_run_t < 5.5) & (n_run_t >= 1.05 * own_run_t.clamp(min=0.1))
+                n_faster = (
+                    torch.ones_like(own_run_t, dtype=torch.bool)
+                    if self.wave1_retreat_safe
+                    else ((own_run_t > 0.1) & (own_run_t < 5.5) & (n_run_t >= 1.05 * own_run_t.clamp(min=0.1)))
+                )
                 rng_hold_flank = (
                     is_rng & (o.kind == O.HOLD) & n_is_melee_foe & n_faster & (f.gap_to(n) <= 32.0)
                 )
@@ -440,7 +445,9 @@ class Unit:
         # - only FREE (not already engaged in melee) enemies threaten shooters (pinned melee enemies don't trigger retreat)
         # - hysteresis deadband: legacy 38m..48m; shooter_calm=True widens to full 15m deadband (38m..53m, 45m pull-back)
         #   and suppresses premature withdraw when safely screened behind standing friendly melee!
-        if True:
+        # Wave 1 RETREAT_SAFE option (TacticNet4) replaces legacy scripted Q08.2 + 1.05x too_fast withdraw reflex;
+        # legacy TacticNet3 / Unit defaults (wave1_retreat_safe=False) preserve 100% bit-exact behavior.
+        if not self.wave1_retreat_safe:
             foe_free = f.foe & ~f.melee[:, None, :]
             too_fast = None
             if self.shooter_calm:
