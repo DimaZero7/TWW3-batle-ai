@@ -1092,6 +1092,7 @@ class TacticNet4(nn.Module):
                 "pos_action": pos_choice,
             },
             "lp": lp,
+            "tgt_pick": tgt_pick,
             "lp_group": lp_group,
             "actor_valid_mask": actor_valid_mask,
             "masked_given": masked_given,
