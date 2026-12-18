@@ -41,6 +41,8 @@ def parser():
     p.add_argument("--n-val", type=int, default=8)
     p.add_argument("--lr", type=float, default=3e-5)
     p.add_argument("--kl-cap", type=float, default=.015)
+    p.add_argument("--inner-steps", type=int, default=3)
+    p.add_argument("--init-strat-ckpt", type=Path, default=None)
     return p
 
 
@@ -256,7 +258,7 @@ def preference(delta, utility, destroy):
     return torch.stack([per_scene[m].mean() for m in (destroy, ~destroy) if m.any()]).mean()
 
 
-def gated_step(opt, objective, cap):
+def gated_step(opt, objective, cap, kl_weight: float = 1.5):
     params = [p for group in opt.param_groups for p in group["params"]]
     opt.zero_grad(set_to_none=True)
     policy, auxiliary, kl = objective()
@@ -266,7 +268,7 @@ def gated_step(opt, objective, cap):
     signal = torch.stack([p.grad.detach().abs().amax() for p in params if p.grad is not None])
     if not bool(signal.amax() > 0) or not any(group["lr"] for group in opt.param_groups):
         return False
-    (auxiliary+1.5*kl).backward()
+    (auxiliary+kl_weight*kl).backward()
     loss = policy.detach()+auxiliary
     norm = torch.nn.utils.clip_grad_norm_(params, 1., error_if_nonfinite=True)
     if not float(norm):
@@ -287,12 +289,14 @@ def gated_step(opt, objective, cap):
     return accepted
 
 
-def train(runtime, update, save):
+def train(runtime, update, save, baseline=False):
     args = runtime.args
     best, empty, updates = -float("inf"), 0, 0
     original = v2.OR.DISABLE_ASSAULT_FILL
     try:
         v2.OR.DISABLE_ASSAULT_FILL = runtime.flags["disable_assault_fill"]
+        if baseline:
+            print(f"iteration=0 updates=0 val_macro={runtime.validate():.6f}", flush=True)
         for iteration in range(1, args.iters+1):
             policy_updated = update(iteration)
             print(f"iteration={iteration} policy_updated={policy_updated}", flush=True)
@@ -318,11 +322,12 @@ def train(runtime, update, save):
 def main(argv=None):
     args = parser().parse_args(argv)
     rt = Runtime(args)
-    rt.strat = GN.GenericStrategistNet().to(args.device)
-    ref = copy.deepcopy(rt.strat).eval().requires_grad_(False)
+    rt.strat = (GN.load_generic_strategist(args.init_strat_ckpt, args.device).train()
+                if args.init_strat_ckpt else GN.GenericStrategistNet().to(args.device))
     opt = torch.optim.AdamW(rt.strat.parameters(), lr=args.lr)
 
     def update(iteration):
+        ref = copy.deepcopy(rt.strat).eval().requires_grad_(False)
         roll, inputs, modes, samples = rt.start(next(rt.train), args.K)
         u = rt.advance(roll, v2.RV.CampaignTracker(roll), args.max_sec).view(-1, args.K)
         mask = informative(u, roll.distinct_plans, args, 0)
@@ -343,12 +348,15 @@ def main(argv=None):
             kl = (logits.softmax(-1)*(logits.log_softmax(-1)-logits0.log_softmax(-1)+gaussian)).sum(-1)
             return loss, 0., kl[mask].mean()
 
-        return gated_step(opt, objective, args.kl_cap)
+        for step in range(args.inner_steps):
+            if not gated_step(opt, objective, args.kl_cap, kl_weight=0.1):
+                return step > 0
+        return args.inner_steps > 0
 
     def save(name, meta):
         GN.save_generic_strategist(args.out_dir/(name+".pt"), rt.strat, meta)
 
-    train(rt, update, save)
+    train(rt, update, save, baseline=True)
 
 
 if __name__ == "__main__":
