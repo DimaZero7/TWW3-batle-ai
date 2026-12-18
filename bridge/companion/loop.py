@@ -233,7 +233,7 @@ def unit_network(path=None, device="cpu"):
     return TC.unit_network(device, str(_path(path)) if path else None)
 
 
-def load_chain(op="formula", tactic="formula", unit=None, greedy=False, plans=None, task="hold", device="cpu"):
+def load_chain(op="formula", tactic="formula", unit=None, greedy=False, plans=None, task="hold", device="cpu", stage3_intent=False):
     """(Chain, description) of companion --chain (the nets frozen, evaluation only): op / tactic 'formula', 'net' (the
     strategist's config: operative_ckpt, tactic_ckpt) or a checkpoint; unit None: the tactic config's unit_ckpt."""
     from bridge.companion.chain import Chain
@@ -241,9 +241,20 @@ def load_chain(op="formula", tactic="formula", unit=None, greedy=False, plans=No
     from net.strategist import cfg as scfg
     from net.tactic import ckpt as TC
     from net.tactic import cfg as tcfg
+    if stage3_intent:
+        if op == "formula":
+            op = "weights/stage2_v2/operative_v2_dpov2_it06_wh3.pt"
+        if tactic == "formula":
+            source = Path(_path(scfg()["operative_ckpt"] if op == "net" else op))
+            if source.stem in ("best", "last"):
+                tactic = str(source.with_name(f"tactic_v4_s3_{source.stem}.pt"))
+            else:
+                tactic = "weights/stage2_v2/tactic_v4_wh3.pt"
     if tactic != "formula":
         path = scfg()["tactic_ckpt"] if tactic == "net" else tactic
         tac_net, _, ck = TC.restore(str(_path(path)), device)
+        if stage3_intent and ck.get("kind") != TC.KIND4:
+            raise ValueError("Stage 3 requires TacticNet4")
         if ck.get("kind") in (TC.KIND2, TC.KIND3, TC.KIND4):
             # tactic_v2 / tactic_v3 / tactic_v4 checkpoints run with unit scripts (and HybridChain with operative_v1/v2)
             from bridge.companion.tactic_chain import TacticChain
@@ -262,6 +273,8 @@ def load_chain(op="formula", tactic="formula", unit=None, greedy=False, plans=No
                 op_full = str(_path(op_path))
                 op_ck = torch.load(op_full, map_location=device, weights_only=False)
                 op_kind = op_ck.get("kind")
+                if stage3_intent and op_kind != OC.KIND_V2:
+                    raise ValueError("Stage 3 requires OperativeNet2")
                 if op_kind in (OC.KIND, OC.KIND_V2):
                     from bridge.companion.hybrid_chain import HybridChain
                     op_bun = OC.restore_bundle(op_full, device)
@@ -307,7 +320,7 @@ def load_chain(op="formula", tactic="formula", unit=None, greedy=False, plans=No
                     tag = "hybrid_v2" if (op_kind == OC.KIND_V2 or ck.get("kind") == TC.KIND4) else "hybrid_v1"
                     return HybridChain(
                         op_net, tac_net, op_greedy=greedy, tac_greedy=True, check=False,
-                        plans=plans, task=task, device=device,
+                        plans=plans, task=task, device=device, stage3_intent=stage3_intent,
                         rel_backbone=rel_bb, tactic_rel_backbone=tac_bb2, rel_mix=rel_mix,
                         widen_shooter_lord_targets=widen_sh,
                         wave1_retreat_safe=overrides.get("wave1_retreat_safe"),
@@ -359,6 +372,7 @@ def main(argv=None):
     parser.add_argument("--log", help="append every decision as a JSON line to this file")
     parser.add_argument("--exit-on-done", action="store_true", help="stop when the battle's last state comes")
     parser.add_argument("--idle-exit", type=float, default=0, help="stop after this many seconds without a state")
+    parser.add_argument("--generic-strategist", metavar="CHECKPOINT")
     parser.add_argument("--strategist", nargs="?", const="default",
                         help="the deployment by the strategist (bridge.build nn-arena --deploy strategist): no value or "
                              "'default' - net/config/strategist.json default, 'formula' or a strategist checkpoint, "
@@ -385,6 +399,10 @@ def main(argv=None):
                         help="every level of the chain takes its most likely choice (default: sampling, as the "
                              "simulator's chain)")
     args = parser.parse_args(argv)
+    if args.generic_strategist:
+        if args.strategist:
+            parser.error("Choose one deployment policy")
+        args.chain = True
     if not (args.chain or args.strategist):
         parser.error("nobody to answer: give --chain and / or --strategist")
     sys.stdout.reconfigure(line_buffering=True)
@@ -392,22 +410,26 @@ def main(argv=None):
     import torch
     torch.set_num_threads(args.threads)
     strategist = None
-    if args.strategist:
+    if args.generic_strategist:
+        from bridge.companion.deploy import GenericStrategist
+        strategist = GenericStrategist(_path(args.generic_strategist), args.strategist_task)
+    elif args.strategist:
         from bridge.companion.deploy import make
         strategist = make(args.strategist, args.strategist_task)     # (a .json: the place switch, deploy.LinePlace)
         print(f"companion: the strategist ({args.strategist}, task {args.strategist_task}) answers "
               f"{Path(args.game) / 'tww3_bai_nn_deploy.json'}")
     chain = None
     if args.chain:
-        chain, what = load_chain(args.chain_op, args.chain_tactic, args.chain_unit, args.chain_greedy,
-                                 strategist.plans if strategist is not None else None, args.strategist_task)
+        chain, what = load_chain(args.chain_op, args.chain_tactic, args.chain_unit, args.chain_greedy or bool(args.generic_strategist),
+                                 strategist.plans if strategist is not None else None, args.strategist_task,
+                                 stage3_intent=bool(args.generic_strategist))
         print(f"companion: the chain commands our side: {what}; {args.threads} threads; watching "
               f"{Path(args.game) / exchange.STATE}")
     if args.log:
         Path(args.log).parent.mkdir(parents=True, exist_ok=True)
         with open(args.log, "a", encoding="utf-8", newline="\n") as f:     # (readers take rows with 'move' / 'event')
             f.write(json.dumps({"event": "companion_start", "threads": args.threads, "torch": torch.__version__,
-                                "chain": what if chain is not None else None, "strategist": args.strategist}) + "\n")
+                                "chain": what if chain is not None else None, "strategist": args.generic_strategist or args.strategist}) + "\n")
     # the readiness mark (watch.ps1 starts the game only once it is there with its run's token): the networks are loaded
     exchange.write_atomic(Path(args.game) / READY, json.dumps({"token": os.environ.get("BAI_READY_TOKEN", ""),
                                                              "threads": args.threads, "pid": os.getpid()}))

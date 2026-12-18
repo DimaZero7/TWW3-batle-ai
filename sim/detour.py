@@ -466,7 +466,8 @@ _FN = {}                 # name -> the planner's pieces compiled (CUDA)
 def _kernel(name, fn, dev):
     """fn compiled on CUDA (torch.compile, dynamic shapes, the eager numbers - compiled.py: the planner's many small
     operations in a few kernels; a plan call was ~1000 kernel launches, CPU-bound), as it is elsewhere."""
-    if torch.device(dev).type != "cuda":
+    from sim.compiled import FORCE_EAGER
+    if FORCE_EAGER or torch.device(dev).type != "cuda":
         return fn
     if name not in _FN:
         from sim.compiled import compiled

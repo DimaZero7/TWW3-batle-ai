@@ -16,6 +16,7 @@ the charge's speed share, a shot at the very edge of range).
 import torch
 
 _DONE = []
+FORCE_EAGER = False
 
 
 def eager_numerics():
@@ -29,5 +30,7 @@ def eager_numerics():
 
 def compiled(fn, dynamic=False):
     """torch.compile(fn, dynamic=dynamic) with eager_numerics()."""
+    if FORCE_EAGER:
+        return fn
     eager_numerics()
     return torch.compile(fn, dynamic=dynamic)

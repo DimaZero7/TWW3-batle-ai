@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import hashlib
+from collections import OrderedDict
 import math
 from dataclasses import dataclass, replace
 
@@ -136,6 +137,38 @@ def _offsets(radius, step):
                 yield x*step, z*step
 
 
+def _candidate_offsets(batch, radius, zone, placed):
+    """Prune impossible translations in vectorized rings. Keep the original search
+    order and a full wire margin of slack for rounding. valid() is authoritative.
+    """
+    yield 0., 0.
+    limit = math.ceil(radius/BOX_GAP_M)
+    for start in range(1, limit+1, 16):
+        rings = np.arange(start, min(start+16, limit+1))
+        r = np.repeat(rings, 2*rings)
+        j = np.arange(len(r)) - (r*(r-1)-start*(start-1)) - r
+        dx = np.stack((r, -j, -r, j), axis=1).ravel()*BOX_GAP_M
+        dz = np.stack((j, r, -j, -r), axis=1).ravel()*BOX_GAP_M
+        for p in batch:
+            s, f = _rotate(p.x+dx-zone["x"], p.z+dz-zone["z"], -zone["b"])
+            hs, hf = _half(p, zone["b"])
+            keep = (abs(s)+hs <= zone["front"]/2) & (abs(f)+hf <= zone["depth"]/2)
+            dx, dz = dx[keep], dz[keep]
+            for q in placed.values():
+                if not dx.size:
+                    break
+                clear = np.zeros(dx.size, dtype=bool)
+                for angle in (p.heading, q.heading):
+                    x, z = _rotate(p.x+dx-q.x, p.z+dz-q.z, -angle)
+                    a, b = _half(p, angle)
+                    c, d = _half(q, angle)
+                    clear |= (abs(x) >= a+c+BOX_GAP_M) | (abs(z) >= b+d+BOX_GAP_M)
+                dx, dz = dx[clear], dz[clear]
+            if not dx.size:
+                break
+        yield from zip(dx.tolist(), dz.tolist())
+
+
 def _layout(spec, team, zone):
     x, z = spec.anchor
     if spec.normalized:
@@ -182,15 +215,26 @@ def _direct_check(st, places, params, engagement):
     return set((closed[0, :n] & direct).nonzero(as_tuple=True)[0].tolist())
 
 
-_LOS_MAP_IDS = {}
+_LOS_MAP_IDS = OrderedDict()
 
 
 def _los_map_id(grid, x0, z0, step):
     data = np.ascontiguousarray(grid, dtype=np.float32)
     key = (data.shape, float(x0), float(z0), float(step), hashlib.sha256(data).digest())
-    if key not in _LOS_MAP_IDS:
-        _LOS_MAP_IDS[key] = terrain.register(data.copy(), x0, z0, step)
-    return _LOS_MAP_IDS[key]
+    if key in _LOS_MAP_IDS:
+        _LOS_MAP_IDS.move_to_end(key)
+        return _LOS_MAP_IDS[key]
+    # Only recycle private LOS slots. Evicting just the hash would still grow
+    # terrain's host list and its padded device tensor on every new map.
+    if len(_LOS_MAP_IDS) < 64:
+        mid = terrain.register(data.copy(), x0, z0, step)
+    else:
+        _, mid = _LOS_MAP_IDS.popitem(last=False)
+        terrain._MAPS[mid] = (data.copy(), float(x0), float(z0), float(step))
+        terrain.set_frame(mid, x0, x0+(data.shape[1]-1)*step, z0, z0+(data.shape[0]-1)*step)
+        terrain._DEV.clear()
+    _LOS_MAP_IDS[key] = mid
+    return mid
 
 
 @torch.no_grad()
@@ -255,7 +299,7 @@ def realize_plan(plan: ParametricPlan, units, zone, nav: NavMap | None = None, *
                 and not nav.formation_blocked(p.x, p.z, p.heading, p.front, p.depth))
 
     def try_place(batch, radius):
-        for dx, dz in _offsets(radius, BOX_GAP_M):
+        for dx, dz in _candidate_offsets(batch, radius, zone, placed):
             moved = [_wire_position(p, dx, dz) for p in batch]
             if all(map(valid, moved)):
                 placed.update((p.uid, p) for p in moved)

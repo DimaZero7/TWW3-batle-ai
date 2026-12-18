@@ -114,7 +114,8 @@ def _restore_v2(ck, path, device="cpu"):
     with_v_rem = bool(ck.get("with_v_rem", True))
     net = OperativeNet2(d_model=d_model, with_v_rem=with_v_rem).to(device)
     own_n, sd_n = net.state_dict(), ck.get("net") or {}
-    miss_n = sorted(k for k in own_n if k not in sd_n)
+    legacy = not any(k.startswith("stage3.") for k in sd_n)
+    miss_n = sorted(k for k in own_n if k not in sd_n and not (legacy and k.startswith("stage3.")))
     unexp_n = sorted(k for k in sd_n if k not in own_n)
     shape_n = [(k, tuple(sd_n[k].shape), tuple(own_n[k].shape)) for k in own_n if k in sd_n and sd_n[k].shape != own_n[k].shape]
     if miss_n or unexp_n or shape_n:

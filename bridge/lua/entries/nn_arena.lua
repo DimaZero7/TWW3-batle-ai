@@ -701,6 +701,7 @@ function M.main(bm, config, globals)
                     zones = config.deploy_zones, wait_s = config.deploy_wait_s, settle_ms = config.deploy_settle_ms,
                     guard = guarded,
                     meta = {batch = state.batch, factions = config.factions, map = config.map,
+                        time_limit_sec = (config.timeout_ms or 600000) / 1000,
                         attacker = config.enemy_role == 'defend' and 1 or 2},
                     done = function()
                         flush()

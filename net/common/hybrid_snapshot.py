@@ -499,13 +499,13 @@ class HybridRollout:
             inp["rel_mix"] = float(1.0 if self._is_op_v2 else self.rel_mix)
         return inp
 
-    def apply_op(self, new: GR.Groups, task: torch.Tensor, moved: torch.Tensor, raw: torch.Tensor, *, done_eff: Optional[torch.Tensor] = None):
+    def apply_op(self, new: GR.Groups, task: torch.Tensor, moved: torch.Tensor, raw: torch.Tensor, *, done_eff: Optional[torch.Tensor] = None, stage3_action=None):
         """Commit one decoded decision. The caller masks task by the battles still in play."""
         self.op_step_idx += 1
         new.age = torch.where(new.on, new.age + self.op_every, new.age)
         parcels, idx = self.engine.apply_operative(
             new, task, moved, raw, card=self.card, prev_groups=self.groups, bounds=self.st.bounds,
-            is_first=(self.op_step_idx == 1),
+            is_first=(self.op_step_idx == 1), stage3_action=stage3_action,
         )
         if self.check_parcels and idx.numel():
             errs = PC.check(raw, parcels, OEN.field_dict(self.axes, None))
@@ -527,7 +527,8 @@ class HybridRollout:
         if self.axes is None:
             self.axes = FR.Axes.of(raw, self.side_t, self.st.bounds)
             if self.engine.stage3_intent:
-                self.groups = self.engine.seed_intents(raw, self.plans, uid_to_slot=self.uid_to_slot)
+                self.groups = self.engine.seed_intents(raw, self.plans, uid_to_slot=self.uid_to_slot,
+                                                      field=self.axes.field)
             else:
                 self.groups = HR.strategist_to_groups(
                     raw, self.card, self.G, 1, self.destroy, plan_dicts=self.plans,
@@ -637,9 +638,11 @@ class HybridRollout:
                     o, _ = self.op_net(
                         inp, ctx, greedy=self.greedy_op, verbs_open=HR.HYBRID_VERBS_OPEN,
                         max_changes=HR.HYBRID_MAX_CHANGES, g_order=g_ord,
+                        **({"stage3_intent": True, "return_aux": False} if self.engine.stage3_intent and self._is_op_v2 else {}),
                     )
                     live = ~done_eff & ctx.own.any(1)
-                    self.apply_op(o["new"], o["task"] & live[:, None], o["moved"], raw_t, done_eff=done_eff)
+                    self.apply_op(o["new"], o["task"] & live[:, None], o["moved"], raw_t, done_eff=done_eff,
+                                  stage3_action=o.get("stage3"))
 
         if sec % self.tac_every == 0:
             ox_c, oz_c = (destinations or self._current_ox_oz()) if (need_v2_feats or self._is_tac_v4) else (None, None)

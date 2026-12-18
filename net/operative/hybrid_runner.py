@@ -414,6 +414,69 @@ _EFFECT_VERB = {"CONTROL": "hold", "PRESSURE": "destroy", "SUPPORT": "tie", "DIS
 _VERB_EFFECT = {v: k for k, v in _EFFECT_VERB.items()}
 
 
+def apply_atomic_reform(groups, intents, action, *, uid_to_slot, previous, task):
+    """Commit an O2 transaction after its zone walk. Validate in physical slot space,
+    then rejoin live UIDs and update all seven intent fields without mutating the parent.
+    """
+    before = previous.member
+    expected = before.clone()
+    kind = action["atomic"]
+    src, dst = action["src"], action["dst"]
+    first, second = action["first_slot"], action["second_slot"]
+    idx = torch.arange(len(before), device=before.device)
+    active = kind != 0
+    swap = kind == 3
+    if bool((active & ((kind < 1) | (kind > 3) | (src == dst)
+                       | (before[idx, first] != src)
+                       | (previous.on[idx, dst] != (kind != 1))
+                       | (swap & (before[idx, second] != dst)))).any()):
+        raise ValueError("Invalid atomic pointers")
+    expected[idx[active], first[active]] = dst[active]
+    expected[idx[swap], second[swap]] = src[swap]
+    counts = groups.members().sum(2)
+    if (not torch.equal(groups.member, expected) or not torch.equal(groups.on, counts > 0)
+            or bool((previous.on & ~groups.on).any()) or bool((counts > int(tcfg()["max_group"])).any())
+            or bool((groups.member >= groups.G).any())):
+        raise ValueError("Invalid atomic partition")
+    # Transfer only the compact state once, including for large GPU branch banks.
+    fields = torch.stack([groups.cx, groups.cz, groups.heading, groups.n0, groups.line,
+                          groups.verb, groups.pace, task, action["sync"], action["lead"]], -1).tolist()
+    result = []
+    for old, slots, member, rows in zip(intents, uid_to_slot, expected.tolist(), fields, strict=True):
+        teams = {}
+        for uid, slot in slots.items():
+            gid = member[slot]
+            if gid >= 0:
+                teams.setdefault(gid, []).append(uid)
+        live_uids = {i for ids in teams.values() for i in ids}
+        previous_uids = {i for state in old.values() for i in state.members}
+        if (len(set(slots.values())) != len(slots) or len(live_uids) != sum(g >= 0 for g in member)
+                or not live_uids.issubset(previous_uids)):
+            raise ValueError("Orphan or duplicate UID")
+        states = {}
+        for gid, ids in sorted(teams.items()):
+            parent = old.get(gid)
+            x, z, angle, n, line, verb, pace, changed, sync, lead = rows[gid]
+            partner = parent.sync_to if parent and parent.sync_to in teams else -1
+            if not changed and parent:
+                states[gid] = replace(parent, members=tuple(ids), sync_to=partner)
+                continue
+            nr, nc = ZN.grid(int(n), bool(line))
+            tile = float(tcfg()["tile_m"])
+            effect = _VERB_EFFECT[DC.VERBS[int(verb)]]
+            inherited = parent.pace if parent else "WALK"
+            speed = {"any": inherited, "fast": "RUN", "slow": "WALK"}[DC.PACES[int(pace)]]
+            partner = int(sync)-2 if sync else partner
+            if partner != -1 and (partner == gid or partner not in teams):
+                raise ValueError("Invalid synchronization target")
+            time = (lead-1)*180/12 if lead else (parent.t_effect if parent else 0.)
+            states[gid] = IntentState(gid, tuple(ids), (x, z, angle, nc*tile, nr*tile),
+                                      effect, partner, time, speed)
+        canonicalize(states.values())
+        result.append(states)
+    return groups, result
+
+
 class HybridTacticEngine:
     """Drives `LW.Tacticians` with `s4_rl_p3` (`tactic_v2/v3`) OR Stage-2 `TacticNet4` (`tactic_v4`, shared Rel v2)."""
 
@@ -495,7 +558,7 @@ class HybridTacticEngine:
         self.keep_drift_episodes: int = 0
         self.audit_issues: List[Dict[str, Any]] = []
 
-    def seed_intents(self, raw, plans, *, uid_to_slot=None, names=None):
+    def seed_intents(self, raw, plans, *, uid_to_slot=None, names=None, field=None):
         """Install one Deployment or tuple of IntentState per battle. UIDs default to sim slots."""
         if not self.stage3_intent or plans is None or len(plans) != self.B:
             raise ValueError("Stage 3 requires a deployment for each battle")
@@ -543,10 +606,17 @@ class HybridTacticEngine:
                 groups.n0[row] = len(g.members)
                 groups.verb[row] = DC.VERBS.index(_EFFECT_VERB[g.effect])
                 groups.pace[row] = DC.PACES.index("fast" if g.pace == "RUN" else "slow")
-            self.intents.append({
-                g.gid: replace(g, goal=self._intent_goal(groups, b, g.gid)) for g in states
-            })
+            self.intents.append({g.gid: g for g in states})
             self.uid_slots.append(dict(slots))
+        # A legal formation near an edge can have a larger abstract T4 tile
+        # footprint. Project that footprint only, leaving the deployment intact.
+        from net.operative import step
+        width, depth = step.size(groups.n0, groups.line)
+        if field is not None:
+            frame = {key: value[:, None] for key, value in field.items()}
+            x, z = step.inside(groups.cx, groups.cz, width, depth, groups.heading, frame)
+            groups.cx = torch.where(groups.on, x, groups.cx)
+            groups.cz = torch.where(groups.on, z, groups.cz)
         self._encode_intents()
         return groups
 
@@ -684,13 +754,20 @@ class HybridTacticEngine:
         prev_groups: Optional[GR.Groups] = None,
         bounds=None,
         is_first: bool = False,
+        stage3_action=None,
     ):
         """Hand operative's group parcels to `Tacticians` (1:1 shared by sim & WH3, zero runtime crutches!).
         Maintains the clean inter-level contract: Operative assigns group zones & maneuvers, while `s4_rl_p3`
         on pure-shooter & lord rows always sees all standing visible enemies to apply its trained target priority
         (enemy weapon teams / snipers and enemy lord)."""
         if self.stage3_intent and prev_groups is not None:
-            self._update_intents(groups, task)
+            if stage3_action is None:
+                self._update_intents(groups, task)
+            else:
+                groups, self.intents = apply_atomic_reform(
+                    groups, self.intents, stage3_action, uid_to_slot=self.uid_slots,
+                    previous=prev_groups, task=task)
+                self._encode_intents()
         parcels, idx = self.tac.apply(groups, task, moved, raw)
         self._last_pre_widen_parcels = parcels
         if card is not None and not self.stage3_intent:

@@ -147,6 +147,7 @@ class HybridChain:
         self.order = HR.command_vec(self.destroy, dev)
         self.K = OEN.rows_of(N)
         self.op_step_idx = 0
+        self.last_trend = None
 
         map_name = doc.get("map")
         nav_map = NAV.load_nav_map(map_name)
@@ -183,7 +184,7 @@ class HybridChain:
             reload_s=self.reload_s,
         )
         if self.stage3_intent:
-            self.groups = self.engine.seed_intents(r, [plan_b], names=self.names)
+            self.groups = self.engine.seed_intents(r, [plan_b], names=self.names, field=self.axes.field)
         else:
             self.groups = HR.strategist_to_groups(
                 r, self.card, self.G, self.own, self.destroy, plan_dicts=[plan_b],
@@ -213,7 +214,7 @@ class HybridChain:
         _frame0(self.units, self.units.setup.own)
 
         self.next_op: Optional[float] = float(self.every) if self.stage3_intent else None
-        self.next_tac: Optional[float] = None
+        self.next_tac: Optional[float] = 0. if self.stage3_intent else None
         self.audit_errors: int = int(self.engine.audit_errors)
         self.audit_issues: List[Dict[str, Any]] = list(self.engine.audit_issues)
         self.stats = {
@@ -285,12 +286,12 @@ class HybridChain:
         from net.common import rel_backbone_v2 as _RB2
         need_v2 = isinstance(self.rel_backbone, _RB2.RelEntityBackboneV2) or isinstance(getattr(self, "tactic_rel_backbone", None), _RB2.RelEntityBackboneV2)
 
-        sec = round(t_sec)
+        sec = int(t_sec) if self.stage3_intent else round(t_sec)
         if self.next_op is None:
             self.next_op = float(sec)
         if self.next_tac is None:
             self.next_tac = float(sec)
-        op_due = (t_sec if self.stage3_intent and self.op_step_idx == 0 else sec) >= self.next_op
+        op_due = sec >= self.next_op
         due = op_due or sec >= self.next_tac
         hist5_cur = None
         if due and (need_v2 or self._is_tac_v4 or self._is_op_v2):
@@ -344,8 +345,12 @@ class HybridChain:
                 verbs_open=HR.HYBRID_VERBS_OPEN,
                 max_changes=self.max_changes,
                 g_order=g_ord,
+                **({"stage3_intent": True} if self.stage3_intent and self._is_op_v2 else {}),
                 **({"return_aux": False} if isinstance(self.op_net, ONN.OperativeNet) or self._is_op_v2 else {}),
             )
+            if "trend" in o:
+                self.last_trend = o["trend"][0].detach().cpu().tolist()
+                self.stats["last_trend"] = self.last_trend
             self.op_step_idx += 1
             live = ctx.own.any(1)
             new = o["new"]
@@ -353,7 +358,8 @@ class HybridChain:
             task = o["task"] & live[:, None]
             parcels, idx = self.engine.apply_operative(
                 new, task, o["moved"], r,
-                card=self.card, prev_groups=self.groups, bounds=self.bounds, is_first=(self.op_step_idx == 1),
+                card=self.card, prev_groups=self.groups, bounds=self.bounds, stage3_action=o.get("stage3"),
+                is_first=(self.op_step_idx == 1),
             )
             if self.check and idx.numel():
                 errs = PC.check(r, parcels, OEN.field_dict(self.axes, None))

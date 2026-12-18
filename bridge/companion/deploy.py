@@ -278,7 +278,6 @@ def deploy_plan(doc, plan, *, params=None, nav=None):
     Names join the live roster even when the observation order changes. The
     caller may supply integer UIDs, otherwise own slots follow document order.
     """
-    from dataclasses import asdict
     from net.operative.nav import load_nav_map
     from net.strategist.realizer import DeployUnit, realize_plan
     from sim.params import load
@@ -288,7 +287,6 @@ def deploy_plan(doc, plan, *, params=None, nav=None):
     ids = {u["n"]: int(u.get("uid", i)) for i, u in enumerate(own)}
     if len(ids) != len(own) or len(set(ids.values())) != len(own):
         raise ValueError("Duplicate deploy unit name or UID")
-    names = {uid: n for n, uid in ids.items()}
     roster = [DeployUnit(ids[u["n"]], u["key"], (u.get("x", 0.), u.get("z", 0.)),
                          u.get("ow"), u.get("role")) for u in own]
     if nav is None:
@@ -296,11 +294,54 @@ def deploy_plan(doc, plan, *, params=None, nav=None):
         if nav is None and doc.get("map") not in (None, "", "flat"):
             raise ValueError("Missing deployment terrain")
     result = realize_plan(plan, roster, doc["zones"]["own"], nav, params=params)
+    return _deployment_text(doc, result, ids)
+
+
+def _deployment_text(doc, result, ids):
+    from dataclasses import asdict
+    names = {uid: n for n, uid in ids.items()}
     rows = []
     for p in result.places:
         x, z = teleport_point(p.x, p.z, p.heading, p.depth, p.men)
         rows.append((names[p.uid], float(x), float(z), p.heading, p.width, p.x, p.z))
     return plan_text(doc["batch"], rows), {"uid_by_name": ids, "groups": [asdict(g) for g in result.groups]}
+
+
+class GenericStrategist:
+    def __init__(self, path, task="auto", device="cpu"):
+        from net.strategist.generic_net import load_generic_strategist
+        from sim.params import load
+        self.net = load_generic_strategist(path, device)
+        self.P, self.task, self.plans = load(), task, {}
+
+    @torch.no_grad()
+    def decide(self, doc):
+        from net.operative.nav import NavMap, load_nav_map
+        from net.strategist.generic_net import mission
+        from net.strategist.realizer import DeployUnit
+        started = time.perf_counter()
+        own = [u for u in doc["units"] if int(u["side"]) == 1]
+        ids = {u["n"]: int(u.get("uid", i)) for i, u in enumerate(own)}
+        if len(ids) != len(own) or len(set(ids.values())) != len(own):
+            raise ValueError("Duplicate deploy unit name or UID")
+        roster = [DeployUnit(ids[u["n"]], u["key"], (u["x"], u["z"]), u.get("ow")) for u in own]
+        visible = [DeployUnit(i, u["key"], (0., 0.)) for i, u in enumerate(doc["units"])
+                   if int(u["side"]) == 2 and u.get("vis", u.get("v", False))]
+        nav = load_nav_map(doc.get("map"))
+        if nav is None:
+            if doc.get("map") not in (None, "", "flat"):
+                raise ValueError("Missing deployment terrain")
+            nav = NavMap(map_half=self.P.map_half)
+        attacker = int(doc.get("attacker", 2))
+        task = self.task if self.task != "auto" else ("destroy" if attacker == 1 else "hold")
+        context = mission(task, attacker, nav, doc.get("time_limit_sec", 600.0))
+        result, mode = self.net.deploy(roster, visible, doc["zones"]["own"], nav, context, self.P)
+        text, plan = _deployment_text(doc, result, ids)
+        plan["task"] = task
+        self.plans.clear()
+        self.plans[doc["batch"]] = plan
+        return text, dict(batch=doc["batch"], battle_plan=plan, errors=int(not result.places), who="parametric",
+                          mode=mode, think_ms=(time.perf_counter()-started)*1000)
 
 
 class StrategistS3:

@@ -262,7 +262,8 @@ HEADS = ("keep", "comp", "form", "target", "turn", "cell", "verb", "pace")
 
 def choose(enc, inp, ctx, heads, act=None, greedy=False, labels=None,
            verbs_open=None, max_changes=None, g_order=None, collect_kl=False,
-           force_keep=None, collect_group_steps=False, strict_given=False, return_aux=True, fast_infer=False):
+           force_keep=None, collect_group_steps=False, strict_given=False, return_aux=True, fast_infer=False,
+           atomic_rows=None):
     """The walk (module doc). Returns {act: {keep [B, G], comp [B, K], form, target, turn, cell, verb, pace [B, G]},
     lp [B], ent {head: [B]}, n_choices [B], new: the groups after (groups.Groups), task [B, G] (a new parcel),
     moved [B, G] (the same members: the tactician's tiles may stay), reformed [B, G] (the members changed by the
@@ -349,6 +350,10 @@ def choose(enc, inp, ctx, heads, act=None, greedy=False, labels=None,
     on = old.on
     cmd = heads.cmd(inp["command"])                                       # [B, W]: the order from above, to every head
     lk = heads.keep_logits(tok + cmd[:, None], _tok_numbers(inp))
+    if atomic_rows is not None:
+        # Membership was decoded jointly. Only KEEP/MOVE remain for the zone walk.
+        lk = lk.clone()
+        lk[..., GR.REFORM] = NEG
     if max_changes is None:
         k = _pick(lk, A["keep"], greedy, strict=strict_given)
         k = torch.where(on, k, torch.full_like(k, GR.REFORM))
@@ -454,8 +459,11 @@ def choose(enc, inp, ctx, heads, act=None, greedy=False, labels=None,
     # 2. the members: free units in slot order, pointing at the open groups
     rg = ctx.row_group
     free = ctx.own & ((rg < 0) | (k.gather(1, rg.clamp(min=0)) == GR.REFORM))
-    opened = ~on | (k == GR.REFORM)
+    opened = ~on | (k == GR.REFORM) if atomic_rows is None else ~on
     new_rg = torch.where(free, torch.full_like(rg, -1), rg)
+    if atomic_rows is not None:
+        new_rg = atomic_rows
+        free = torch.zeros_like(free)
     count = ((new_rg[:, None, :] == torch.arange(G, device=dev)[None, :, None]) & ctx.own[:, None, :]).sum(2)
     full = int(tcfg()["max_group"])
     spread = float(c["spread_m"])
@@ -514,6 +522,8 @@ def choose(enc, inp, ctx, heads, act=None, greedy=False, labels=None,
     task = (on & (k == GR.MOVE)) | ((opened | ~same) & (n_new > 0))
     new_on = (on & (k == GR.KEEP)) | task
     reformed = on & (k == GR.REFORM) & ~same
+    if atomic_rows is not None:
+        reformed = ~same & (n_new > 0)
     # the groups after: members (slot space)
     new = old.clone()
     # (an own unit without a row - impossible: every own alive unit has one - keeps -1)

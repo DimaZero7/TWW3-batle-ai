@@ -111,8 +111,8 @@ def test_permuted_deployment_slots_and_group_capacity():
         slot = slots[p.uid]
         assert float(st.u["x"][0, slot]) == pytest.approx(p.x, abs=1e-4)
         assert int(roll.groups.member[0, slot]) == p.gid
-    assert roll.engine.intents[0][0].goal[3:] == (800., 80.)
-    assert roll.engine.intents[0][1].goal[3:] == (80., 80.)
+    assert roll.engine.intents[0][0].goal[3:] == (350., 30.)
+    assert roll.engine.intents[0][1].goal[3:] == (350., 30.)
 
 
 def test_lua_sector_at_map_edge(monkeypatch):

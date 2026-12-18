@@ -23,6 +23,7 @@ from net.operative import cfg as ocfg
 from net.operative import groups as GR
 from net.operative import inputs as OIN
 from net.operative import net as ONN
+from net.tactic import cfg as tcfg
 from net.tactic import decide as DC
 from net.tactic import net as NT
 
@@ -147,6 +148,117 @@ class OperativeEncoderV2(nn.Module):
         return {"units": units_out, "tokens": toks, "summary": sm, "map": fmap, "mask": mask}
 
 
+REFORMS = ("NONE", "SPLIT", "TRANSFER", "SWAP")
+
+
+class Stage3Heads(nn.Module):
+    """Factorized single transaction. Unit pointers address observation rows, never UIDs."""
+
+    def __init__(self, width):
+        super().__init__()
+        self.kind = nn.Linear(width, 4)
+        self.groups = nn.Linear(width, 2)
+        self.units = nn.Linear(width, 2)
+        # Each coordination field has a zero-index residual (inherit the decoded order).
+        self.coord = nn.Linear(width, 5 + GR.GMAX+2 + 14 + 3)
+        # Pre-action state trend under KEEP, one target per parent.
+        # Q_rem_60, Q_rem_180, d_trade_60, d_trade_180, logit_stall, logit_timeout
+        self.trend = nn.Sequential(nn.Linear(width, 32), nn.SiLU(), nn.Linear(32, 6))
+        for layer in (self.kind, self.groups, self.units, self.coord, self.trend[-1]):
+            nn.init.zeros_(layer.weight)
+            nn.init.zeros_(layer.bias)
+
+    def forward(self, enc):
+        summary = enc["summary"]
+        tokens = enc["tokens"] + summary[:, None]
+        return dict(kind=self.kind(summary), groups=self.groups(tokens), units=self.units(enc["units"]),
+                    coord=self.coord(tokens), trend=self.trend(summary))
+
+
+class _Decision:
+    """Shared conditional sampling, greedy decoding and exact teacher-forced replay."""
+
+    def __init__(self, heads, ctx, given, greedy, collect, return_aux):
+        self.h, self.ctx, self.given = heads, ctx, given or {}
+        self.greedy, self.collect = greedy, collect
+        self.score = return_aux or collect or torch.is_grad_enabled() or not greedy or bool(given)
+        self.act, self.steps = {}, []
+        self.lp = heads["kind"].new_zeros(len(ctx.own))
+        self.count = torch.zeros_like(self.lp)
+        self.bad = torch.zeros_like(self.lp, dtype=torch.bool)
+
+    def pick(self, name, logits, legal, use):
+        valid = legal | ~use[..., None]
+        scores = logits.masked_fill(~valid, ONN.NEG)
+        choice = ONN._pick(scores, self.given.get(name), self.greedy, strict=False)
+        if name in self.given:
+            self.bad |= ((choice != self.given[name]) & use).reshape(len(use), -1).any(1)
+        choice = torch.where(use, choice, 0)
+        self.act[name] = choice
+        if self.score:
+            lp = scores.log_softmax(-1).gather(-1, choice.unsqueeze(-1)).squeeze(-1)
+            self.lp = self.lp + (lp*use).reshape(len(use), -1).sum(1)
+            self.count += use.reshape(len(use), -1).sum(1)
+        if self.collect:
+            self.steps.append((name, scores.flatten(0, -2), use.flatten()))
+        return choice
+
+    def reform(self, budget):
+        old = self.ctx.groups
+        rows = self.ctx.row_group
+        on = old.on
+        b, g = on.shape
+        idx = torch.arange(b, device=on.device)
+        n = old.members().sum(2)
+        other = ~torch.eye(g, dtype=torch.bool, device=on.device)
+        split = (n > 1)[:, :, None] & ~on[:, None, :]
+        transfer = ((n > 1)[:, :, None] & on[:, None, :] & other
+                    & (n[:, None, :] < int(tcfg()["max_group"])))
+        swap = on[:, :, None] & on[:, None, :] & other
+        pairs = torch.stack((torch.zeros_like(split), split, transfer, swap), 1)
+        legal = pairs.any(-1).any(-1)
+        legal[:, 0] = True
+        if budget < 2:
+            legal[:, 1:] = False
+        kind = self.pick("atomic", self.h["kind"], legal, legal[:, 0])
+        active = kind != 0
+        pair = pairs[idx, kind]
+        src = self.pick("src", self.h["groups"][..., 0], pair.any(-1), active)
+        dst = self.pick("dst", self.h["groups"][..., 1], pair[idx, src], active)
+        first = self.pick("first", self.h["units"][..., 0], rows == src[:, None], active)
+        second = self.pick("second", self.h["units"][..., 1], rows == dst[:, None], kind == 3)
+        col = torch.arange(rows.shape[1], device=on.device)
+        new = torch.where(active[:, None] & (col == first[:, None]), dst[:, None], rows)
+        return torch.where((kind == 3)[:, None] & (col == second[:, None]), src[:, None], new), active
+
+    def coordinate(self, out):
+        new, use = out["new"], out["task"]
+        g = new.G
+        effect, sync, lead, pace = self.h["coord"].split((5, GR.GMAX+2, 14, 3), -1)
+        partners = new.on[:, None, :] & ~torch.eye(g, dtype=torch.bool, device=use.device)
+        valid = F.pad(partners, (2, 0), value=True)
+        self.pick("sync", sync[..., :g+2], valid, use)
+        for key, scores in (("effect", effect), ("lead", lead), ("speed", pace)):
+            self.pick(key, scores, torch.ones_like(scores, dtype=torch.bool), use)
+        # Zero inherits V2 verb/pace. Explicit choices drive both T4 and IntentState.
+        for key, field, vocabulary, names in (
+            ("effect", new.verb, DC.VERBS, ("hold", "destroy", "tie", "avoid")),
+            ("speed", new.pace, DC.PACES, ("slow", "fast")),
+        ):
+            table = field.new_tensor([0] + [vocabulary.index(s) for s in names])
+            a = self.act[key]
+            field.copy_(torch.where(a > 0, table[a], field))
+        for key in ("first", "second"):
+            self.act[key+"_slot"] = self.ctx.slot.gather(1, self.act[key][:, None])[:, 0].clamp_min(0)
+        out["stage3"] = self.act
+        out["trend"] = self.h["trend"]
+        out["lp"] = out["lp"] + self.lp
+        out["n_choices"] = out["n_choices"] + self.count
+        out["masked_given"] |= self.bad
+        if self.collect:
+            out["kl_steps"].extend(self.steps)
+
+
 class OperativeNet2(nn.Module):
     """OperativeNet2 (`kind="operative_v2"`, `rel_mix=1.0`, `ONN.HEADS` + `TwinRemainingValueHead` compatible)."""
 
@@ -162,6 +274,17 @@ class OperativeNet2(nn.Module):
             if with_v_rem
             else None
         )
+
+        with torch.random.fork_rng(devices=[]):
+            self.stage3 = Stage3Heads(self.d_model)
+
+    def _load_from_state_dict(self, state_dict, prefix, *args, **kwargs):
+        key = prefix + "stage3."
+        if not any(k.startswith(key) for k in state_dict):
+            # Only a wholly absent extension denotes a legacy checkpoint.
+            for name, value in self.stage3.state_dict().items():
+                state_dict[key+name] = value if name.startswith("trend.0.") else torch.zeros_like(value)
+        super()._load_from_state_dict(state_dict, prefix, *args, **kwargs)
 
     @staticmethod
     def _with_group_oh(inp: Dict[str, torch.Tensor], ctx: ONN.Ctx) -> Dict[str, torch.Tensor]:
@@ -192,6 +315,8 @@ class OperativeNet2(nn.Module):
         collect_group_steps: bool = False,
         strict_given: bool = False,
         return_aux: bool = True,
+        stage3_intent: bool = False,
+        stage3_action=None,
     ) -> Tuple[Dict[str, Any], Dict[str, torch.Tensor]]:
         inp_e = self._with_group_oh(inp, ctx)
         enc = self.enc(inp_e)
@@ -223,6 +348,15 @@ class OperativeNet2(nn.Module):
                 oob_given = oob_given | bad.reshape(B, -1).any(dim=1)
                 act_safe[h_name] = t_val.clamp(lo, max(hi - 1, lo))
 
+        rows = None
+        if stage3_intent:
+            if max_changes is None:
+                max_changes = ctx.groups.G
+            decision = _Decision(self.stage3(enc), ctx, stage3_action, greedy, collect_kl, return_aux)
+            rows, atomic = decision.reform(max_changes)
+            # Atomic and regular orders are alternative branches of the same decision.
+            locked = atomic[:, None].expand_as(ctx.groups.on)
+            force_keep = locked if force_keep is None else (force_keep | locked)
         out = ONN.choose(
             enc,
             inp_e,
@@ -239,10 +373,13 @@ class OperativeNet2(nn.Module):
             collect_group_steps=collect_group_steps,
             strict_given=strict_given,
             return_aux=return_aux,
+            atomic_rows=rows,
             fast_infer=not self.training and not torch.is_grad_enabled(),
         )
         if oob_given is not None:
             out["masked_given"] = out["masked_given"] | oob_given
+        if stage3_intent:
+            decision.coordinate(out)
         return out, enc
 
 

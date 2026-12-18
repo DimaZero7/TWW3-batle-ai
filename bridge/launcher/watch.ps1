@@ -59,7 +59,8 @@ param(
     [switch]$EscortGroup,
     [switch]$ChaseOn,
     # Battle AI tactical difficulty: 1 = Normal (default), 2 = Hard, 3 = Very Hard AI brains + fair stats (--fair-vh build)
-    [ValidateSet(1, 2, 3)][int]$BattleDifficulty = 1
+    [ValidateSet(1, 2, 3)][int]$BattleDifficulty = 1,
+    [string]$GenericStrategist = ''
 )
 $ErrorActionPreference = 'Stop'
 $Target = 'nn-arena'
@@ -84,6 +85,11 @@ if (Test-Path -LiteralPath $localConfig) {
 }
 $game = (Resolve-Path -LiteralPath $settings.game_dir).Path
 
+if ($GenericStrategist) {
+    if ($Strategist) { throw 'Choose one deployment policy' }
+    $Strategist = $GenericStrategist
+    $Chain = $true
+}
 if (-not ($Chain -or $Strategist)) { throw 'Nobody to answer: give -Chain and / or -Strategist' }
 if ($StepLock -and -not $Chain) { throw '-StepLock waits for the chain''s answers: give -Chain' }
 if ($LordScript -and -not $Chain) { throw '-LordScript drives our lord inside the chain: give -Chain' }
@@ -145,7 +151,8 @@ if ($Chain) {
 }
 if ($Strategist) {
     $who = if ($Strategist -in @('formula', 'default')) { $Strategist } else { '/repo/' + ($Strategist -replace '\\', '/') }
-    $dockerArgs += ' --strategist ' + $who + ' --strategist-task ' + $StrategistTask
+    $flag = if ($GenericStrategist) { ' --generic-strategist ' } else { ' --strategist ' }
+    $dockerArgs += $flag + $who + ' --strategist-task ' + $StrategistTask
     Write-Output ("The deployment: the strategist ({0}, task {1}) in the companion" -f $Strategist, $StrategistTask)
 }
 $runs = Join-Path $repo ('build\' + $Target + '\runs')

@@ -163,7 +163,8 @@ _COMPILED = []
 def _shared(dev):
     """_share as it runs on dev: on CUDA compiled (sim/compiled.py: the eager numbers; ~70 elementwise steps
     fused into a few kernels - unfused they are 90 % of the map's time), on the CPU (tests, the companion) eager."""
-    if torch.device(dev).type != "cuda":
+    from sim.compiled import FORCE_EAGER
+    if FORCE_EAGER or torch.device(dev).type != "cuda":
         return _share
     if not _COMPILED:
         from sim.compiled import compiled
@@ -186,7 +187,8 @@ _FINISHED = []
 
 
 def _finished(dev):
-    if torch.device(dev).type != "cuda":
+    from sim.compiled import FORCE_EAGER
+    if FORCE_EAGER or torch.device(dev).type != "cuda":
         return _finish
     if not _FINISHED:
         from sim.compiled import compiled
