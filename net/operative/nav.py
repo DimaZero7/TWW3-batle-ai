@@ -299,6 +299,68 @@ class NavMap:
             return True
         return bool(self._b_arr[max(iz - r, 0):iz + r + 1, max(ix - r, 0):ix + r + 1].max() > 0)
 
+    def formation_blocked(self, cx, cz, bearing, front, depth):
+        """Closed oriented footprint vs blocked grid squares (including the forward teleport edge)."""
+        rad = math.radians(bearing)
+        c, sn = math.cos(rad), math.sin(rad)
+        w, d = front / 2, depth / 2
+        hx, hz = abs(c) * w + abs(sn) * d, abs(sn) * w + abs(c) * d
+        if (cx - hx < self._x_min or cx + hx > self._x_max
+                or cz - hz < self._z_min or cz + hz > self._z_max):
+            return True
+        if self._b_arr is None:
+            return False
+        # Include the serialized forward teleport point when rounding takes it past the edge.
+        if self.is_blocked_pt(round(cx + sn * d, 2), round(cz + c * d, 2), r_m=0., margin=0.):
+            return True
+        # Same floor convention as is_blocked_pt. Include cells touching the lower edges too.
+        step = self._bst
+        x0 = max(0, math.ceil((cx - hx - self._bx0) / step) - 1)
+        z0 = max(0, math.ceil((cz - hz - self._bz0) / step) - 1)
+        x1 = math.floor((cx + hx - self._bx0) / step) + 1
+        z1 = math.floor((cz + hz - self._bz0) / step) + 1
+        iz, ix = np.nonzero(self._b_arr[z0:z1, x0:x1])
+        if not ix.size:
+            return False
+        # AABB slice tests the two grid axes. SAT on both formation axes completes the test.
+        dx = self._bx0 + (x0 + ix + 0.5) * step - cx
+        dz = self._bz0 + (z0 + iz + 0.5) * step - cz
+        pad = (abs(c) + abs(sn)) * step / 2
+        return bool(((np.abs(dx * c - dz * sn) <= w + pad)
+                     & (np.abs(dx * sn + dz * c) <= d + pad)).any())
+
+    def obstacle_candidates(self, cx, cz, bearing, front, depth, radius):
+        """Candidate centres just beyond exposed obstacle edges, in grid and formation axes."""
+        if self._b_arr is None:
+            return np.empty((0, 2))
+        step = self._bst
+        x0 = max(0, math.floor((cx - radius - self._bx0) / step))
+        z0 = max(0, math.floor((cz - radius - self._bz0) / step))
+        x1 = max(0, math.ceil((cx + radius - self._bx0) / step))
+        z1 = max(0, math.ceil((cz + radius - self._bz0) / step))
+        mask = self._b_arr[z0:z1, x0:x1].astype(bool)
+        p = np.pad(mask, 1)
+        interior = p[:-2, 1:-1] & p[2:, 1:-1] & p[1:-1, :-2] & p[1:-1, 2:]
+        iz, ix = np.nonzero(mask & ~interior)
+        cells = np.column_stack((self._bx0 + (x0 + ix + 0.5) * step,
+                                 self._bz0 + (z0 + iz + 0.5) * step))
+        rad = math.radians(bearing)
+        c, sn = math.cos(rad), math.sin(rad)
+        axes = np.array([[c, -sn], [sn, c]])
+        half = np.array([front, depth]) / 2
+        candidates = []
+        for axis in np.vstack((axes, np.eye(2))):
+            reach = np.abs(axes @ axis) @ half + np.abs(axis).sum() * step / 2 + 0.02
+            # Project the original centre onto each supporting line. Also sample along
+            # the contour so a projection blocked by a neighbour can slide around it.
+            side = np.sign(([cx, cz] - cells) @ axis)
+            for sign in (-1, 1):
+                edge = cells + sign * reach * axis
+                candidates.append(edge)
+                near = edge[side == sign]
+                candidates.append([cx, cz] + ((near - [cx, cz]) @ axis)[:, None] * axis)
+        return np.unique(np.round(np.vstack(candidates), 5), axis=0)
+
     def frames_blocked(
         self,
         cx: float,

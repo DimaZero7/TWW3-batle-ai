@@ -857,6 +857,7 @@ class GumbelTopKConfig:
     allow_promote_keep: bool = True   # Allow promoting KEEP->MOVE within HYBRID_MAX_CHANGES=4
     max_attempts: int = 40            # Max proposals to try per snapshot
     seed: int = 20261214
+    allow_swap_proposals: bool = True  # Independent of spare-budget KEEP -> MOVE promotions
 
 
 def temperature_mixture_probs(
@@ -1225,7 +1226,11 @@ def generate_gumbel_branches_b1(
     keep_groups = [g for g in on_groups if int(keep0[g]) == GR.KEEP]
     used_ch0 = sum(1 if int(keep0[g]) == GR.MOVE else (2 if int(keep0[g]) == GR.REFORM else 0) for g in on_groups)
 
-    # Active candidate groups: MOVE groups always eligible; KEEP groups eligible if budget permits (used_ch < max_changes)
+    # Single promotions need spare budget. A MOVE/KEEP exchange costs zero net changes.
+    can_swap = cfg.allow_swap_proposals and cfg.allow_promote_keep and not first_b
+    swap_pairs = [(m, k) for m in move_groups for k in keep_groups] if can_swap else []
+    if swap_pairs:
+        swap_order = torch.randperm(len(swap_pairs), generator=gen, device=dev).tolist()
     elig_groups = list(move_groups)
     if cfg.allow_promote_keep and (first_b or used_ch0 < int(max_changes)):
         elig_groups.extend(keep_groups)
@@ -1267,8 +1272,11 @@ def generate_gumbel_branches_b1(
         o_c = ONN.choose(
             enc1, inp1, ctx1, op_net.heads, act=cand_act, greedy=True,
             verbs_open=verbs_open, max_changes=max_changes, g_order=g_order,
-            collect_group_steps=True,
+            collect_group_steps=True, strict_given=True,
         )
+        if bool(o_c["masked_given"].any()) or not bool(torch.isfinite(o_c["lp"]).all()):
+            rejected_illegal += 1
+            return None
         # Ensure no silent keep override (budget overflow)
         if not bool((o_c["act"]["keep"][0, on_groups] == cand_act["keep"][0, on_groups]).all()):
             rejected_illegal += 1
@@ -1302,6 +1310,10 @@ def generate_gumbel_branches_b1(
             errs0 = PC.check(ctx1.raw, parcels0, OEN.field_dict(ctx1.axes, None))
             parcel_errors += sum(1 for e in errs0 if e)
 
+    # Interleave single MOVE -> KEEP proposals with spatial alternatives at deployment.
+    demotions = []
+    if first_b and move_groups:
+        demotions = torch.randperm(len(move_groups), generator=gen, device=dev).tolist()
     n_elig = len(elig_groups)
     for att in range(int(cfg.max_attempts)):
         if len(accepted_acts) >= int(cfg.k_branches):
@@ -1309,12 +1321,28 @@ def generate_gumbel_branches_b1(
         proposals_tried += 1
         cand = {k: v.clone() for k, v in act0.items()}
 
-        # Pick 1 group (first 60% attempts) or 2 groups (later attempts for multi-group coordination diversity)
-        n_mod = 1 if (att < int(cfg.max_attempts * 0.6) or n_elig < 2) else 2
-        perm = torch.randperm(n_elig, generator=gen, device=dev).tolist()
-        chosen_gs = [elig_groups[i] for i in perm[:n_mod]]
-
         cur_cost = used_ch0
+        # Interleave from attempt zero so small K also explores swaps. Sample pairs without replacement.
+        swap = bool(swap_pairs) and att % 2 == 0
+        base = o0
+        if demotions and att % 2 == 0:
+            cand["keep"][0, move_groups[demotions.pop()]] = GR.KEEP
+            chosen_gs = []
+        elif swap:
+            donor, receiver = swap_pairs[swap_order[(att // 2) % len(swap_pairs)]]
+            cand["keep"][0, donor] = GR.KEEP
+            cur_cost -= 1
+            chosen_gs = [receiver]
+            # Occupancy and separation now see the donor's previous zone and target.
+            placed = o0["new"].clone()
+            for field in ("cx", "cz", "target"):
+                getattr(placed, field)[:, donor] = getattr(ctx1.groups, field)[:, donor]
+            base = {**o0, "new": placed}
+        else:
+            n_mod = 1 if (att < int(cfg.max_attempts * 0.6) or n_elig < 2) else 2
+            perm = torch.randperm(n_elig, generator=gen, device=dev).tolist()
+            chosen_gs = [elig_groups[i] for i in perm[:n_mod]]
+
         any_cell_sampled = False
         pre_cell_changed = False
         for g in chosen_gs:
@@ -1325,7 +1353,9 @@ def generate_gumbel_branches_b1(
                 cand["keep"][0, g] = GR.MOVE
                 cur_cost += 1
 
-            info = cond_cache[g]
+            info = _compute_group_conditional_logits_b1(
+                enc1, inp1, ctx1, op_net.heads, base, g, verbs_open=verbs_open,
+            ) if swap else cond_cache[g]
             cand["form"][0, g] = info["form"]
             cand["pace"][0, g] = info["pace_idx"]
 
@@ -1340,7 +1370,7 @@ def generate_gumbel_branches_b1(
                 tt_s = gumbel_sample_index(q_tgt, gen=gen)
                 # Recompute exact dependent heads (`TG.grow`, `TG.turn_ok`, `turn`, `cell`)!
                 info_t = _compute_group_conditional_logits_b1(
-                    enc1, inp1, ctx1, op_net.heads, o0, g,
+                    enc1, inp1, ctx1, op_net.heads, base, g,
                     verbs_open=verbs_open, target_override=tt_s,
                 )
                 q_tr = temperature_mixture_probs(
@@ -1353,7 +1383,7 @@ def generate_gumbel_branches_b1(
                     info_t
                     if tr_s == int(info_t["turn_idx"])
                     else _compute_group_conditional_logits_b1(
-                        enc1, inp1, ctx1, op_net.heads, o0, g,
+                        enc1, inp1, ctx1, op_net.heads, base, g,
                         verbs_open=verbs_open, target_override=tt_s, turn_override=tr_s,
                     )
                 )
@@ -1409,7 +1439,7 @@ def generate_gumbel_branches_b1(
                 cand["target"][0, g] = info["target_idx"]
                 cand["turn"][0, g] = info["turn_idx"]
                 cand["cell"][0, g] = cl_s
-                cand["verb"][0, g] = int(o0["new"].verb[0, g])
+                cand["verb"][0, g] = int(info["verb_logits"].argmax() if swap else o0["new"].verb[0, g])
                 any_cell_sampled = True
                 if cl_s != int(act0["cell"][0, g]):
                     pre_cell_changed = True
@@ -1897,6 +1927,7 @@ def run_staged_training(args: argparse.Namespace) -> Dict[str, Any]:
         hot_weight=args.hot_weight,
         min_shift_m=args.min_shift_m,
         min_target_dist=args.min_target_dist,
+        allow_swap_proposals=not getattr(args, "no_swap_proposals", False),
         seed=args.seed,
     )
 
@@ -2137,6 +2168,7 @@ def build_argparser() -> argparse.ArgumentParser:
     ap.add_argument("--snap-sec", type=int, default=60)
     ap.add_argument("--branch-h", type=int, default=90)
     ap.add_argument("--k-branches", type=int, default=8)
+    ap.add_argument("--no-swap-proposals", action="store_true")
     ap.add_argument("--temp-low", type=float, default=2.5)
     ap.add_argument("--temp-high", type=float, default=12.0)
     ap.add_argument("--hot-weight", type=float, default=0.50)

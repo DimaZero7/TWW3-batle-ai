@@ -544,6 +544,242 @@ def test_tactic4_operative2_replay_exec_override_and_permutation():
     assert ord_hi[0] == 14 and ord_hi[1] == 15
 
 
+@torch.no_grad()
+def test_ctde_hidden_enemy_only_changes_critic_economy(monkeypatch):
+    from net.operative import train_operative_v2 as trainer
+
+    torch.manual_seed(41)
+    op = ONN2.OperativeNet2().eval()
+    tac = TV4.TacticNet4().eval()
+    bb = RB2.RelEntityBackboneV2().eval()
+    spec = OP_T.build_stage4_batch(1, 10, "brt_hills_01", P, "cpu", seed=41, enemy_scripts_pool=("nearest",))
+    captured = []
+    forward = tac.forward
+
+    def capture(*args, **kwargs):
+        out = forward(*args, **kwargs)
+        captured.extend(out[key].clone() for key in ("action_logits", "ptr_logits", "side_logits", "pos_logits"))
+        return out
+
+    def forbidden(*args, **kwargs):
+        pytest.fail("inference invoked the training critic")
+
+    monkeypatch.setattr(tac, "forward", capture)
+    monkeypatch.setattr(op.v_rem, "forward", forbidden)
+
+    def evaluate(change):
+        captured.clear()
+        st = HS.BR._slice_state(spec["st"], [0])
+        roll = HS.HybridRollout({**spec, "st": st}, op, tac, P, "cpu", rel_backbone=bb, rel_mix=1.0)
+        enemy = ((st.u["side"][0] == 2) & (st.u["cost"][0] > 0)).nonzero().flatten()
+        hidden = enemy[::2]
+        assert hidden.numel()
+        st.u["vis"][0, hidden] = False
+        if change:
+            st.u["hp"][0, hidden] *= 0.25
+            st.u["x"][0, hidden] += 37.0
+            st.u["z"][0, hidden] -= 29.0
+        with monkeypatch.context() as guard:
+            guard.setattr(RV, "extract_economy_features", forbidden)
+            inp, ctx, enc = trainer._snapshot_op(roll, op, for_action=True)
+            assert not ctx.raw[0, hidden, TR.I["vis"]].any()
+            order = HR.cyclic_g_order(0, roll.G, active_mask=ctx.groups.on)
+            out, _ = op(inp, ctx, greedy=True, collect_kl=True, g_order=order,
+                        max_changes=HR.HYBRID_MAX_CHANGES, verbs_open=HR.HYBRID_VERBS_OPEN)
+            proposals = trainer.GCRN.generate_gumbel_branches_b1(
+                op, enc, inp, ctx, cfg=trainer.GCRN.GumbelTopKConfig(k_branches=3), g_order=order, rng_seed=41,
+            )
+            roll.apply_op(out["new"], out["task"], out["moved"], ctx.raw)
+            ox, oz = roll._current_ox_oz()
+            roll.engine.tick_tactic(ctx.raw, roll.card, st.bounds, now=0., sim=st, axes=roll.axes, ox=ox, oz=oz,
+                                    hist5=roll.history.features(roll.reload_s, roll.has_miss))
+        assert captured and out["kl_steps"]
+        summary, econ = trainer._critic_inputs(roll, op, 900, bb512=True)
+        logits = {f"{i}:{name}": (lg, use) for i, (name, lg, use) in enumerate(out["kl_steps"])}
+        return (logits, list(captured), trainer.GCRN.stack_branch_acts(proposals["acts"]), summary), econ
+
+    base, econ = evaluate(False)
+    changed, changed_econ = evaluate(True)
+    torch.testing.assert_close(base, changed, rtol=0, atol=0)
+    assert not torch.equal(econ, changed_econ)
+
+
+def test_crn_kl_recovery_and_task_balance():
+    from net.operative import train_operative_v2 as trainer
+
+    for cap in (0.015, 0.045):
+        assert trainer._within_or_recover(0.0, cap, cap)
+        assert trainer._within_or_recover(3 * cap, 2 * cap, cap)
+        assert not trainer._within_or_recover(2 * cap, 2 * cap, cap)
+        assert not trainer._within_or_recover(cap, 2 * cap, cap)
+
+    cache = [{"task": task} for task in ("destroy", "destroy", "hold")]
+    losses = torch.tensor([2., 4., 0.], requires_grad=True)
+    loss = trainer._dpo_policy_loss(losses, cache)
+    assert loss.item() == trainer._val_macro(2., 0., 3.) == 1.5
+    loss.backward()
+    torch.testing.assert_close(losses.grad, torch.tensor([0.25, 0.25, 0.5]))
+    assert trainer._dpo_policy_loss(losses[:2], cache[:2]).item() == trainer._val_macro(3., None, 3.) == 3.
+
+
+@torch.no_grad()
+def test_early_crn_greedy_fork_parity():
+    from net.operative import train_operative_v2 as trainer
+
+    torch.manual_seed(41)
+    op = ONN2.OperativeNet2().eval()
+    spec = OP_T.build_stage4_batch(1, 10, "brt_hills_01", P, "cpu", seed=41, enemy_scripts_pool=("nearest",))
+    roll = HS.HybridRollout(spec, op, TV4.TacticNet4().eval(), P, "cpu", check_parcels=True,
+                            rel_backbone=RB2.RelEntityBackboneV2().eval(), rel_mix=1.0)
+    step = SB.stepper("cpu", compile=False)
+    for sec in (0, 15, 30):
+        while roll.sec < sec:
+            roll.step_second(step)
+        root = roll.gather([0])
+        inp, ctx, enc = trainer._snapshot_op(root, op, for_action=True)
+        assert root.op_step_idx == sec // root.op_every and root.groups.on.any()
+        if not sec:
+            groups = root.groups
+            root.ensure_initial_deployment(ctx.raw, root.last_done_eff)
+            assert root.groups is groups and not groups.age[groups.on].any()
+        order = HR.cyclic_g_order(root.op_step_idx, root.G, active_mask=root.groups.on)
+        greedy = trainer.GCRN.generate_gumbel_branches_b1(
+            op, enc, inp, ctx, cfg=trainer.GCRN.GumbelTopKConfig(k_branches=1), g_order=order,
+        )["outs"][0]
+        fork = root.gather([0])
+        fork.apply_op(greedy["new"], greedy["task"], greedy["moved"], fork.seer.peek(fork.st))
+        fork.skip_op_once = True
+        fork.step_second(step)
+        roll.step_second(step)
+        assert fork.op_step_idx == roll.op_step_idx and not fork.skip_op_once
+        assert fork.parcel_errors == fork.contract_errors == 0
+        for key in ("age", "member", "target", "cx", "cz"):
+            torch.testing.assert_close(getattr(fork.groups, key), getattr(roll.groups, key))
+        for key in ("x", "z", "hp", "a"):
+            torch.testing.assert_close(fork.st.u[key], roll.st.u[key])
+
+
+def test_critic_stage_seed(tmp_path, monkeypatch):
+    from net.operative import train_operative_v2 as trainer
+
+    args = trainer.build_argparser().parse_args([
+        "--stage", "critic", "--critic-arch", "bb512", "--device", "cpu", "--smoke",
+        "--seed", "321", "--tmp-dir", str(tmp_path), "--out-dir", str(tmp_path),
+    ])
+    monkeypatch.setattr(TSPR, "build_spr_family_pools", lambda **kw: ([], [], {}))
+    monkeypatch.setattr(TSPR, "SPR_TRAIN_MAPS", ())
+    make_head = trainer.BB2RemainingValueHead
+    states = []
+
+    class Initialized(Exception):
+        pass
+
+    def capture():
+        states.append(make_head().state_dict())
+        raise Initialized
+
+    monkeypatch.setattr(trainer, "BB2RemainingValueHead", capture)
+    for seed in (12, 34):
+        torch.manual_seed(seed)
+        with pytest.raises(Initialized):
+            trainer.run_op_critic_stage(args)
+    torch.testing.assert_close(states[0], states[1], rtol=0, atol=0)
+
+
+def test_kd_flank_uses_best_legal_candidate():
+    from net.tactic import train_tactic_v4 as trainer
+
+    feats = torch.zeros(1, 1, 5, TV4.POS_CAND_FEAT_DIM)
+    feats[..., TV4.POS_KEEP, TV4.PF_NEAREST_GAP] = 1.
+    feats[..., TV4.POS_FLANK_LEFT, TV4.PF_DELTA_OPEN] = 2.
+    feats[..., TV4.POS_FLANK_RIGHT, TV4.PF_DELTA_OPEN] = 1.
+    legal = torch.ones(1, 1, 5, dtype=torch.bool)
+    legal[..., TV4.POS_FLANK_LEFT] = False
+    cap = dict(g_slot=torch.zeros(1, 1, dtype=torch.long), in_melee=torch.zeros(1, 1, dtype=torch.bool),
+               is_ranged_g=torch.ones(1, 1, dtype=torch.bool), legal=torch.zeros(1, 1, 1, dtype=torch.bool),
+               pos_data=dict(cand_feats=feats, pos_legal=legal))
+    pos, move = trainer._oracle_pos_anchor(cap)
+    assert move.item() and pos.item() == TV4.POS_FLANK_RIGHT
+    legal[..., TV4.POS_FLANK_RIGHT] = False
+    assert not trainer._oracle_pos_anchor(cap)[1].item()
+
+
+def test_crn_vrem_binding(tmp_path):
+    from net.operative import train_operative_v2 as trainer
+
+    args = trainer.build_argparser().parse_args(["--stage", "crn", "--op-init", "kd.pt"])
+    op = ONN2.OperativeNet2()
+    with pytest.raises(ValueError, match="trained embedded"):
+        trainer._crn_critic(args, {"stage": "kd_3c1"}, op, "cpu")
+    embedded, flags = trainer._crn_critic(args, {"stage": "critic_3c2"}, op, "cpu")
+    assert embedded is op.v_rem and flags["vrem_trained"]
+    path = tmp_path / "critic.pt"
+    trainer.save_vrem_v2(path, trainer.BB2RemainingValueHead(), {"critic_max_sec": 900})
+    _, flags = trainer._crn_critic(args, {"vrem_ckpt": str(path)}, op, "cpu")
+    assert flags["critic_max_sec"] == 900 and flags["critic_arch"] == "bb512"
+    moved = tmp_path / "moved.pt"
+    moved.write_bytes(path.read_bytes())
+    with pytest.raises(ValueError, match="sidecar"):
+        trainer._crn_critic(args, {"vrem_ckpt": str(moved)}, op, "cpu")
+    args.vrem_ckpt = str(moved)
+    _, restored = trainer._crn_critic(args, flags, op, "cpu")
+    assert restored["vrem_sha256"] == flags["vrem_sha256"]
+    moved.write_bytes(b"bad")
+    with pytest.raises(RuntimeError, match="vrem_sha256"):
+        trainer._crn_critic(args, flags, op, "cpu")
+
+
+@pytest.mark.parametrize("flag", ["--fork-sec", "--fork-secs"])
+def test_crn_cli_modes_and_forks(flag):
+    from net.operative import train_operative_v2 as trainer
+
+    parser = trainer.build_argparser()
+    base = ["--stage", "crn"]
+    assert parser.parse_args(base).kl_cap == 0.01
+    assert parser.parse_args(base + ["--kl-cap", "0.02"]).loss_mode == "awr"
+    opts = parser.parse_args(base + [flag, "0", "--loss-mode", "dpo", "--early-branch-h", "180"])
+    assert (opts.kl_mean_cap, opts.kl_snap_cap) == (0.015, 0.045)
+    for invalid in ([flag, "-15"], [flag, "1"], ["--branch-h", "0"], ["--early-branch-h", "16"],
+                    ["--loss-mode", "dpo", "--kl-cap", "0.01"], ["--loss-mode", "awr", "--tau-dpo", "0.25"]):
+        with pytest.raises(SystemExit):
+            parser.parse_args(base + invalid)
+
+
+@torch.no_grad()
+def test_crn_full_budget_swap_and_joint_replay():
+    from net.operative import train_operative_v2 as trainer
+
+    torch.manual_seed(41)
+    op = ONN2.OperativeNet2().eval()
+    spec = OP_T.build_stage4_batch(1, 20, "brt_hills_01", P, "cpu", seed=41, enemy_scripts_pool=("nearest",))
+    roll = HS.HybridRollout(spec, op, TV4.TacticNet4().eval(), P, "cpu", check_parcels=True,
+                            rel_backbone=RB2.RelEntityBackboneV2().eval())
+    step = SB.stepper("cpu", compile=False)
+    for _ in range(roll.op_every):
+        roll.step_second(step)
+
+    op.heads.keep.weight.zero_()
+    op.heads.keep.bias[GR.MOVE] = 10.0  # force four greedy MOVEs, then budget-masked KEEP
+    inp, ctx, enc = trainer._snapshot_op(roll, op, for_action=True)
+    order = HR.cyclic_g_order(roll.op_step_idx, roll.G, active_mask=ctx.groups.on)
+    cfg = trainer.GCRN.GumbelTopKConfig(k_branches=4, seed=41)
+    result = trainer.GCRN.generate_gumbel_branches_b1(op, enc, inp, ctx, cfg=cfg, g_order=order)
+    assert result["parcel_errors"] == result["max_changes_violations"] == 0
+    acts = trainer.GCRN.stack_branch_acts(result["acts"])
+    keep = acts["keep"][:, ctx.groups.on[0]]
+    assert (keep == GR.MOVE).sum(1).eq(4).all() and not (keep == GR.REFORM).any()
+    assert ((keep != keep[0]).sum(1) == 2).any()
+
+    fork = roll.gather([0] * len(keep))
+    inp_k, ctx_k = trainer.GCRN._expand_inp_ctx(inp, ctx, len(keep))
+    replay, _ = op(inp_k, ctx_k, act=acts, strict_given=True, g_order=order, max_changes=4,
+                   verbs_open=HR.HYBRID_VERBS_OPEN)
+    assert not replay["masked_given"].any() and torch.isfinite(replay["lp"]).all()
+    torch.testing.assert_close(replay["lp"], torch.cat([o["lp"] for o in result["outs"]]))
+    fork.apply_op(replay["new"], replay["task"], replay["moved"], fork.seer.peek(fork.st))
+    assert fork.parcel_errors == fork.contract_errors == 0
+
+
 # ---------------------------------------------------------------------------
 # 5. Real TacticNet4 + HybridTacticEngine Wave 1 reachability + CPU B=1 latency
 # ---------------------------------------------------------------------------
@@ -1039,6 +1275,14 @@ def test_stage2_tactic4_8fixes_audit_walk_keep_kd_ppo_and_val(tmp_path, monkeypa
             teacher_has_null=True,
         )
         assert int((kd_nopre["act_tgt"] == TV4.ACT_REPOSITION).sum().item()) == 0
+        if kd_nopre["is_att"].any():
+            keep = TV4_TR.build_kd_labels_and_walk_seq(
+                {**cap_lbl, "pre_sk": post_sk_d, "pre_tg": post_tg_d}, {},
+                post_sk_d, post_tg_d, post_ap_d, torch.zeros_like(fx_obj.able),
+            )
+            assert keep["act_tgt"][r_i, g_i] == TV4.ACT_KEEP
+            assert keep["keep_ptr"][r_i, g_i] and keep["ptr_tgt"][r_i, g_i] == k_i
+            assert not keep["is_att"].any() and not keep["has_soft_ptr"].any()
         # Now trigger real RETREAT_SAFE for a shooter under <35m threat (0.001 < keep_gap <= 0.35 & ret_gap > keep_gap + 0.12)
         cap_lbl["is_ranged_g"] = fx_obj.able.clone()
         cap_lbl["pos_data"]["cand_feats"][..., TV4.POS_KEEP, TV4.PF_NEAREST_GAP] = 0.25

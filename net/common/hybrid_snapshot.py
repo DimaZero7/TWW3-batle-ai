@@ -499,6 +499,25 @@ class HybridRollout:
         return parcels, idx
 
     @torch.no_grad()
+    def ensure_initial_deployment(self, raw, done_eff):
+        """Install the strategist once, without consuming an operative decision."""
+        if self.axes is None:
+            self.axes = FR.Axes.of(raw, self.side_t, self.st.bounds)
+            self.groups = HR.strategist_to_groups(
+                raw, self.card, self.G, 1, self.destroy, plan_dicts=self.plans,
+                is_v2=self.engine.is_v2,
+            )
+            self.engine.apply_operative(
+                self.groups, self.groups.on.clone(), torch.zeros_like(self.groups.on), raw, card=self.card,
+            )
+            if self.check_parcels:
+                self.engine.record_audit(raw, OEN.field_dict(self.axes, None), is_t0=True, live_mask=~done_eff)
+                self.audit_errors = int(self.engine.audit_errors)
+                self.contract_errors = int(getattr(self.engine, "contract_errors", 0))
+                self.keep_drift_episodes = int(getattr(self.engine, "keep_drift_episodes", 0))
+                self.audit_issues = list(self.engine.audit_issues)
+
+    @torch.no_grad()
     def step_second(
         self,
         sim_step: Callable[..., Any],
@@ -556,21 +575,7 @@ class HybridRollout:
         raw_t = self.seer.raw(self.st)
         self.last_raw = raw_t
         self.push_history_once(raw_t)
-        if self.axes is None:
-            self.axes = FR.Axes.of(raw_t, self.side_t, self.st.bounds)
-            self.groups = HR.strategist_to_groups(
-                raw_t, self.card, self.G, 1, self.destroy, plan_dicts=self.plans,
-                is_v2=self.engine.is_v2,
-            )
-            self.engine.apply_operative(
-                self.groups, self.groups.on.clone(), torch.zeros_like(self.groups.on), raw_t, card=self.card,
-            )
-            if self.check_parcels:
-                self.engine.record_audit(raw_t, OEN.field_dict(self.axes, None), is_t0=True, live_mask=~done_eff)
-                self.audit_errors = int(self.engine.audit_errors)
-                self.contract_errors = int(getattr(self.engine, "contract_errors", 0))
-                self.keep_drift_episodes = int(getattr(self.engine, "keep_drift_episodes", 0))
-                self.audit_issues = list(self.engine.audit_issues)
+        self.ensure_initial_deployment(raw_t, done_eff)
 
         own_m = (raw_t[..., TR.I["side"]].round().long() == 1) & (raw_t[..., TR.I["alive"]] > 0) & (raw_t[..., TR.I["m"]] > 0)
         self.had_contact = self.had_contact | own_m.any(dim=1)

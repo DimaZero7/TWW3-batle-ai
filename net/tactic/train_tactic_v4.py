@@ -227,7 +227,7 @@ def _chunk_by_map(
     *,
     shuffle: bool = True,
 ) -> List[List[Dict[str, Any]]]:
-    return PR.chunk_by_map(entries, batch_size, rng, shuffle=shuffle, legacy_tail=True)
+    return PR.chunk_by_map(entries, batch_size, rng, shuffle=shuffle)
 
 
 def _assign_scripts(chunk, rng):
@@ -245,7 +245,7 @@ def rollout_runtime(device, no_compile, compile_b):
 def collect_split(args, root, name, pool, models, device, max_sec, seed, fn, cap=None):
     rng = random.Random(seed)
     workers = getattr(args, "workers", 1)
-    chunks = PR.chunk_by_map(pool, args.batch_size, rng, legacy_tail=workers == 1)
+    chunks = _chunk_by_map(pool, args.batch_size, rng)
     jobs = [(_assign_scripts(chunk, rng), name == "val") for chunk in chunks]
     shared = (models, device, max_sec, args.batch_size, args.no_compile)
     return PR.run_jobs(
@@ -387,14 +387,15 @@ def _oracle_pos_anchor(
     # FLANK_LEFT/RIGHT genuinely opens fire targets, and teacher did not choose ATTACK
     f_l = feats[..., TV4.POS_FLANK_LEFT, TV4.PF_DELTA_OPEN]
     f_r = feats[..., TV4.POS_FLANK_RIGHT, TV4.PF_DELTA_OPEN]
+    f_l = f_l.masked_fill(~p_legal[..., TV4.POS_FLANK_LEFT], -torch.inf)
+    f_r = f_r.masked_fill(~p_legal[..., TV4.POS_FLANK_RIGHT], -torch.inf)
     best_flank_v = torch.maximum(f_l, f_r)
     flank_pos = torch.where(f_l >= f_r, torch.full_like(cap["g_slot"], TV4.POS_FLANK_LEFT), torch.full_like(cap["g_slot"], TV4.POS_FLANK_RIGHT))
-    flank_ok = torch.where(f_l >= f_r, p_legal[..., TV4.POS_FLANK_LEFT], p_legal[..., TV4.POS_FLANK_RIGHT])
     not_teacher_atk = torch.ones_like(active) if post_skill is None else (post_skill != SC.ATTACK)
     want_flank = (
         active & is_rng & (~want_retreat) & (~has_open)
         & (keep_gap > 0.001) & (keep_gap <= 1.6)
-        & flank_ok & (best_flank_v > 0.0) & not_teacher_atk
+        & (best_flank_v > 0.0) & not_teacher_atk
     )
 
     # ADVANCE_SHIELD ONLY when the real T3 teacher itself triggered reposition on a non-ranged unit
@@ -433,7 +434,7 @@ def build_kd_labels_and_walk_seq(
 
     match_k = (cand_slot[:, None, :] == post_tgt_slot[:, :, None]) & (post_tgt_slot[:, :, None] >= 0)
     has_k = match_k.any(dim=-1)
-    tgt_k = match_k.float().argmax(dim=-1)
+    tgt_k = match_k.float().argmax(dim=-1) if K else torch.zeros_like(g_slot)
 
     eff_prev_row = fx.row_of_slot(cap["ctx_prev_tgt"])
     legal0 = cap.get("legal")
@@ -499,6 +500,8 @@ def build_kd_labels_and_walk_seq(
 
     legal_exec_seq = (has_k & legal_seq.gather(2, tgt_k[..., None]).squeeze(-1)) if K > 0 else torch.zeros_like(active)
     is_att = (act_tgt == TV4.ACT_ATTACK) & legal_exec_seq
+    keep_ptr = (active & (act_tgt == TV4.ACT_KEEP) & same_order
+                & (post_skill == SC.ATTACK) & legal_exec_seq)
 
     side_tgt = torch.where(is_att, post_approach.clamp(0, 2), torch.zeros_like(post_approach))
 
@@ -529,7 +532,8 @@ def build_kd_labels_and_walk_seq(
         "walk_state": walk_seq,
         "held_state": held_seq,
         "act_tgt": act_tgt,
-        "ptr_tgt": torch.where(is_att, tgt_k, torch.zeros_like(tgt_k)),
+        "keep_ptr": keep_ptr,
+        "ptr_tgt": torch.where(is_att | keep_ptr, tgt_k, torch.zeros_like(tgt_k)),
         "ptr_soft": soft_ptr,
         "has_soft_ptr": has_soft_ptr,
         "side_tgt": side_tgt,
@@ -694,6 +698,7 @@ def _collect_kd_samples(
                         "in_melee": cap["in_melee"].cpu(),
                         "is_ranged_g": cap["is_ranged_g"].cpu(),
                         "act_tgt": lbl["act_tgt"].cpu(),
+                        "keep_ptr": lbl["keep_ptr"].cpu(),
                         "ptr_tgt": lbl["ptr_tgt"].cpu(),
                         "ptr_soft": lbl["ptr_soft"].cpu(),
                         "has_soft_ptr": lbl["has_soft_ptr"].cpu(),
@@ -721,10 +726,44 @@ def _collect_kd_samples(
     return samples if sink is None else []
 
 
+_ACTION_WEIGHTS = (0.25, 1.5, 2.5, 1.5)
+_POS_WEIGHTS = (0.25, 2.0, 2.0, 2.0, 1.5)
+
+
+def _teacher_balance(head, counts, weights):
+    total = sum(counts.values())
+    print(f"[Tac4-KD {head}] class             count      freq    weight  freq*weight")
+    masses = []
+    for (name, count), weight in zip(counts.items(), weights):
+        freq = count / max(total, 1)
+        masses.append(freq * weight)
+        print(f"{name:16} {count:9d} {freq:9.3%} {weight:9g} {masses[-1]:12.6g}")
+    if not total:
+        print(f"WARN {head}: no teacher labels")
+    elif max(masses) > 3 * min(masses):
+        ratio = max(masses) / min(masses) if min(masses) else math.inf
+        print(f"WARN {head}: effective class imbalance {ratio:.4g}x > 3x")
+
+
+def _parse_action_weights(value):
+    weights = tuple(float(v) for v in value.split(","))
+    if len(weights) != 4 or not all(math.isfinite(v) and v > 0 for v in weights):
+        raise argparse.ArgumentTypeError("expected four positive weights for KEEP,HOLD,ATTACK,REPOSITION")
+    return weights
+
+
+def _parse_keep_weight(value):
+    weight = float(value)
+    if not math.isfinite(weight) or weight < 0:
+        raise argparse.ArgumentTypeError("expected a non-negative KEEP pointer weight")
+    return weight
+
+
 def _kd_loss_on_sample(
     tac4: TV4.TacticNet4,
     samp: Dict[str, Any],
     device: str | torch.device,
+    *, action_weights=_ACTION_WEIGHTS, keep_pointer_weight=0.5,
 ) -> Tuple[torch.Tensor, Dict[str, float]]:
     h_full = samp["h_full"].to(device)
     e_pairs = samp["e_pairs"].to(device)
@@ -759,8 +798,7 @@ def _kd_loss_on_sample(
     # Filter to legally available action labels
     act_ok = active & (act_lg.gather(-1, act_tgt[..., None]).squeeze(-1) > TV4.NEG * 0.5)
 
-    # Balanced fixed class weights: prevent 20:1 KEEP majority from suppressing ATTACK / HOLD / REPOSITION
-    w_act = torch.tensor([0.25, 1.5, 2.5, 1.5], dtype=torch.float32, device=device)
+    w_act = torch.tensor(action_weights, dtype=torch.float32, device=device)
     if bool(act_ok.any()):
         loss_act = F.cross_entropy(act_lg[act_ok].float(), act_tgt[act_ok], weight=w_act)
     else:
@@ -798,6 +836,15 @@ def _kd_loss_on_sample(
     else:
         loss_ptr = torch.zeros((), device=device)
 
+    # KEEP teaches the existing legal target without changing Walk, side or soft ATTACK labels.
+    loss_keep = torch.zeros((), device=device)
+    if keep_pointer_weight and "keep_ptr" in samp and ptr_lg.shape[-1]:
+        keep = act_ok & (act_tgt == TV4.ACT_KEEP) & samp["keep_ptr"].to(device)
+        keep &= legal.gather(-1, pt_t[..., None]).squeeze(-1)
+        keep &= ptr_lg.gather(-1, pt_t[..., None]).squeeze(-1) > TV4.NEG * 0.5
+        if bool(keep.any()):
+            loss_keep = F.cross_entropy(ptr_lg[keep].float(), pt_t[keep])
+
     # SideHeadV2 loss
     side_lg = out["side_logits"]
     side_tgt = samp["side_tgt"].to(device)
@@ -811,18 +858,19 @@ def _kd_loss_on_sample(
     want_rep = samp["want_rep"].to(device)
     pos_lg = out["pos_logits"]
     pos_tgt = samp["pos_tgt"].to(device)
-    w_pos = torch.tensor([0.25, 2.0, 2.0, 2.0, 1.5], dtype=torch.float32, device=device)
+    w_pos = torch.tensor(_POS_WEIGHTS, dtype=torch.float32, device=device)
     if bool(want_rep.any()):
         ok_pos = want_rep & (pos_lg.gather(-1, pos_tgt[..., None]).squeeze(-1) > TV4.NEG * 0.5)
         loss_pos = F.cross_entropy(pos_lg[ok_pos].float(), pos_tgt[ok_pos], weight=w_pos) if bool(ok_pos.any()) else torch.zeros((), device=device)
     else:
         loss_pos = torch.zeros((), device=device)
 
-    total = loss_act + loss_ptr + 0.5 * loss_side + 0.75 * loss_pos
+    total = loss_act + loss_ptr + keep_pointer_weight * loss_keep + 0.5 * loss_side + 0.75 * loss_pos
     stats = {
         "loss": float(total.detach().item()),
         "act": float(loss_act.detach().item()),
         "ptr": float(loss_ptr.detach().item()),
+        "keep_ptr": float(loss_keep.detach().item()),
         "side": float(loss_side.detach().item()),
         "pos": float(loss_pos.detach().item()),
         "open_tp": tp_o,
@@ -830,6 +878,20 @@ def _kd_loss_on_sample(
         "open_fp": fp_o,
     }
     return total, stats
+
+
+def _checkpoint_stamp(path: Path) -> Optional[Tuple[int, int, int]]:
+    if path.is_file():
+        stat = path.stat()
+        if stat.st_size:
+            return stat.st_ino, stat.st_mtime_ns, stat.st_size
+    return None
+
+
+def _require_best(path: Path, previous: Optional[Tuple[int, int, int]], saved: bool) -> None:
+    current = _checkpoint_stamp(path)
+    if not saved or current is None or current == previous:
+        raise RuntimeError(f"No new or updated checkpoint for this run: {path}")
 
 
 @PR.with_scratch
@@ -876,6 +938,7 @@ def run_kd_stage(args: argparse.Namespace, root: Path) -> Dict[str, Any]:
     assert tr_samples and va_samples, "Failed to collect non-empty KD samples"
     act_counts = {nm: 0 for nm in TV4.ACT_NAMES}
     pos_counts = {nm: 0 for nm in TV4.POS_NAMES}
+    supervised_pos = {nm: 0 for nm in TV4.POS_NAMES[1:]}
     for sp in tr_samples:
         act_m = sp.get("able", sp["g_slot"] >= 0)
         at = sp["act_tgt"]
@@ -884,11 +947,19 @@ def run_kd_stage(args: argparse.Namespace, root: Path) -> Dict[str, Any]:
             act_counts[anm] += int((act_m & (at == aid)).sum().item())
         for pid, pnm in enumerate(TV4.POS_NAMES):
             pos_counts[pnm] += int((act_m & (pt == pid)).sum().item())
+            if pid:
+                supervised_pos[pnm] += int((sp["want_rep"] & (pt == pid)).sum().item())
     print(f"[Tac4-KD act_labels] {act_counts}", flush=True)
     print(f"[Tac4-KD pos_labels] {pos_counts}", flush=True)
 
     kd_lr = float(2e-4 if args.lr is None else args.lr)
+    torch.manual_seed(int(args.seed))
     tac4 = TV4.TacticNet4().to(device)
+    kd_options = dict(action_weights=getattr(args, "action_weights", _ACTION_WEIGHTS),
+                      keep_pointer_weight=getattr(args, "keep_pointer_weight", 0.5))
+    _teacher_balance("action", act_counts, kd_options["action_weights"])
+    # KEEP is not supervised on want_rep rows.
+    _teacher_balance("position", supervised_pos, _POS_WEIGHTS[1:])
     opt = torch.optim.AdamW(tac4.parameters(), lr=kd_lr, weight_decay=1e-4)
     amp_ok = (device != "cpu" and not args.no_amp)
     patience = getattr(args, "early_stop_patience", None)
@@ -896,16 +967,17 @@ def run_kd_stage(args: argparse.Namespace, root: Path) -> Dict[str, Any]:
     best_epoch = 0
     best_val = float("inf")
     best_ckpt = out_dir / "best.pt"
+    previous = _checkpoint_stamp(best_ckpt)
     history = []
 
     for ep in range(1, epochs + 1):
         tac4.train()
         tr_samples.shuffle(int(args.seed) + ep)
-        tr_acc: Dict[str, List[float]] = {"loss": [], "act": [], "ptr": [], "side": [], "pos": [], "open_tp": [], "open_fn": [], "open_fp": []}
+        tr_acc: Dict[str, List[float]] = {"loss": [], "act": [], "ptr": [], "keep_ptr": [], "side": [], "pos": [], "open_tp": [], "open_fn": [], "open_fp": []}
         for s in tr_samples:
             opt.zero_grad(set_to_none=True)
             with torch.amp.autocast("cuda", dtype=torch.bfloat16, enabled=amp_ok):
-                loss, st = _kd_loss_on_sample(tac4, s, device)
+                loss, st = _kd_loss_on_sample(tac4, s, device, **kd_options)
             loss.backward()
             torch.nn.utils.clip_grad_norm_(tac4.parameters(), 1.0)
             opt.step()
@@ -913,10 +985,10 @@ def run_kd_stage(args: argparse.Namespace, root: Path) -> Dict[str, Any]:
                 tr_acc[k].append(v)
 
         tac4.eval()
-        va_acc: Dict[str, List[float]] = {"loss": [], "act": [], "ptr": [], "side": [], "pos": [], "open_tp": [], "open_fn": [], "open_fp": []}
+        va_acc: Dict[str, List[float]] = {"loss": [], "act": [], "ptr": [], "keep_ptr": [], "side": [], "pos": [], "open_tp": [], "open_fn": [], "open_fp": []}
         with torch.no_grad():
             for s in va_samples:
-                _, st = _kd_loss_on_sample(tac4, s, device)
+                _, st = _kd_loss_on_sample(tac4, s, device, **kd_options)
                 for k, v in st.items():
                     va_acc[k].append(v)
 
@@ -928,6 +1000,7 @@ def run_kd_stage(args: argparse.Namespace, root: Path) -> Dict[str, Any]:
                 "loss": float(np.mean(acc["loss"])),
                 "act": float(np.mean(acc["act"])),
                 "ptr": float(np.mean(acc["ptr"])),
+                "keep_ptr": float(np.mean(acc["keep_ptr"])),
                 "side": float(np.mean(acc["side"])),
                 "pos": float(np.mean(acc["pos"])),
                 "open_atk_prec": tp / max(tp + fp, 1.0) if (tp + fp) > 0 else 0.0,
@@ -954,6 +1027,7 @@ def run_kd_stage(args: argparse.Namespace, root: Path) -> Dict[str, Any]:
             print(f"[Tac4-KD] early stop after {patience} epochs without improvement", flush=True)
             break
 
+    _require_best(best_ckpt, previous, best_epoch > 0)
     summary = {
         "stage": "kd",
         "best_ckpt": str(best_ckpt),
@@ -963,7 +1037,7 @@ def run_kd_stage(args: argparse.Namespace, root: Path) -> Dict[str, Any]:
         "n_val_samples": len(va_samples),
         "act_counts": act_counts,
         "pos_counts": pos_counts,
-        "lr": kd_lr,
+        "lr": kd_lr, **kd_options,
         "pool_info": pool_info,
         "history": history,
     }
@@ -1179,7 +1253,7 @@ def evaluate_tactic4_val(
 
     tac4.eval()
     models = (tac4, op_net, op_rel_v1, op_mix, bb2)
-    chunks = PR.chunk_by_map(va_pool, batch_size, random.Random(0), shuffle=False, legacy_tail=workers == 1)
+    chunks = _chunk_by_map(va_pool, batch_size, random.Random(0), shuffle=False)
     jobs = []
     for i, chunk in enumerate(chunks):
         if crn_rng is None:
@@ -1654,6 +1728,9 @@ def build_argparser() -> argparse.ArgumentParser:
     p.add_argument("--bb-ckpt", default=None, help="Step 3A RelEntityBackboneV2 best.pt")
     p.add_argument("--op-ckpt", default=None, help="Frozen OperativeNet (O1 rel_dpo_v1 or O2)")
     p.add_argument("--teacher-tac-ckpt", default=None, help="Teacher Tactic3 ckpt for --stage kd")
+    p.add_argument("--action-weights", type=_parse_action_weights, default=_ACTION_WEIGHTS,
+                   help="KD CE weights for KEEP,HOLD,ATTACK,REPOSITION (e.g. 1,1,1,1)")
+    p.add_argument("--keep-pointer-weight", type=_parse_keep_weight, default=0.5)
     p.add_argument("--tac-init", default=None, help="3B.1 KD checkpoint for --stage ppo")
     p.add_argument("--device", default="cuda")
     p.add_argument("--epochs", type=int, default=8)

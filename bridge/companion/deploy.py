@@ -647,8 +647,8 @@ class StrategistS3:
         def formation_dims(places):
             st, _, index = state_with(laid, places, self.P, self.device)
             front, depth = geometry.dims(st.u, self.P.sim["formation"]["spacing_m"])
-            return {u["n"]: (float(front[0, k]), float(depth[0, k]))
-                    for u, k in zip(laid["units"], index) if int(u["side"]) == 1}
+            return {u["n"]: (max(float(places[u["n"]][3]), float(front[0, k])), float(depth[0, k]))
+                    for u, k in zip(laid["units"], index) if int(u["side"]) == 1 and u["n"] in places}
 
         def build_at(cx, cz, heading):
             b_eng = float(DP.round_bearing(torch.tensor(float(heading))).item())
@@ -913,6 +913,7 @@ class StrategistS3:
             st, own_st, _ = state_with(laid, places, self.P, self.device)
             spacing = self.P.sim["formation"]["spacing_m"]
             front, depth = geometry.dims(st.u, spacing)
+            front = torch.maximum(front, st.u["width"])
             cs = DP.corners(st.u["x"], st.u["z"], st.u["b"], front, depth)      # [1, N, 4, 2]
             z_t = SI.zone_of(own_zone, self.device)
             s_c, f_c = Z.local(cs[..., 0], cs[..., 1], z_t["x"][:, None, None], z_t["z"][:, None, None],
@@ -1001,14 +1002,18 @@ class StrategistS3:
             g0_names = {u["n"] for u in front_melee} or {u["n"] for u in melee}
             g2_names = {u["n"] for u in shooters}
 
-            def _is_blk_pt(px, pz):
-                return nav_map.is_blocked_pt(px, pz, r_m=2.0, margin=8.0)
+            dims = formation_dims(places)
+
+            def _blocked(nm, px, pz):
+                if not hasattr(nav_map, "formation_blocked"):
+                    return bool(nav_map.is_blocked_pt(px, pz))
+                return nav_map.formation_blocked(px, pz, places[nm][2], *dims[nm])
 
             def _seg_blk_pt(px, pz):
                 return nav_map.is_blocked_pt(px, pz, r_m=0.0, margin=4.0)
 
             def _n_blk_p(pl):
-                return sum(1 for p in pl.values() if _is_blk_pt(p[0], p[1]))
+                return sum(_blocked(nm, p[0], p[1]) for nm, p in pl.items())
 
             def _split_low_p(pl):
                 g0_p = [(pl[nm][0], pl[nm][1]) for nm in g0_names if nm in pl]
@@ -1042,7 +1047,6 @@ class StrategistS3:
                         if cnt_b == 0 and cnt_sp == 0 and cnt_lw == 0 and back_pen == 0.0:
                             break
                 places = best_p
-                dims = formation_dims(places)
                 spans = {nm: FM.projected_half_sizes(*dims[nm], p[2] - zb) for nm, p in places.items()}
                 # Step 2: if 1-2 isolated units still touch a rock/tree inside own_zone,
                 # nudge ONLY those units to the nearest passable point inside own_zone (matching s1_branch.py)!
@@ -1060,7 +1064,7 @@ class StrategistS3:
                     places = dict(places)
                     for nm in list(places.keys()):
                         ux0, uz0, ub0, uw0 = places[nm]
-                        if not nav_map.is_blocked_pt(ux0, uz0, r_m=0.0, margin=4.0):
+                        if not _blocked(nm, ux0, uz0):
                             continue
                         placed_ok = False
                         hs_u, hf_u = spans[nm]
@@ -1074,44 +1078,37 @@ class StrategistS3:
                             g0_b = [_box_hf_hs(gn, places[gn]) for gn in g0_names if gn in places]
                             oth_b = [_box_hf_hs(onm, op) for onm, op in places.items() if onm != nm]
                             cov_pt = FM.nudge_displaced_shooter(
-                                ux0, uz0, hs_u, hf_u, g0_b, oth_b, own_zone, _is_blk_pt,
+                                ux0, uz0, hs_u, hf_u, g0_b, oth_b, own_zone, lambda x, z: _blocked(nm, x, z),
                                 edge_pad=edge_pad + 2.0, min_clearances=(36.0, 25.0, 12.0),
                             )
                             if cov_pt is not None:
                                 places[nm] = (cov_pt[0], cov_pt[1], ub0, uw0)
                                 placed_ok = True
                         if not placed_ok:
-                            for min_d2 in (1444.0, 1296.0, 625.0, 196.0, 144.0):
-                                for _, ds, df in nudge_steps:
-                                    nx = ux0 + ds * cz_z + df * sz_z
-                                    nz = uz0 - ds * sz_z + df * cz_z
-                                    sl = (nx - zx0) * cz_z - (nz - zz0) * sz_z
-                                    fl = (nx - zx0) * sz_z + (nz - zz0) * cz_z
-                                    if abs(sl) > hs_n or abs(fl) > hf_n:
+                            candidates = [(ux0 + ds * cz_z + df * sz_z, uz0 - ds * sz_z + df * cz_z)
+                                          for _, ds, df in nudge_steps]
+                            candidates.extend(nav_map.obstacle_candidates(
+                                ux0, uz0, ub0, *dims[nm], radius=60.0 + math.hypot(hs_u, hf_u),
+                            ).tolist())
+                            candidates.sort(key=lambda p: (p[0] - ux0) ** 2 + (p[1] - uz0) ** 2)
+                            for nx, nz in candidates:
+                                sl = (nx - zx0) * cz_z - (nz - zz0) * sz_z
+                                fl = (nx - zx0) * sz_z + (nz - zz0) * cz_z
+                                if abs(sl) > hs_n or abs(fl) > hf_n:
+                                    continue
+                                for onm, op in places.items():
+                                    if onm == nm:
                                         continue
-                                    if nav_map.is_blocked_pt(nx, nz, r_m=2.0, margin=8.0):
-                                        continue
-                                    bad_o = False
-                                    for onm, op in places.items():
-                                        if onm == nm:
-                                            continue
-                                        ddx, ddz = nx - op[0], nz - op[1]
-                                        if ddx * ddx + ddz * ddz < min_d2:
-                                            bad_o = True
-                                            break
-                                        dso = abs(ddx * cz_z - ddz * sz_z)
-                                        dfo = abs(ddx * sz_z + ddz * cz_z)
-                                        hs_o, hf_o = spans[onm]
-                                        if dfo < hf_u + hf_o + FM.BOX_GAP_M and dso < hs_u + hs_o + FM.BOX_GAP_M:
-                                            bad_o = True
-                                            break
-                                    if bad_o:
-                                        continue
-                                    places[nm] = (nx, nz, ub0, uw0)
-                                    placed_ok = True
-                                    break
-                                if placed_ok:
-                                    break
+                                    ddx, ddz = nx - op[0], nz - op[1]
+                                    dso = abs(ddx * cz_z - ddz * sz_z)
+                                    dfo = abs(ddx * sz_z + ddz * cz_z)
+                                    hs_o, hf_o = spans[onm]
+                                    if dfo < hf_u + hf_o + FM.BOX_GAP_M and dso < hs_u + hs_o + FM.BOX_GAP_M:
+                                        break
+                                else:
+                                    if not _blocked(nm, nx, nz):
+                                        places[nm] = (nx, nz, ub0, uw0)
+                                        break
                 # Step 3: if any G2 shooter is STILL separated from G0 by an impassable cliff wall or >15m below G0,
                 # nudge ONLY those G2 shooters onto the clear side of the cliff (>= 18m behind G0, inside own_zone)!
                 rem_sp, rem_lw = _split_low_p(places)
@@ -1121,20 +1118,22 @@ class StrategistS3:
                     g2_specs = []
                     all_pts = {}
                     for nm, (px, pz, pb, pw) in places.items():
-                        # Cliff repair keeps the ordered frontage as its clearance envelope.
+                        # Cliff repair uses deployment width and a minimum depth for shallow formations.
                         depth = max(dims[nm][1], 1.5 if nm.endswith("_lord") else 4.0)
                         hs_u, hf_u = FM.projected_half_sizes(pw, depth, pb - zb)
                         all_pts[nm] = (float(px), float(pz), hs_u, hf_u)
                         if nm in g2_names:
                             g2_specs.append((nm, float(px), float(pz), hs_u, hf_u))
-                    ov = FM.repair_g2_cliff_split(
-                        g0_pts, g2_specs, all_pts, own_zone,
-                        _is_blk_pt, _seg_blk_pt, nav_map.height_at,
-                        edge_pad=edge_pad + 2.0, min_behind_m=18.0, max_drop_m=15.0,
-                    )
-                    for nm, (nx, nz) in ov.items():
-                        _, _, pb, pw = places[nm]
-                        places[nm] = (nx, nz, pb, pw)
+                    for spec in g2_specs:
+                        nm = spec[0]
+                        ov = FM.repair_g2_cliff_split(
+                            g0_pts, [spec], all_pts, own_zone,
+                            lambda x, z: _blocked(nm, x, z), _seg_blk_pt, nav_map.height_at,
+                            edge_pad=edge_pad + 2.0, min_behind_m=18.0, max_drop_m=15.0,
+                        )
+                        if nm in ov:
+                            places[nm] = (*ov[nm], *places[nm][2:])
+                            all_pts[nm] = (*ov[nm], *all_pts[nm][2:])
         return places
 
     def _finalize_places(self, laid, places, own_zone, nav_map):
@@ -1148,10 +1147,10 @@ class StrategistS3:
         zone = SI.zone_of(own_zone, self.device)
         spacing = self.P.sim["formation"]["spacing_m"]
         front, depth = geometry.dims(st.u, spacing)
-        errors = int(DP.errors(st, own_st, member, zone, spacing).sum())
-        if errors:
-            self._separate_pairs(st.u, slots, places, zone, front, depth, nav_map)
-            errors = int(DP.errors(st, own_st, member, zone, spacing).sum())
+        # DP.errors uses physical ranks only and permits touching. Always check the wider
+        # clearance envelope, including terrain, even when the simulator reports zero.
+        residual = self._separate_pairs(st.u, slots, places, zone, front, depth, nav_map)
+        errors = int(DP.errors(st, own_st, member, zone, spacing).sum()) + residual
         return slots, depth, st.u["men0"], errors
 
     def _checked_teleports(self, laid, places, own_zone, nav_map):
@@ -1161,46 +1160,116 @@ class StrategistS3:
             x, z, b, _ = places[nm]
             px, pz = teleport_point(x, z, b, depth[0, k], men0[0, k])
             sent[nm] = (float(px), float(pz))
+            # The geometric front edge is checked by formation_blocked. Also audit the
+            # actual two-decimal wire coordinates (including single-entity teleports).
+            if nav_map is not None and nav_map.has_terrain:
+                tx, tz = (float(f"{v:.2f}") for v in sent[nm])
+                errors += int(nav_map.is_blocked_pt(tx, tz, r_m=0.0, margin=0.0))
+        return sent, errors
+
+    def _validated_deploy(self, laid, places, zone, nav_map):
+        sent, errors = self._checked_teleports(laid, places, zone, nav_map)
+        if not errors:
+            return sent, 0
+        # Retry the standard compact formation without tactical offsets or rotation.
+        fallback = self._layout_points(zone, zone, laid, nav_map=nav_map)
+        sent, residual = self._checked_teleports(laid, fallback, zone, nav_map)
+        if residual or sent.keys() != places.keys():
+            raise RuntimeError(f"Deployment rejected: errors={errors}, fallback_errors={residual}, "
+                               f"missing={places.keys() - sent.keys()}")
+        places.clear()
+        places.update(fallback)
         return sent, errors
 
     @staticmethod
     def _separate_pairs(u, slots, places, zone, front, depth, nav_map):
-        """Move only SAT-confirmed overlaps to free positions inside the rotated deployment zone."""
+        """Repair and recheck zone, terrain and pair clearance. Work in metres in the zone frame."""
+        import math
+        import numpy as np
         from net.common import formation as FM
-        from net.unit import zmap as Z
 
-        frame = zone["x"], zone["z"], zone["b"]
-        bounds = torch.stack((zone["front"], zone["depth"]), -1) / 2
-        corners = DP.corners(u["x"], u["z"], u["b"], front, depth)[0]
-        ids = list(slots.values())
-        boxes = corners[ids]
-        centres = torch.stack(Z.local(u["x"][0, ids], u["z"][0, ids], *frame), -1)
-        local = torch.stack(Z.local(boxes[..., 0], boxes[..., 1], *frame), -1)
-        half = (local.amax(1) - local.amin(1)) / 2
-        for i, (nm, k) in reversed(list(enumerate(slots.items()))):
-            others = torch.arange(len(ids), device=boxes.device) != i
-            if not DP._overlap(boxes[i], boxes[others]).any():
+        if not slots:
+            return 0
+        origin = np.array([float(zone["x"]), float(zone["z"])])
+        bounds = np.array([float(zone["front"]), float(zone["depth"])]) / 2
+        zb = float(zone["b"])
+        rad = math.radians(zb)
+        c, sn = math.cos(rad), math.sin(rad)
+        frame = np.array([[c, sn], [-sn, c]])
+        names, ids = zip(*slots.items())
+        world = np.array([places[nm][:2] for nm in names], dtype=float)
+        centres = (world - origin) @ frame
+        widths = np.maximum([places[nm][3] for nm in names], front[0, list(ids)].tolist())
+        depths = np.array(depth[0, list(ids)].tolist())
+        bearings = np.array([places[nm][2] for nm in names])
+        angles = np.radians(bearings - zb)
+        cos, sin = np.cos(angles), np.sin(angles)
+        axes = np.stack((np.stack((cos, -sin), 1), np.stack((sin, cos), 1)), 1)
+        sizes = np.column_stack((widths, depths)) / 2
+        half = np.einsum("ni,nij->nj", sizes, np.abs(axes))
+        terrain = nav_map is not None and nav_map.has_terrain
+
+        def blocked(i, x, z):
+            if not terrain:
+                return False
+            if not hasattr(nav_map, "formation_blocked"):
+                return bool(nav_map.is_blocked_pt(x, z))
+            return nav_map.formation_blocked(x, z, bearings[i], widths[i], depths[i])
+
+        def conflicts(i, candidates):
+            # SAT on both pairs of unit axes. Require BOX_GAP_M along a separating axis.
+            other = np.arange(len(names)) != i
+            delta = candidates[:, None, :] - centres[other]
+            projection = np.abs(axes[other] @ axes[i].T)
+            limit_i = sizes[i] + np.einsum("nj,njk->nk", sizes[other], projection)
+            limit_j = sizes[other] + projection @ sizes[i]
+            gap = FM.BOX_GAP_M - 1e-4
+            close_i = (np.abs(delta @ axes[i].T) < limit_i + gap).all(-1)
+            close_j = (np.abs(np.einsum("bni,nji->bnj", delta, axes[other])) < limit_j + gap).all(-1)
+            return close_i & close_j
+
+        def invalid(i):
+            return (np.any(np.abs(centres[i]) + half[i] > bounds + 1e-4)
+                    or blocked(i, *world[i]) or conflicts(i, centres[i:i+1]).any())
+
+        # A displaced unit can clip multiple intact neighbours. Repair it first,
+        # preserving the earlier slot on ties, then recheck before each move.
+        def priority(i):
+            return (int(conflicts(i, centres[i:i+1]).sum()), i)
+
+        for i in sorted(range(len(names)), key=priority, reverse=True):
+            if not invalid(i):
                 continue
-
-            # Candidate centres lie on the clearance boundaries of the other boxes or the zone.
-            clear = half[others] + half[i] + FM.BOX_GAP_M
-            limit = bounds - half[i] - 0.05
-            edges = torch.cat((centres[i:i+1], centres[others] - clear, centres[others] + clear, -limit, limit))
-            candidates = torch.cartesian_prod(edges[:, 0].unique(), edges[:, 1].unique())
-            inside = (candidates.abs() <= limit).all(-1)
-            delta = (candidates[:, None] - centres[others]).abs()
-            free = (delta >= clear - 1e-4).any(-1).all(-1)
-            valid = candidates[inside & free]
-            order = (valid - centres[i]).square().sum(-1).argsort()
-            xs, zs = Z.world(valid[order, 0], valid[order, 1], *frame)
-            for idx, x, z in zip(order, xs.tolist(), zs.tolist()):
-                if nav_map is not None and nav_map.has_terrain and nav_map.is_blocked_pt(x, z, r_m=2.0, margin=8.0):
+            other = np.arange(len(names)) != i
+            clear = half[other] + half[i] + FM.BOX_GAP_M + 0.02
+            limit = bounds - half[i] - 0.02
+            edges = np.vstack((centres[i], centres[other] - clear, centres[other] + clear, -limit, limit))
+            grid = np.meshgrid(np.unique(edges[:, 0]), np.unique(edges[:, 1]))
+            candidates = np.column_stack([a.ravel() for a in grid])
+            if terrain:
+                contour = nav_map.obstacle_candidates(*world[i], bearings[i], widths[i], depths[i],
+                                                      radius=2 * np.linalg.norm(bounds))
+                candidates = np.vstack((candidates, (contour - origin) @ frame))
+            candidates = candidates[(np.abs(candidates) <= limit).all(-1)]
+            order = np.argsort(((candidates - centres[i]) ** 2).sum(1), kind="stable")
+            # Bound temporary pair tensors and stop as soon as the closest legal candidate is found.
+            for start in range(0, len(order), 256):
+                batch = candidates[order[start:start + 256]]
+                free = batch[~conflicts(i, batch).any(1)]
+                for point in free:
+                    x, z = (point @ frame.T + origin).tolist()
+                    if blocked(i, x, z):
+                        continue
+                    centres[i], world[i] = point, (x, z)
+                    k, nm = ids[i], names[i]
+                    u["x"][0, k], u["z"][0, k] = x, z
+                    places[nm] = (x, z, *places[nm][2:])
+                    break
+                else:
                     continue
-                centres[i] = valid[idx]
-                boxes[i] += boxes.new_tensor([x, z]) - boxes[i].mean(0)
-                u["x"][0, k], u["z"][0, k] = x, z
-                places[nm] = (x, z, *places[nm][2:])
                 break
+
+        return sum(int(invalid(i)) for i in range(len(names)))
 
     @torch.no_grad()
     def decide(self, doc):
@@ -1334,15 +1403,15 @@ class StrategistS3:
                     best_crest = [round(float(c_tok["x"]), 2), round(float(c_tok["z"]), 2)]
                     break
         battle_plan.crest_xy = best_crest
+        sent, fallback_errors = self._validated_deploy(laid, places, mz, nav_map)
         self.chain_plan = battle_plan.to_dict()
         self.plans[doc["batch"]] = self.chain_plan
-        sent, errors = self._checked_teleports(laid, places, mz, nav_map)
 
         think_ms = (time.perf_counter() - t0) * 1000
         rows = [(nm, *sent[nm], p[2], p[3], p[0], p[1]) for nm, p in places.items()]
         record = {
             "batch": doc["batch"], "who": f"{self.kind}:{self.who}", "task": self.task,
-            "think_ms": round(think_ms, 1), "errors": errors,
+            "think_ms": round(think_ms, 1), "errors": 0, "fallback_trigger_errors": fallback_errors,
             "pick": pick, "candidate": cand_kind,
             "logits": [round(float(v), 3) for v in logits.tolist()],
             "line": {"x": round(float(tok["x"]), 2), "z": round(float(tok["z"]), 2),
@@ -1477,16 +1546,15 @@ class StrategistS1Branch(StrategistS3):
                     best_crest = [round(float(c_tok["x"]), 2), round(float(c_tok["z"]), 2)]
                     break
         battle_plan.crest_xy = best_crest
+        sent, fallback_errors = self._validated_deploy(laid, places, mz, nav_map)
         self.chain_plan = battle_plan.to_dict()
         self.plans[doc["batch"]] = self.chain_plan
-
-        sent, errors = self._checked_teleports(laid, places, mz, nav_map)
 
         think_ms = (time.perf_counter() - t0) * 1000
         rows = [(nm, *sent[nm], p[2], p[3], p[0], p[1]) for nm, p in places.items()]
         record = {
             "batch": doc["batch"], "who": f"{self.kind}:{self.who}", "task": eff_task,
-            "think_ms": round(think_ms, 1), "errors": errors,
+            "think_ms": round(think_ms, 1), "errors": 0, "fallback_trigger_errors": fallback_errors,
             "pick": pick, "plan_name": plan_name, "candidate": battle_plan.doctrine,
             "logits": [round(float(v), 3) for v in logits.tolist()],
             "crest_xy": best_crest,
