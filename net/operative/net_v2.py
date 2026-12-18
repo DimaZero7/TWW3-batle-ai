@@ -191,6 +191,7 @@ class OperativeNet2(nn.Module):
         force_keep: Optional[torch.Tensor] = None,
         collect_group_steps: bool = False,
         strict_given: bool = False,
+        return_aux: bool = True,
     ) -> Tuple[Dict[str, Any], Dict[str, torch.Tensor]]:
         inp_e = self._with_group_oh(inp, ctx)
         enc = self.enc(inp_e)
@@ -237,6 +238,8 @@ class OperativeNet2(nn.Module):
             force_keep=force_keep,
             collect_group_steps=collect_group_steps,
             strict_given=strict_given,
+            return_aux=return_aux,
+            fast_infer=not self.training and not torch.is_grad_enabled(),
         )
         if oob_given is not None:
             out["masked_given"] = out["masked_given"] | oob_given

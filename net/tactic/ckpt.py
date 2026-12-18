@@ -370,7 +370,8 @@ def _restore_v4(ck, path, device):
     ).to(device)
     own = net.state_dict()
     sd = ck.get("net") or {}
-    missing = sorted(k for k in own if k not in sd)
+    legacy = not any(k.startswith("intent_adapter.") for k in sd)
+    missing = sorted(k for k in own if k not in sd and not (legacy and k.startswith("intent_adapter.")))
     unexpected = sorted(k for k in sd if k not in own)
     shape_bad = [(k, tuple(sd[k].shape), tuple(own[k].shape)) for k in own if k in sd and sd[k].shape != own[k].shape]
     if missing or unexpected or shape_bad:

@@ -183,6 +183,8 @@ def cell(fx, tgt):
     distance bin (CELL_M; 4 beyond). The category: pinned (pinned()); else the nearest standing unit of mine e comes
     at (coming_at) - the attacker itself, a unit in melee, another unit; else nobody - standing (speed under
     scripts.APPROACH_MS) or moving elsewhere."""
+    if not bool((tgt >= 0).any()):
+        return torch.full_like(tgt, -1)
     k = fx.row_of_slot(tgt)
     kc = k.clamp(min=0)
     mine_s = fx.mine & ~fx.r
@@ -524,8 +526,13 @@ class NetPlayer:
     def __call__(self, v):
         fx = v.fx
         fr = v.frames()
+        fast_infer = (getattr(self.net, "kind", "") == "tactic_v4" and not self.net.training
+                      and not torch.is_grad_enabled())
         with torch.no_grad():
-            o = self.net.act(v, greedy=self.greedy)
+            if fast_infer:
+                o = self.net.act(v, greedy=self.greedy, return_aux=False)
+            else:
+                o = self.net.act(v, greedy=self.greedy)
         k = o["k"]
         att = k >= 0
         kc = k.clamp(min=0)

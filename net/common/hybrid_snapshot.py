@@ -179,6 +179,7 @@ def _slice_engine(
 ) -> HR.HybridTacticEngine:
     dst = HR.HybridTacticEngine.__new__(HR.HybridTacticEngine)
     dst.B = len(idx_list)
+    dst.stage3_intent = e_src.stage3_intent
     dst.N = int(e_src.N)
     dst.G = int(e_src.G)
     dst.device = e_src.device
@@ -191,10 +192,13 @@ def _slice_engine(
     dst.card75 = None if getattr(e_src, "card75", None) is None else e_src.card75.index_select(0, idx)
     dst.veg_m = None if getattr(e_src, "veg_m", None) is None else e_src.veg_m.index_select(0, idx)
     dst.reload_s = None if getattr(e_src, "reload_s", None) is None else e_src.reload_s.index_select(0, idx)
-    dst._rel_cache_now = None
-    dst._rel_cache_out = None
+    dst.invalidate_backbone()
     dst.player = player_factory(tac_net) if player_factory is not None else PN.NetPlayer(tac_net, greedy=greedy)
     dst.tac = _slice_tacticians(e_src.tac, idx, idx_list, dst.player)
+    if dst.stage3_intent and hasattr(e_src, "intents"):
+        dst.intents = [dict(e_src.intents[i]) for i in idx_list]
+        dst.uid_slots = [dict(e_src.uid_slots[i]) for i in idx_list]
+        dst._encode_intents()
     dst.lr_open = bool(e_src.lr_open)
     dst.pos_open = bool(e_src.pos_open)
     dst.ctx_open = bool(e_src.ctx_open)
@@ -241,6 +245,7 @@ class HybridRollout:
         greedy_tac: bool = True,
         player_factory: Optional[Callable[[Any], Any]] = None,
         check_parcels: bool = False,
+        stage3_intent: bool = False,
         widen_shooter_lord_targets: Optional[bool] = None,
         rel_backbone: Optional[Any] = None,
         rel_mix: float = 0.0,
@@ -267,12 +272,29 @@ class HybridRollout:
         self.audit_issues: List[Dict[str, Any]] = []
 
         self.st: S.State = batch_spec["st"]
+        self.plans: Optional[List[Any]] = batch_spec.get("plans")
+        self.uid_to_slot = None
+        if stage3_intent:
+            from net.strategist.realizer import Deployment
+            if self.plans is None or len(self.plans) != self.st.B:
+                raise ValueError("Stage 3 requires a plan per battle")
+            mappings = batch_spec.get("uid_to_slot")
+            if isinstance(mappings, dict) and self.st.B == 1:
+                mappings = [mappings]
+            if mappings is not None and len(mappings) != self.st.B:
+                raise ValueError("Expected one uid_to_slot mapping per battle")
+            if mappings is not None:
+                self.uid_to_slot = [dict(slots) for slots in mappings]
+            for b, plan in enumerate(self.plans):
+                if isinstance(plan, Deployment):
+                    if self.uid_to_slot is None:
+                        raise ValueError("Deployment requires uid_to_slot")
+                    plan.apply(self.st, uid_to_slot=self.uid_to_slot[b], battle=b)
         self.st_root: S.State = BR._slice_state(self.st, list(range(self.st.B)))
         self.card: torch.Tensor = batch_spec["card"]
         self.destroy: torch.Tensor = batch_spec["destroy"].clone()
         self.en_scripts: List[str] = list(batch_spec["enemy_scripts"])
         self.nav_list: List[Any] = list(batch_spec["nav_list"])
-        self.plans: Optional[List[Any]] = batch_spec.get("plans")
 
         self.B, self.N = int(self.st.B), int(self.st.N)
         c = ocfg()
@@ -301,7 +323,7 @@ class HybridRollout:
 
         self.engine = HR.HybridTacticEngine(
             self.B, self.N, self.G, device, tac_net,
-            is_op_v2=self._is_op_v2,
+            is_op_v2=self._is_op_v2, stage3_intent=stage3_intent,
             greedy=greedy_tac, nav_list=self.nav_list, own_side=1,
             widen_shooter_lord_targets=widen_eff,
             rel_backbone=rel_backbone,
@@ -406,6 +428,7 @@ class HybridRollout:
         dst.destroy = self.destroy[idx].clone()
         dst.en_scripts = [self.en_scripts[i] for i in idx_list]
         dst.nav_list = [self.nav_list[i] for i in idx_list]
+        dst.uid_to_slot = None if self.uid_to_slot is None else [dict(self.uid_to_slot[i]) for i in idx_list]
         dst.plans = None if self.plans is None else [copy.deepcopy(self.plans[i]) for i in idx_list]
 
         dst.B, dst.N = B_dst, self.N
@@ -459,7 +482,7 @@ class HybridRollout:
         self._history_sec = self.sec
 
     def _build_op_input(self, raw_t: torch.Tensor, sec: int, hist5: Optional[torch.Tensor] = None,
-                        *, groups: Optional[GR.Groups] = None) -> Dict[str, torch.Tensor]:
+                        *, groups: Optional[GR.Groups] = None, destinations=None) -> Dict[str, torch.Tensor]:
         inp = OIN.build(
             raw_t, self.card, self.side_t, self.axes, self.groups if groups is None else groups, self.cmd_t,
             bounds=self.st.bounds, K=self.K, card_layers=not self._is_op_v2,
@@ -467,7 +490,7 @@ class HybridRollout:
         if self.rel_backbone is not None:
             from net.common import rel_backbone_v2 as _RB2
             if isinstance(self.rel_backbone, _RB2.RelEntityBackboneV2):
-                ox, oz = self._current_ox_oz()
+                ox, oz = destinations if destinations is not None else self._current_ox_oz()
                 h5 = self.history.features(self.reload_s, self.has_miss) if hist5 is None else hist5
                 bb_out = self.engine.compute_backbone(raw_t, self.card, self.axes, self.st.bounds, now=float(sec), ox=ox, oz=oz, hist5=h5, sim=self.st)
                 inp["rel_h"] = bb_out["h"]
@@ -503,10 +526,13 @@ class HybridRollout:
         """Install the strategist once, without consuming an operative decision."""
         if self.axes is None:
             self.axes = FR.Axes.of(raw, self.side_t, self.st.bounds)
-            self.groups = HR.strategist_to_groups(
-                raw, self.card, self.G, 1, self.destroy, plan_dicts=self.plans,
-                is_v2=self.engine.is_v2,
-            )
+            if self.engine.stage3_intent:
+                self.groups = self.engine.seed_intents(raw, self.plans, uid_to_slot=self.uid_to_slot)
+            else:
+                self.groups = HR.strategist_to_groups(
+                    raw, self.card, self.G, 1, self.destroy, plan_dicts=self.plans,
+                    is_v2=self.engine.is_v2,
+                )
             self.engine.apply_operative(
                 self.groups, self.groups.on.clone(), torch.zeros_like(self.groups.on), raw, card=self.card,
             )
@@ -582,21 +608,27 @@ class HybridRollout:
 
         from net.common import rel_backbone_v2 as _RB2
         need_v2_feats = isinstance(self.rel_backbone, _RB2.RelEntityBackboneV2) or isinstance(getattr(self, "tactic_rel_backbone", None), _RB2.RelEntityBackboneV2)
+        destinations = None
         hist5_cur = None
         if (sec % self.tac_every == 0 or sec % self.op_every == 0) and (need_v2_feats or self._is_tac_v4 or self._is_op_v2):
             hist5_cur = self.history.features(self.reload_s, self.has_miss)
 
-        if sec % self.op_every == 0:
+        if sec % self.op_every == 0 and not (self.engine.stage3_intent and sec == 0):
             if getattr(self, "skip_op_once", False):
                 self.skip_op_once = False
             else:
-                self.destroy, esc_now = HR.maybe_escalate_attacker(self.st.attacker, raw_t, self.destroy, sec, own_side=1)
-                if esc_now:
-                    self.cmd_t = HR.command_vec(self.destroy, self.device)
+                if not self.engine.stage3_intent:
+                    self.destroy, esc_now = HR.maybe_escalate_attacker(self.st.attacker, raw_t, self.destroy, sec, own_side=1)
+                    if esc_now:
+                        self.cmd_t = HR.command_vec(self.destroy, self.device)
+                if self.engine.stage3_intent and self.op_step_idx == 0:
+                    self.groups.age[self.groups.on] = float(self.op_every)
                 self.groups.drop_dead(raw_t)
                 handled = False if op_override is None else bool(op_override(self, raw_t, done_eff))
                 if not handled:
-                    inp = self._build_op_input(raw_t, sec, hist5=hist5_cur)
+                    if need_v2_feats:
+                        destinations = self._current_ox_oz()
+                    inp = self._build_op_input(raw_t, sec, hist5=hist5_cur, destinations=destinations)
                     ctx = ONN.ctx_of(inp, raw_t, self.axes, self.groups)
                     g_ord = HR.cyclic_g_order(
                         self.op_step_idx, self.G,
@@ -610,7 +642,7 @@ class HybridRollout:
                     self.apply_op(o["new"], o["task"] & live[:, None], o["moved"], raw_t, done_eff=done_eff)
 
         if sec % self.tac_every == 0:
-            ox_c, oz_c = self._current_ox_oz() if (need_v2_feats or self._is_tac_v4) else (None, None)
+            ox_c, oz_c = (destinations or self._current_ox_oz()) if (need_v2_feats or self._is_tac_v4) else (None, None)
             self.engine.tick_tactic(
                 raw_t, self.card, self.st.bounds, now=float(sec), sim=self.st,
                 axes=self.axes, ox=ox_c, oz=oz_c, hist5=hist5_cur,

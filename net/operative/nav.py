@@ -16,6 +16,7 @@ import numpy as np
 SAFE_EDGE_MARGIN_M = 45.0
 VALLEY_DROP_THRESH_M = 8.0
 PIT_DROP_THRESH_M = 12.0
+_RING = tuple((math.sin(2*math.pi*i/24), math.cos(2*math.pi*i/24)) for i in range(24))
 
 
 class NavMap:
@@ -32,6 +33,8 @@ class NavMap:
         self.heights = heights
         self.ground_cls = ground_cls
         self.map_half = float(map_half)
+        self._tap_grids = {}
+        self._square_grids = {}
         self._b_arr_torch: Dict[str, Any] = {}
         self._b_dilated_torch: Dict[Tuple[str, int], Any] = {}
         self._h_arr_torch: Dict[str, Any] = {}
@@ -176,21 +179,24 @@ class NavMap:
         oob = (xs32 < x0) | (xs32 > x1) | (zs32 < z0) | (zs32 > z1)
         if self._b_arr is None:
             return oob
-        dk = str(dev)
-        b_t = self._b_arr_torch.get(dk)
-        if b_t is None:
-            b_t = torch.from_numpy(self._b_arr).to(device=dev)
-            self._b_arr_torch[dk] = b_t
+        # Nine taps, not full square dilation. Factor the immutable stencil by axis.
+        dr = math.ceil(r_m / self._bst) if r_m >= self._bst else 0
+        key = (dev, dr)
+        if key not in self._tap_grids:
+            grid = self._b_arr > 0
+            if dr:
+                for axis, size in enumerate(grid.shape):
+                    idx = np.arange(size)
+                    grid = (grid | np.take(grid, (idx-dr).clip(0, size-1), axis)
+                            | np.take(grid, (idx+dr).clip(0, size-1), axis))
+            self._tap_grids[key] = torch.from_numpy(grid).to(dev)
+        b_t = self._tap_grids[key]
         ix = torch.floor((xs32 - float(self._bx0)) / float(self._bst)).to(torch.long)
         iz = torch.floor((zs32 - float(self._bz0)) / float(self._bst)).to(torch.long)
         in_g = (ix >= 0) & (ix < self._bw) & (iz >= 0) & (iz < self._bh)
         ixc = ix.clamp(0, self._bw - 1)
         izc = iz.clamp(0, self._bh - 1)
-        blk = b_t[izc, ixc] > 0
-        if r_m >= self._bst:
-            dr = int(math.ceil(r_m / self._bst))
-            for dx, dz in ((-dr, 0), (dr, 0), (0, -dr), (0, dr), (-dr, -dr), (-dr, dr), (dr, -dr), (dr, dr)):
-                blk = blk | (b_t[(izc + dz).clamp(0, self._bh - 1), (ixc + dx).clamp(0, self._bw - 1)] > 0)
+        blk = b_t[izc, ixc]
         return oob | (~in_g) | blk
 
     def is_blocked_pt_torch(self, xs, zs, r_m: float = 6.0, margin: float = SAFE_EDGE_MARGIN_M):
@@ -226,6 +232,27 @@ class NavMap:
         izc = iz.clamp(0, self._bh - 1)
         return oob | (~in_g) | dil[izc, ixc]
 
+    def _blocked_ring(self, points, radius, margin):
+        """Scalar is_blocked_pt semantics: FP64 bounds, FP32 floor, full square stencil."""
+        xs, zs = np.asarray(points).T
+        x0, x1, z0, z1 = self.bounds(margin)
+        outside = (xs < x0) | (xs > x1) | (zs < z0) | (zs > z1)
+        r = math.ceil(radius / self._bst)
+        if r not in self._square_grids:
+            grid = self._b_arr > 0
+            for axis in (0, 1):
+                src = np.moveaxis(grid, axis, 0)
+                dst = src.copy()
+                for offset in range(1, min(r+1, len(src))):
+                    dst[offset:] |= src[:-offset]
+                    dst[:-offset] |= src[offset:]
+                grid = np.moveaxis(dst, 0, axis)
+            self._square_grids[r] = grid
+        ix = np.floor((xs.astype(np.float32) - np.float32(self._bx0)) / np.float32(self._bst)).astype(np.intp)
+        iz = np.floor((zs.astype(np.float32) - np.float32(self._bz0)) / np.float32(self._bst)).astype(np.intp)
+        outside |= (ix < 0) | (ix >= self._bw) | (iz < 0) | (iz >= self._bh)
+        return outside | self._square_grids[r][iz.clip(0, self._bh-1), ix.clip(0, self._bw-1)]
+
     def nearest_passable(
         self,
         x: float,
@@ -256,19 +283,13 @@ class NavMap:
         tz_ref = float(toward_xy[1]) if toward_xy is not None else zf
         best_in: Optional[Tuple[float, float, float, float]] = None
         best_any: Optional[Tuple[float, float, float, float]] = None
-        n_ang = 24
+        quant = float if quantize_decimals is None else lambda v: round(v, quantize_decimals)
         st = max(float(step_m), 2.0)
         rad = st
         while rad <= float(max_r) + 1e-6:
-            for ai in range(n_ang):
-                ang = (2.0 * math.pi * ai) / n_ang
-                cx = xf + rad * math.sin(ang)
-                cz = zf + rad * math.cos(ang)
-                if quantize_decimals is not None:
-                    cx = round(cx, quantize_decimals)
-                    cz = round(cz, quantize_decimals)
-                if self.is_blocked_pt(cx, cz, r_m=r_m, margin=margin):
-                    continue
+            points = [(quant(xf + rad*s), quant(zf + rad*c)) for s, c in _RING]
+            for i in np.flatnonzero(~self._blocked_ring(points, r_m, margin)):
+                cx, cz = points[i]
                 d_orig = math.hypot(cx - xf, cz - zf)
                 d_ref = math.hypot(cx - tx_ref, cz - tz_ref)
                 cand = (round(d_orig, 3), round(d_ref, 3), cx, cz)

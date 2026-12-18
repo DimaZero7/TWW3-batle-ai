@@ -447,6 +447,20 @@ class Tacticians:
         from net.tactic import chase as _CH
         chase_enabled = _CH.chase_on()
         S = raw[self.bi[idx]]                                                  # [r, N, RAW]
+        # Many parcels share the same battle. Compute the full matrix once.
+        from sim import geometry
+        gaps = None
+
+        def battle_gaps(source):
+            nonlocal gaps
+            if gaps is not None and source is raw:
+                return gaps
+            battles, rows = torch.unique(self.bi[idx], return_inverse=True)
+            data = source[battles]
+            result = geometry.rect_gap(*(data[..., TR.I[key]] for key in ("x", "z", "b", "front", "depth")))[rows]
+            if source is raw:
+                gaps = result
+            return result
         att = on_my & (order["skill"] == 2) & (order["tgt"] >= 0)
         if bool(oc.get("end_on_rout", True)):
             tc = order["tgt"].clamp(min=0)
@@ -525,7 +539,6 @@ class Tacticians:
             leash_end = torch.zeros_like(att_l)
             has_non_ranged = bool((on_my & ~self.ranged_row[idx][:, None]).any())
             if has_non_ranged:
-                from sim import geometry as _geom
                 from net.tactic import side as _TS
                 me_l = S.gather(1, s0[..., None].expand(-1, -1, S.shape[-1]))
                 own_run = me_l[..., TR.I["run"]]
@@ -544,10 +557,7 @@ class Tacticians:
                 is_inf_u = ~is_fast_u & ~is_ranged_u & ~is_lord_u
                 me_free = ~(me_l[..., TR.I["m"]] > 0)
                 if bool((on_my & is_inf_u & me_free).any()):
-                    gap_mat = _geom.rect_gap(
-                        S[..., TR.I["x"]], S[..., TR.I["z"]], S[..., TR.I["b"]],
-                        S[..., TR.I["front"]], S[..., TR.I["depth"]],
-                    )
+                    gap_mat = battle_gaps(raw)
                     is_destroy_row = self.order[idx, DC.VERBS.index("destroy")] > 0.5  # [r]
                     is_breakout_row = is_destroy_row & self.lm_breakout[idx]           # [r]
                     des_leash_m = float(getattr(self, "_hybrid_destroy_leash_m", None) or 110.0)
@@ -759,7 +769,6 @@ class Tacticians:
         g0_lord_ok_k = None
         own_lord_raw = getattr(self, "_own_lord_raw", None)
         if lr_open_f and own_lord_raw is not None and card is not None:
-            from sim import geometry as _sim_geom
             I_r = TR.I
             S_full = own_lord_raw[bi_idx]                                            # [r, N, RAW]
             cd_r = card[bi_idx]                                                      # [r, N, 69]
@@ -782,10 +791,7 @@ class Tacticians:
             lm = (S_full[ri_v, ls_r, I_r["m"]] > 0).float()
             ldhp = self._cur_dhp[bi_idx][ri_v, ls_r].clamp(-1.0, 1.0)
             ldmp = self._cur_dmp[bi_idx][ri_v, ls_r].clamp(-1.0, 1.0)
-            gap_full = _sim_geom.rect_gap(
-                S_full[..., I_r["x"]].float(), S_full[..., I_r["z"]].float(), S_full[..., I_r["b"]].float(),
-                S_full[..., I_r["front"]].float(), S_full[..., I_r["depth"]].float(),
-            )                                                                        # [r, N, N]
+            gap_full = battle_gaps(own_lord_raw)
             gap_l_n = gap_full[ri_v, ls_r]                                           # [r, N]
             dist_l_n = torch.sqrt(
                 (S_full[..., I_r["x"]].float() - lx[:, None]) ** 2
@@ -944,6 +950,8 @@ class Tacticians:
         if self.by_battle:
             view.grp = self.gi[idx]
         if is_v4_player:
+            if getattr(self, "_intent_vec", None) is not None:
+                view.intent_vec = self._intent_vec[idx]
             view.rel_h = getattr(self, "_rel_h", None)
             view.rel_edge = getattr(self, "_rel_edge", None)
             view.card75 = getattr(self, "_card75", None)

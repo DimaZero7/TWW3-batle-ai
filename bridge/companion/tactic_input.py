@@ -59,7 +59,12 @@ def arsenal_has(key):
     return sum(1 << a for a, k in enumerate(TR.ARSENAL) if k in own)
 
 
-def observe_game(doc, battle, device="cpu", own=1):
+@lru_cache(maxsize=1)
+def _phase_masks():
+    return tuple((TR.EI[name], TR.phases(name)) for name in TR.PHASE_KEY)
+
+
+def observe_game(doc, battle, device="cpu", own=1, arsenal=None):
     """The observed dict of raw.extend (raw.observe_sim's obs: fx [1, N, E], rx [1, N], a_on / a_cd [1, N, A], a_has
     [1, N]) from the bridge's state document; battle: exchange.Battle; own: the side whose bridge wrote doc."""
     names = battle.names
@@ -69,8 +74,8 @@ def observe_game(doc, battle, device="cpu", own=1):
     for i, n in enumerate(names):
         row = rows.get(n) or {}
         ph = exchange._effects(row) or set()
-        for name in TR.PHASE_KEY:
-            fx[0, i, TR.EI[name]] = bool(TR.phases(name) & ph)
+        for col, phases in _phase_masks():
+            fx[0, i, col] = bool(phases & ph)
         fx[0, i, TR.EI["terror"]] = row.get("tr") is True
         fx[0, i, TR.EI["hidden"]] = row.get("hid") is True
     rx = torch.tensor(exchange.received(doc, names), device=device)
@@ -79,18 +84,18 @@ def observe_game(doc, battle, device="cpu", own=1):
     fx[..., TR.EI["snare_net"]], fx[..., TR.EI["hold_the_line"]], fx[..., TR.EI["foreign"]] = sn, htl, fo
     on = np.zeros((1, N, TR.A), np.float32)
     cd = np.zeros((1, N, TR.A), np.float32)
-    has = np.zeros((1, N), np.int64)
+    if arsenal is None:
+        arsenal = torch.tensor([[arsenal_has((rows.get(n) or {}).get("key") or "") for n in names]],
+                               device=device, dtype=torch.long)
     tm = exchange.ability_timers(doc, names, battle.slots, own=own) if battle.slots is not None else {}
     for i, n in enumerate(names):
-        key = (rows.get(n) or {}).get("key") or ""
-        has[0, i] = arsenal_has(key)
         for k, ak in enumerate(battle.slots[i] if battle.slots is not None else ()):
             if ak in TR.ARSENAL:
                 j = TR.ARSENAL.index(ak)
                 on[0, i, j] = tm[f"ab{k}_on"][0, i]
                 cd[0, i, j] = tm[f"ab{k}_cd"][0, i]
     return {"fx": fx, "rx": rx, "a_on": torch.tensor(on, device=device), "a_cd": torch.tensor(cd, device=device),
-            "a_has": torch.tensor(has, device=device)}
+            "a_has": arsenal}
 
 
 class TacticSeer:
@@ -111,11 +116,13 @@ class TacticSeer:
         if new:
             keys = [u.get("key") or "" for u in doc["units"]]
             self.static = static_more(keys, self.device)
-            self.card = torch.from_numpy(passport.table(keys)[None]).float().to(self.device)
+            self.arsenal = torch.tensor([[arsenal_has(k) for k in keys]], device=self.device, dtype=torch.long)
+            with torch.inference_mode(False):
+                self.card = torch.from_numpy(passport.table(keys)[None]).float().to(self.device)
             self.batch, self.prev, self.t = doc["batch"], None, None
         t = float(doc.get("t", 0)) / 1000.0
         dt = (t - self.t) if self.t is not None and t > self.t else 1.0
-        obs = observe_game(doc, self.unit.battle, self.device, self.own)
+        obs = observe_game(doc, self.unit.battle, self.device, self.own, self.arsenal)
         r = TR.extend(base, obs, self.static, self.prev, dt, self.P, own=self.own)
         self.prev, self.t = r, t
         return r

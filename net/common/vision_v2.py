@@ -287,6 +287,22 @@ def _eval_fire_geom_pairs(
     Q = q_slot.shape[1]
     dev = raw.device
     _, _, mask = observable_masks(raw, side)
+    # All six candidate channels vanish for non-missile slots. Multiple parcels
+    # commonly share one battle, so pack just the active anchors into a single row.
+    if dev.type == 'cpu' and not torch.is_grad_enabled() and candidate_fast and cand_mode and B > 1 and (
+            nav_list is None or (len(nav_list) >= B and all(n is nav_list[0] for n in nav_list))
+    ) and all(t is None or torch.equal(t, t[:1].expand_as(t)) for t in (raw, card75, side, unit_h)):
+        keep = q_mask & (card75[..., 28].gather(1, q_slot.clamp_min(0)) > .5)
+        result = raw.new_zeros((B, Q, N, 6), dtype=torch.float32)
+        if bool(keep.any()):
+            packed, _ = _eval_fire_geom_pairs(
+                raw[:1], card75[:1], side[:1],
+                *(t[keep][None] for t in (x_q, z_q, b_q, gh_q, q_slot, q_mask)),
+                unit_h=None if unit_h is None else unit_h[:1],
+                nav_list=None if nav_list is None else nav_list[:1],
+                rays=rays, cand_mode=True, candidate_fast=True)
+            result[keep] = packed[0]
+        return result, mask
     pair_mask = q_mask[:, :, None] & mask[:, None, :]
 
     def _nz(t: torch.Tensor) -> torch.Tensor:
@@ -411,14 +427,6 @@ def _eval_fire_geom_pairs(
     arc_margin = ((eff_arc_rad[:, :, None] - ang_i_to_j) / math.pi) * has_miss_f[:, :, None]
     arc_margin = torch.where(self_ij, torch.zeros_like(arc_margin), arc_margin)
 
-    # Common target reach point for LOS & forest/trunk rays (nearest edge of unit j)
-    th = torch.atan2(dx, dz)
-    rel_j = GEO.wrap(th + math.pi - brj[:, None, :])
-    ext_j = GEO.half_extent(front[:, None, :], depth[:, None, :], rel_j)
-    reach = (d - ext_j).clamp(min=1.0)
-    tx = xi_m[:, :, None] + torch.sin(th) * reach
-    tz = zi_m[:, :, None] + torch.cos(th) * reach
-
     # Parabolic LOS params (matching shootgrp.py:190-292 & fire_geom_proto.py)
     P = load_params()
     ms_cfg = P.sim["missile"]
@@ -439,40 +447,61 @@ def _eval_fire_geom_pairs(
     has_g_terr = bool((g_map["terr"][:, 0] >= 0).any()) and bool(TER._MAPS)
     has_nav_h = nav_list is not None and any(nv is not None and getattr(nv, "_h_arr", None) is not None for nv in nav_list[:B])
     nz = dir_eval.nonzero(as_tuple=False)
-    if (has_g_terr or has_nav_h) and nz.shape[0]:
-        bi, ii, ji = nz[:, 0], nz[:, 1], nz[:, 2]
-        xs0, zs0 = xi_m[bi, ii], zi_m[bi, ii]
-        fxs, fzs = fxi[bi, ii], fzi[bi, ii]
-        sxs, szs = rxi[bi, ii], rzi[bi, ii]
-        frs, dps = front_q[bi, ii], depth_q[bi, ii]
-        tx_k, tz_k = tx[bi, ii, ji], tz[bi, ii, ji]
-        ha_k = ha[bi, 0, ji]
-        v_k = muzzle_v[bi, ii]
-        h_t = _terrain_height_for_queries(raw, g_map, bi, tx_k[:, None], tz_k[:, None], nav_list)[:, 0] + ha_k
-        k_s = torch.arange(1, M_samp + 1, device=dev, dtype=torch.float32) / float(M_samp + 1)
-        clr = torch.zeros_like(h_t)
-        for r in rays:
-            ox = xs0 + fxs * (dps * 0.5) + sxs * (float(r) * frs)
-            oz = zs0 + fzs * (dps * 0.5) + szs * (float(r) * frs)
-            h0 = _terrain_height_for_queries(raw, g_map, bi, ox[:, None], oz[:, None], nav_list)[:, 0] + hm
-            L = torch.sqrt((tx_k - ox) ** 2 + (tz_k - oz) ** 2).clamp(min=1.0)
-            dh = h_t - h0
-            tan = MIS._arc_tan(v_k, L, dh)
-            a_arc = ((tan * L - dh) / (L * L)).clamp(min=0.0)
-            xs_p = L[:, None] * k_s[None, :]
-            stop = xs_p < (L[:, None] - 0.1)
-            frac = xs_p / L[:, None]
-            px = ox[:, None] + (tx_k - ox)[:, None] * frac
-            pz = oz[:, None] + (tz_k - oz)[:, None] * frac
-            y_arc = h0[:, None] + tan[:, None] * xs_p - a_arc[:, None] * xs_p * xs_p
-            hit = (_terrain_height_for_queries(raw, g_map, bi, px, pz, nav_list) > y_arc) & stop
-            clr = clr + (~hit.any(dim=-1)).float()
-        terrain_clear_frac[bi, ii, ji] = clr / float(len(rays))
+    friendly_clear_frac = terrain_clear_frac.clone()
 
-    # 13. friendly_clear_frac (sparse 3-ray parabolic check over standing allies k != i_slot, j)
-    friendly_clear_frac = torch.where(has_miss[:, :, None] & ~self_ij, torch.ones_like(d), torch.zeros_like(d))
+    def bundle(indices):
+        bi, ii, ji = indices.unbind(1)
+        # Compute target extent only for real rays, keeping atan2/sin/cos in Torch.
+        th = torch.atan2(dx[bi, ii, ji], dz[bi, ii, ji])
+        rel = GEO.wrap(th + math.pi - brj[bi, ji])
+        reach = (d[bi, ii, ji] - GEO.half_extent(front[bi, ji], depth[bi, ji], rel)).clamp_min(1.)
+        x0, z0 = xi_m[bi, ii], zi_m[bi, ii]
+        tx = x0 + th.sin()*reach
+        tz = z0 + th.cos()*reach
+        offset = x0.new_tensor(rays)[:, None] * front_q[bi, ii]
+        half = depth_q[bi, ii]*.5
+        ox = x0 + fxi[bi, ii]*half + rxi[bi, ii]*offset
+        oz = z0 + fzi[bi, ii]*half + rzi[bi, ii]*offset
+        length = ((tx-ox)**2 + (tz-oz)**2).sqrt().clamp_min(1.)
+        return bi, ii, ji, tx, tz, ox, oz, length
+
+    def trajectory(samples, trees=False):
+        # One endpoint lookup for all rays plus the common target.
+        def height(px, pz):
+            return _terrain_height_for_queries(raw, g_map, bi, px, pz, nav_list)
+        h = height(torch.cat((tx[None], ox)).T, torch.cat((tz[None], oz)).T).T
+        h0 = h[1:] + hm
+        dh = h[0] + ha[bi, 0, ji] - h0
+        tan = MIS._arc_tan(muzzle_v[bi, ii].expand_as(L), L, dh)
+        a = ((tan*L - dh)/(L*L)).clamp_min(0.)
+        ks = torch.arange(samples, device=dev, dtype=torch.float32)
+        ks = (ks+.5)/samples if trees else (ks+1)/(samples+1)
+        xp = L[..., None]*ks
+        frac = ks if trees else xp/L[..., None]
+        px = ox[..., None] + (tx-ox)[..., None]*frac
+        pz = oz[..., None] + (tz-oz)[..., None]*frac
+        y = h0[..., None] + tan[..., None]*xp - a[..., None]*xp*xp
+        if not trees:
+            ground = height(px.transpose(0, 1).flatten(1), pz.transpose(0, 1).flatten(1))
+            hit = (ground.view(len(bi), len(rays), samples).transpose(0, 1) > y) & (xp < L[..., None]-.1)
+            return (~hit.any(-1)).float().mean(0)
+        step = (L/samples)[..., None]
+        sl = tan[..., None] - 2.*a[..., None]*xp
+        flown = torch.cumsum(step*torch.sqrt(1.+sl*sl), -1)
+        vg = 0. if veg_m is None else veg_m[bi, q_slot[bi, ii]].float()[:, None]
+        # Share the ray dimension while preserving ground._at map transforms.
+        g_k = {k: v[bi] for k, v in g_map.items()}
+        def layer(name):
+            values = GRD._at(g_k, name, px.transpose(0, 1).flatten(1), pz.transpose(0, 1).flatten(1))
+            return values.reshape(len(bi), len(rays), samples).transpose(0, 1)
+        live = (flown > vg) & (y <= layer("top")) & (y >= layer("base")-.5)
+        keep = torch.exp(-(layer("lam")*step*live.float()).sum(-1))
+        return sum(keep.unbind(0))/len(rays)
+
     if nz.shape[0]:
-        bi, ii, ji = nz[:, 0], nz[:, 1], nz[:, 2]
+        bi, ii, ji, tx, tz, ox, oz, L = bundle(nz)
+        if has_g_terr or has_nav_h:
+            terrain_clear_frac[bi, ii, ji] = trajectory(M_samp)
         qi_slot = q_slot[bi, ii]
         sq_p = side_q[bi, ii]
         ally_p = (side_l[bi] == sq_p[:, None]) & standing[bi] & mask[bi]
@@ -482,36 +511,33 @@ def _eval_fire_geom_pairs(
         hw_k = (front[bi] * 0.5)
         hd_k = (depth[bi].clamp(min=2.0) * 0.5)
         v2_2 = (2.0 * muzzle_v[bi, ii] * muzzle_v[bi, ii])[:, None]
-        xs0, zs0 = xi_m[bi, ii], zi_m[bi, ii]
-        fxs, fzs = fxi[bi, ii], fzi[bi, ii]
-        sxs, szs = rxi[bi, ii], rzi[bi, ii]
-        frs, dps = front_q[bi, ii], depth_q[bi, ii]
-        tx_k, tz_k = tx[bi, ii, ji], tz[bi, ii, ji]
         h_i_r = (ghi_m[bi, ii] + hm)[:, None]
         h_j_r = (ghj_m[bi, ji] + ha[bi, 0, ji])[:, None]
         xj_b, zj_b = xj_m[bi], zj_m[bi]
-        clr_f = torch.zeros(bi.shape[0], dtype=torch.float32, device=dev)
-        for r in rays:
-            ox = xs0 + fxs * (dps * 0.5) + sxs * (float(r) * frs)
-            oz = zs0 + fzs * (dps * 0.5) + szs * (float(r) * frs)
-            L_r = torch.sqrt((tx_k - ox) ** 2 + (tz_k - oz) ** 2).clamp(min=1.0)
-            ux_r = (tx_k - ox) / L_r
-            uz_r = (tz_k - oz) / L_r
-            fx_k = xj_b - ox[:, None]
-            fz_k = zj_b - oz[:, None]
-            along = fx_k * ux_r[:, None] + fz_k * uz_r[:, None]
-            across = (fx_k * (-uz_r[:, None]) + fz_k * ux_r[:, None]).abs()
-            in_cor = ally_p & (along > SG.LINE_MARGIN_M) & (along < (L_r[:, None] - SG.LINE_MARGIN_M)) & (across < hw_k)
-            arc_low = torch.zeros_like(in_cor)
-            L4 = L_r[:, None]
-            for sgn in (-1.0, 1.0):
-                ax = (along + sgn * hd_k).clamp(min=0.0)
-                ax = torch.minimum(ax, L4)
-                y_line = h_i_r + (ax / L4) * (h_j_r - h_i_r)
-                y_arc = y_line + (9.81 * ax * (L4 - ax).clamp(min=0.0)) / v2_2
-                arc_low = arc_low | (y_arc <= gh_f_top)
-            clr_f = clr_f + (~(in_cor & arc_low).any(dim=-1)).float()
-        friendly_clear_frac[bi, ii, ji] = clr_f / float(len(rays))
+
+        length = L[..., None]
+        fx = xj_b - ox[..., None]
+        fz = zj_b - oz[..., None]
+        ux_r = ((tx-ox)/L)[..., None]
+        uz_r = ((tz-oz)/L)[..., None]
+        along = fx*ux_r + fz*uz_r
+        across = (fx*(-uz_r) + fz*ux_r).abs()
+        corridor = (ally_p & (along > SG.LINE_MARGIN_M)
+                    & (along < length-SG.LINE_MARGIN_M) & (across < hw_k))
+        # Only test both ends of allies actually intersecting a ray.
+        ray, pair, ally = corridor.nonzero(as_tuple=True)
+        if ray.numel():
+            a = along[ray, pair, ally]
+            half = hd_k[pair, ally]
+            limit = L[ray, pair]
+            ax = torch.stack((a-half, a+half)).clamp_min(0.).minimum(limit)
+            h = h_i_r[pair, 0]
+            line = h + (ax/limit)*(h_j_r[pair, 0]-h)
+            arc = line + 9.81*ax*(limit-ax).clamp_min(0.)/v2_2[pair, 0]
+            blocked = (arc <= gh_f_top[pair, ally]).any(0)
+            clear = torch.ones_like(L)
+            clear[ray[blocked], pair[blocked]] = 0.
+            friendly_clear_frac[bi, ii, ji] = clear.mean(0)
 
     # 14. blast_unsafe (1.0 when blast-allies shooter would catch a standing non-expendable ally)
     is_blast = has_miss & stand_q & blast_allies & (blast_r_m > 0.0)
@@ -566,44 +592,8 @@ def _eval_fire_geom_pairs(
     trunk_keep = torch.zeros_like(d)
     eval_tr = has_trees_b[:, None, None] & opp_pair & has_miss[:, :, None]
     if bool(eval_tr.any()):
-        tc = P.sim["terrain"]["trees"]
-        M_tr = int(tc["samples"])
-        k_tr = (torch.arange(M_tr, device=dev, dtype=torch.float32) + 0.5) / float(M_tr)
-        nz = eval_tr.nonzero(as_tuple=False)
-        bi, ii, ji = nz[:, 0], nz[:, 1], nz[:, 2]
-        g_k = {k: v[bi] for k, v in g_map.items()}
-        xs0, zs0 = xi_m[bi, ii], zi_m[bi, ii]
-        fxs, fzs = fxi[bi, ii], fzi[bi, ii]
-        sxs, szs = rxi[bi, ii], rzi[bi, ii]
-        frs, dps = front_q[bi, ii], depth_q[bi, ii]
-        tx_k, tz_k = tx[bi, ii, ji], tz[bi, ii, ji]
-        ha_k = ha[bi, 0, ji]
-        v_k = muzzle_v[bi, ii]
-        vg_k = (veg_m[bi, q_slot[bi, ii]] if veg_m is not None else torch.zeros_like(v_k)).float()
-        h_t = TER.height(g_k, tx_k[:, None], tz_k[:, None])[:, 0] + ha_k
-        keep_acc = torch.zeros_like(v_k)
-        for r in rays:
-            ox = xs0 + fxs * (dps * 0.5) + sxs * (float(r) * frs)
-            oz = zs0 + fzs * (dps * 0.5) + szs * (float(r) * frs)
-            h0 = TER.height(g_k, ox[:, None], oz[:, None])[:, 0] + hm
-            L = torch.sqrt((tx_k - ox) ** 2 + (tz_k - oz) ** 2).clamp(min=1.0)
-            dh = h_t - h0
-            tan = MIS._arc_tan(v_k, L, dh)
-            a_arc = ((tan * L - dh) / (L * L)).clamp(min=0.0)
-            xs_p = L[:, None] * k_tr[None, :]
-            y_arc = h0[:, None] + tan[:, None] * xs_p - a_arc[:, None] * xs_p * xs_p
-            sl = tan[:, None] - 2.0 * a_arc[:, None] * xs_p
-            step_m = (L / float(M_tr))[:, None]
-            flown = torch.cumsum(step_m * torch.sqrt(1.0 + sl * sl), dim=-1)
-            px = ox[:, None] + (tx_k - ox)[:, None] * k_tr[None, :]
-            pz = oz[:, None] + (tz_k - oz)[:, None] * k_tr[None, :]
-            lam = GRD._at(g_k, "lam", px, pz)
-            top = GRD._at(g_k, "top", px, pz)
-            base = GRD._at(g_k, "base", px, pz)
-            live = (flown > vg_k[:, None]) & (y_arc <= top) & (y_arc >= base - 0.5)
-            s_ray = (lam * step_m * live.float()).sum(dim=-1)
-            keep_acc = keep_acc + torch.exp(-s_ray)
-        trunk_keep[bi, ii, ji] = keep_acc / float(len(rays))
+        bi, ii, ji, tx, tz, ox, oz, L = bundle(eval_tr.nonzero())
+        trunk_keep[bi, ii, ji] = trajectory(int(P.sim["terrain"]["trees"]["samples"]), trees=True)
 
     edge = torch.stack(
         [
@@ -651,6 +641,8 @@ def observable_fire_geometry(
     nav_list: Optional[Sequence[Any]] = None,
     rays: Tuple[float, ...] = (-0.5, 0.0, 0.5),
     forest_samples: int = 8,
+    now: Optional[float] = None,
+    cache: Optional[dict] = None,
 ) -> Tuple[torch.Tensor, torch.Tensor]:
     """Compute 18 channels per pair. Fast candidates return channels (2, 10, 11, 12, 13, 14)."""
     I = TR.I
@@ -658,6 +650,16 @@ def observable_fire_geometry(
     dev = raw.device
     own, _, mask = observable_masks(raw, side)
     if candidates is None:
+        # Caller owns one immutable observation per tick. Keep strong references
+        # (inference tensors have no version counter) and never cache a graph.
+        reuse = cache is not None and now is not None and not torch.is_grad_enabled()
+        if reuse:
+            refs = (raw, card75, side, unit_h, veg_m, *(nav_list or ()))
+            key = (now, tuple(rays), forest_samples,
+                   tuple(t._version if torch.is_tensor(t) and not torch.is_inference(t) else None for t in refs))
+            entry = cache.get("fire")
+            if entry and entry[0] == key and all(a is b for a, b in zip(entry[1], refs)):
+                return entry[2]
         q_slot = torch.arange(N, dtype=torch.long, device=dev)[None, :].expand(B, N)
         edge, m_out = _eval_fire_geom_pairs(
             raw, card75, side,
@@ -667,6 +669,8 @@ def observable_fire_geometry(
             unit_h=unit_h, veg_m=veg_m, nav_list=nav_list,
             rays=rays, forest_samples=forest_samples, cand_mode=False,
         )
+        if reuse:
+            cache["fire"] = (key, refs, (edge, m_out))
         return edge, m_out
 
     g_slot = candidates["g_slot"]  # [B, G]

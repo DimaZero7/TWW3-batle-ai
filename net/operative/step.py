@@ -79,13 +79,21 @@ def inside(px, pz, front, depth, heading, field):
 
 
 def clamp(gx, gz, qx, qz, near_m, front, depth, heading, field):
-    """(cx, cz) [R] (module doc). gx, gz the group's actual centre, qx, qz the goal, near_m the near window's side."""
+    # All four projections share the same field basis and extents.
     lim = (near_m / 2 - float(cfg()["step_margin_m"])).clamp(min=0)
+    cx, cz, b = field["x"], field["z"], field["b"]
+    es, ef = extents(front, depth, heading, b)
+    hs = (field["front"] / 2 - es).clamp(min=0)
+    hf = (field["depth"] / 2 - ef).clamp(min=0)
+    angle = b.to(gx.dtype) * Z.DEG
+    c, s = torch.cos(angle), torch.sin(angle)
     px, pz = qx, qz
     for _ in range(4):
         dx, dz = px - gx, pz - gz
-        d = torch.sqrt(dx * dx + dz * dz)
+        d = torch.sqrt(dx*dx + dz*dz)
         t = torch.where(d > lim, lim / d.clamp(min=1e-6), torch.ones_like(d))
-        px, pz = gx + dx * t, gz + dz * t
-        px, pz = inside(px, pz, front, depth, heading, field)
+        x, z = gx + dx*t - cx, gz + dz*t - cz
+        ls = (x*c - z*s).clamp(-hs, hs)
+        lf = (x*s + z*c).clamp(-hf, hf)
+        px, pz = cx + ls*c + lf*s, cz - ls*s + lf*c
     return px, pz

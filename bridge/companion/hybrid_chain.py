@@ -63,6 +63,7 @@ class HybridChain:
         allow_flat: bool = True,
         own: int = 1,
         check: bool = True,
+        stage3_intent: bool = False,
         max_changes: int = HR.HYBRID_MAX_CHANGES,
         rel_backbone=None,
         rel_mix: float = 0.0,
@@ -107,6 +108,7 @@ class HybridChain:
         self.device = device
         self.own = int(own)
         self.check = bool(check)
+        self.stage3_intent = stage3_intent
         self.max_changes = max_changes
         self.every = int(ocfg()["decide_s"])
         self.t_every = int(tcfg()["decide_s"])
@@ -127,8 +129,6 @@ class HybridChain:
         N = r.shape[1]
         self.side = torch.full((1,), self.own, dtype=torch.long, device=dev)
         self.axes = FR.Axes.of(r, self.side, self.bounds)
-        # Always start from empty Groups so `OperativeNet` freely builds all live groups at t=0
-        # (100% compatible with both `s2_positional_v2` BattlePlan and no-strategist starts!)
         from net.common import battle_plan as BP
         self.attacker = int(doc.get("attacker", 2))
         plan_b = self.plans.get(self.batch) if isinstance(self.plans, dict) else None
@@ -145,12 +145,6 @@ class HybridChain:
         self.verb = verb_task
         self.destroy = torch.tensor([verb_task == "destroy"], dtype=torch.bool, device=dev)
         self.order = HR.command_vec(self.destroy, dev)
-        # True Strategist -> Operative handoff: seed initial live Groups directly from Strategist's deployment
-        # & BattlePlan so OperativeNet continues Strategist's plan via KEEP / MOVE / REFORM (zero t=0 scramble!).
-        self.groups = HR.strategist_to_groups(
-            r, self.card, self.G, self.own, self.destroy, plan_dicts=[plan_b],
-            is_v2=self._is_op_v2 or self._is_tac_v4,
-        )
         self.K = OEN.rows_of(N)
         self.op_step_idx = 0
 
@@ -180,7 +174,7 @@ class HybridChain:
         )
         self.engine = HR.HybridTacticEngine(
             1, N, self.G, dev, self.tac_net, greedy=self.tac_greedy, nav_list=[nav_map], unit_height=unit_h,
-            is_op_v2=self._is_op_v2,
+            is_op_v2=self._is_op_v2, stage3_intent=self.stage3_intent,
             widen_shooter_lord_targets=self.widen_shooter_lord_targets,
             rel_backbone=self.rel_backbone,
             tactic_rel_backbone=self.tactic_rel_backbone,
@@ -188,6 +182,13 @@ class HybridChain:
             veg_m=self.veg_m,
             reload_s=self.reload_s,
         )
+        if self.stage3_intent:
+            self.groups = self.engine.seed_intents(r, [plan_b], names=self.names)
+        else:
+            self.groups = HR.strategist_to_groups(
+                r, self.card, self.G, self.own, self.destroy, plan_dicts=[plan_b],
+                is_v2=self._is_op_v2 or self._is_tac_v4,
+            )
         # Apply Strategist's initial groups to Tacticians so any group OperativeNet chooses to KEEP is immediately active!
         self.engine.apply_operative(
             self.groups, self.groups.on.clone(), torch.zeros_like(self.groups.on), r, card=self.card,
@@ -211,7 +212,7 @@ class HybridChain:
         self.units.gate = reissue.Gate(1, N, dev)
         _frame0(self.units, self.units.setup.own)
 
-        self.next_op: Optional[float] = None
+        self.next_op: Optional[float] = float(self.every) if self.stage3_intent else None
         self.next_tac: Optional[float] = None
         self.audit_errors: int = int(self.engine.audit_errors)
         self.audit_issues: List[Dict[str, Any]] = list(self.engine.audit_issues)
@@ -283,20 +284,24 @@ class HybridChain:
         )
         from net.common import rel_backbone_v2 as _RB2
         need_v2 = isinstance(self.rel_backbone, _RB2.RelEntityBackboneV2) or isinstance(getattr(self, "tactic_rel_backbone", None), _RB2.RelEntityBackboneV2)
-        hist5_cur = self.history.features(self.reload_s, self.has_miss) if (need_v2 or self._is_tac_v4 or self._is_op_v2) else None
 
         sec = round(t_sec)
         if self.next_op is None:
             self.next_op = float(sec)
         if self.next_tac is None:
             self.next_tac = float(sec)
+        op_due = (t_sec if self.stage3_intent and self.op_step_idx == 0 else sec) >= self.next_op
+        due = op_due or sec >= self.next_tac
+        hist5_cur = None
+        if due and (need_v2 or self._is_tac_v4 or self._is_op_v2):
+            hist5_cur = self.history.features(self.reload_s, self.has_miss)
         op_desc = None
         op_ms = 0.0
-        if sec >= self.next_op:
+        if op_due:
             t0 = time.perf_counter()
             # Live autonomy: if we are the battle attacker and started in `hold` (e.g. ranged poke),
             # automatically switch to `destroy` if enemy refuses to advance and stays undamaged past 45s!
-            if self.verb == "hold" and getattr(self, "attacker", 2) == 1 and sec >= 45:
+            if not self.stage3_intent and self.verb == "hold" and getattr(self, "attacker", 2) == 1 and sec >= 45:
                 I = TR.I
                 s_n = r[0, :, I["side"]].round().long()
                 st_n = (r[0, :, I["alive"]] > 0) & ~(r[0, :, I["r"]] > 0)
@@ -312,10 +317,12 @@ class HybridChain:
                         self.verb = "destroy"
                         self.destroy = torch.tensor([True], dtype=torch.bool, device=self.device)
                         self.order = HR.command_vec(self.destroy, self.device)
+            if self.stage3_intent and self.op_step_idx == 0:
+                self.groups.age[self.groups.on] = float(self.every)
             self.groups.drop_dead(r)
             inp = OIN.build(
                 r, self.card, self.side, self.axes, self.groups, self.order,
-                bounds=self.bounds, K=self.K, card_layers=not self._is_op_v2,
+                bounds=self.bounds, K=self.K, card_layers=not self._is_op_v2, v2_only=self._is_op_v2,
             )
             if self.rel_backbone is not None:
                 if isinstance(self.rel_backbone, _RB2.RelEntityBackboneV2):
@@ -337,6 +344,7 @@ class HybridChain:
                 verbs_open=HR.HYBRID_VERBS_OPEN,
                 max_changes=self.max_changes,
                 g_order=g_ord,
+                **({"return_aux": False} if isinstance(self.op_net, ONN.OperativeNet) or self._is_op_v2 else {}),
             )
             self.op_step_idx += 1
             live = ctx.own.any(1)

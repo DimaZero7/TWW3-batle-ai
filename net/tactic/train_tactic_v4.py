@@ -1068,6 +1068,60 @@ class _TacticValueHead(nn.Module):
         return self.net(pool).squeeze(-1)  # [R]
 
 
+def _ppo_forward_hook(orig_tac_fwd, pre_meta, tick_records):
+    def _hook_fwd(
+        h_full, e_full, g_slot, cand_slot, legal, verb_pace, pos_data, *,
+        intent_vec=None, return_aux=True, edges_selected=False,
+        walk_state=None, held_state=None, order_state=None, striking=None,
+        side_geom=None, p_passable=None, in_melee=None, is_ranged_g=None,
+        g_able=None, given=None, exec_override_mask=None,
+        fx=None, now=0.0, in_transit=None, greedy=False, strict_given=False,
+    ):
+        out = orig_tac_fwd(
+            h_full, e_full, g_slot, cand_slot, legal, verb_pace, pos_data,
+            intent_vec=intent_vec, return_aux=return_aux, edges_selected=edges_selected,
+        walk_state=walk_state, held_state=held_state, order_state=order_state,
+            striking=striking, side_geom=side_geom, p_passable=p_passable,
+            in_melee=in_melee, is_ranged_g=is_ranged_g, g_able=g_able,
+            given=given, exec_override_mask=exec_override_mask,
+            fx=fx, now=now, in_transit=in_transit, greedy=greedy, strict_given=strict_given,
+        )
+        if given is None:
+            pm = pre_meta.pop(0) if pre_meta else None
+            tick_records.append({
+                "meta": pm,
+                "inp": {
+                    **({"intent_vec": intent_vec.detach().clone()} if intent_vec is not None else {}),
+                    "h_full": h_full.detach(), "e_full": e_full.detach(), "edges_selected": edges_selected,
+                    "g_slot": g_slot.detach(), "cand_slot": cand_slot.detach(),
+                    "legal": out["legal"].detach(), "verb_pace": verb_pace.detach(),
+                    "pos_data": {k: pos_data[k].detach() for k in ("cand_feats", "pos_legal")},
+                    "walk_state": out["walk_state"].detach(),
+                    "held_state": out["held_state"].detach(),
+                    "order_state": out["order_state"].detach(),
+                    "striking": out["striking"].detach(),
+                    "side_geom": None if side_geom is None else side_geom.detach(),
+                    "p_passable": None if p_passable is None else p_passable.detach(),
+                    "in_melee": None if in_melee is None else in_melee.detach(),
+                    "is_ranged_g": None if is_ranged_g is None else is_ranged_g.detach(),
+                    "g_able": None if g_able is None else g_able.detach(),
+                },
+                "act": {k: v.detach().clone() for k, v in out["act"].items()},
+                "lp_group_old": out["lp_group"].detach().clone(),
+                "old_logits": {
+                    "action_logits": out["action_logits"].detach().clone(),
+                    "ptr_logits": out["ptr_logits"].detach().clone(),
+                    "side_logits": out["side_logits"].detach().clone(),
+                    "pos_logits": out["pos_logits"].detach().clone(),
+                    "legal": out["legal"].detach().clone(),
+                    "pos_legal": out["pos_legal"].detach().clone(),
+                },
+            })
+        return out
+
+    return _hook_fwd
+
+
 def _replay_tactic4(model, step):
     return model(
         **step["inp"], given=step["act"], exec_override_mask=step["exec_override_mask"], strict_given=True,
@@ -1405,53 +1459,6 @@ def run_ppo_stage(args: argparse.Namespace) -> Dict[str, Any]:
                         })
                         return self.inner(view)
 
-                def _hook_fwd(
-                    h_full, e_full, g_slot, cand_slot, legal, vp, pos_data, *,
-                    edges_selected=False, walk_state=None, held_state=None, order_state=None, striking=None,
-                    side_geom=None, p_passable=None, in_melee=None, is_ranged_g=None,
-                    g_able=None, given=None, exec_override_mask=None,
-                    fx=None, now=0.0, in_transit=None, greedy=False, strict_given=False,
-                ):
-                    out = orig_tac_fwd(
-                        h_full, e_full, g_slot, cand_slot, legal, vp, pos_data,
-                        edges_selected=edges_selected, walk_state=walk_state, held_state=held_state, order_state=order_state,
-                        striking=striking, side_geom=side_geom, p_passable=p_passable,
-                        in_melee=in_melee, is_ranged_g=is_ranged_g, g_able=g_able,
-                        given=given, exec_override_mask=exec_override_mask,
-                        fx=fx, now=now, in_transit=in_transit, greedy=greedy, strict_given=strict_given,
-                    )
-                    if given is None:
-                        pm = pre_meta.pop(0) if pre_meta else None
-                        tick_records.append({
-                            "meta": pm,
-                            "inp": {
-                                "h_full": h_full.detach(), "e_full": e_full.detach(), "edges_selected": edges_selected,
-                                "g_slot": g_slot.detach(), "cand_slot": cand_slot.detach(),
-                                "legal": out["legal"].detach(), "verb_pace": vp.detach(),
-                                "pos_data": {k: pos_data[k].detach() for k in ("cand_feats", "pos_legal")},
-                                "walk_state": out["walk_state"].detach(),
-                                "held_state": out["held_state"].detach(),
-                                "order_state": out["order_state"].detach(),
-                                "striking": out["striking"].detach(),
-                                "side_geom": None if side_geom is None else side_geom.detach(),
-                                "p_passable": None if p_passable is None else p_passable.detach(),
-                                "in_melee": None if in_melee is None else in_melee.detach(),
-                                "is_ranged_g": None if is_ranged_g is None else is_ranged_g.detach(),
-                                "g_able": None if g_able is None else g_able.detach(),
-                            },
-                            "act": {k: v.detach().clone() for k, v in out["act"].items()},
-                            "lp_group_old": out["lp_group"].detach().clone(),
-                            "old_logits": {
-                                "action_logits": out["action_logits"].detach().clone(),
-                                "ptr_logits": out["ptr_logits"].detach().clone(),
-                                "side_logits": out["side_logits"].detach().clone(),
-                                "pos_logits": out["pos_logits"].detach().clone(),
-                                "legal": out["legal"].detach().clone(),
-                                "pos_legal": out["pos_legal"].detach().clone(),
-                            },
-                        })
-                    return out
-
                 def _post_tac_ppo(r_obj: HS.HybridRollout, _raw: torch.Tensor) -> None:
                     while tick_records:
                         rec = tick_records.pop(0)
@@ -1514,7 +1521,7 @@ def run_ppo_stage(args: argparse.Namespace) -> Dict[str, Any]:
                 roll.engine.player = wrap_pl
                 roll.engine.tac.player = wrap_pl
                 try:
-                    tac4.forward = _hook_fwd  # type: ignore[assignment]
+                    tac4.forward = _ppo_forward_hook(orig_tac_fwd, pre_meta, tick_records)  # type: ignore[assignment]
                     with torch.no_grad():
                         for sec in PR.seconds(spec["map_name"], max_sec, "tactic-ppo"):
                             done_eff = roll.step_second(sim_step, op_override=op_ovr, post_tactic_hook=_post_tac_ppo)

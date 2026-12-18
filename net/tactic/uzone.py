@@ -69,11 +69,15 @@ def _gaps(s, f, hw, hd, o, m):
 
 def _clear(s, f, hw, hd, o, zs, zf):
     """[R, ...] bool: the frames at (s, f) lie in the zone and on none of the obstacles."""
-    ok = (s - hw >= -zs - TOL) & (s + hw <= zs + TOL) & (f - hd >= -zf - TOL) & (f + hd <= zf + TOL)
-    for m in range(o["s"].shape[1]):
-        ds, df = _gaps(s, f, hw, hd, o, m)
-        ok = ok & ~(_on(o, m, s) & (ds < -TOL) & (df < -TOL))
-    return ok
+    tol = TOL
+    inside = ((s-hw >= -zs-tol) & (s+hw <= zs+tol)
+              & (f-hd >= -zf-tol) & (f+hd <= zf+tol))
+    if not bool(o["on"].any()):
+        return inside
+    shape = (s.shape[0],) + (1,)*(s.ndim-1) + (o["on"].shape[1],)
+    ds = (s[..., None]-o["s"].reshape(shape)).abs() - (hw[..., None]+o["hw"].reshape(shape))
+    df = (f[..., None]-o["f"].reshape(shape)).abs() - (hd[..., None]+o["hd"].reshape(shape))
+    return inside & ~(o["on"].reshape(shape) & (ds < -tol) & (df < -tol)).any(-1)
 
 
 def place(s0, f0, hw, hd, zs, zf, cell, o):
@@ -190,8 +194,12 @@ class Seq:
         if prev is None or not bool(kept.any()):
             return kept
         for j in reversed(range(self.G)):
+            if not bool((able & ~kept).any()):
+                break
             free = self._free_of(prev["s"], prev["f"], prev["hw"], prev["hd"], kept).any(-1).sum(-1)
             go = free < (able & ~kept).sum(1)
+            if not bool(go.any()):
+                break
             if fixed is not None:
                 go = go & ~fixed[:, j]
             kept[:, j] = kept[:, j] & ~go

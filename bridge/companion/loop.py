@@ -154,7 +154,9 @@ def answer(seat, doc, out=print):
     """One state document answered: the chain's orders written (exchange.orders_text, 'mode chain'), the log lines.
     Returns (orders, think ms, write attempts)."""
     seen = time.perf_counter()
-    orders, think_ms, uses = seat.owner.decide(doc)
+    import torch
+    with torch.inference_mode():
+        orders, think_ms, uses = seat.owner.decide(doc)
     attempts = publish(seat, (doc["batch"], doc["move"]), exchange.orders_text(
         doc["batch"], doc["move"], orders, think_ms, uses, mode=getattr(seat.owner, "MODE", None)), out)
     turn_ms = (time.perf_counter() - seen) * 1000
@@ -304,7 +306,7 @@ def load_chain(op="formula", tactic="formula", unit=None, greedy=False, plans=No
                     overrides = op_bun["ck"] if op_kind == OC.KIND_V2 else {}
                     tag = "hybrid_v2" if (op_kind == OC.KIND_V2 or ck.get("kind") == TC.KIND4) else "hybrid_v1"
                     return HybridChain(
-                        op_net, tac_net, op_greedy=greedy, tac_greedy=True,
+                        op_net, tac_net, op_greedy=greedy, tac_greedy=True, check=False,
                         plans=plans, task=task, device=device,
                         rel_backbone=rel_bb, tactic_rel_backbone=tac_bb2, rel_mix=rel_mix,
                         widen_shooter_lord_targets=widen_sh,
@@ -353,9 +355,7 @@ def load_chain(op="formula", tactic="formula", unit=None, greedy=False, plans=No
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("--game", required=True, help="the game folder (where the state file appears)")
-    parser.add_argument("--threads", type=int, default=2,
-                        help="CPU threads for torch (2: in a 4-CPU container on a loaded host 4 threads made the tactic "
-                             "tick 400-750 ms instead of 70-190 with the same orders; the log's first row records it)")
+    parser.add_argument("--threads", type=int, default=1, help="CPU threads for torch inference")
     parser.add_argument("--log", help="append every decision as a JSON line to this file")
     parser.add_argument("--exit-on-done", action="store_true", help="stop when the battle's last state comes")
     parser.add_argument("--idle-exit", type=float, default=0, help="stop after this many seconds without a state")

@@ -9,6 +9,7 @@ connected, and two groups may take one target.
     turn_ok(raw, bi, target, base, near)         [R, S] bool: the sectors whose zone's axes keep the target connected
                                                  and its frame inside the near window (parcel.check's rules)
 """
+import numpy as np
 import torch
 
 from net.operative import cfg
@@ -30,6 +31,39 @@ def bearing(x0, z0, x1, z1):
 
 def grow(raw, bi, seed, cand, gx, gz, near):
     """seed [R] long (-1: none -> no target), cand [R, N] bool the enemies it may take (alive, seen)."""
+    if (cand.device.type == "cpu" and not torch.is_grad_enabled()
+            and cand.shape[0] == 1):
+        if int(seed[0]) < 0:
+            return torch.zeros_like(cand)
+        # Incremental envelope and adjacency, retaining the original slot tie break.
+        k = int(seed[0])
+        target = torch.zeros_like(cand)
+        target[0, k] = True
+        head = bearing(gx, gz, raw[bi, k, TR.I["x"]], raw[bi, k, TR.I["z"]])
+        parcel = _parcel(bi, target, gx, gz, head)
+        s, f, hs, hf, _ = PC.target_boxes(raw, parcel, sel=cand | target)
+        dist = ((s - s[:, k:k+1])**2 + (f - f[:, k:k+1])**2)[0].numpy()
+        s, f, hs, hf = (x[0].numpy() for x in (s, f, hs, hf))
+        left, right, bottom, top = s-hs, s+hs, f-hf, f+hf
+        limit = (near + 1e-3)[0].item()
+        used = target[0].numpy()
+        adjacent = np.zeros_like(used)
+        lo, hi, low, high = left[k], right[k], bottom[k], top[k]
+        candidates = cand[0].numpy()
+        touch = ((np.abs(s[:, None]-s) <= hs[:, None]+hs)
+                 & (np.abs(f[:, None]-f) <= hf[:, None]+hf))
+        for _ in range(len(s)):
+            adjacent |= touch[k]
+            fits = ((np.maximum(hi, right) - np.minimum(lo, left) <= limit)
+                    & (np.maximum(high, top) - np.minimum(low, bottom) <= limit))
+            can = candidates & ~used & adjacent & fits
+            if not can.any():
+                break
+            k = np.where(can, dist, np.float32(1e9)).argmin()
+            used[k] = True
+            lo, hi = min(lo, left[k]), max(hi, right[k])
+            low, high = min(low, bottom[k]), max(high, top[k])
+        return target
     R, N = cand.shape
     dev = cand.device
     I = TR.I
@@ -93,6 +127,10 @@ def turn_ok(raw, bi, target, base, near, gx, gz):
     out = torch.ones((R, S), dtype=torch.bool, device=target.device)
     if not bool(target.any()):
         return out
+    if R == 1 and target.device.type == "cpu":
+        slots = target[0].nonzero(as_tuple=True)[0]
+        raw = raw.index_select(1, slots)
+        target = target.index_select(1, slots)
     rep = lambda v: v.repeat_interleave(S, 0)                                       # noqa: E731
     p = _parcel(rep(bi), rep(target), rep(gx), rep(gz), hd.reshape(-1))
     s, f, hs, hf, on = PC.target_boxes(raw, p)

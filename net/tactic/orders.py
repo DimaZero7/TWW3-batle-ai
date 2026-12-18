@@ -393,6 +393,18 @@ class Facts:
         """[R, G] the battle's slot of rows k [R, G] (-1 stays -1)."""
         return torch.where(k >= 0, self.slot.gather(1, k.clamp(min=0)), torch.full_like(k, -1))
 
+    def pairs(self, prev=None):
+        """[R,G,K,7] invariant columns. The sequential walk fills count at each turn."""
+        pos = float(cfg()["pos_m"])
+        k = torch.arange(self.K, device=self.s.device)
+        target = self.t_row[..., None] == k
+        if prev is not None:
+            target |= (self.order["tgt"][..., None] < 0) & (prev[..., None] == k)
+        return torch.cat(((self.g_dist / pos)[..., None], (self.g_gap / pos)[..., None],
+                          torch.nn.functional.one_hot(self.g_side.clamp(0, 2), 3).float(),
+                          torch.zeros_like(target[..., None], dtype=torch.float32),
+                          target[..., None].float()), -1)
+
     def pair(self, g, count):
         """[R, K, 7] the pointer's pair numbers of my unit g against each row k (design_attack_v23 section 6 'Pair
         numbers' - plain geometry, none of the rule's results): dist(g, k) and gap(g, k) / pos_m, side(g, k) one-hot 3
@@ -422,8 +434,11 @@ class Walk:
         self.t_row = fx.t_row.clone() if t_row is None else t_row
         self.side = fx.order["side"].clone() if side is None else side
         self.holder = (fx.my >= 0) if bool(c_orders().get("cap_all", True)) else fx.able
-        for g in range(fx.G):
-            self._add(g, self.holder[:, g] & (self.skill[:, g] == SC.ATTACK) & (self.t_row[:, g] >= 0), 1.0)
+        if K:
+            on = self.holder & (self.skill == SC.ATTACK) & (self.t_row >= 0)
+            self.count.scatter_add_(1, self.t_row.clamp_min(0), on.float())
+            i, g = (on & (self.side > AXIS)).nonzero(as_tuple=True)
+            self.held[i, self.t_row[i, g], self.side[i, g]] = True
 
     def _add(self, g, on, sign):
         if self.fx.K == 0:

@@ -212,8 +212,14 @@ def sep_ok(cx, cz, new, tgt, other, sep):
     common. Groups on one target may stand side by side (separate groups, not merged); a group without a target (holding)
     beside any (07.11: 117 of the 121 pairs under 80 m in the live battle had one). No cell open: all open."""
     diff = ~(new.target & tgt[:, None, :]).any(2) & new.target.any(2) & tgt.any(1)[:, None]
-    d2 = (cx[:, :, None] - new.cx[:, None, :]) ** 2 + (cz[:, :, None] - new.cz[:, None, :]) ** 2
-    ok = ~((d2 < sep * sep) & (other & diff)[:, None, :]).any(2)
+    active = other & diff
+    if cx.shape[0] == 1 and cx.device.type == "cpu":
+        x, z = new.cx[active], new.cz[active]
+        d2 = (cx[..., None] - x).square() + (cz[..., None] - z).square()
+        ok = ~(d2 < sep * sep).any(2)
+    else:
+        d2 = (cx[:, :, None] - new.cx[:, None, :]) ** 2 + (cz[:, :, None] - new.cz[:, None, :]) ** 2
+        ok = ~((d2 < sep * sep) & active[:, None, :]).any(2)
     return ok | ~ok.any(1, keepdim=True)
 
 
@@ -256,7 +262,7 @@ HEADS = ("keep", "comp", "form", "target", "turn", "cell", "verb", "pace")
 
 def choose(enc, inp, ctx, heads, act=None, greedy=False, labels=None,
            verbs_open=None, max_changes=None, g_order=None, collect_kl=False,
-           force_keep=None, collect_group_steps=False, strict_given=False):
+           force_keep=None, collect_group_steps=False, strict_given=False, return_aux=True, fast_infer=False):
     """The walk (module doc). Returns {act: {keep [B, G], comp [B, K], form, target, turn, cell, verb, pace [B, G]},
     lp [B], ent {head: [B]}, n_choices [B], new: the groups after (groups.Groups), task [B, G] (a new parcel),
     moved [B, G] (the same members: the tactician's tiles may stay), reformed [B, G] (the members changed by the
@@ -286,8 +292,15 @@ def choose(enc, inp, ctx, heads, act=None, greedy=False, labels=None,
            **{k: torch.zeros((B, G), dtype=torch.long, device=dev) for k in ("form", "target", "turn", "cell", "verb",
                                                                               "pace")}}
 
+    actions_only = (fast_infer and not return_aux and greedy and not torch.is_grad_enabled()
+                    and act is None and labels is None and not collect_group_steps)
+
     def score(name, lg, x, use, q=None, hard=None, group_id=-1):
         nonlocal lp, n_choices, masked_given
+        if actions_only:
+            if collect_kl and bool(use.any()):
+                kl_steps.append((name, lg, use))
+            return
         in_rng = (x >= 0) & (x < lg.shape[-1])
         x_safe = x.clamp(0, lg.shape[-1] - 1)
         l, e = _lp_ent(lg, x_safe)
@@ -352,7 +365,27 @@ def choose(enc, inp, ctx, heads, act=None, greedy=False, labels=None,
         ) or (
             isinstance(g_order, (list, tuple)) and len(g_order) > 0 and isinstance(g_order[0], (list, tuple))
         )
-        if is_2d_order:
+        if (actions_only and B == 1 and dev.type == "cpu" and not is_2d_order
+                and force_keep is None and not collect_kl):
+            # Compute all three budget masks together. Spending still follows g_order.
+            restricted = lk.clone()
+            restricted[..., GR.REFORM] = NEG
+            locked = restricted.clone()
+            locked[..., GR.MOVE] = NEG
+            choices = torch.stack((locked, restricted, lk)).argmax(-1)[:, 0].tolist()
+            keep = [GR.REFORM] * G
+            remaining = int(max_changes)
+            active = on[0].tolist()
+            first = bool(first_b[0])
+            for g in (range(G) if g_order is None else g_order):
+                g = int(g)
+                if active[g]:
+                    mode = 2 if first else max(0, min(2, remaining))
+                    keep[g] = choices[mode][g]
+                    if mode:
+                        remaining -= {GR.MOVE: 1, GR.REFORM: 2}.get(keep[g], 0)
+            k = torch.tensor([keep], dtype=torch.long, device=dev)
+        elif is_2d_order:
             ord_t = torch.as_tensor(g_order, dtype=torch.long, device=dev)
             b_ar = torch.arange(B, device=dev)
             for step_s in range(int(ord_t.shape[1])):
@@ -806,12 +839,13 @@ class OperativeNet(nn.Module):
 
     def forward(self, inp, ctx, act=None, greedy=False, labels=None,
                 verbs_open=None, max_changes=None, g_order=None, collect_kl=False,
-                force_keep=None, collect_group_steps=False, strict_given=False):
+                force_keep=None, collect_group_steps=False, strict_given=False, return_aux=True):
         enc = self.enc(inp)
         return choose(enc, inp, ctx, self.heads, act, greedy, labels,
                       verbs_open=verbs_open, max_changes=max_changes, g_order=g_order,
                       collect_kl=collect_kl, force_keep=force_keep,
-                      collect_group_steps=collect_group_steps, strict_given=strict_given), enc
+                      collect_group_steps=collect_group_steps, strict_given=strict_given, return_aux=return_aux,
+                      fast_infer=not self.training and not torch.is_grad_enabled()), enc
 
 
 class OperativeCritic(nn.Module):

@@ -12,10 +12,12 @@ Architecture (05.12.2026 Hybrid School + Free PPO course):
 from __future__ import annotations
 
 import math
+from dataclasses import replace
 from typing import Any, Dict, List, Optional, Sequence, Tuple
 
 import torch
 
+from net.common.intent import D_INTENT, IntentState, canonicalize, encode_intent_features
 from net.operative import army as AM
 from net.operative import cfg as ocfg
 from net.operative import env as OEN
@@ -408,6 +410,10 @@ def strategist_to_groups(
     return groups
 
 
+_EFFECT_VERB = {"CONTROL": "hold", "PRESSURE": "destroy", "SUPPORT": "tie", "DISENGAGE": "avoid"}
+_VERB_EFFECT = {v: k for k, v in _EFFECT_VERB.items()}
+
+
 class HybridTacticEngine:
     """Drives `LW.Tacticians` with `s4_rl_p3` (`tactic_v2/v3`) OR Stage-2 `TacticNet4` (`tactic_v4`, shared Rel v2)."""
 
@@ -431,10 +437,12 @@ class HybridTacticEngine:
         keys_batch: Optional[Sequence[Sequence[str]]] = None,
         tactic_rel_backbone: Optional[Any] = None,
         is_op_v2: bool = False,
+        stage3_intent: bool = False,
     ):
         self.B, self.N, self.G = int(B), int(N), int(G)
         self.device = device
         self.own_side_val = int(own_side)
+        self.stage3_intent = stage3_intent
         self.unit_height = unit_height
         self.widen_shooter_lord_targets = bool(widen_shooter_lord_targets)
         self.tac_net = tac_net
@@ -467,8 +475,7 @@ class HybridTacticEngine:
                 self.veg_m = pext["veg_m"]
             if self.reload_s is None:
                 self.reload_s = pext["reload_s"]
-        self._rel_cache_now: Optional[float] = None
-        self._rel_cache_out: Optional[Dict[str, torch.Tensor]] = None
+        self.invalidate_backbone()
         self.player = PN.NetPlayer(tac_net, greedy=greedy)
         self.tac = LW.Tacticians(self.B, self.N, self.G, device, player=self.player, hygiene=True)
         self.tac._pos_nav = list(nav_list) if nav_list is not None else None
@@ -488,6 +495,97 @@ class HybridTacticEngine:
         self.keep_drift_episodes: int = 0
         self.audit_issues: List[Dict[str, Any]] = []
 
+    def seed_intents(self, raw, plans, *, uid_to_slot=None, names=None):
+        """Install one Deployment or tuple of IntentState per battle. UIDs default to sim slots."""
+        if not self.stage3_intent or plans is None or len(plans) != self.B:
+            raise ValueError("Stage 3 requires a deployment for each battle")
+        if isinstance(uid_to_slot, dict) and self.B == 1:
+            uid_to_slot = [uid_to_slot]
+        if uid_to_slot is not None and len(uid_to_slot) != self.B:
+            raise ValueError("Expected one uid_to_slot mapping per battle")
+        groups = GR.Groups.empty(self.B, self.N, self.G, raw.device)
+        self.invalidate_backbone()
+        self.intents, self.uid_slots = [], []
+        for b, plan in enumerate(plans):
+            slots = uid_to_slot[b] if uid_to_slot is not None else None
+            if isinstance(plan, dict):
+                embedded = plan.get("uid_to_slot", plan.get("slots"))
+                if names is not None and "uid_by_name" in plan:
+                    embedded = {plan["uid_by_name"][name]: i for i, name in enumerate(names)
+                                if name in plan["uid_by_name"]}
+                if embedded is not None:
+                    if slots is not None and slots != embedded:
+                        raise ValueError("Conflicting UID mappings")
+                    slots = embedded
+                plan = plan["groups"]
+            elif hasattr(plan, "places") and slots is None:
+                raise ValueError("Deployment requires uid_to_slot")
+            if plan is None:
+                raise ValueError("Missing initial intent")
+            states = canonicalize(IntentState(**g) if isinstance(g, dict) else g
+                                  for g in getattr(plan, "groups", plan))
+            own = ((raw[b, :, TR.I["side"]].round() == self.own_side_val)
+                   & (raw[b, :, TR.I["alive"]] > 0)).nonzero(as_tuple=True)[0].tolist()
+            if slots is None:
+                slots = {i: i for i in own}
+            members = {uid for g in states for uid in g.members}
+            if set(slots) != members or sorted(slots.values()) != own:
+                raise ValueError("Initial intents must partition live own units")
+            for g in states:
+                if g.gid >= self.G or len(g.members) > int(tcfg()["max_group"]):
+                    raise ValueError("Intent exceeds group capacity")
+                x, z, heading, width, depth = g.goal
+                row = b, g.gid
+                groups.member[b, [slots[i] for i in g.members]] = g.gid
+                groups.on[row] = True
+                groups.cx[row], groups.cz[row], groups.heading[row] = x, z, heading
+                groups.line[row] = width > depth
+                groups.n0[row] = len(g.members)
+                groups.verb[row] = DC.VERBS.index(_EFFECT_VERB[g.effect])
+                groups.pace[row] = DC.PACES.index("fast" if g.pace == "RUN" else "slow")
+            self.intents.append({
+                g.gid: replace(g, goal=self._intent_goal(groups, b, g.gid)) for g in states
+            })
+            self.uid_slots.append(dict(slots))
+        self._encode_intents()
+        return groups
+
+    @staticmethod
+    def _intent_goal(groups, b, gid):
+        rows, cols = ZN.grid(int(groups.n0[b, gid]), bool(groups.line[b, gid]))
+        tile = float(tcfg()["tile_m"])
+        return (groups.cx[b, gid], groups.cz[b, gid], groups.heading[b, gid], cols*tile, rows*tile)
+
+    def _encode_intents(self):
+        vec = torch.zeros(self.B, self.G, D_INTENT, device=self.device)
+        for b, states in enumerate(self.intents):
+            if states:
+                vec[b, sorted(states)] = encode_intent_features(states.values(), device=self.device)
+        self.tac._intent_vec = vec.flatten(0, 1)
+
+    def _update_intents(self, groups, task):
+        # KEEP reuses the immutable original, including membership, sync and time.
+        for b, states in enumerate(self.intents):
+            for gid in list(states):
+                if not bool(groups.on[b, gid]):
+                    del states[gid]
+            for gid in (task[b] & groups.on[b]).nonzero(as_tuple=True)[0].tolist():
+                old = states.get(gid)
+                members = tuple(uid for uid, slot in self.uid_slots[b].items()
+                                if int(groups.member[b, slot]) == gid)
+                goal = self._intent_goal(groups, b, gid)
+                effect = _VERB_EFFECT[DC.VERBS[int(groups.verb[b, gid])]]
+                pace = DC.PACES[int(groups.pace[b, gid])]
+                inherited = old.pace if old is not None else "WALK"
+                states[gid] = IntentState(gid, members, goal, effect, old.sync_to if old else -1,
+                                          old.t_effect if old else 0.,
+                                          {"any": inherited, "fast": "RUN", "slow": "WALK"}[pace])
+        self._encode_intents()
+
+    def invalidate_backbone(self):
+        self._rel_cache_key = self._rel_cache_out = None
+        self._rel_refs = self._rel_snapshots = ()
+
     def compute_backbone(
         self,
         raw: torch.Tensor,
@@ -501,7 +599,7 @@ class HybridTacticEngine:
         hist5: Optional[torch.Tensor] = None,
         sim: Optional[Any] = None,
     ) -> Optional[Dict[str, torch.Tensor]]:
-        """Compute `RelEntityBackboneV2` strictly ONCE per 5s tick and reuse on coinciding 15s Operative ticks."""
+        """Share identical observations between O2 and T4 only during gradient-free evaluation."""
         from net.common import rel_backbone_v2 as RB2
         bb_v2 = self.tactic_rel_backbone if isinstance(self.tactic_rel_backbone, RB2.RelEntityBackboneV2) else (
             self.rel_backbone if isinstance(self.rel_backbone, RB2.RelEntityBackboneV2) else None
@@ -510,24 +608,51 @@ class HybridTacticEngine:
             if self.rel_backbone is None:
                 return None
             return self.rel_backbone(raw, card, torch.full((self.B,), self.own_side_val, dtype=torch.long, device=raw.device), axes=axes, bounds=bounds)
-        if now is not None and self._rel_cache_now == float(now) and self._rel_cache_out is not None:
-            return self._rel_cache_out
+        cacheable = now is not None and not bb_v2.training and not torch.is_grad_enabled()
+        uh = self.unit_height
+        if uh is None and sim is not None and hasattr(sim, "u"):
+            uh = sim.u.get("height")
+        if cacheable:
+            refs, unversioned = [], []
+
+            def stamp(value):
+                if isinstance(value, dict):
+                    return tuple((k, stamp(v)) for k, v in value.items())
+                if isinstance(value, (tuple, list)):
+                    return tuple(map(stamp, value))
+                if not torch.is_tensor(value):
+                    return value
+                refs.append(value)  # prevent id reuse
+                if not torch.is_inference(value):
+                    return id(value), value._version
+                # Inference tensors have no version. Compare bytes (destinations can be NaN).
+                unversioned.append(value.unsqueeze(-1).view(torch.uint8))
+                return id(value), value.shape, value.dtype
+
+            key = (float(now), bb_v2, torch.is_inference_mode_enabled(),
+                   stamp((raw, card, self.card75, vars(axes) if axes is not None else None,
+                          bounds, ox, oz, hist5, uh, self.veg_m, self.tac._pos_nav)))
+            if key == self._rel_cache_key and all(
+                torch.equal(cur, prev) for cur, prev in zip(unversioned, self._rel_snapshots)
+            ):
+                return self._rel_cache_out
+        else:
+            self.invalidate_backbone()
         side_t = torch.full((self.B,), self.own_side_val, dtype=torch.long, device=raw.device)
         c75 = self.card75
         if c75 is None and card is not None:
             from net.common import vision_v2 as V2
             c75 = V2.resolve_card75(card)
-            self.card75 = c75
-        uh = self.unit_height
-        if uh is None and sim is not None and hasattr(sim, "u") and "height" in sim.u:
-            uh = sim.u["height"]
+
         out = bb_v2(
             raw, c75, side_t,
             axes=axes, bounds=bounds, ox=ox, oz=oz, hist5=hist5,
             unit_h=uh, veg_m=self.veg_m, nav_list=self.tac._pos_nav,
         )
-        if now is not None:
-            self._rel_cache_now = float(now)
+        if cacheable:
+            self._rel_cache_key = key
+            self._rel_refs = refs
+            self._rel_snapshots = tuple(v.clone() for v in unversioned)
             self._rel_cache_out = out
         return out
 
@@ -537,8 +662,9 @@ class HybridTacticEngine:
         ver = -2 if is_inf else int(card._version)
         if (not is_inf) and (getattr(self, "_card_ref", None) is card) and (getattr(self, "_card_ver", -1) == ver):
             return
-        sh_card = SG.is_missile_infantry(card)
-        blast_r = SG.blast_allies_radius(card)
+        with torch.inference_mode(False), torch.no_grad():
+            sh_card = SG.is_missile_infantry(card)
+            blast_r = SG.blast_allies_radius(card)
         has_sh = bool(sh_card.any().item())
         self._has_sh_card = has_sh
         self._has_blast_card = bool((blast_r > 0.0).any().item())
@@ -563,9 +689,11 @@ class HybridTacticEngine:
         Maintains the clean inter-level contract: Operative assigns group zones & maneuvers, while `s4_rl_p3`
         on pure-shooter & lord rows always sees all standing visible enemies to apply its trained target priority
         (enemy weapon teams / snipers and enemy lord)."""
+        if self.stage3_intent and prev_groups is not None:
+            self._update_intents(groups, task)
         parcels, idx = self.tac.apply(groups, task, moved, raw)
         self._last_pre_widen_parcels = parcels
-        if card is not None:
+        if card is not None and not self.stage3_intent:
             I = TR.I
             alive = raw[..., I["alive"]] > 0
             side_n = raw[..., I["side"]].round().long()
@@ -873,6 +1001,9 @@ class HybridTacticEngine:
                 self.tac._rel_h = rel_out["h"]
                 self.tac._rel_edge = rel_out["edge"]
                 self.tac._card75 = self.card75
+                if self.card75 is None and card is not None:
+                    from net.common import vision_v2 as V2
+                    self.tac._card75 = V2.resolve_card75(card)
                 self.tac._unit_h = uh_pos
                 self.tac._veg_m = self.veg_m
                 self.tac._rel_raw = raw

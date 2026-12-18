@@ -22,6 +22,7 @@ import torch.nn as nn
 import torch.nn.functional as F
 
 from net.common import vision_v2 as V2
+from net.common.intent import D_INTENT
 from net.operative import net as ONN
 from net.tactic import decide as DC
 from net.tactic import orders as OR
@@ -110,28 +111,35 @@ def compute_side_passable(
     p_pass = torch.ones(out_shape, dtype=torch.bool, device=dev)
     if K == 0 or (has_g and G == 0):
         return p_pass
-    dh_arg: float | torch.Tensor = own_depth_half if has_g else 3.0
-    g_map = TR.ground_of(raw)
-    flank_x, flank_z = [], []
-    for s_idx, side_sign in enumerate((-1.0, 1.0)):
-        px, pz, ok = _cand_flank_points(raw, cand_slot, side_sign, own_depth_half=dh_arg)
-        px, pz = terrain.to_map(g_map, px, pz)
-        if bounds is not None:
-            if torch.is_tensor(bounds):
-                lim = (bounds.to(dev).float() - 12.0).clamp(min=40.0)
-                lim = lim.view((B, 1, 1) if has_g else (B, 1)) if lim.numel() == B else lim.reshape(-1)[0].view((1, 1, 1) if has_g else (1, 1))
-            else:
-                lim = max(40.0, float(bounds) - 12.0)
-            ok = ok & (px.abs() <= lim) & (pz.abs() <= lim)
-        flank_x.append(px)
-        flank_z.append(pz)
-        p_pass[..., s_idx] = ok
-    if nav_list is not None:
-        xs, zs = torch.stack(flank_x, -1), torch.stack(flank_z, -1)
-        for nv, rows in V2.nav_row_groups(nav_list, B, dev):
-            if getattr(nv, "has_terrain", False):
-                p_pass[rows] &= ~nv.blocked_mask_torch(xs[rows], zs[rows], r_m=r_m, margin=margin)
-    return p_pass
+    if not has_g:
+        own_depth_half = raw.new_full((B, 1), 3., dtype=torch.float32)
+    I = TR.I
+    sl_k = cand_slot.clamp(min=0)
+    valid = (cand_slot >= 0) & (raw[..., I["alive"]].gather(1, sl_k) > 0)
+    kx = raw[..., I["x"]].float().gather(1, sl_k)
+    kz = raw[..., I["z"]].float().gather(1, sl_k)
+    kb = raw[..., I["b"]].float().gather(1, sl_k)
+    kfr = raw[..., I["front"]].float().clamp(min=1.0).gather(1, sl_k)
+    off_m = float(SC.side_cfg()["off_m"])
+    th = kb * (math.pi / 180.0)
+    ct, st_sin = torch.cos(th), torch.sin(th)
+    half = kfr[:, None, :] * 0.5 + off_m + own_depth_half[:, :, None]
+    signed = torch.stack((-half, half), dim=-1)
+    px = kx[:, None, :, None] + signed * ct[:, None, :, None]
+    pz = kz[:, None, :, None] - signed * st_sin[:, None, :, None]
+    xs, zs = terrain.to_map(TR.ground_of(raw), px, pz)
+    ok = valid[:, None, :, None].expand_as(xs).clone()
+    if bounds is not None:
+        if torch.is_tensor(bounds):
+            lim = (bounds.to(dev).float() - 12.).clamp(min=40.)
+            lim = lim.reshape(B, 1, 1, 1) if lim.numel() == B else lim.flatten()[0]
+        else:
+            lim = max(40., float(bounds) - 12.)
+        ok &= (xs.abs() <= lim) & (zs.abs() <= lim)
+    for nv, rows in V2.nav_row_groups(nav_list, B, dev):
+        if getattr(nv, "has_terrain", False):
+            ok[rows] &= ~nv.blocked_mask_torch(xs[rows], zs[rows], r_m=r_m, margin=margin)
+    return ok if has_g else ok[:, 0]
 
 
 def select_pair_edges(edges, bi, g_slot, cand_slot):
@@ -579,6 +587,19 @@ def _held_flanks(w: OR.Walk) -> torch.Tensor:
     return w.held[..., OR.LEFT:OR.RIGHT + 1].float()
 
 
+class IntentAdapter(nn.Module):
+    """Zero residual until the first optimizer update to W2."""
+    def __init__(self, d_model):
+        super().__init__()
+        self.W1 = nn.Linear(D_INTENT, 32)
+        self.W2 = nn.Linear(32, d_model)
+        nn.init.zeros_(self.W2.weight)
+        nn.init.zeros_(self.W2.bias)
+
+    def forward(self, intent_vec):
+        return self.W2(F.silu(self.W1(intent_vec)))
+
+
 class TacticNet4(nn.Module):
     """Stage-2 Hierarchical Tactical Policy (`ActionHead -> PointerV4 -> SideHeadV2 / PosHeadV2`).
 
@@ -631,6 +652,19 @@ class TacticNet4(nn.Module):
             d_model=self.d_model, d_edge=self.d_edge, d_side_geom=SIDE_GEOM_DIM, d_held=self.d_held, hidden=64,
         )
         self.pos_head = PosHeadV2(d_model=self.d_model, d_cand=POS_CAND_FEAT_DIM, hidden=64)
+
+        # Do not advance the Stage 2 initialization/sampling RNG stream.
+        with torch.random.fork_rng(devices=[]):
+            self.intent_adapter = IntentAdapter(self.d_model)
+
+    def _load_from_state_dict(self, state_dict, prefix, *args, **kwargs):
+        # Only a wholly absent adapter denotes a legacy checkpoint. A partial
+        # adapter, or a missing original parameter, must still fail strict load.
+        key = prefix + "intent_adapter."
+        if not any(k.startswith(key) for k in state_dict):
+            for name, value in self.intent_adapter.state_dict().items():
+                state_dict[key + name] = torch.zeros_like(value) if name.startswith("W2.") else value
+        super()._load_from_state_dict(state_dict, prefix, *args, **kwargs)
 
     def _run_slot(
         self,
@@ -770,6 +804,8 @@ class TacticNet4(nn.Module):
         verb_pace: torch.Tensor,
         pos_data: Dict[str, torch.Tensor],
         *,
+        intent_vec: Optional[torch.Tensor] = None,
+        return_aux: bool = True,
         edges_selected: bool = False,
         walk_state: Optional[torch.Tensor] = None,
         held_state: Optional[torch.Tensor] = None,
@@ -798,6 +834,9 @@ class TacticNet4(nn.Module):
         sl_c = cand_slot.clamp(min=0)
 
         h_i = h_full.gather(1, sl_g[..., None].expand(-1, -1, self.d_model)) * active[..., None].float()
+        if intent_vec is not None:
+            delta = self.intent_adapter(intent_vec)
+            h_i = h_i + (delta[:, None] if delta.ndim == 2 else delta) * active[..., None]
         if K > 0:
             h_j = h_full.gather(1, sl_c[..., None].expand(-1, -1, self.d_model)) * (cand_slot >= 0)[..., None].float()
             e_ij = e_full if edges_selected else select_pair_edges(e_full, torch.arange(B, device=dev), g_slot, cand_slot)
@@ -848,6 +887,7 @@ class TacticNet4(nn.Module):
             w = OR.Walk(fx)
             ctx_pt = getattr(fx, "ctx_prev_tgt", None)
             eff_prev_row = fx.row_of_slot(ctx_pt) if ctx_pt is not None else None
+            pairs = fx.pairs(eff_prev_row) if K and not self.training and not torch.is_grad_enabled() else None
             leg_seq, walk_seq, held_seq = [], [], []
             act_lg_l, act_ch_l, ptr_lg_l, tgt_pk_l, tgt_ch_l = [], [], [], [], []
             sd_leg_l, sd_lg_l, sd_pk_l, sd_ch_l = [], [], [], []
@@ -855,7 +895,12 @@ class TacticNet4(nn.Module):
             is_att_l, is_rep_l, has_open_l = [], [], []
             for g in range(G):
                 legal_g = (w.open(g) & active[:, g:g + 1]) if K > 0 else torch.zeros((B, 0), dtype=torch.bool, device=dev)
-                walk_g = _walk_pair_with_prev(fx, g, w.count, eff_prev_row) if K > 0 else torch.zeros((B, 0, 7), dtype=torch.float32, device=dev)
+                if pairs is not None:
+                    walk_g = pairs[:, g]
+                    walk_g[..., 5] = w.count / 2
+                else:
+                    walk_g = (_walk_pair_with_prev(fx, g, w.count, eff_prev_row) if K
+                              else torch.zeros((B, 0, 7), dtype=torch.float32, device=dev))
                 held_g = _held_flanks(w)
                 leg_seq.append(legal_g)
                 walk_seq.append(walk_g)
@@ -1032,11 +1077,12 @@ class TacticNet4(nn.Module):
             lp_group = lp_group + step_lp
             lp = lp + step_lp.sum(dim=1)
 
-        _acc_lp_vec(act_logits, act_choice, active, actor_valid_mask)
-        if K > 0:
-            _acc_lp_vec(ptr_logits, tgt_pick, is_att, actor_valid_mask)
-        _acc_lp_vec(side_logits, side_pick, is_att, actor_valid_mask)
-        _acc_lp_vec(pos_logits, pos_pick, is_rep, actor_valid_mask)
+        if return_aux or not greedy or self.training or torch.is_grad_enabled() or given is not None:
+            _acc_lp_vec(act_logits, act_choice, active, actor_valid_mask)
+            if K > 0:
+                _acc_lp_vec(ptr_logits, tgt_pick, is_att, actor_valid_mask)
+            _acc_lp_vec(side_logits, side_pick, is_att, actor_valid_mask)
+            _acc_lp_vec(pos_logits, pos_pick, is_rep, actor_valid_mask)
 
         return {
             "act": {
@@ -1069,6 +1115,8 @@ class TacticNet4(nn.Module):
         given: Optional[Dict[str, torch.Tensor]] = None,
         given_ap: Optional[torch.Tensor] = None,
         given_pos: Optional[torch.Tensor] = None,
+        intent_vec: Optional[torch.Tensor] = None,
+        return_aux: bool = True,
     ) -> Dict[str, Any]:
         """Execute `TacticNet4` cleanly from a `Tacticians` `OR.View` (with attached `rel_h`, `rel_edge`, `card75`)."""
         fx = v.fx
@@ -1175,6 +1223,8 @@ class TacticNet4(nn.Module):
             None,
             vp,
             pos_data,
+            intent_vec=getattr(v, "intent_vec", None) if intent_vec is None else intent_vec,
+            return_aux=return_aux,
             edges_selected=True,
             order_state=order_state,
             striking=fx.striking,

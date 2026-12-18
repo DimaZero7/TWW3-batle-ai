@@ -23,7 +23,7 @@
 #   ... -Chain -NoStepLock                (lock-step off: the build with --no-lockstep; with -NoBuild a lock-step build
 #                                          is refused. Without -Chain the build is always without lock-step: nobody
 #                                          would answer the moves)
-#   ... -PyThreads 2                      (the companion's torch threads, written to the run's companion.json)
+#   ... -PyThreads 1                      (the companion's torch threads, written to the run's companion.json)
 #   ... -Chain -LordScript T              (the lord line's series T: our lord by bridge/companion/lord_script.py;
 #                                          default '' - off, whatever BAI_LORD_SCRIPT the caller's shell has)
 #   ... -Chain -NoDraw                    (no frames drawn, always x40 - -Speed with it is refused -, never lingers: the
@@ -47,7 +47,7 @@ param(
     [switch]$NoBuild,
     # (declared last and named so that every older call form binds as before: -L, -T, the positional container)
     [switch]$StepLock,
-    [int]$PyThreads = 2,
+    [int]$PyThreads = 1,
     [switch]$NoDraw,
     [switch]$NoStepLock,
     # the lord line's lane instrument (bridge/companion/lord_script.py): 'T' only by this parameter - an inherited

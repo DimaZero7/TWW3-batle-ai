@@ -272,6 +272,37 @@ def laid_out_doc(doc, params, device="cpu"):
     return SI.laid_out(doc, params, device)
 
 
+def deploy_plan(doc, plan, *, params=None, nav=None):
+    """Serialize a Stage 3 plan and return the handoff for HybridChain.plans[batch].
+
+    Names join the live roster even when the observation order changes. The
+    caller may supply integer UIDs, otherwise own slots follow document order.
+    """
+    from dataclasses import asdict
+    from net.operative.nav import load_nav_map
+    from net.strategist.realizer import DeployUnit, realize_plan
+    from sim.params import load
+
+    params = params or load()
+    own = [u for u in doc["units"] if int(u["side"]) == 1]
+    ids = {u["n"]: int(u.get("uid", i)) for i, u in enumerate(own)}
+    if len(ids) != len(own) or len(set(ids.values())) != len(own):
+        raise ValueError("Duplicate deploy unit name or UID")
+    names = {uid: n for n, uid in ids.items()}
+    roster = [DeployUnit(ids[u["n"]], u["key"], (u.get("x", 0.), u.get("z", 0.)),
+                         u.get("ow"), u.get("role")) for u in own]
+    if nav is None:
+        nav = load_nav_map(doc.get("map"))
+        if nav is None and doc.get("map") not in (None, "", "flat"):
+            raise ValueError("Missing deployment terrain")
+    result = realize_plan(plan, roster, doc["zones"]["own"], nav, params=params)
+    rows = []
+    for p in result.places:
+        x, z = teleport_point(p.x, p.z, p.heading, p.depth, p.men)
+        rows.append((names[p.uid], float(x), float(z), p.heading, p.width, p.x, p.z))
+    return plan_text(doc["batch"], rows), {"uid_by_name": ids, "groups": [asdict(g) for g in result.groups]}
+
+
 class StrategistS3:
     """Strategist S0-1 / S0-2 / S0-3 checkpoint (StratNet1 / StratNet2 / StratNet3, kinds strategist_s1_v1 /
     strategist_s2_v1 / strategist_s3_v1) in the live game: runs the candidate finder (find_s3 / find_s2 / find) and
@@ -1272,7 +1303,13 @@ class StrategistS3:
         return sum(int(invalid(i)) for i in range(len(names)))
 
     @torch.no_grad()
-    def decide(self, doc):
+    def decide(self, doc, *, plan=None):
+        if plan is not None:
+            started = time.perf_counter()
+            text, self.chain_plan = deploy_plan(doc, plan, params=self.P)
+            self.plans[doc["batch"]] = self.chain_plan
+            return text, {"batch": doc["batch"], "battle_plan": self.chain_plan, "errors": 0,
+                          "think_ms": (time.perf_counter() - started)*1000, "who": "parametric"}
         from net.operative import heads as HD
         from net.strategist import crest as CR
         from net.strategist import s1_net as SN
@@ -1593,6 +1630,10 @@ def make(who="default", task="hold", device="cpu"):
 
 
 def describe(record):
+    if record.get("who") == "parametric":
+        plan = record["battle_plan"]
+        return (f"strategist parametric: {len(plan['uid_by_name'])} units, "
+                f"{len(plan['groups'])} groups, think {record['think_ms']:.0f} ms")
     gs = " | ".join(f"g{i} [{', '.join(n.removeprefix('own_') for n in g['units'])}] at ({g['cx']:.0f}, {g['cz']:.0f})"
                     f" facing {g['heading']:.0f}{' line' if g['line'] else ''}" for i, g in enumerate(record["groups"]))
     bp = record.get("battle_plan")

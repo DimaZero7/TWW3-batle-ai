@@ -109,6 +109,12 @@ def target_boxes(raw, parcel, sel=None):
 
 def connected(s, f, hs, hf, on, tol=1e-6):
     """[R] bool: the boxes on (at least one; none: True) form one group - touching or overlapping, in a chain."""
+    if on.device.type == "cpu":
+        cols = on.any(0).nonzero(as_tuple=True)[0]
+        if cols.numel() <= 1:
+            return on.new_ones(on.shape[0])
+        if cols.numel() < on.shape[1]:
+            s, f, hs, hf, on = (x.index_select(1, cols) for x in (s, f, hs, hf, on))
     R, N = on.shape
     touch = ((s[:, :, None] - s[:, None, :]).abs() <= hs[:, :, None] + hs[:, None, :] + tol) & \
             ((f[:, :, None] - f[:, None, :]).abs() <= hf[:, :, None] + hf[:, None, :] + tol)
@@ -315,10 +321,10 @@ def check(raw, parcel, field=None, groups_of_battle=True, near_rule=True, *,
         ff, fd = field["front"][parcel.bi], field["depth"][parcel.bi]
         hw0, hw1 = tiles.front / 2, tiles.depth / 2
         head = parcel.heading()
-        for sx, sf in ((-1, -1), (-1, 1), (1, -1), (1, 1)):
-            x, z = Z.world(sx * hw0, sf * hw1, parcel.cx, parcel.cz, head)
-            ls, lf = Z.local(x, z, fx, fz, fb)
-            outside = outside | (ls.abs() > ff / 2 + 1e-3) | (lf.abs() > fd / 2 + 1e-3)
+        sx, sf = hw0.new_tensor([[-1, -1, 1, 1], [-1, 1, -1, 1]])
+        x, z = Z.world(sx[:, None]*hw0, sf[:, None]*hw1, parcel.cx, parcel.cz, head)
+        ls, lf = Z.local(x, z, fx, fz, fb)
+        outside = ((ls.abs() > ff / 2 + 1e-3) | (lf.abs() > fd / 2 + 1e-3)).any(0)
     far_g = torch.zeros_like(ok_conn)
     if near_rule:
         x, z = S[..., TR.I["x"]], S[..., TR.I["z"]]
