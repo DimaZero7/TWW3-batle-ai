@@ -7,9 +7,11 @@ import json
 import multiprocessing as mp
 import os
 import random
+import sys
 import tempfile
 import time
-from contextlib import contextmanager
+import traceback
+from contextlib import contextmanager, suppress
 from functools import wraps
 from multiprocessing.connection import wait
 from pathlib import Path
@@ -28,12 +30,20 @@ def scratch(tmp_dir=None):
     tmp_dir = Path(tmp_dir) if tmp_dir is not None else Path("tmp/s2p3_runs")
     tmp_dir.mkdir(parents=True, exist_ok=True)
     root = Path(tempfile.mkdtemp(prefix="rollout-", dir=tmp_dir))
-    try:
-        yield root
-    finally:
+
+    def cleanup():
         for path in root.iterdir():
             path.unlink(missing_ok=True)
         root.rmdir()
+
+    try:
+        yield root
+    except BaseException:
+        with suppress(BaseException):
+            cleanup()
+        raise
+    else:
+        cleanup()
 
 
 def with_scratch(stage):
@@ -98,10 +108,24 @@ def fixed_stepper(step, compile_b):
             setattr(st, key, getattr(padded, key)[:b])
         return st
 
+    def reset():
+        nonlocal current, padded
+        current = padded = None
+
+    advance.reset = reset
     return advance
 
 
 def stepper(device, no_compile, compile_b):
+    if _worker_steppers is None:
+        return _make_stepper(device, no_compile, compile_b)
+    key = (compile_b, no_compile, str(device))
+    if key not in _worker_steppers:
+        _worker_steppers[key] = _make_stepper(device, no_compile, compile_b)
+    return _worker_steppers[key]
+
+
+def _make_stepper(device, no_compile, compile_b):
     from sim import battle
     use = torch.device(device).type == "cuda" and not no_compile
     step = battle.stepper(device, compile=use)
@@ -110,7 +134,7 @@ def stepper(device, no_compile, compile_b):
     if _warming:
         def warm_step(st, orders, params):
             global _warm_step_seen
-            if (st.B, st.N) != (compile_b, 40):
+            if _warming and (st.B, st.N) != (compile_b, 40):
                 raise ValueError(f"Unexpected warmup shape {(st.B, st.N)}")
             result = step(st, orders, params)
             _warm_step_seen = True
@@ -121,6 +145,7 @@ def stepper(device, no_compile, compile_b):
 
 
 _slot = 0
+_worker_steppers = None
 _warming = False
 _warm_step_seen = False
 _warmed = set()
@@ -133,8 +158,7 @@ def _release_memory():
 
 
 def seconds(map_name, horizon, label=""):
-    # All rollout jobs use this clock. The disposable child exercises exactly
-    # the worker's terrain registry, order layout and fixed-step padding.
+    # Slot zero primes Inductor with the real terrain registry and order layout.
     if _warming:
         horizon = 1
     start = time.monotonic()
@@ -259,120 +283,263 @@ def _write(fn, job, shared, path, limit):
     path.with_suffix(".json").write_text(json.dumps((writer.index, writer.errors)), encoding="utf-8")
 
 
-def _worker(slot, fn, job, snapshot, path, limit, warming=False):
-    global _slot, _warming
-    _warming = warming
+def _finish_chunk():
+    # fixed_stepper retains the padded State between substeps, never between jobs.
+    for step in _worker_steppers.values():
+        if hasattr(step, "reset"):
+            step.reset()
+    # NavMap caches dense CPU grids and device tensors in two independent caches.
+    # Keep the simulator terrain registry intact (its shape is part of the graph).
+    trainer = sys.modules.get("net.operative.train_hybrid_ppo")
+    if trainer is not None:
+        trainer._NAV_CACHE.clear()
+    nav = sys.modules.get("net.operative.nav")
+    if nav is not None:
+        nav.load_nav_map.cache_clear()
+    _release_memory()
+
+
+def _worker(slot, fn, snapshot, pipe):
+    global _slot, _warming, _worker_steppers
     _slot = slot
-    torch.set_num_threads(1)
-    torch.set_num_interop_threads(1)
-    _pin_cpu(slot)
-    shared = None
+    _worker_steppers = {}
     try:
-        # Keep models and the per-job sim_step local to this process.
-        shared = torch.load(snapshot, weights_only=False)
-        if warming:
-            with torch.no_grad(), io.BytesIO() as discard:
-                fn(job, shared, ChunkWriter(discard, 1))
-            if not _warm_step_seen:
-                raise RuntimeError("Compile warmup did not advance the simulator")
-        else:
-            print(f"[W{slot}] start chunk={path.stem}", flush=True)
-            _write(fn, job, shared, path, limit)
+        torch.set_num_threads(1)
+        torch.set_num_interop_threads(1)
+        _pin_cpu(slot)
+        # Pickle preserves the alias between target and the module inside shared.
+        shared, target = torch.load(snapshot, weights_only=False)
+        loaded = None
+        pipe.send(None)
+        while True:
+            command = pipe.recv()
+            if command is None:
+                return
+            job, path, limit, weights = command
+            del command
+            if weights is not None and weights != loaded:
+                state = torch.load(weights[0], map_location="cpu", weights_only=True)
+                target.load_state_dict(state, strict=True)
+                del state
+                loaded = weights
+            _warming = path is None
+            if _warming:
+                with torch.no_grad(), io.BytesIO() as discard:
+                    fn(job, shared, ChunkWriter(discard, 1))
+                if not _warm_step_seen:
+                    raise RuntimeError("Compile warmup did not advance the simulator")
+            else:
+                print(f"[W{slot}] start chunk={path.stem}", flush=True)
+                _write(fn, job, shared, path, limit)
+            del job
+            _finish_chunk()
+            pipe.send(None)
+    except BaseException:
+        pipe.send(traceback.format_exc())
     finally:
-        # One chunk per child. The job frame (including sim_step) has unwound.
-        del shared
-        from sim import battle
-        battle._COMPILED.clear()
-        _release_memory()
+        pipe.close()
 
 
-def warmup_compile_cache(ctx, key, fn, job, snapshot):
-    """Populate Inductor's disk cache once per shape before any concurrent spawn."""
-    if key in _warmed:
-        return
-    print(f"[compile] warming B={key[1]} N=40", flush=True)
-    proc = ctx.Process(target=_worker, args=(0, fn, job, snapshot, None, 1, True))
-    with _spawn_env():
-        proc.start()
-    try:
-        proc.join()
-        if proc.exitcode:
-            raise RuntimeError(f"Compile warmup exited with code {proc.exitcode}")
-        _warmed.add(key)
-    finally:
-        if proc.is_alive():
-            proc.terminate()
-            proc.join()
-        proc.close()
+class PersistentChunkPool:
+    """One immutable job list and model snapshot, with optional in-place policy refresh.
+
+    Pass a module from shared as weights_target. Each run consumes a raw state_dict
+    file and completes before the caller can replace it. Use distinct result names
+    to retain DiskRows from multiple runs.
+    """
+
+    def __init__(self, root, jobs, fn, shared, *, workers, device="cpu", compile_b=None,
+                 maps=(), weights_target=None):
+        if workers < 1:
+            raise ValueError("workers must be positive")
+        self.root = Path(root)
+        self.jobs = list(jobs)
+        self.fn = fn
+        self.shared = shared
+        self.target = weights_target
+        self.size = min(workers, len(self.jobs))
+        self.cuda = torch.device(device).type == "cuda"
+        self.warmup = None
+        if self.cuda and compile_b is not None:
+            self.warmup = (str(device), compile_b, tuple(maps), os.getenv("TORCHINDUCTOR_CACHE_DIR"))
+        self.children = {}
+        self._version = 0
+        self.open = False
+
+    def _start(self, ctx, slot, snapshot):
+        parent, child = ctx.Pipe()
+        try:
+            proc = ctx.Process(target=_worker, args=(slot, self.fn, snapshot, child))
+            with _spawn_env():
+                proc.start()
+                self.children[parent] = (slot, proc)
+        except BaseException:
+            if parent not in self.children:
+                with suppress(BaseException):
+                    parent.close()
+            with suppress(BaseException):
+                child.close()
+            raise
+        child.close()
+
+    def __enter__(self):
+        if self.open:
+            raise RuntimeError("Pool is already open")
+        if self.size:
+            ctx = mp.get_context("spawn")
+            try:
+                with scratch(self.root) as tmp:
+                    snapshot = tmp / "models.pt"
+                    torch.save((self.shared, self.target), snapshot)
+                    _release_memory()
+                    for slot in range(self.size):
+                        if self.cuda and slot:
+                            time.sleep(2.5)
+                        self._start(ctx, slot, snapshot)
+                    starting = set(self.children)
+                    while starting:
+                        starting.difference_update(self._receive("startup", {}))
+            except BaseException:
+                self.close(abort=True)
+                raise
+        self.open = True
+        return self
+
+    def _receive(self, name, pending):
+        # The parent closes every child endpoint after spawn. EOF also wakes
+        # wait() on a hard exit (OOM, signal) with no Python traceback.
+        ready = wait(list(self.children))
+        for pipe in ready:
+            slot, proc = self.children[pipe]
+            label = f"[W{slot}] {name} chunk {pending.get(pipe, '-')}"
+            try:
+                error = pipe.recv()
+            except (EOFError, OSError) as exc:
+                with suppress(BaseException):
+                    proc.join(timeout=1)
+                raise RuntimeError(f"{label} exited with code {proc.exitcode}") from exc
+            if error is not None:
+                raise RuntimeError(f"{label} failed:\n{error}")
+        return ready
+
+    def run(self, name, *, cap=None, weights_path=None, weights_token=None):
+        if not self.open:
+            raise RuntimeError("Pool is closed")
+        try:
+            weights = None
+            if weights_path is not None:
+                if self.target is None:
+                    raise ValueError("weights_path requires weights_target")
+                path = Path(weights_path)
+                self._version += 1
+                version = self._version if weights_token is None else None
+                weights = (path, path.stat().st_mtime_ns, weights_token, version)
+            if not self.jobs or (cap is not None and cap <= 0):
+                return DiskRows()
+            if self.warmup is not None and self.warmup not in _warmed:
+                print(f"[compile] warming B={self.warmup[1]} N=40", flush=True)
+                first = next(iter(self.children))
+                first.send((self.jobs[0], None, 1, weights))
+                self._receive("warmup", {first: 0})
+                _warmed.add(self.warmup)
+            return self._dispatch(name, cap, weights)
+        except BaseException:
+            self.close(abort=True)
+            raise
+
+    def _dispatch(self, name, cap, weights):
+        paths = []
+        pending = {}
+        completed = count = 0
+        while True:
+            for pipe in self.children:
+                if len(paths) == len(self.jobs) or (cap is not None and count >= cap):
+                    break
+                if pipe in pending:
+                    continue
+                i = len(paths)
+                path = self.root / f"{name}-{i}.pt"
+                pipe.send((self.jobs[i], path, None if cap is None else cap - count, weights))
+                paths.append(path)
+                pending[pipe] = i
+            if not pending:
+                break
+            for pipe in self._receive(name, pending):
+                del pending[pipe]
+            # Only a completed prefix can satisfy the global KD sample budget.
+            if cap is not None:
+                while completed < len(paths) and completed not in pending.values():
+                    count += len(_metadata(paths[completed])[0])
+                    completed += 1
+        return _merge(paths, cap)
+
+    def close(self, *, abort=False):
+        self.open = False
+        children, self.children = self.children, {}
+        failures = []
+
+        def attempt(fn, *args, **kwargs):
+            try:
+                return fn(*args, **kwargs)
+            except BaseException as exc:
+                failures.append(exc)
+                return None
+
+        for pipe, (_, proc) in children.items():
+            if abort:
+                if attempt(proc.is_alive) is not False:
+                    attempt(proc.terminate)
+            else:
+                attempt(pipe.send, None)
+            attempt(pipe.close)
+        for _, proc in children.values():
+            attempt(proc.join, timeout=5)
+            if attempt(proc.is_alive) is not False:
+                attempt(proc.kill)
+                attempt(proc.join)
+            attempt(proc.close)
+        if failures and not abort:
+            raise failures[0]
+
+    def __exit__(self, exc_type, exc, tb):
+        self.close(abort=exc_type is not None)
 
 
-def run_jobs(root, name, jobs, fn, shared, *, workers=1, cap=None,
-             device="cpu", compile_b=None, maps=()):
-    """Schedule a bounded FIFO, then merge indexes in submission order, even after early caps."""
+def run_parallel_chunks(root, name, jobs, fn, shared, *, workers=1, cap=None,
+                        device="cpu", compile_b=None, maps=()):
+    """Bounded FIFO with disk replay in submission order, even after early caps."""
     if workers < 1:
         raise ValueError("workers must be positive")
     jobs = list(jobs)
-    paths = [root / f"{name}-{i}.pt" for i in range(len(jobs))]
-    snapshot = root / f"{name}-models.pt"
-    pending = {}
-    launched = completed = count = 0
+    if not jobs or (cap is not None and cap <= 0):
+        return DiskRows()
     if workers > 1:
-        torch.save(shared, snapshot)
-        _release_memory()
-    ctx = mp.get_context("spawn")
-    cuda = torch.device(device).type == "cuda"
-    last_start = None
-    try:
-        if workers > 1 and cuda and compile_b is not None and jobs and (cap is None or cap > 0):
-            warmup_key = (str(device), compile_b, tuple(maps), os.getenv("TORCHINDUCTOR_CACHE_DIR"))
-            warmup_compile_cache(ctx, warmup_key, fn, jobs[0], snapshot)
-        while pending or launched < len(jobs):
-            while launched < len(jobs) and len(pending) < workers and (cap is None or count < cap):
-                i = launched
-                launched += 1
-                limit = None if cap is None else cap - count
-                if workers == 1:
-                    try:
-                        _write(fn, jobs[i], shared, paths[i], limit)
-                    finally:
-                        _release_memory()
-                    break
-                occupied = {slot for _, slot, _ in pending.values()}
-                slot = next(s for s in range(workers) if s not in occupied)
-                proc = ctx.Process(target=_worker, args=(slot, fn, jobs[i], snapshot, paths[i], limit))
-                # Stagger CUDA context initialization, including replacement workers.
-                if cuda and last_start is not None:
-                    time.sleep(max(0.0, last_start + 2.5 - time.monotonic()))
-                with _spawn_env():
-                    proc.start()
-                last_start = time.monotonic()
-                pending[proc.sentinel] = (proc, slot, i)
-            if pending:
-                for sentinel in wait(list(pending)):
-                    proc, slot, i = pending.pop(sentinel)
-                    proc.join()
-                    code = proc.exitcode
-                    proc.close()
-                    if code:
-                        raise RuntimeError(f"[W{slot}] {name} chunk {i} exited with code {code}")
-            # Only a completed prefix can satisfy the global KD sample budget.
-            active = {i for _, _, i in pending.values()}
-            while completed < launched and completed not in active:
-                if cap is not None:
-                    count += len(_metadata(paths[completed])[0])
-                completed += 1
-            if cap is not None and count >= cap and not pending:
-                break
-    finally:
-        for proc, _, _ in pending.values():
-            if proc.is_alive():
-                proc.terminate()
-            proc.join()
-            proc.close()
-        snapshot.unlink(missing_ok=True)
+        with PersistentChunkPool(root, jobs, fn, shared, workers=workers, device=device,
+                                 compile_b=compile_b, maps=maps) as pool:
+            return pool.run(name, cap=cap)
 
+    paths = []
+    count = 0
+    for i, job in enumerate(jobs):
+        path = root / f"{name}-{i}.pt"
+        try:
+            _write(fn, job, shared, path, None if cap is None else cap - count)
+        finally:
+            _release_memory()
+        paths.append(path)
+        if cap is not None:
+            count += len(_metadata(path)[0])
+            if count >= cap:
+                break
+    return _merge(paths, cap)
+
+
+run_jobs = run_parallel_chunks
+
+
+def _merge(paths, cap):
     rows = DiskRows()
-    for path in paths[:launched]:
+    for path in paths:
         if cap is not None and len(rows) >= cap:
             break
         index, errors = _metadata(path)

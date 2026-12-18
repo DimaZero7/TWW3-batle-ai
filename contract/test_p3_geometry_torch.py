@@ -2,11 +2,13 @@
 import math
 from types import SimpleNamespace
 
+import numpy as np
 import pytest
 
 torch = pytest.importorskip("torch")
 from bridge.companion import deploy as DEP
 from net.common import formation as FM
+from net.operative.nav import NavMap
 from net.tactic import net_v4 as T, raw as TR
 from sim import geometry, params
 
@@ -69,9 +71,53 @@ def test_single_unit_can_nudge_off_blocked_ground():
     x, z, *_ = strat._layout_points(zone, zone, laid)[unit["n"]]
     # Whole-formation shifts are multiples of 20m. Only the individual 10m nudge fits.
     nav = SimpleNamespace(has_terrain=True, height_at=lambda *_: 0.,
-                          is_blocked_pt=lambda px, pz, **kw: math.hypot(px - x - 10., pz - z) > 0.1)
+                          is_blocked_pt=lambda *args, **kw: False,
+                          obstacle_candidates=lambda *args, **kw: np.empty((0, 2)),
+                          formation_blocked=lambda px, pz, *dims: math.hypot(px - x - 10., pz - z) > 0.1)
     places = strat._layout_points(zone, zone, laid, nav_map=nav)
     assert places[unit["n"]][:2] == pytest.approx((x + 10., z))
+
+
+def test_formation_grid_edges_rotation_and_deployment_clearance():
+    mask = np.zeros((101, 101), dtype=np.uint8)
+    nav = NavMap((mask, -100., -100., 2.))
+    mask[53, 50] = 1  # [0,2] x [6,8], at the forward teleport edge
+    assert not nav.is_blocked_pt(0., 0., r_m=0., margin=0.)
+    assert nav.formation_blocked(0., 0., 0., 4., 12.)
+    assert not nav.formation_blocked(0., 0., 90., 4., 12.)
+    mask.fill(0)
+    mask[53, 53] = 1
+    assert nav.formation_blocked(0., 0., 45., 2., 18.)
+    assert not nav.formation_blocked(0., 0., -45., 2., 18.)
+
+    strat = DEP.StrategistS3.__new__(DEP.StrategistS3)
+    strat.P, strat.device = params.load(), "cpu"
+    zone = dict(x=0., z=0., front=180., depth=160., b=0.)
+    units = [dict(n=f"own_u_{i}", key="wh_main_emp_inf_swordsmen", side=1, ow=30.,
+                  x=0., z=0., b=0.) for i in range(2)]
+    places = {u["n"]: (31. * i, 0., 0., 30.) for i, u in enumerate(units)}
+    mask.fill(0)
+    mask[50, 44] = 1  # obstruct the left formation away from its centre
+    sent, errors = strat._checked_teleports(dict(units=units), places, zone, nav)
+    assert not errors
+    assert places["own_u_0"][:2] != (0., 0.)
+    for name, (x, z, b, w) in places.items():
+        assert (b, w) == (0., 30.)
+        depth = 2 * math.dist((x, z), sent[name])
+        assert not nav.formation_blocked(x, z, b, w, depth)
+    a, b = places.values()
+    assert abs(a[0] - b[0]) >= 30 + FM.BOX_GAP_M or abs(a[1] - b[1]) >= depth + FM.BOX_GAP_M
+    # An over-wide formation cannot be repaired by translation alone.
+    compact = places.copy()
+    strat._layout_points = lambda *args, **kwargs: compact.copy()
+    places["own_u_0"] = (*places["own_u_0"][:3], 300.)
+    sent, trigger = strat._validated_deploy(dict(units=units), places, zone, nav)
+    assert trigger > 0 and places == compact and sent.keys() == compact.keys()
+
+    mask.fill(1)
+    assert strat._checked_teleports(dict(units=units), places, zone, nav)[1] > 0
+    with pytest.raises(RuntimeError, match="Deployment rejected"):
+        strat._validated_deploy(dict(units=units), places, zone, nav)
 
 
 def test_candidate_occupancy_excludes_self_dead_and_enemies():
