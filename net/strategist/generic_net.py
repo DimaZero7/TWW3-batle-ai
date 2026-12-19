@@ -14,10 +14,15 @@ from net.common.vision_v2 import build_passport_ext
 from net.operative.nav import NavMap
 from net.strategist.realizer import BOX_GAP_M, GroupSpec, ParametricPlan, realize_plan
 from net.tactic import cfg as tactic_cfg
-from net.tactic.side import LORD_CARD
+from net.operative.army import roles
+from sim import geometry, scenario
+from sim.params import load
 
-MODES, GROUPS, PARAMS = 3, 4, 21
-SIGMA = .45
+MODES, GROUPS, ROLES = 3, 4, 5
+# Six Gaussian coordinates per group, all other decisions are categorical.
+GEOM = 6
+SIZES = (GEOM, ROLES, len(EFFECTS), len(PACES), GROUPS+1)
+SIGMA = .25
 
 
 @lru_cache(maxsize=64)
@@ -81,7 +86,11 @@ class GenericStrategistNet(nn.Module):
                                  nn.Conv2d(32, 32, 3, 2, 1), nn.SiLU(), nn.Flatten())
         self.shared = nn.Sequential(nn.Linear(384+288+10, 192), nn.LayerNorm(192), nn.SiLU())
         self.modes = nn.Linear(192, MODES)
-        self.params = nn.Linear(192, MODES*GROUPS*PARAMS)
+        self.heads = nn.ModuleDict({name: nn.Linear(192, MODES*GROUPS*n)
+                                    for name, n in zip(("geom", "assign", "effect", "pace", "sync"), SIZES)})
+        with torch.no_grad():
+            self.heads["effect"].bias.view(-1, 4)[:, -1] = -2.
+            self.heads["sync"].bias.view(-1, GROUPS+1)[:, 0] = 1.
 
     def forward(self, units, own, visible_enemy, grid, mission_features):
         h = self.army(units.masked_fill(~(own | visible_enemy).unsqueeze(-1), 0.))
@@ -95,7 +104,8 @@ class GenericStrategistNet(nn.Module):
                     maximum.masked_fill(~mask.any(1, keepdim=True), 0.), total)
 
         x = self.shared(torch.cat((*pool(own), *pool(visible_enemy), self.cnn(grid), mission_features), 1))
-        return self.modes(x), self.params(x).view(-1, MODES, GROUPS, PARAMS)
+        return self.modes(x), torch.cat([head(x).view(-1, MODES, GROUPS, n)
+                                         for head, n in zip(self.heads.values(), SIZES)], -1)
 
     @torch.no_grad()
     def propose(self, own, visible, zone, nav, context, params=None):
@@ -106,85 +116,149 @@ class GenericStrategistNet(nn.Module):
     deploy = propose
 
 
-def decode_plan(values, own, zone):
-    """Allocate each role by its learned group proportions, subject to physical capacity."""
+def roster_info(own, params=None):
+    """Match the realizer's simulator boxes, including engines and single entities."""
+    params = params or load()
     roster = sorted(own, key=lambda u: (u.key, u.start, u.width or 0., u.uid))
-    cards = build_passport_ext([u.key for u in roster])["card75"]
-    roles = torch.where(cards[:, LORD_CARD] > .5, 2, (cards[:, 28] > .5).long())
-    p = values.detach().cpu()
-    affinities = p[:, :3].softmax(0).numpy()
-    members = [[] for _ in range(GROUPS)]
+    cards = build_passport_ext([u.key for u in roster])["card75"].numpy()
+    role_ids = {"line": 0, "anti": 0, "shooter": 1, "art": 1, "sniper": 1, "fast": 2, "lord": 3}
+    ids = [4 if role_ids[r] == 1 and c[66] > .5 else role_ids[r]
+           for r, c in zip(roles(cards), cards)]
+    units = [dict(key=u.key, width=round(u.width or params.static(u.key)["width"], 2),
+                  x=0., z=0., b=0.) for u in roster]
+    st = scenario.build([{"sides": {1: {"units": units}, 2: {"units": [dict(units[0])]}}}], params)
+    front, depth = geometry.dims(st.u, params.sim["formation"]["spacing_m"])
+    boxes = {u.uid: (float(front[0, i]), float(depth[0, i])) for i, u in enumerate(roster)}
+    return roster, torch.tensor(ids), boxes
+
+
+def footprint(members, boxes):
+    # One rank at the realizer's uniform file pitch, no empty outer gap.
+    w, d = zip(*(boxes[i] for i in members))
+    return max(w)*len(w) + BOX_GAP_M*(len(w)-1), max(d)
+
+
+def geometry_values(raw):
+    u, v, angle, width, depth, time = raw.unbind(-1)
+    return torch.stack((u.sigmoid(), v.sigmoid(), angle.tanh(),
+                        .85+1.35*(width-1.6).sigmoid(), .85+1.35*(depth-1.6).sigmoid(),
+                        time.sigmoid()), -1)
+
+
+def draw_plan(values, info, zone, sample=False):
+    """Return a plan and its complete conditional action trace for replay on the GPU."""
+    roster, role, boxes = info
+    geom, assign, effect, pace, sync = values.detach().cpu().split(SIZES, -1)
+
+    def choose(scores):
+        if sample:
+            scores = scores - torch.empty_like(scores).exponential_().log()
+        return scores.argmax(-1)
+
     capacity = int(tactic_cfg()["max_group"])
-    for role in range(3):
-        assigned = np.zeros(GROUPS)
-        for i in (roles == role).nonzero(as_tuple=True)[0].tolist():
-            allowed = [g for g in range(GROUPS) if len(members[g]) < capacity]
-            gid = max(allowed, key=lambda g: affinities[g, role]/(1+assigned[g]))
-            members[gid].append(roster[i].uid)
-            assigned[gid] += 1
+    counts = torch.zeros(GROUPS, dtype=torch.long)
+    teams = [[] for _ in range(GROUPS)]
+    masks, choices = [], []
+    for unit, scores in zip(roster, assign.T[role]):
+        allowed = counts < capacity
+        if not allowed.any():
+            raise ValueError("Roster exceeds group capacity")
+        gid = int(choose(scores.masked_fill(~allowed, -torch.inf)))
+        counts[gid] += 1
+        teams[gid].append(unit.uid)
+        masks.append(allowed)
+        choices.append(gid)
+    active = counts > 0
+    links = nn.functional.pad(active[None] & ~torch.eye(GROUPS, dtype=torch.bool), (1, 0), value=True)
+    pointer = choose(sync.masked_fill(~links, -torch.inf))
+    effects, paces = choose(effect), choose(pace)
+    if sample:
+        geom = geom + SIGMA*torch.randn_like(geom)
     specs = []
-    for gid, ids in enumerate(members):
-        if not ids:
-            continue
-        row = p[gid]
-        u, v, width, depth, gap, lead = row[[3, 4, 6, 7, 8, 18]].sigmoid().tolist()
-        partners = [-1] + [g for g, team in enumerate(members) if team and g != gid]
-        specs.append(GroupSpec(
-            gid, (u, v), zone["b"]+90*float(row[5].tanh()), width*zone["front"], depth*zone["depth"],
-            EFFECTS[int(row[9:13].argmax())], tuple(ids), normalized=True,
-            sync_to=max(partners, key=lambda g: float(row[14+g])), t_effect=180*lead,
-            pace=PACES[int(row[19:21].argmax())], spacing=BOX_GAP_M+gap*20))
-    return ParametricPlan(tuple(specs))
+    for gid, (u, v, angle, width, depth, lead) in enumerate(geometry_values(geom).tolist()):
+        members = tuple(teams[gid])
+        if members:
+            w, d = footprint(members, boxes)
+            specs.append(GroupSpec(gid, (u, v), zone["b"]+45*angle, w*width, d*depth,
+                                   EFFECTS[effects[gid]], members, normalized=True,
+                                   sync_to=int(pointer[gid])-1, t_effect=180*lead, pace=PACES[paces[gid]]))
+    return ParametricPlan(tuple(specs)), dict(geom=geom, role=role, allowed=torch.stack(masks),
+                                             assign=torch.tensor(choices), active=active, links=links,
+                                             effect=effects, pace=paces, sync=pointer)
 
 
-def realize_modes(logits, means, own, zone, nav, params):
-    """Greedy feasible mode, same physical rejection and ordering in both runtimes."""
+def decode_plan(values, own, zone, params=None):
+    return draw_plan(values, roster_info(own, params), zone)[0]
+
+
+def stack_traces(traces, device):
+    return {key: nn.utils.rnn.pad_sequence([t[key] for t in traces], batch_first=True).to(device)
+            for key in traces[0]}
+
+
+def action_stats(output, reference, parent, modes, trace):
+    """Latent proposal log score and conditional KL at the visited decision prefixes."""
+    logits, heads = output
+    old_logits, old_heads = reference
+    row = torch.arange(len(parent), device=parent.device)
+
+    def categorical(x, y, choice, mask=None):
+        if mask is not None:
+            x, y = (v.masked_fill(~mask, -1e9) for v in (x, y))
+        p, q = x.log_softmax(-1), y.log_softmax(-1)
+        return p.gather(-1, choice[..., None]).squeeze(-1), (p.exp()*(p-q)).sum(-1)
+
+    score, kl = categorical(logits[parent], old_logits[parent], modes)
+    cur, old = [x[parent, modes].split(SIZES, -1) for x in (heads, old_heads)]
+    active = trace["active"]
+    score = score - .5*((cur[0]-trace["geom"])/SIGMA).square().sum(-1).mul(active).sum(-1)
+    kl = kl + .5*((cur[0]-old[0])/SIGMA).square().sum(-1).mul(active).sum(-1)
+    for i, key in enumerate(("assign", "effect", "pace", "sync"), 1):
+        a, b = cur[i], old[i]
+        mask, used = None, active
+        if key == "assign":
+            a, b = (x.transpose(1, 2)[row[:, None], trace["role"]] for x in (a, b))
+            mask = trace["allowed"]
+            used = mask.any(-1)
+        elif key == "sync":
+            mask = trace["links"]
+        lp, div = categorical(a, b, trace[key], mask)
+        score, kl = score+(lp*used).sum(-1), kl+(div*used).sum(-1)
+    return score, kl
+
+
+def realize_modes(logits, means, own, zone, nav, params, info=None):
+    info = info or roster_info(own, params)
     for mode in logits.argsort(descending=True).tolist():
+        proposal = draw_plan(means[mode], info, zone)[0]
         try:
-            return realize_plan(decode_plan(means[mode], own, zone), own, zone, nav, params=params), mode
+            return realize_plan(proposal, own, zone, nav, params=params), mode
         except ValueError:
             continue
-
-    # Preserve the preferred grouping and intent. Retry only physical packing,
-    # always through the same wire rounding, terrain, separation and LOS checks.
-    groups = decode_plan(means[int(logits.argmax())], own, zone).groups
+    groups = draw_plan(means[int(logits.argmax())], info, zone)[0].groups
     for cols in (2, len(groups), 1):
         rows = math.ceil(len(groups)/cols)
         for reverse in (False, True):
             layout = []
             for i, g in enumerate(reversed(groups) if reverse else groups):
                 anchor = ((i % cols+.5)/cols, (i//cols+.5)/rows)
-                layout.append(replace(g, anchor=anchor, theta=zone["b"], spacing=BOX_GAP_M,
-                                      width=zone["front"]/cols, depth=zone["depth"]/rows))
+                layout.append(replace(g, anchor=anchor, theta=zone["b"]))
             try:
                 return realize_plan(ParametricPlan(tuple(layout)), own, zone, nav, params=params), -1
             except ValueError:
                 continue
-
-    from net.cards import passport
-    from net.operative.army import roles
-
-    lines = [[], []]
-    for unit, role in zip(own, roles(passport.table([u.key for u in own]))):
-        ranged = (unit.role or role) in ("art", "sniper", "shooter")
-        lines[int(ranged)].append(unit.uid)
-    standard = ParametricPlan(tuple(
-        GroupSpec(i, (.5, .75 if i == 0 else .25), zone["b"], zone["front"],
-                  zone["depth"]/2, "PRESSURE" if i == 0 else "SUPPORT",
-                  tuple(ids), normalized=True)
-        for i, ids in enumerate(lines) if ids
-    ))
-    return realize_plan(standard, own, zone, nav, params=params), -2
+    raise ValueError("No feasible deployment in any mode or packing")
 
 
 def save_generic_strategist(path, model, meta):
-    torch.save(dict(kind="generic_strategist", net=model.state_dict(), meta=meta), path)
+    torch.save(dict(kind="generic_strategist", arch_version="v3", net=model.state_dict(),
+                    meta=dict(meta, arch_version="v3")), path)
 
 
 def load_generic_strategist(path, device="cpu"):
     data = torch.load(path, map_location=device, weights_only=True)
-    if data["kind"] != "generic_strategist":
-        raise ValueError("Expected generic strategist checkpoint")
+    if data["kind"] != "generic_strategist" or data.get("arch_version") != "v3":
+        raise ValueError("Expected generic strategist v3 checkpoint")
     model = GenericStrategistNet().to(device)
     model.load_state_dict(data["net"])
     model.meta = data["meta"]

@@ -151,12 +151,32 @@ class OperativeEncoderV2(nn.Module):
 REFORMS = ("NONE", "SPLIT", "TRANSFER", "SWAP")
 
 
+class AtomicKind(nn.Linear):
+    """Use a larger input scale while keeping checkpoint weights in original logit units."""
+    gain = 4.
+
+    def forward(self, summary):
+        # Four 3e-4 Adam steps on a unit-RMS, 128-wide input can otherwise
+        # move a pairwise margin by only about 0.31 against the 0.5 prior.
+        return super().forward(summary*self.gain)
+
+    def _save_to_state_dict(self, destination, prefix, keep_vars):
+        super()._save_to_state_dict(destination, prefix, keep_vars)
+        destination[prefix+"weight"] = destination[prefix+"weight"]*self.gain
+
+    def _load_from_state_dict(self, state_dict, prefix, *args, **kwargs):
+        key = prefix+"weight"
+        if key in state_dict:
+            state_dict[key] = state_dict[key]/self.gain
+        super()._load_from_state_dict(state_dict, prefix, *args, **kwargs)
+
+
 class Stage3Heads(nn.Module):
     """Factorized single transaction. Unit pointers address observation rows, never UIDs."""
 
     def __init__(self, width):
         super().__init__()
-        self.kind = nn.Linear(width, 4)
+        self.kind = AtomicKind(width, 4)
         self.groups = nn.Linear(width, 2)
         self.units = nn.Linear(width, 2)
         # Each coordination field has a zero-index residual (inherit the decoded order).
@@ -167,7 +187,7 @@ class Stage3Heads(nn.Module):
         for layer in (self.kind, self.groups, self.units, self.coord, self.trend[-1]):
             nn.init.zeros_(layer.weight)
             nn.init.zeros_(layer.bias)
-        nn.init.constant_(self.kind.bias[:1], 2.0)  # NONE prior, ~71% with all kinds legal
+        nn.init.constant_(self.kind.bias[:1], .5)  # NONE prior, ~35.5% with all kinds legal
 
     def forward(self, enc):
         summary = enc["summary"]
@@ -279,13 +299,19 @@ class OperativeNet2(nn.Module):
         with torch.random.fork_rng(devices=[]):
             self.stage3 = Stage3Heads(self.d_model)
 
+    def stage3_parameters(self):
+        return self.stage3.parameters()
+
+    def legacy_parameters(self):
+        return (p for name, p in self.named_parameters() if not name.startswith("stage3."))
+
     def _load_from_state_dict(self, state_dict, prefix, *args, **kwargs):
         key = prefix + "stage3."
         if not any(k.startswith(key) for k in state_dict):
             # Only a wholly absent extension denotes a legacy checkpoint.
             for name, value in self.stage3.state_dict().items():
                 state_dict[key+name] = value if name.startswith("trend.0.") else torch.zeros_like(value)
-            state_dict[key+"kind.bias"][0] = 2.0
+            state_dict[key+"kind.bias"][0] = .5
         super()._load_from_state_dict(state_dict, prefix, *args, **kwargs)
 
     @staticmethod

@@ -90,12 +90,13 @@ def test_generic_debut(tmp_path):
     actual = model(hidden[:, perm], mine[:, perm], enemy[:, perm], grid, meta)
     assert torch.equal(actual[0], logits) and torch.equal(actual[1], params)
     (logits.square().mean()+params.square().mean()).backward()
-    for module in (model.army, model.cnn, model.modes, model.params):
+    for module in (model.army, model.cnn, model.modes, model.heads):
         assert all(p.grad is not None and p.grad.norm() > 0 for p in module.parameters())
 
     path = tmp_path/"generic.pt"
     GN.save_generic_strategist(path, model, {"step": 3})
     seat = deploy.GenericStrategist(path)
+    assert seat.net.meta["arch_version"] == "v3"
     for name in ("ksl_plains_01", "brt_hills_01"):
         nav = load_nav_map(name)
         result, _ = model.deploy(own, visible, ZONE, nav, GN.mission("destroy", 1, nav))
@@ -107,6 +108,8 @@ def test_generic_debut(tmp_path):
         rows += [dict(key=visible[0].key, side=2, v=True), dict(key="hidden", side=2, v=False)]
         wire, _ = seat.decide(dict(units=rows, zones={"own": ZONE}, batch=name, map=name, attacker=1))
         assert wire.count("place ") == len(own)
+        expected_wire, _ = deploy._deployment_text({"batch": name}, result, {str(u.uid): u.uid for u in own})
+        assert wire == expected_wire
         groups = tuple(IntentState(**g) for g in seat.plans[name]["groups"])
         assert len(groups) == len(result.groups)
         for actual, expected in zip(groups, result.groups):
@@ -114,6 +117,81 @@ def test_generic_debut(tmp_path):
                 assert getattr(actual, field) == getattr(expected, field)
             assert actual.goal == pytest.approx(expected.goal, abs=1e-4)
             assert actual.t_effect == pytest.approx(expected.t_effect, abs=1e-4)
+
+
+def test_structured_geometry_and_masked_replay():
+    own = roster()
+    zone = dict(ZONE, front=960.)
+    info = GN.roster_info(own, parity.P)
+    assert GN.GEOM*GN.GROUPS == 24
+    values = torch.zeros(GN.GROUPS, sum(GN.SIZES))
+    spec, trace = GN.draw_plan(values, info, zone)
+    assert len(spec.groups) == 1
+    group = spec.groups[0]
+    assert group.width < 300 and group.sync_to == -1
+    assert GN.decode_plan(values, own[::-1], zone, parity.P) == spec
+    for scale in (-100., 100.):
+        values[:, :GN.GEOM] = scale
+        for g in GN.decode_plan(values, own, zone, parity.P).groups:
+            w, d = GN.footprint(g.members, info[2])
+            assert .84999 <= g.width/w <= 2.20001 and .84999 <= g.depth/d <= 2.20001
+            assert abs(g.theta-zone["b"]) <= 45 and 0 <= g.t_effect <= 180
+            assert all(0 <= x <= 1 for x in g.anchor)
+    nav = NavMap()
+    model = GN.GenericStrategistNet()
+    inputs = GN.batch_inputs([GN.observation(own, [], zone, nav, GN.mission("hold", 1, nav))], "cpu")
+    output = model(*inputs)
+    _, sample = GN.draw_plan(output[1][0, 0], info, zone, sample=True)
+    ids = torch.zeros(2, dtype=torch.long)
+    score, kl = GN.action_stats(output, tuple(x.detach() for x in output), ids, ids,
+                                GN.stack_traces([trace, sample], "cpu"))
+    torch.testing.assert_close(kl, torch.zeros_like(kl))
+    assert torch.isfinite(score).all()
+    score.sum().backward()
+    assert model.heads["geom"].weight.grad.norm() > 0
+
+
+def test_rejected_parent_excluded_from_action_stats():
+    from net.strategist import train_generic_strat as shared
+
+    distinct_plans = torch.tensor([False, True])
+    modes = torch.tensor([0, -1, 1, 1])
+    u = torch.tensor([[0., 1.], [1., 0.]])
+    mask = shared.informative(u, distinct_plans, SimpleNamespace(min_u_spread=.05), 0)
+    logits = torch.zeros(2, GN.MODES, requires_grad=True)
+    heads = torch.zeros(2, GN.MODES, GN.GROUPS, sum(GN.SIZES), requires_grad=True)
+    info = GN.roster_info(roster(), parity.P)
+    traces = [GN.draw_plan(heads[1, 1], info, ZONE, sample=True)[1] for _ in range(4)]
+    actions = shared.informative_actions(mask, 2, modes, GN.stack_traces(traces, "cpu"))
+    ref = logits.detach(), heads.detach()
+    lp0, _ = GN.action_stats(ref, ref, *actions)
+    lp, kl = GN.action_stats((logits, heads), ref, *actions)
+    loss = shared.preference((lp-lp0).view_as(u[mask]), u[mask], torch.tensor([True]))
+    (loss + .1*kl.mean()).backward()
+    assert torch.isfinite(heads.grad).all() and torch.isfinite(logits.grad).all()
+    assert not heads.grad[0].any() and not logits.grad[0].any()
+    assert heads.grad[1, 1].norm() > 0
+
+
+def test_bc_group_matching_and_loss_drop():
+    from net.strategist import warmstart_generic_strat as bc
+
+    nav = NavMap()
+    own = roster()[:4]+[DeployUnit(9, parity.EMP[4], (120., -220.), 25.)]
+    scene = (own, [], ZONE, nav, GN.mission("destroy", 1, nav))
+    inputs = GN.batch_inputs([GN.observation(*scene)], "cpu")
+    labels = bc.targets([bc.teacher(scene, parity.P)], "cpu")
+    model = GN.GenericStrategistNet()
+    opt = torch.optim.AdamW(model.parameters(), lr=1e-4)
+    logits, heads = model(*inputs)
+    before = bc.bc_loss((logits, heads), *labels)
+    perm = torch.tensor([2, 0, 3, 1])
+    other = heads[:, :, perm].clone()
+    other[..., -GN.GROUPS:] = other[..., -GN.GROUPS:][..., perm]
+    torch.testing.assert_close(before, bc.bc_loss((logits, other), *labels))
+    before.backward()
+    opt.step()
+    assert bc.bc_loss(model(*inputs), *labels) < before
 
 
 def intents():
@@ -145,7 +223,7 @@ def test_legacy_and_atomic_replay(tmp_path):
     torch.save(dict(net=legacy, kind=ckpt.KIND_V2), path)
     upgraded = ckpt.restore(path)[0].eval()
     for model in (op, upgraded):
-        assert model.stage3.kind.bias.tolist() == [2., 0., 0., 0.]
+        assert model.stage3.kind.bias.tolist() == [.5, 0., 0., 0.]
     after, _ = upgraded(inp, ctx, stage3_intent=False, **kwargs)
     assert len(original["kl_steps"]) == len(after["kl_steps"]) > 0
     for (_, logits, _), (_, restored, _) in zip(original["kl_steps"], after["kl_steps"]):
@@ -214,6 +292,84 @@ def test_crn_bank_replays_exactly():
     assert fork.parcel_errors == fork.contract_errors == 0
 
 
+@pytest.mark.parametrize("winner", [0, 1, 2, 3])
+def test_four_epoch_terminal_reform_unlock(winner):
+    import copy
+    from net.operative import train_operative_s3 as trainer
+
+    op = net_v2.OperativeNet2().eval()
+    legacy, extra = set(op.legacy_parameters()), set(op.stage3_parameters())
+    assert not legacy & extra and legacy | extra == set(op.parameters())
+    assert extra == set(op.stage3.parameters())
+    args = SimpleNamespace(K=6, train_t4_adapter=False, lr=3e-5, s3_lr_mult=10., kl_cap=.015,
+                           s3_kl_cap=.15, replay_epochs=4)
+    opt = trainer.optimizer(op, None, args)
+    assert [g["lr"] for g in opt.param_groups] == pytest.approx([3e-5, 3e-4])
+    for p in legacy:
+        p.requires_grad_(False)
+    ref = copy.deepcopy(op).requires_grad_(False)
+    with torch.no_grad():
+        st = scenario.build([parity.skirmish(generals=True)], parity.P)
+        root = rollout(op, TacticNet4().eval(), st, intents())
+        root.ensure_initial_deployment(root.seer.peek(st), root.last_done_eff)
+        fork = root.gather([0]*args.K)
+        fork.groups.age[fork.groups.on] = 15
+        raw = fork.seer.peek(fork.st)
+        fork.push_history_once(raw)
+        inp = fork._build_op_input(raw, 15)
+        ctx = net.ctx_of(inp, raw, fork.axes, fork.groups)
+        order = HR.cyclic_g_order(0, fork.G, fork.groups.on)
+        out = trainer.proposals(fork, inp, ctx, order, args.K, int(winner == 2))
+        u = torch.zeros(1, args.K)
+        u[0, out["stage3"]["atomic"].tolist().index(winner)] = 1.
+        bank = dict(inputs=inp, ctx=ctx, order=order, act=out["act"], stage3=out["stage3"],
+                    behavior_lp=out["lp"], utility=u, mask=torch.tensor([True]), destroy=root.destroy,
+                    trend=torch.zeros(1, 6), records=[])
+
+    @torch.no_grad()
+    def greedy():
+        result, _ = op(inp, ctx, greedy=True, stage3_intent=True, max_changes=4, g_order=order)
+        return result["stage3"]["atomic"].tolist()
+
+    assert greedy() == [0]*args.K
+    rt = SimpleNamespace(op=op, tac=None, args=args)
+    assert trainer.replay_epochs(rt, opt, ref, [bank]) == 4
+    assert greedy() == [winner]*args.K
+    assert all(torch.equal(a, b) for a, b in zip(op.legacy_parameters(), ref.legacy_parameters()))
+    state = op.state_dict()
+    summary = torch.randn(3, 128)
+    expected = torch.nn.functional.linear(summary, state["stage3.kind.weight"], state["stage3.kind.bias"])
+    torch.testing.assert_close(op.stage3.kind(summary), expected)
+    ref.load_state_dict(state)
+    torch.testing.assert_close(ref.stage3.kind(summary), expected)
+
+
+def test_dual_kl_gate_and_validation_schedule():
+    from net.strategist import train_generic_strat as shared
+
+    old, new = (torch.nn.Parameter(torch.zeros(())) for _ in range(2))
+    opt = torch.optim.AdamW([dict(params=[old], lr=.2), dict(params=[new], lr=.3)])
+
+    def objective():
+        return -old-new, 0., torch.stack((old.square(), new.square()))
+
+    assert shared.gated_step(opt, objective, (.015, .15), kl_weight=0.)
+    assert old.item() == pytest.approx(.1) and new.item() == pytest.approx(.3)
+    args = shared.parser().parse_args(["--device", "cpu", "--op-ckpt", "op", "--tac-ckpt", "tac",
+                                       "--out-dir", "unused", "--iters", "5"])
+    assert (args.n_train, args.batch_size*args.K, args.replay_epochs, args.val_every) == (96, 48, 4, 2)
+    steps, checks = [], []
+
+    def update(i):
+        steps.append(i)
+        return 4 if i != 5 else 0
+
+    rt = SimpleNamespace(args=args, flags=dict(disable_assault_fill=False),
+                         validate=lambda: checks.append(len(steps)) or 1.)
+    shared.train(rt, update, lambda *args: None)
+    assert checks == [0, 2, 4, 5]
+
+
 def test_parent_filter_and_policy_gate():
     from net.operative import train_operative_s3 as trainer
 
@@ -256,6 +412,18 @@ def test_adapter_replay_self_kl(adapter_tick):
         active += int(valid.sum())
         assert replay._compute_tactic4_kl(out, record["old_logits"], valid).item() < 1e-6
     assert active > 0
+
+
+def test_adapter_filters_overrides_and_tied_parents(adapter_tick):
+    trainer, tac, records = adapter_tick
+    record = next(r for r in records if not r["exec_override_mask"].all())
+    selected = list(trainer.winning_records([record], torch.tensor([[1., 0.]]), torch.tensor([True])))
+    assert selected
+    loss, kl = trainer.adapter_objective(tac, selected, torch.tensor([[1., 0.]]))
+    assert torch.isfinite(loss) and kl < 1e-6
+    assert not list(trainer.winning_records([record], torch.ones(1, 2), torch.tensor([True])))
+    record["exec_override_mask"].fill_(True)
+    assert not list(trainer.winning_records([record], torch.tensor([[1., 0.]]), torch.tensor([True])))
 
 
 def test_adapter_sync_time_counterfactual(adapter_tick):

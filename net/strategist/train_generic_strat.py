@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import argparse
 import copy
+import inspect
 import json
 import math
 import random
@@ -29,7 +30,7 @@ def parser():
     p.add_argument("--fail-on-dead-early-forks", action="store_true", default=True)
     p.add_argument("--allow-dead-early-forks", dest="fail_on_dead_early_forks", action="store_false")
     p.add_argument("--iters", type=int, default=12)
-    p.add_argument("--batch-size", type=int, default=4)
+    p.add_argument("--batch-size", type=int, default=8)
     p.add_argument("--K", type=int, default=6)
     p.add_argument("--op-ckpt", required=True)
     p.add_argument("--tac-ckpt", required=True)
@@ -37,11 +38,12 @@ def parser():
     p.add_argument("--seed", type=int, default=20261218)
     p.add_argument("--no-compile", action="store_true")
     p.add_argument("--ood-pool", type=Path)
-    p.add_argument("--n-train", type=int, default=80)
+    p.add_argument("--n-train", type=int, default=96)
     p.add_argument("--n-val", type=int, default=8)
     p.add_argument("--lr", type=float, default=3e-5)
     p.add_argument("--kl-cap", type=float, default=.015)
-    p.add_argument("--inner-steps", type=int, default=3)
+    p.add_argument("--replay-epochs", "--inner-steps", type=int, default=4)
+    p.add_argument("--val-every", type=int, default=2)
     p.add_argument("--init-strat-ckpt", type=Path, default=None)
     return p
 
@@ -90,7 +92,8 @@ def pools(args):
                 continue
             used.add(fid)
             # Mission is exogenous. Never feed an assessed template or its opponent-dependent task.
-            entry["plan"] = {"task": "destroy" if attacker == 1 else "hold"}
+            inverted = pair % 5 == 1
+            entry["plan"] = {"task": "destroy" if (attacker == 1) != inverted else "hold"}
             target.append(entry)
         if len(target) != count:
             raise RuntimeError(f"Could not fill {split} split")
@@ -114,9 +117,30 @@ def train_batches(pool, size, rng):
         yield from chunks
 
 
+def campaign_tracker(roll):
+    tracker = v2.RV.CampaignTracker
+    options = ({"disable_stall_termination": True}
+               if "disable_stall_termination" in inspect.signature(tracker).parameters else {})
+    return tracker(roll, **options)
+
+
+def observable_scene(entry, nav, limit=600):
+    if nav is None:
+        raise ValueError("Missing training terrain")
+    zone = spr.SGEN.load_map_zones(entry["map"])[int(entry["swap_z"])]
+    sides = entry["army"]["sides"]
+    units = sorted(sides[1]["units"], key=lambda u: not u.get("general"))
+    own = [DeployUnit(i, u["key"], (u["x"], u["z"]), u.get("width")) for i, u in enumerate(units)]
+    enemy = [DeployUnit(i, u["key"], (0., 0.)) for i, u in enumerate(sides[2]["units"])
+             if u.get("vis", u.get("v", False))]
+    ctx = GN.mission(entry["plan"]["task"], entry["attacker"], nav, limit)
+    return own, enemy, zone, nav, ctx
+
+
 class Runtime:
     def __init__(self, args):
-        if min(args.n_train, args.n_val, args.batch_size, args.K) < 2 or min(args.iters, args.max_sec) < 1:
+        if (min(args.n_train, args.n_val, args.batch_size, args.K) < 2
+                or min(args.iters, args.max_sec, args.replay_epochs, args.val_every) < 1):
             raise ValueError("Need positive training duration, at least two branches and both tasks")
         if any(n % 2 for n in (args.n_train, args.n_val, args.batch_size)):
             raise ValueError("Use even split and batch sizes for paired destroy/hold training")
@@ -145,7 +169,8 @@ class Runtime:
                           wave1_retreat_safe=bundle["ck"].get("wave1_retreat_safe", wave))
         train, val = pools(args)
         self.train = train_batches(train, args.batch_size, self.rng)
-        self.val = v2._crn_val_jobs(args, val)
+        chunk_size = min(len(val), args.batch_size * args.K)
+        self.val = v2._crn_val_jobs(argparse.Namespace(seed=args.seed, batch_size=chunk_size), val)
         for name in spr.SPR_TRAIN_MAPS:
             v2.DU.map_id(name)
         self.step = v2.PR.stepper(args.device, args.no_compile, args.batch_size*args.K)
@@ -159,17 +184,8 @@ class Runtime:
         if val_bid is None:
             self.bid += 3*len(entries)
         rows, scenes = [], []
-        zones = spr.SGEN.load_map_zones(spec["map_name"])
         for entry, nav in zip(entries, spec["nav_list"], strict=True):
-            if nav is None:
-                raise ValueError("Missing training terrain")
-            zone = zones[int(entry["swap_z"])]
-            sides = entry["army"]["sides"]
-            units = sorted(sides[1]["units"], key=lambda u: not u.get("general"))
-            own = [DeployUnit(i, u["key"], (u["x"], u["z"]), u.get("width")) for i, u in enumerate(units)]
-            enemy = [DeployUnit(i, u["key"], (0., 0.)) for i, u in enumerate(sides[2]["units"])
-                     if u.get("vis", u.get("v", True))]
-            ctx = GN.mission(entry["plan"]["task"], entry["attacker"], nav, args.max_sec)
+            own, enemy, zone, nav, ctx = observable_scene(entry, nav, args.max_sec)
             rows.append(GN.observation(own, enemy, zone, nav, ctx))
             scenes.append((own, zone, nav, self.P))
         inputs = GN.batch_inputs(rows, args.device)
@@ -177,31 +193,35 @@ class Runtime:
         plans, modes, samples, indices, slots = [], [], [], [], []
         distinct, rejected, fallback = [], 0, 0
         for i, scene in enumerate(scenes):
-            greedy, mode = GN.realize_modes(logits[i], means[i], *scene)
-            fallback += int(mode < 0)
+            info = GN.roster_info(scene[0], self.P)
+            greedy, best = GN.realize_modes(logits[i], means[i], *scene, info=info)
+            fallback += int(best < 0)
+            seen = set()
             for j in range(k):
-                if not j and (mode >= 0 or k == 1):
-                    plan, sample = greedy, means[i, max(mode, 0)]
+                if not j and (best >= 0 or k == 1):
+                    plan, mode = greedy, best
+                    sample = GN.draw_plan(means[i, max(best, 0)], info, scene[1])[1]
                 else:
                     for _ in range(20):
                         mode = int(torch.distributions.Categorical(logits=logits[i]).sample())
-                        sample = means[i, mode]+GN.SIGMA*torch.randn_like(means[i, mode])
+                        proposal, sample = GN.draw_plan(means[i, mode], info, scene[1], sample=True)
                         try:
-                            plan = GN.realize_plan(GN.decode_plan(sample, *scene[:2]), *scene[:3], params=self.P)
-                            break
+                            plan = GN.realize_plan(proposal, *scene[:3], params=self.P)
                         except ValueError:
                             rejected += 1
+                            continue
+                        if (plan.places, plan.groups) not in seen:
+                            break
                     else:
-                        # Keep rectangular CRN batches. Never score a padded parent.
-                        plan, mode, sample = greedy, -1, means[i, 0]
+                        # Keep a rectangular simulator batch, drop this parent from policy updates.
+                        plan, mode = greedy, -1
+                seen.add((plan.places, plan.groups))
                 plans.append(plan)
                 slots.append({u.uid: u.uid for u in scene[0]})
                 modes.append(mode)
                 samples.append(sample)
                 indices.append(i)
-            distinct.append(min(modes[-k:]) >= 0 and
-                            any((p.places, p.groups) != (plans[-k].places, plans[-k].groups)
-                                for p in plans[-k:]))
+            distinct.append(min(modes[-k:]) >= 0 and len(seen) == k)
         if rejected or fallback:
             print(f"infeasible_proposals={rejected} fallback_layouts={fallback}", flush=True)
         if k > 1:
@@ -215,12 +235,12 @@ class Runtime:
                                    rel_backbone=self.bb, rel_mix=1., check_parcels=True,
                                    wave1_retreat_safe=self.flags["wave1_retreat_safe"])
         roll.distinct_plans = torch.tensor(distinct, device=args.device)
-        return roll, inputs, torch.tensor(modes, device=args.device), torch.stack(samples).to(args.device)
+        return roll, inputs, torch.tensor(modes, device=args.device), GN.stack_traces(samples, args.device)
 
     @torch.no_grad()
     def advance(self, roll, tracker, end, *, terminal=True, observe=None):
         while roll.sec < end and not bool(tracker.frozen.all()):
-            roll.step_second(self.step)
+            roll.step_second(self.step, stall_s=0)
             tracker.update(roll, timeout_on_horizon=terminal and roll.sec == end)
             if observe:
                 observe(roll, tracker)
@@ -236,7 +256,7 @@ class Runtime:
         scores, tasks = [], []
         for entries, bid, _ in self.val:
             roll = self.start(entries, val_bid=bid)[0]
-            scores.append(self.advance(roll, v2.RV.CampaignTracker(roll), self.args.max_sec))
+            scores.append(self.advance(roll, campaign_tracker(roll), self.args.max_sec))
             tasks.append(roll.destroy)
         u, destroy = torch.cat(scores), torch.cat(tasks)
         return v2._val_macro(float(u.mean()), float(u[~destroy].mean()), float(u[destroy].mean()))
@@ -252,6 +272,12 @@ def informative(utility, distinct, args, sec):
     return mask
 
 
+def informative_actions(mask, k, modes, samples):
+    keep = mask.repeat_interleave(k)
+    parent = mask.nonzero(as_tuple=True)[0].repeat_interleave(k)
+    return parent, modes[keep], {key: value[keep] for key, value in samples.items()}
+
+
 def preference(delta, utility, destroy):
     p = ((utility-utility.mean(-1, keepdim=True))/.25).softmax(-1)
     per_scene = -(p*(5*delta).log_softmax(-1)).sum(-1)
@@ -259,7 +285,7 @@ def preference(delta, utility, destroy):
 
 
 def gated_step(opt, objective, cap, kl_weight: float = 1.5):
-    params = [p for group in opt.param_groups for p in group["params"]]
+    params = [p for group in opt.param_groups for p in group["params"] if p.requires_grad]
     opt.zero_grad(set_to_none=True)
     policy, auxiliary, kl = objective()
     # Gate on the preference gradient alone. Auxiliary and KL gradients
@@ -268,7 +294,9 @@ def gated_step(opt, objective, cap, kl_weight: float = 1.5):
     signal = torch.stack([p.grad.detach().abs().amax() for p in params if p.grad is not None])
     if not bool(signal.amax() > 0) or not any(group["lr"] for group in opt.param_groups):
         return False
-    (auxiliary+kl_weight*kl).backward()
+    penalty = auxiliary + kl_weight*kl.sum()
+    if penalty.requires_grad:
+        penalty.backward()
     loss = policy.detach()+auxiliary
     norm = torch.nn.utils.clip_grad_norm_(params, 1., error_if_nonfinite=True)
     if not float(norm):
@@ -277,42 +305,55 @@ def gated_step(opt, objective, cap, kl_weight: float = 1.5):
     state = copy.deepcopy(opt.state_dict())
     opt.step()
     with torch.no_grad():
-        _, _, post = objective()
-        accepted = v2._within_or_recover(float(kl.detach()), float(post), cap)
+        limits = torch.as_tensor(cap, device=kl.device)
+        # Backtrack the proposed Adam step within this epoch. A legacy KL
+        # rejection should not reduce the learning rate of the new heads.
+        previous = dict(zip(params, saved))
+        for trial in range(5):
+            _, _, post = objective()
+            accepted = bool((post <= limits).all())
+            if accepted or trial == 4:
+                break
+            for group, over in zip(opt.param_groups, (post > limits).reshape(-1).tolist(), strict=True):
+                if over:
+                    for p in group["params"]:
+                        if p.requires_grad:
+                            p.lerp_(previous[p], .5)
         if not accepted:
             for param, old in zip(params, saved):
                 param.copy_(old)
             opt.load_state_dict(state)
-            for group in opt.param_groups:
-                group["lr"] *= .5
-    print(f"loss={float(loss.detach()):.5f} kl={float(post):.6f} accepted={accepted}", flush=True)
+    print(f"loss={float(loss.detach()):.5f} kl={post.tolist()} accepted={accepted}", flush=True)
     return accepted
 
 
-def train(runtime, update, save, baseline=False):
+def train(runtime, update, save):
     args = runtime.args
     best, empty, updates = -float("inf"), 0, 0
     original = v2.OR.DISABLE_ASSAULT_FILL
     try:
         v2.OR.DISABLE_ASSAULT_FILL = runtime.flags["disable_assault_fill"]
-        if baseline:
-            print(f"iteration=0 updates=0 val_macro={runtime.validate():.6f}", flush=True)
+        best = runtime.validate()
+        print(f"iteration=0 updates=0 val_macro={best:.6f}", flush=True)
+        save("best", dict(iteration=0, updates=0, val_macro=best))
         for iteration in range(1, args.iters+1):
-            policy_updated = update(iteration)
-            print(f"iteration={iteration} policy_updated={policy_updated}", flush=True)
-            updates += int(policy_updated)
-            empty = 0 if policy_updated else empty+1
+            accepted = update(iteration)
+            print(f"iteration={iteration} accepted_steps={accepted}", flush=True)
+            updates += int(accepted)
+            empty = 0 if accepted else empty+1
+            row = dict(iteration=iteration, updates=updates)
+            if iteration % args.val_every == 0 or iteration == args.iters:
+                macro = runtime.validate()
+                print(f"iteration={iteration} updates={updates} val_macro={macro:.6f}", flush=True)
+                row["val_macro"] = macro
+                if macro > best:
+                    best = macro
+                    save("best", row)
+            save("last", row)
+            if torch.device(args.device).type == "cuda":
+                torch.cuda.empty_cache()
             if empty >= 3:
                 raise RuntimeError("EARLY_STOP: three consecutive zero-update iterations")
-            if not policy_updated:
-                continue
-            macro = runtime.validate()
-            print(f"iteration={iteration} updates={updates} val_macro={macro:.6f}", flush=True)
-            row = dict(iteration=iteration, updates=updates, val_macro=macro)
-            save("last", row)
-            if macro > best:
-                best = macro
-                save("best", row)
         if not updates:
             raise RuntimeError("No accepted training updates")
     finally:
@@ -326,37 +367,35 @@ def main(argv=None):
                 if args.init_strat_ckpt else GN.GenericStrategistNet().to(args.device))
     opt = torch.optim.AdamW(rt.strat.parameters(), lr=args.lr)
 
+    anchor = copy.deepcopy(rt.strat).eval().requires_grad_(False) if args.init_strat_ckpt else None
+
     def update(iteration):
-        ref = copy.deepcopy(rt.strat).eval().requires_grad_(False)
         roll, inputs, modes, samples = rt.start(next(rt.train), args.K)
-        u = rt.advance(roll, v2.RV.CampaignTracker(roll), args.max_sec).view(-1, args.K)
+        u = rt.advance(roll, campaign_tracker(roll), args.max_sec).view(-1, args.K)
         mask = informative(u, roll.distinct_plans, args, 0)
         if not bool(mask.any()):
-            return False
-        parent = torch.arange(len(u), device=args.device).repeat_interleave(args.K)
-        logits0, mu0 = ref(*inputs)
-
-        def logp(logits, mu):
-            error = (samples-mu[parent, modes])/GN.SIGMA
-            return logits.log_softmax(-1)[parent, modes] - .5*error.square().sum((1, 2))
+            return 0
+        destroy = roll.destroy[::args.K][mask]
+        del roll
+        parent, modes, samples = informative_actions(mask, args.K, modes, samples)
+        u = u[mask]
+        with torch.no_grad():
+            behavior = rt.strat(*inputs)
+            ref = anchor(*inputs) if anchor is not None else behavior
+            lp0, _ = GN.action_stats(behavior, ref, parent, modes, samples)
 
         def objective():
-            logits, mu = rt.strat(*inputs)
-            ratio = logp(logits, mu)-logp(logits0, mu0)
-            loss = preference(ratio.view_as(u)[mask], u[mask], roll.destroy[::args.K][mask])
-            gaussian = .5*((mu-mu0)/GN.SIGMA).square().sum((2, 3))
-            kl = (logits.softmax(-1)*(logits.log_softmax(-1)-logits0.log_softmax(-1)+gaussian)).sum(-1)
-            return loss, 0., kl[mask].mean()
+            lp, kl = GN.action_stats(rt.strat(*inputs), ref, parent, modes, samples)
+            loss = preference((lp-lp0).view_as(u), u, destroy)
+            return loss, 0., kl.mean()
 
-        for step in range(args.inner_steps):
-            if not gated_step(opt, objective, args.kl_cap, kl_weight=0.1):
-                return step > 0
-        return args.inner_steps > 0
+        return sum(gated_step(opt, objective, args.kl_cap, kl_weight=.1)
+                   for _ in range(args.replay_epochs))
 
     def save(name, meta):
         GN.save_generic_strategist(args.out_dir/(name+".pt"), rt.strat, meta)
 
-    train(rt, update, save, baseline=True)
+    train(rt, update, save)
 
 
 if __name__ == "__main__":

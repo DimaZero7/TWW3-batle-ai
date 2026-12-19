@@ -1,9 +1,10 @@
-"""One-pass Stage 3 O2 distillation from matched terminal continuations."""
+"""Buffered Stage 3 O2 distillation from matched terminal continuations."""
 from __future__ import annotations
 
 import copy
 import os
 import sys
+from collections import deque
 from pathlib import Path
 from unittest.mock import patch
 
@@ -88,7 +89,8 @@ class Trends:
 
 
 def capture_adapter_tick(rt, roll, tracker, end):
-    """Keep only one real T4 tick per branch, using the existing V4 replay format."""
+    """Record one real T4 tick, using the existing V4 replay format."""
+    live = ~tracker.frozen
     meta, records = [], []
     original = rt.tac.act
 
@@ -106,14 +108,16 @@ def capture_adapter_tick(rt, roll, tracker, end):
 
     def hook(*args, **kwargs):
         before = len(records)
+        kwargs["return_aux"] = True
         out = record_forward(*args, **kwargs)
         if len(records) > before:
             # Side logits depend on the sampled pointer even when execution hides it.
+            records[-1]["actor_valid"] = out["actor_valid_mask"].detach().clone()
             records[-1]["act"]["target"] = out["tgt_pick"].detach().clone()
         return out
 
     with patch.object(rt.tac, "act", capture), patch.object(rt.tac, "forward", hook):
-        roll.step_second(rt.step)
+        roll.step_second(rt.step, stall_s=0)
     tracker.update(roll, timeout_on_horizon=roll.sec == end)
     for rec in records:
         bi, rows, old = rec.pop("meta")
@@ -133,7 +137,7 @@ def capture_adapter_tick(rt, roll, tracker, end):
             target = candidates.gather(1, act["target"].clamp_min(0))
             side_ok = tac.approach[rows].gather(1, slots) == act["side"]
             ok = torch.where(choice == v2.TV4.ACT_ATTACK, ~moved & attacking & (actual == target) & side_ok, ok)
-        rec["exec_override_mask"] = ~ok
+        rec["exec_override_mask"] = ~(ok & live[bi, None] & rec.pop("actor_valid"))
     return records
 
 
@@ -146,6 +150,23 @@ def counterfactual_delta(model, record):
     other = dict(record, inp=dict(record["inp"], intent_vec=vec))
     a, b = (v2.TV4_TR._reference_logits(model, r) for r in (record, other))
     return max(float((a[k]-b[k]).abs().max()) for k in a if a[k].numel())
+
+
+def winning_records(records, utility, mask):
+    """Retain only executing rows of unique winners. Each T4 input has a leading group axis."""
+    top = utility == utility.amax(1, keepdim=True)
+    winners = top & (mask & (top.sum(1) == 1))[:, None]
+    for record in records:
+        keep = winners.flatten()[record["bi"]] & ~record["exec_override_mask"].all(-1)
+        if not bool(keep.any()):
+            continue
+
+        def subset(x):
+            if isinstance(x, dict):
+                return {k: subset(v) for k, v in x.items()}
+            return x[keep] if torch.is_tensor(x) else x
+
+        yield subset(record)
 
 
 def adapter_objective(model, records, utility, informative=None, min_u_spread=.05):
@@ -180,7 +201,7 @@ def collect(rt, sec, iteration=0):
     if args.smoke and args.branch_max_sec is not None:
         end = min(end, sec+args.branch_max_sec)
     root = rt.start(next(rt.train))[0]
-    tracker = v2.RV.CampaignTracker(root)
+    tracker = shared.campaign_tracker(root)
     rt.advance(root, tracker, sec, terminal=False)
     live = (~tracker.frozen).nonzero(as_tuple=True)[0].tolist()
     tasks = root.destroy[live]
@@ -206,14 +227,24 @@ def collect(rt, sec, iteration=0):
                              for i in range(0, len(states), args.K)], device=roll.destroy.device)
     roll.skip_op_once = True
     trends = Trends(roll)
-    records = capture_adapter_tick(rt, roll, trk, end)
+    records = []
+    if args.train_t4_adapter:
+        for tick in range(6):
+            if roll.sec >= end or bool(trk.frozen.all()):
+                break
+            records.extend(capture_adapter_tick(rt, roll, trk, end))
+            trends(roll, trk)
+            if tick < 5 and roll.sec < end:
+                rt.advance(roll, trk, min(end, roll.sec+roll.tac_every-1),
+                           terminal=roll.sec+roll.tac_every-1 >= end, observe=trends)
     u = rt.advance(roll, trk, end, observe=trends).view(-1, args.K)
     print(f"fork={sec} parents={len(live)} spread={float((u.amax(1)-u.amin(1)).mean()):.4f}", flush=True)
     mask = shared.informative(u, distinct, args, sec)
     if not bool(mask.any()):
         return None
     return dict(mask=mask, inputs=inputs, ctx=ctx, order=order, act=out["act"], stage3=out["stage3"],
-                utility=u, destroy=roll.destroy[::args.K], trend=trends.targets(roll, trk)[::args.K], records=records)
+                utility=u, destroy=roll.destroy[::args.K], trend=trends.targets(roll, trk)[::args.K],
+                behavior_lp=out["lp"].detach(), records=list(winning_records(records, u, mask)))
 
 
 def replay(model, bank):
@@ -252,18 +283,120 @@ class OperativeRuntime(shared.Runtime):
             return macro
         finally:
             self.val_counts = None
-            if torch.device(self.args.device).type == "cuda":
-                torch.cuda.empty_cache()
+
+
+def optimizer(op, tac, args):
+    extra = list(op.stage3_parameters())
+    if args.train_t4_adapter:
+        extra.extend(tac.intent_adapter.requires_grad_(True).parameters())
+    return torch.optim.AdamW([dict(params=list(op.legacy_parameters()), lr=args.lr),
+                              dict(params=extra, lr=args.lr*args.s3_lr_mult)])
+
+
+def bank_policy(out, bank):
+    """Listwise terminal preferences with a clipped, length-normalized drift surrogate.
+
+    Proposals force some branches, so this ratio measures policy drift on the
+    replayed actions, not the density of the proposal generator.
+    """
+    u, mask = bank["utility"], bank["mask"]
+    delta = ((out["lp"]-bank["behavior_lp"])/out["n_choices"].clamp_min(1)).view_as(u)[mask]
+    u = u[mask]
+    advantage = u-u.mean(1, keepdim=True)
+    ratio = delta.clamp(-10, 10).exp()
+    clipped = torch.minimum(ratio*advantage, ratio.clamp(.80, 1.28)*advantage)
+    loss = shared.preference(delta, u, bank["destroy"][mask]) - clipped.mean()
+    # Do not let a single transaction vote disappear among dozens of coordinate choices.
+    # Give a direct kind label only to a unique terminal winner.
+    atomic = next(x for name, x, _ in out["kl_steps"] if name == "atomic")
+    kinds = bank["stage3"]["atomic"].view_as(bank["utility"])[mask]
+    winner = kinds.gather(1, u.argmax(1, keepdim=True)).squeeze(1)
+    unique = (u == u.amax(1, keepdim=True)).sum(1) == 1
+    ce = F.cross_entropy(atomic[::u.shape[1]][mask], winner, reduction="none")
+    return loss + (ce*unique).sum()/unique.sum().clamp_min(1)
+
+
+def head_kl(current, legacy, start, mask):
+    """Max per-head KL for each budget, evaluated on the same teacher-forced prefixes."""
+    totals = {}
+    for (name, x, used), old, initial in zip(current, legacy, start, strict=True):
+        tag, y, valid = old if name in v2.ONN.HEADS else initial
+        if tag != name:
+            raise RuntimeError("Misaligned KL prefixes")
+        keep = used & valid & mask.repeat_interleave(used.numel()//len(mask)).view_as(used)
+        lp = x.float().log_softmax(-1)
+        div = (lp.exp()*(lp-y.float().log_softmax(-1))).sum(-1)
+        pair = torch.stack(((div*keep).sum(), keep.sum()))
+        totals[name] = totals.get(name, 0.) + pair
+    zero = current[0][1].new_zeros(())
+    budgets = [[zero], [zero]]
+    for name, (total, count) in totals.items():
+        budgets[int(name not in v2.ONN.HEADS)].append(total/count.clamp_min(1))
+    return torch.stack([torch.stack(xs).amax() for xs in budgets])
+
+
+def replay_epochs(rt, opt, ref, banks):
+    args = rt.args
+    with torch.no_grad():
+        for i in reversed(range(len(banks))):
+            bank = banks[i]
+            if "legacy" not in bank:
+                bank["legacy"] = replay(ref, bank)["kl_steps"]
+            bank["start"] = replay(rt.op, bank)["kl_steps"]
+            if "collect_o2" in bank:
+                drift = head_kl(bank["start"], bank["collect_o2"], bank["collect_o2"], bank["mask"])
+                if bank["records"]:
+                    for record, logits in zip(bank["records"], bank["collect_t4"], strict=True):
+                        record["old_logits"] = logits
+                    _, div = adapter_objective(rt.tac, bank["records"], bank["utility"],
+                                               bank["mask"], args.min_u_spread)
+                    drift[1] += div
+                if drift[0] > 2 * args.kl_cap or drift[1] > 2 * args.s3_kl_cap:
+                    del banks[i]
+                    continue
+            for record in bank["records"]:
+                record["old_logits"] = v2.TV4_TR._reference_logits(rt.tac, record)
+            if "collect_o2" not in bank:
+                bank["collect_o2"] = bank["start"]
+                bank["collect_t4"] = tuple(r["old_logits"] for r in bank["records"])
+    if not banks:
+        return 0
+
+    def objective():
+        policies, auxiliary, budgets = [], [], []
+        for bank in banks:
+            out = replay(rt.op, bank)
+            mask = bank["mask"]
+            policies.append(bank_policy(out, bank))
+            kl = head_kl(out["kl_steps"], bank["legacy"], bank["start"], mask)
+            y, pred = bank["trend"][mask], out["trend"][::args.K][mask]
+            aux = F.mse_loss(pred[:, :4], y[:, :4])+F.binary_cross_entropy_with_logits(pred[:, 4:], y[:, 4:])
+            if bank["records"]:
+                loss, div = adapter_objective(rt.tac, bank["records"], bank["utility"], mask, args.min_u_spread)
+                aux = aux + loss
+                kl = torch.stack((kl[0], kl[1]+div))
+            auxiliary.append(aux)
+            budgets.append(kl)
+        return torch.stack(policies).mean(), .1*torch.stack(auxiliary).mean(), torch.stack(budgets).amax(0)
+
+    caps = (args.kl_cap, args.s3_kl_cap)
+    return sum(shared.gated_step(opt, objective, caps, kl_weight=.1) for _ in range(args.replay_epochs))
 
 
 def main(argv=None):
     p = shared.parser()
     p.add_argument("--strat-ckpt", required=True)
     p.add_argument("--branch-max-sec", type=int)
+    p.add_argument("--s3-lr-mult", type=float, default=10.)
+    p.add_argument("--s3-kl-cap", type=float, default=.15)
+    p.add_argument("--buffer-banks", type=int, default=3)
+    p.add_argument("--freeze-legacy-iters", type=int, default=0)
     adapter = p.add_mutually_exclusive_group()
     adapter.add_argument("--train-t4-adapter", action="store_true")
     adapter.add_argument("--freeze-t4-adapter", action="store_true")
     args = p.parse_args(argv)
+    if min(args.s3_lr_mult, args.s3_kl_cap, args.buffer_banks) <= 0 or args.freeze_legacy_iters < 0:
+        p.error("Invalid stage 3 replay or optimizer configuration")
     forks = [s for s in FORKS if s < args.max_sec]
     if args.branch_max_sec is not None and args.branch_max_sec < args.max_sec and not args.smoke:
         p.error("--branch-max-sec below --max-sec requires --smoke")
@@ -278,44 +411,21 @@ def main(argv=None):
 
     args.train_t4_adapter |= not args.freeze_t4_adapter and w2_max() == 0.
     print(f"train_t4_adapter={args.train_t4_adapter} adapter_w2_max={w2_max()}", flush=True)
-    params = list(rt.op.parameters())
-    if args.train_t4_adapter:
-        params.extend(rt.tac.intent_adapter.requires_grad_(True).parameters())
-    opt = torch.optim.AdamW(params, lr=args.lr)
+    opt = optimizer(rt.op, rt.tac, args)
+    banks = deque(maxlen=args.buffer_banks)
 
     def update(iteration):
+        for param in rt.op.legacy_parameters():
+            param.requires_grad_(iteration > args.freeze_legacy_iters)
         bank = collect(rt, forks[(iteration-1) % len(forks)], iteration-1)
         if bank is None:
-            return False
-        with torch.no_grad():
-            baseline = replay(ref, bank)
-
-        def objective():
-            out = replay(rt.op, bank)
-            u = bank["utility"]
-            delta = ((out["lp"]-baseline["lp"])/out["n_choices"].clamp_min(1)).view_as(u)
-            mask = bank["mask"]
-            policy = shared.preference(delta[mask], u[mask], bank["destroy"][mask])
-            # A large change on a rare transaction must not hide behind many KEEP steps.
-            current, frozen = out["kl_steps"], baseline["kl_steps"]
-            by_head = []
-            for name in sorted({s[0] for s in current}):
-                cur = [(head, logits, use & mask.repeat_interleave(use.numel()//len(mask)).view_as(use))
-                       for head, logits, use in current if head == name]
-                old = [s for s in frozen if s[0] == name]
-                by_head.append(v2.ONN.exact_kl_to_ref(cur, old).to(u.device))
-            kl = torch.stack(by_head).amax()
-            y, pred = bank["trend"][mask], out["trend"][::args.K][mask]
-            aux = F.mse_loss(pred[:, :4], y[:, :4])+F.binary_cross_entropy_with_logits(pred[:, 4:], y[:, 4:])
-            adapter, tac_kl = 0., 0.
-            if args.train_t4_adapter:
-                adapter, tac_kl = adapter_objective(rt.tac, bank["records"], u, mask, args.min_u_spread)
-            return policy, .1*(aux+adapter), kl+tac_kl
-
-        policy_updated = shared.gated_step(opt, objective, args.kl_cap)
+            return 0
+        banks.append(bank)
+        accepted = replay_epochs(rt, opt, ref, banks)
         delta = max((counterfactual_delta(rt.tac, r) for r in bank["records"]), default=None)
-        print(f"adapter_w2_max={w2_max()} counterfactual_logit_delta={delta}", flush=True)
-        return policy_updated
+        print(f"banks={len(banks)} adapter_records={len(bank['records'])} "
+              f"adapter_w2_max={w2_max()} counterfactual_logit_delta={delta}", flush=True)
+        return accepted
 
     def save(name, meta):
         meta = dict(meta, s3_pair_id=f"{args.seed}_it{meta['iteration']}")
@@ -325,16 +435,14 @@ def main(argv=None):
         v2.OC.save_v2_bundle(op_tmp, rt.op, rel_backbone=rt.bb,
                              stage="stage3", **rt.flags, **meta)
         v2.TK.save_v4(tac_tmp, rt.tac, rel_backbone=rt.bb, **rt.flags, **meta)
-        os.replace(op_tmp, op)
-        os.replace(tac_tmp, tac)
+        for tmp, final in ((op_tmp, op), (tac_tmp, tac)):
+            sidecar = Path(str(tmp)+".sha256")
+            digest = sidecar.read_text(encoding="utf-8").split()[0]
+            sidecar.write_text(f"{digest}  {final.name}\n", encoding="utf-8")
+            os.replace(tmp, final)
+            os.replace(sidecar, Path(str(final)+".sha256"))
 
-    def run_iteration(iteration):
-        updated = update(iteration)
-        if not updated and torch.device(args.device).type == "cuda":
-            torch.cuda.empty_cache()
-        return updated
-
-    shared.train(rt, run_iteration, save)
+    shared.train(rt, update, save)
 
 
 if __name__ == "__main__":
