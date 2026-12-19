@@ -144,7 +144,8 @@ def _slice_state(
 ) -> S.State:
     dev = st.device
     idx = torch.tensor(idx_list, dtype=torch.long, device=dev)
-    u_new = {k: v[idx].clone() for k, v in st.u.items()}
+    # index_select already owns independent, contiguous storage (also for repeated CRN rows).
+    u_new = {k: v.index_select(0, idx) for k, v in st.u.items()}
     if battle_id_offsets is not None:
         off = torch.tensor(battle_id_offsets, dtype=torch.int64, device=dev)[:, None]
         u_new[S.BATTLE_ID] = u_new[S.BATTLE_ID] + off
@@ -159,6 +160,9 @@ def _slice_state(
         keys=[list(st.keys[i]) for i in idx_list],
         cfg=copy.deepcopy(st.cfg),
     )
+    # States without a passport lookup classify at first step, like clone().
+    if hasattr(st, "_active_slots"):
+        sim_battle._classify_mechanics(out, st._active_slots)
     # Preserve dynamic velocity-reference caches attached by net/unit/view.py (st._vref*)!
     for attr, vref in list(vars(st).items()):
         if attr.startswith("_vref") and isinstance(vref, dict):
@@ -539,11 +543,12 @@ class BranchSnapshot:
         t.bi = torch.arange(B_dst, device=dev).repeat_interleave(G)
         t.gi = torch.arange(G, device=dev).repeat(B_dst)
         for name in (
-            "skill", "tgt", "side", "approach", "born", "pace", "mt", "active", "mine", "target",
+            "skill", "tgt", "side", "approach", "born", "pace", "mt", "active", "mine", "dead_pending", "target",
             "seed", "cx", "cz", "heading", "line", "rows", "cols", "tmask", "order",
             "fr_on", "out", "last", "tile", "anchor", "lord_ok", "ranged_row", "lm_breakout",
             "chase", "chase_cd_until", "hunt_lock", "hunt_tgt",
             "reposition_on", "reposition_x", "reposition_z", "reposition_until", "reposition_cd_until",
+            "in_transit", "did_reposition", "last_t4_action",
         ):
             setattr(t, name, _slice_rg_tensor(getattr(t_src, name), B_src, G, idx))
         t.fr = {k: _slice_rg_tensor(v, B_src, G, idx) for k, v in t_src.fr.items()}
@@ -610,6 +615,7 @@ class BranchSnapshot:
         u_src = src.units
         u = LW.Units.__new__(LW.Units)
         u.setup = dst.setup
+        u.own_side = u_src.own_side
         u.net = u_src.net
         u.greedy = u_src.greedy
         u.targets = u_src.targets
@@ -618,6 +624,7 @@ class BranchSnapshot:
         u.spacing = u_src.spacing
         u.cad = u_src.cad
         u.n = u_src.n
+        u._fresh_pending = getattr(u_src, "_fresh_pending", True)
         u.wlim = tuple(v[idx].clone() for v in u_src.wlim)
         u.ubuf = u_src.ubuf[:, idx].clone()
         u.in_force = _slice_orders(u_src.in_force, idx)

@@ -160,6 +160,35 @@ def _share(rs, rf, a, front, depth, xe, ye, cell):
 _COMPILED = []
 
 
+def _share_block(rect, edges):
+    rs, rf, a, front, depth, cell = rect.unbind(1)
+    xe, ye = edges.unbind(1)
+    return _share(rs, rf, a, front, depth, xe, ye, cell)
+
+
+def _bucket_share(rs, rf, a, front, depth, xe, ye, cell):
+    """Cover and paint use the same packed rank, strides and bounded CUDA shapes."""
+    h, w = ye.shape[-1] - 1, xe.shape[-1] - 1
+    extent = max(h, w)
+    if extent > 64 or not rs.numel():
+        return _share(rs, rf, a, front, depth, xe, ye, cell)
+    size = next(s for s in (8, 16, 32, 64) if extent <= s)
+    count = rs.numel()
+    block = min(2048, (1 << 19) // (size * size))
+    pad = torch.nn.functional.pad
+    rect = torch.stack([x.expand_as(rs).reshape(-1) for x in (rs, rf, a, front, depth, cell)], 1)
+    edges = torch.stack([pad(v.expand(*rs.shape, -1).reshape(count, -1), (0, size - d))
+                         for v, d in ((xe, w), (ye, h))], 1)
+    extra = (-count) % block
+    if extra:
+        rect = pad(rect, (0, 0, 0, extra), value=1.)
+        edges = pad(edges, (0, 0, 0, 0, 0, extra))
+    # Discard padding before index_add_, preserving both the indices and their order.
+    parts = [_COMPILED[0](r, e) for r, e in zip(rect.split(block), edges.split(block))]
+    result = parts[0] if len(parts) == 1 else torch.cat(parts)
+    return result[:count, :h, :w].reshape(*rs.shape, h, w)
+
+
 def _shared(dev):
     """_share as it runs on dev: on CUDA compiled (sim/compiled.py: the eager numbers; ~70 elementwise steps
     fused into a few kernels - unfused they are 90 % of the map's time), on the CPU (tests, the companion) eager."""
@@ -168,8 +197,8 @@ def _shared(dev):
         return _share
     if not _COMPILED:
         from sim.compiled import compiled
-        _COMPILED.append(compiled(_share, dynamic=True))
-    return _COMPILED[0]
+        _COMPILED.append(compiled(_share_block))
+    return _bucket_share
 
 
 def _finish(units):
@@ -186,14 +215,27 @@ def _finish(units):
 _FINISHED = []
 
 
+def _finish_blocks(units):
+    # Fold all cells into the same flat layout regardless of map resolution.
+    data = units.permute(0, 2, 3, 1).reshape(-1, 7).contiguous()
+    block = 1 << 16
+    if not data.numel():
+        return _finish(units)
+    extra = (-data.shape[0]) % block
+    padded = torch.nn.functional.pad(data, (0, 0, 0, extra)) if extra else data
+    parts = [_FINISHED[0](part) for part in padded.split(block)]
+    result = parts[0] if len(parts) == 1 else torch.cat(parts)
+    return result[:len(data)].view(units.shape[0], *units.shape[2:], 7).permute(0, 3, 1, 2)
+
+
 def _finished(dev):
     from sim.compiled import FORCE_EAGER
     if FORCE_EAGER or torch.device(dev).type != "cuda":
         return _finish
     if not _FINISHED:
         from sim.compiled import compiled
-        _FINISHED.append(compiled(_finish, dynamic=True))
-    return _FINISHED[0]
+        _FINISHED.append(compiled(_finish))
+    return _finish_blocks
 
 
 def _cover(rs, rf, a, front, depth, cell_m, cells):

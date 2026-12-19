@@ -50,17 +50,51 @@ def threat_flags(u, pw, params, *, alive=None, standing=None):
             "bf": alive & (threat & (rel.abs() >= rear)).any(2)}
 
 
+def prepare(st, params):
+    """Finalize optional state and classify immutable rosters outside compiled frames."""
+    u = st.u
+    if core.on(params, "share") or core.on(params, "shared_front_cap"):
+        core.ensure(u)
+    if "pa_n" in u and detour.escape_of(detour.cfg_of(params)) is not None:
+        detour.add_escape_state(u)
+    if hasattr(st, "has_abilities") and hasattr(st, "has_active_vortices"):
+        return
+    # Empty scenario padding may have ability ID 0. Only present owners can fire.
+    # Include residual records so that loading an in-flight snapshot is safe.
+    active = torch.tensor([not (params.abilities[k]["passive"] or params.abilities[k].get("auto"))
+                           for k in abilities.keys(params)] + [False], device=st.device)
+    _classify_mechanics(st, active)
+
+
+def _classify_mechanics(st, active):
+    """Reuse only the immutable passport lookup across forks, never batch flags."""
+    st._active_slots = active
+    u = st.u
+    slots = torch.stack([u[f"ab{k}"] for k in range(abilities.SLOTS)])
+    has_ab = (active[slots] & (u["side"] > 0)).any()
+    for k in range(abilities.SLOTS):
+        ticking = (u[f"ab{k}_on"] > 0) | (u[f"ab{k}_cd"] > 0)
+        has_ab = has_ab | (active[slots[k]] & ticking).any()
+    for name in ("snap_s", "ab_en", "ab_rx"):
+        if name in u:
+            has_ab = has_ab | (u[name] != 0).any()
+    if "snap_ab" in u:
+        has_ab = has_ab | (u["snap_ab"] != -1).any()
+    has_vx = (u["vx_fx"] >= 0).any()
+    for name in ("vx_q1", "vx_q2", "vk_p"):
+        if name in u:
+            has_vx = has_vx | (u[name] != 0).any()
+    st.has_abilities, st.has_active_vortices = torch.stack((has_ab, has_vx)).tolist()
+
+
 def step(st, orders, params=None, dt=None):
     """Advance every unfinished battle of st by one step (in place). orders: sim/orders.Orders."""
     params = params or load()
     dt = dt or params.dt
     if not torch.compiler.is_compiling():
         st.cfg = params.sim         # (the scripts read the config the battle runs with: scripts.game_line)
+        prepare(st, params)
     u = st.u
-    if core.on(params, "share") or core.on(params, "shared_front_cap"):
-        core.ensure(u)              # (melee.core: the ledger before the snapshot - a state built with share off)
-    if "pa_n" in u and detour.escape_of(detour.cfg_of(params)) is not None:
-        detour.add_escape_state(u)  # (the escape's records before the snapshot: detour.steer; switch off - none)
     old = dict(u)
     live = ~st.done
     cal = params.sim
@@ -84,7 +118,8 @@ def step(st, orders, params=None, dt=None):
         u["oz"] = torch.where(u["sk_shown"], u["sk_oz"], u["oz"])
     # --- orders --- (KEEP: the order in force goes on)
     take = standing & (orders.kind != O.KEEP)
-    snare, busy = abilities.snared(u, params), abilities.busy(u, params)
+    has_ab = getattr(st, "has_abilities", True) or abilities.RECEIVED is not None
+    snare, busy = (abilities.snared(u, params), abilities.busy(u, params)) if has_ab else (None, None)
     if snare is not None or busy is not None:
         # (31.10.2026, the Warp Grinders; the last step's records and timers) a snared unit (abilities.snared: Seismic
         # Snare - the game's program sim/evidence/diag_roster/wh2_dlc14_skv_inf_warp_grinder_0/mechanic.md T2) refuses an order
@@ -567,8 +602,13 @@ def step(st, orders, params=None, dt=None):
 
     # --- lord abilities cast by the game's AI by its rule or by the network's order: their effects hold
     # for this step ---
-    base = abilities.apply(u, params, dt, standing, engaged, pw["dist"], same_side, orders.ability, fx_speed=fx_speed)
-    vigour = abilities.vigour(u, params, standing)
+    if has_ab:
+        base = abilities.apply(u, params, dt, standing, engaged, pw["dist"], same_side, orders.ability, fx_speed=fx_speed)
+    else:
+        # apply() caps innate physical resistance even when no ability fires.
+        base = {"resist_physical": u["resist_physical"]}
+        u["resist_physical"] = u["resist_physical"].clamp(max=0.9)
+    vigour = abilities.vigour(u, params, standing) if has_ab else torch.zeros_like(u["men"])
     # --- fatigue's stat multipliers (the database's unit_fatigue_effects_tables), for this step ---
     tired = fatigue.effects(u, params)
 
@@ -635,7 +675,7 @@ def step(st, orders, params=None, dt=None):
     if big_on:
         # (impact.up_share) the front men of a unit knocked down by a large enemy do not strike it while they lie
         rate, swing = impact.up_share(u, params, rate), impact.up_share(u, params, swing)
-    vx_on = vortex.on(params) and "vx_fx" in u
+    vx_on = vortex.on(params) and "vx_fx" in u and getattr(st, "has_active_vortices", True)
     if vx_on:
         # (vortex.up_share) the front men an enemy vortex knocked down strike nobody while they lie (x 1 elsewhere)
         rate, swing = vortex.up_share(u, rate), vortex.up_share(u, swing)
@@ -985,7 +1025,8 @@ def step(st, orders, params=None, dt=None):
     dd_on = direct.on(params) and "dd_fx" in u
     # (31.10.2026, the Warp Grinders' Warp-Quake: direct.from_abilities) the enemies' active abilities' direct damage
     dq_on = direct.enemy_on(params) and "dq_t" in u
-    if dd_on or vx_on or dq_on:
+    # Contact effects also share this block, independently of vortex owners.
+    if dd_on or (vortex.on(params) and "vx_fx" in u) or dq_on:
         hp_fx = torch.zeros_like(hp_melee)
         kills_fx = torch.zeros_like(hp_melee)
         if art_on:
@@ -1679,7 +1720,7 @@ def step(st, orders, params=None, dt=None):
             want = want * ground.trunk_speed(u, pw["front"], pw["depth"], params)
     vx, vz = movement.velocity(u, gx, gz, want, moving, dt, None if has_way is None else (has_way, way_d))
     stop = locked | ~alive
-    snare_now, busy_now = abilities.snared(u, params), abilities.busy(u, params)
+    snare_now, busy_now = (abilities.snared(u, params), abilities.busy(u, params)) if has_ab else (None, None)
     if snare_now is not None:
         # (abilities.snared, this step's records: the Seismic Snare) a snared unit does not walk - its melee goes on in
         # place (the game's program T2: its men do not reach for an enemy beyond their weapons); a router neither
@@ -1946,7 +1987,16 @@ def stepper(device, compile=None):
         inner = compiled(step)
 
         def advance(st, orders, params=None, dt=None):
-            st.cfg = (params or load()).sim     # (outside the compiled graph: step's own binding is skipped there)
+            params = params or load()
+            st.cfg = params.sim
+            prepare(st, params)
+            if "terr" in st.u and terrain._MAPS:
+                terrain._device(st.device)
+                if ground.on(st.u):
+                    ground._device(st.device)
+                cfg = detour.cfg_of(params)
+                if cfg and "pa_n" in st.u:
+                    detour._stack(cfg, st.device)
             return inner(st, orders, params, dt)
         _COMPILED["step"] = advance
     return _COMPILED["step"]

@@ -64,7 +64,7 @@ def _map_units(J, mine, enemy, cx, cz, heading, cell, cells):
     col = lambda k: J[..., TR.I[k]]
     rs, rf = Z.local(col("x"), col("z"), cx[:, None], cz[:, None], heading[:, None])
     a = (col("b") - heading[:, None]) * TR.DEG
-    out = J.new_zeros((1, J.shape[1] + 7, cells, cells))
+    out = J.new_zeros((J.shape[0], J.shape[1] + 7, cells, cells))
     bi, k = (mine | enemy).nonzero(as_tuple=True)
     if k.numel():
         fill = col("fill")[bi, k]
@@ -77,7 +77,7 @@ def _map_units(J, mine, enemy, cx, cz, heading, cell, cells):
     return Z._finished(J.device)(out[:, :7]), out[:, 7:]
 
 
-def build_map(J, mask, who, axes, ground, zones, bounds=None, card_layers=True):
+def build_map(J, mask, who, axes, ground, zones, bounds=None, card_layers=True, *, v2_only=False):
     """(map [B, L, C, C], cover [B, K, C, C]). ground {terr, ...} [B, 1]; zones: groups.zones()."""
     c = cfg()
     C = int(c["cells"])
@@ -91,7 +91,7 @@ def build_map(J, mask, who, axes, ground, zones, bounds=None, card_layers=True):
     li = LI if card_layers else {n: i for i, n in enumerate(layer_names)}
     m = torch.zeros((B, len(layer_names), C, C), device=dev)
     fast = B == 1 and dev.type == "cpu" and not torch.is_grad_enabled()
-    if fast:
+    if v2_only and (fast or dev.type == "cuda"):
         dn, cover = _map_units(J, mine, enemy, cx, cz, hd, cell, C)
     else:
         roles = torch.where(mine, Z.OWN, torch.where(enemy, Z.ENEMY, Z.NONE))
@@ -100,7 +100,7 @@ def build_map(J, mask, who, axes, ground, zones, bounds=None, card_layers=True):
     m[:, li["mine"]:li["mine"] + 3] = dn[:, 3:6]
     m[:, li["enemy"]:li["enemy"] + 3] = dn[:, 0:3]
     m[:, li["zones"]] = W.area_layer(zones, cx, cz, hd, cell, C)
-    fld = axes.field if bool(axes.field["on"].any()) else None
+    fld = axes.field if dev.type == "cuda" or bool(axes.field["on"].any()) else None
     cached = None
     if fast:
         # Axes live for one battle. Also invalidate on changes of map placement or bounds.
@@ -150,7 +150,8 @@ def build(raw, card, side, axes, groups, command, bounds=None, K=None, card_laye
     if not v2_only:
         legacy["prev"] = groups.prev(slot, own_rows, enemy_rows)
     ground = TR.ground_of(raw)
-    mp, cover = build_map(J, mask, who, axes, ground, groups.zones(), bounds, card_layers=card_layers)
+    mp, cover = build_map(J, mask, who, axes, ground, groups.zones(), bounds,
+                          card_layers=card_layers, v2_only=v2_only)
     mem = groups.members().gather(2, s0[:, None, :].expand(B, groups.G, Kk)) & own_rows[:, None, :]
     tgt = groups.target.gather(2, s0[:, None, :].expand(B, groups.G, Kk)) & enemy_rows[:, None, :] & \
         groups.on[..., None]

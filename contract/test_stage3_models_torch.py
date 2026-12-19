@@ -1,5 +1,4 @@
 """Learned debut, conditional O2 actions and the actual sim/WH3 handoff."""
-from collections import OrderedDict
 from pathlib import Path
 from statistics import median
 from time import perf_counter
@@ -42,17 +41,16 @@ def roster():
 
 
 def test_synthetic_los_slots(monkeypatch):
-    monkeypatch.setattr(realizer, "_LOS_MAP_IDS", OrderedDict())
     monkeypatch.setattr(terrain, "_MAPS", [])
     monkeypatch.setattr(terrain, "_DEV", {})
     monkeypatch.setattr(terrain, "FRAMES", {})
-    permanent = terrain.register(np.ones((2, 2)), 0., 0., 1.)
+    terrain.register(np.ones((2, 2)), 0., 0., 1.)
     for i in range(80):
         grid = np.full((2, 2), i, np.float32)
         mid = realizer._los_map_id(grid, 0., 0., 1.)
-        assert mid != permanent and np.array_equal(terrain._MAPS[mid][0], grid)
+        assert isinstance(mid, terrain.LocalHeights) and np.array_equal(mid.grid.numpy(), grid)
         assert realizer._los_map_id(grid.copy(), 0., 0., 1.) == mid
-    assert len(realizer._LOS_MAP_IDS) == 64 and len(terrain._MAPS) == len(terrain.FRAMES) == 65
+    assert len(terrain._MAPS) == len(terrain.FRAMES) == 1 and not terrain._DEV
 
 
 def test_generic_fallback(monkeypatch):

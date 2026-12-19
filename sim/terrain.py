@@ -16,7 +16,10 @@ absent: flat), a per-battle tensor as every other, so a batch narrowed, compacte
     hill(u, pw, params)          [B, N] the morale's 'on the hill' (+10)
     ground_closed(...)           [B, N] the shooter's line of fire at its target closed by the ground
 """
+import hashlib
 import math
+from dataclasses import dataclass, field
+from weakref import WeakValueDictionary
 
 import numpy as np
 import torch
@@ -24,6 +27,29 @@ import torch
 _MAPS = []          # (grid float32 [R, C], x0, z0, step) on the host
 FRAMES = {}         # map id -> (min_x, max_x, min_z, max_z): the playable area (the field), map coordinates
 _DEV = {}           # device -> (flat grids [M * Rmax * Cmax], R [M], C [M], x0 [M], z0 [M], step [M], Rmax, Cmax)
+
+
+_LOADED = {}
+_PROBES = WeakValueDictionary()
+
+
+@dataclass(frozen=True)
+class LocalHeights:
+    """Standalone CPU height field for deployment probes. No simulator registry ID."""
+    key: tuple
+    grid: torch.Tensor = field(compare=False)
+
+    @classmethod
+    def from_grid(cls, grid, x0, z0, step):
+        data = np.ascontiguousarray(grid, dtype=np.float32)
+        if data.ndim != 2 or min(data.shape) < 2:
+            raise ValueError("Invalid height grid")
+        key = (data.shape, float(x0), float(z0), float(step), hashlib.sha256(data).digest())
+        probe = _PROBES.get(key)
+        if probe is None:
+            probe = cls(key, torch.from_numpy(data.copy()))
+            _PROBES[key] = probe
+        return probe
 
 
 def register(grid, x0, z0, step):
@@ -72,8 +98,21 @@ def load_npz(path, layers=True):
     False: the heights alone. The map's field (set_frame): meta.json's frame when the folder has one."""
     from pathlib import Path
     import json
-    d = np.load(path)
-    mid = register(d["height"], float(d["x0"]), float(d["z0"]), float(d["step"]))
+    # Only deduplicate immutable file-backed maps. register() callers may install
+    # different frames or layers on otherwise identical synthetic height grids.
+    path = Path(path).resolve()
+    sources = [path, path.parent / "meta.json"]
+    if layers:
+        sources.extend(path.parent / name for name in ("heights.npz", "trees.npz", "passable.npz"))
+    key = (path, bool(layers), tuple(hashlib.sha256(p.read_bytes()).digest() if p.exists() else None
+                                     for p in dict.fromkeys(sources)))
+    cached = _LOADED.get(key)
+    if cached is not None:
+        mid, identity = cached
+        if mid < len(_MAPS) and id(_MAPS[mid]) == identity:
+            return mid
+    with np.load(path) as d:
+        mid = register(d["height"], float(d["x0"]), float(d["z0"]), float(d["step"]))
     meta = Path(path).parent / "meta.json"
     if meta.exists():
         fr = json.loads(meta.read_text(encoding="utf-8")).get("frame")
@@ -82,6 +121,7 @@ def load_npz(path, layers=True):
     if layers:
         from sim import ground
         ground.load_layers(mid, Path(path).parent)
+    _LOADED[key] = (mid, id(_MAPS[mid]))
     return mid
 
 
@@ -91,6 +131,14 @@ def set_map(st, map_id, battles=None, place=None):
     the map at (x cos a + z sin a + px, -x sin a + z cos a + pz), a = deg (a bearing b on the map: b + deg); the battle
     itself keeps its coordinates (to_map: only the map's layers are read through it)."""
     u = st.u
+    if isinstance(map_id, LocalHeights):
+        if st.device.type != "cpu" or battles is not None or place is not None:
+            raise ValueError("Local heights require a whole CPU probe in map coordinates")
+        u["_los_grid"] = map_id.grid
+        u["_los_geo"] = torch.tensor(map_id.key[1:4], dtype=torch.float32)
+        return
+    u.pop("_los_grid", None)
+    u.pop("_los_geo", None)
     mid = -1 if map_id is None else int(map_id)
     if "terr" not in u:
         if mid < 0:
@@ -111,6 +159,9 @@ def set_map(st, map_id, battles=None, place=None):
         # the ways round 'cannot stand' ground (detour.py, terrain.passable.detour): read by the step only with the switch on
         from sim import detour
         detour.add_state(u)
+        cfg = getattr(st, "cfg", None) or {}
+        if detour.escape_of(detour.config(cfg)) is not None:
+            detour.add_escape_state(u)
     pl = (0.0, 0.0, 0.0) if place is None else place
     for k, v in zip(PLACE, pl):
         if k not in u:
@@ -150,16 +201,23 @@ def _device(dev):
         flat = np.zeros((len(_MAPS), Rm, Cm), np.float32)
         for k, (g, *_r) in enumerate(_MAPS):
             flat[k, :g.shape[0], :g.shape[1]] = g
-        t = lambda v, dt=torch.float32: torch.tensor(v, dtype=dt, device=dev)       # noqa: E731
-        _DEV[key] = (torch.from_numpy(flat.reshape(-1)).to(dev), t([g.shape[0] for g, *_ in _MAPS], torch.int64),
-                     t([g.shape[1] for g, *_ in _MAPS], torch.int64), t([m[1] for m in _MAPS]),
-                     t([m[2] for m in _MAPS]), t([m[3] for m in _MAPS]), Rm, Cm)
+        rows = torch.tensor([g.shape[0] for g, *_ in _MAPS], dtype=torch.long, device=dev)
+        cols = torch.tensor([g.shape[1] for g, *_ in _MAPS], dtype=torch.long, device=dev)
+        geo = torch.tensor([m[1:] for m in _MAPS], dtype=torch.float32, device=dev)
+        _DEV[key] = (torch.from_numpy(flat.reshape(-1)).to(dev), rows, cols,
+                     *geo.T.contiguous().unbind(), Rm, Cm)
     return _DEV[key]
 
 
 def height(u, x, z):
     """The ground (m) under points x, z [B, ...] of each battle's map (bilinear between the grid's nodes, held at its
     edge); 0 on a flat battle and without maps."""
+    if "_los_grid" in u:
+        grid = u["_los_grid"]
+        x0, z0, step = u["_los_geo"]
+        rows, cols = grid.shape
+        return _interpolate(grid.reshape(-1), (x - x0) / step, (z - z0) / step,
+                            torch.tensor(rows), torch.tensor(cols), 0, cols)
     if "terr" not in u or not _MAPS:
         return torch.zeros_like(x)
     x, z = to_map(u, x, z)
@@ -171,18 +229,23 @@ def height(u, x, z):
     fx = (x - X0[m].view(sh)) / S[m].view(sh)
     fz = (z - Z0[m].view(sh)) / S[m].view(sh)
     Cb, Rb = C[m].view(sh), R[m].view(sh)
+    base = m.view(sh) * (Rm * Cm)
+    h = _interpolate(G, fx, fz, Rb, Cb, base, Cm)
+    return torch.where(flat.view(sh), torch.zeros_like(h), h)
+
+
+def _interpolate(G, fx, fz, Rb, Cb, base, Cm):
     fx = torch.minimum(fx.clamp(min=0), (Cb - 1).float())
     fz = torch.minimum(fz.clamp(min=0), (Rb - 1).float())
     i0 = torch.minimum(fx.floor().long(), Cb - 2)
     j0 = torch.minimum(fz.floor().long(), Rb - 2)
     ax, az = fx - i0.float(), fz - j0.float()
-    base = m.view(sh) * (Rm * Cm)
 
     def at(j, i):
-        return G[(base + j * Cm + i).reshape(-1)].view(x.shape)
+        return G[(base + j * Cm + i).reshape(-1)].view(fx.shape)
     h = (at(j0, i0) * (1 - ax) * (1 - az) + at(j0, i0 + 1) * ax * (1 - az) + at(j0 + 1, i0) * (1 - ax) * az
          + at(j0 + 1, i0 + 1) * ax * az)
-    return torch.where(flat.view(sh), torch.zeros_like(h), h)
+    return h
 
 
 def slope(u, x, z, dx, dz, L):

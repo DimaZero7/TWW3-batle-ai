@@ -685,7 +685,13 @@ class State:
         out["t"] = self.t
         return out
 
+    def invalidate_mechanic_flags(self):
+        """Call after editing ability slots, vortex owners or in-flight records in u."""
+        for name in ("has_abilities", "has_active_vortices"):
+            vars(self).pop(name, None)
+
     def clone(self):
+        # A fresh State reclassifies its own tensors at the next prepare().
         out = State({k: v.clone() for k, v in self.u.items()}, self.t.clone(), self.attacker.clone(),
                     self.done.clone(), self.winner.clone(), self.lord_dead_s.clone(), self.bounds,
                     [list(r) for r in self.keys], copy.deepcopy(self.cfg))

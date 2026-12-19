@@ -53,30 +53,53 @@ def cyclic_g_order(step_idx: int, G: int, active_mask: Optional[torch.Tensor] = 
         span = min(int(G), 12)
         off = (int(step_idx) * 3) % max(span, 1)
         return [(off + i) % span for i in range(span)] + list(range(span, int(G)))
-    n_g = max(int(G), 1)
-    if active_mask.ndim == 1 or (active_mask.ndim == 2 and active_mask.shape[0] == 1):
-        m1 = active_mask[0] if active_mask.ndim == 2 else active_mask
-        act_ids = [int(i) for i in m1.nonzero(as_tuple=False).view(-1).tolist()]
-        if not act_ids:
-            off = int(step_idx) % n_g
-            return [(off + i) % n_g for i in range(int(G))]
-        act_set = set(act_ids)
-        inact_ids = [i for i in range(int(G)) if i not in act_set]
-        off = int(step_idx) % len(act_ids)
-        return act_ids[off:] + act_ids[:off] + inact_ids
-    B_m = int(active_mask.shape[0])
-    rows_out: List[List[int]] = []
-    for b_i in range(B_m):
-        act_ids = [int(i) for i in active_mask[b_i].nonzero(as_tuple=False).view(-1).tolist()]
-        if not act_ids:
-            off = int(step_idx) % n_g
-            rows_out.append([(off + i) % n_g for i in range(int(G))])
-        else:
-            act_set = set(act_ids)
-            inact_ids = [i for i in range(int(G)) if i not in act_set]
-            off = int(step_idx) % len(act_ids)
-            rows_out.append(act_ids[off:] + act_ids[:off] + inact_ids)
-    return torch.tensor(rows_out, dtype=torch.long, device=active_mask.device)
+    if not G:
+        return [] if active_mask.ndim == 1 or active_mask.shape[0] == 1 else active_mask.long()
+    active = active_mask.bool().reshape(-1, G)
+    active = active | ~active.any(1, keepdim=True)
+    count = active.sum(1, keepdim=True).clamp_min(1)
+    rank = active.long().cumsum(1) - 1
+    slots = torch.arange(G, device=active.device)
+    order = torch.where(active, (rank - int(step_idx)) % count, slots + G).argsort(1)
+    # The single-row CPU bridge has a specialized list decoder.
+    if active_mask.ndim == 1 or (active.device.type == "cpu" and active.shape[0] == 1):
+        return order[0].tolist()
+    return order
+
+
+def _restore_melee(tac, want, target, side, approach, B, N, cap):
+    """Stable row-major admission per (battle, target), then first claim per flank."""
+    current = tac.active[:, None] & (tac.skill == SC.ATTACK) & (tac.tgt >= 0) & (tac.tgt < N)
+    offset = tac.bi[:, None] * N
+    old = offset + tac.tgt.clamp(0, N - 1)
+    key = offset + target.clamp(0, N - 1)
+    counts = key.new_zeros(B * N).scatter_add_(0, old.flatten(), current.long().flatten())
+    valid = want & (target >= 0) & (target < N)
+    # The sentinel sorts after all valid targets. Stable sorting preserves the
+    # original nonzero() order within each run of equal targets.
+    keys = torch.where(valid, key, B * N).flatten()
+    ordered, perm = keys.sort(stable=True)
+    pos = torch.arange(keys.numel(), device=keys.device)
+    first = torch.ones_like(ordered, dtype=torch.bool)
+    first[1:] = ordered[1:] != ordered[:-1]
+    ranks = pos - torch.where(first, pos, 0).cummax(0).values
+    rank = torch.empty_like(pos).scatter_(0, perm, ranks).view_as(key)
+    accept = valid & (rank + counts[key] < cap)
+
+    prev_fl = torch.where(tac.approach > 0, tac.approach, tac.side)
+    flank = torch.where(approach > 0, approach, side)
+    held = current & (prev_fl >= 1) & (prev_fl <= 2)
+    claim = accept & (flank >= 1) & (flank <= 2)
+    # Existing claims have priority -1. Only accepted requests consume flanks.
+    prev_key = old * 3 + prev_fl.clamp(0, 2)
+    fl_key = key * 3 + flank.clamp(0, 2)
+    size = keys.numel()
+    winner = pos.new_full((B * N * 3,), size)
+    winner.scatter_reduce_(0, prev_key.flatten(), torch.where(held.flatten(), -1, size).long(), "amin")
+    winner.scatter_reduce_(0, fl_key.flatten(), torch.where(claim.flatten(), pos, size), "amin")
+    conflict = claim & (winner[fl_key] != pos.view_as(key))
+    return (accept, side.masked_fill(conflict & (side >= 1) & (side <= 2), 0),
+            approach.masked_fill(conflict & (approach >= 1) & (approach <= 2), 0))
 
 
 def movement_destinations(intended, own_mask):
@@ -566,7 +589,10 @@ class HybridTacticEngine:
             uid_to_slot = [uid_to_slot]
         if uid_to_slot is not None and len(uid_to_slot) != self.B:
             raise ValueError("Expected one uid_to_slot mapping per battle")
-        groups = GR.Groups.empty(self.B, self.N, self.G, raw.device)
+        # UID plans live on the host. Populate there and upload complete fields.
+        groups = GR.Groups.empty(self.B, self.N, self.G, "cpu")
+        own_rows = ((raw[..., TR.I["side"]].round() == self.own_side_val)
+                    & (raw[..., TR.I["alive"]] > 0)).tolist()
         self.invalidate_backbone()
         self.intents, self.uid_slots = [], []
         for b, plan in enumerate(plans):
@@ -587,8 +613,7 @@ class HybridTacticEngine:
                 raise ValueError("Missing initial intent")
             states = canonicalize(IntentState(**g) if isinstance(g, dict) else g
                                   for g in getattr(plan, "groups", plan))
-            own = ((raw[b, :, TR.I["side"]].round() == self.own_side_val)
-                   & (raw[b, :, TR.I["alive"]] > 0)).nonzero(as_tuple=True)[0].tolist()
+            own = [i for i, live in enumerate(own_rows[b]) if live]
             if slots is None:
                 slots = {i: i for i in own}
             members = {uid for g in states for uid in g.members}
@@ -608,6 +633,7 @@ class HybridTacticEngine:
                 groups.pace[row] = DC.PACES.index("fast" if g.pace == "RUN" else "slow")
             self.intents.append({g.gid: g for g in states})
             self.uid_slots.append(dict(slots))
+        groups = GR.Groups(**{k: v.to(raw.device) for k, v in vars(groups).items()})
         # A legal formation near an edge can have a larger abstract T4 tile
         # footprint. Project that footprint only, leaving the deployment intact.
         from net.operative import step
@@ -620,36 +646,35 @@ class HybridTacticEngine:
         self._encode_intents()
         return groups
 
-    @staticmethod
-    def _intent_goal(groups, b, gid):
-        rows, cols = ZN.grid(int(groups.n0[b, gid]), bool(groups.line[b, gid]))
-        tile = float(tcfg()["tile_m"])
-        return (groups.cx[b, gid], groups.cz[b, gid], groups.heading[b, gid], cols*tile, rows*tile)
-
     def _encode_intents(self):
-        vec = torch.zeros(self.B, self.G, D_INTENT, device=self.device)
+        vec = torch.zeros(self.B, self.G, D_INTENT, device="cpu")
         for b, states in enumerate(self.intents):
             if states:
-                vec[b, sorted(states)] = encode_intent_features(states.values(), device=self.device)
-        self.tac._intent_vec = vec.flatten(0, 1)
+                vec[b, sorted(states)] = encode_intent_features(states.values(), device="cpu")
+        self.tac._intent_vec = vec.flatten(0, 1).to(self.device)
 
     def _update_intents(self, groups, task):
-        # KEEP reuses the immutable original, including membership, sync and time.
+        # Transfer once per field set. KEEP reuses the immutable original.
+        rows = torch.stack([groups.on, task, groups.cx, groups.cz, groups.heading, groups.n0,
+                            groups.line, groups.verb, groups.pace], -1).tolist()
+        members_by_slot = groups.member.tolist()
+        tile = float(tcfg()["tile_m"])
         for b, states in enumerate(self.intents):
-            for gid in list(states):
-                if not bool(groups.on[b, gid]):
-                    del states[gid]
-            for gid in (task[b] & groups.on[b]).nonzero(as_tuple=True)[0].tolist():
+            for gid, (on, changed, x, z, angle, n, line, verb, pace) in enumerate(rows[b]):
+                if not on:
+                    states.pop(gid, None)
+                    continue
+                if not changed:
+                    continue
                 old = states.get(gid)
-                members = tuple(uid for uid, slot in self.uid_slots[b].items()
-                                if int(groups.member[b, slot]) == gid)
-                goal = self._intent_goal(groups, b, gid)
-                effect = _VERB_EFFECT[DC.VERBS[int(groups.verb[b, gid])]]
-                pace = DC.PACES[int(groups.pace[b, gid])]
+                members = tuple(uid for uid, slot in self.uid_slots[b].items() if members_by_slot[b][slot] == gid)
+                nr, nc = ZN.grid(int(n), bool(line))
+                goal = (x, z, angle, nc*tile, nr*tile)
+                effect = _VERB_EFFECT[DC.VERBS[int(verb)]]
                 inherited = old.pace if old is not None else "WALK"
                 states[gid] = IntentState(gid, members, goal, effect, old.sync_to if old else -1,
                                           old.t_effect if old else 0.,
-                                          {"any": inherited, "fast": "RUN", "slow": "WALK"}[pace])
+                                          {"any": inherited, "fast": "RUN", "slow": "WALK"}[DC.PACES[int(pace)]])
         self._encode_intents()
 
     def invalidate_backbone(self):
@@ -735,10 +760,8 @@ class HybridTacticEngine:
         with torch.inference_mode(False), torch.no_grad():
             sh_card = SG.is_missile_infantry(card)
             blast_r = SG.blast_allies_radius(card)
-        has_sh = bool(sh_card.any().item())
-        self._has_sh_card = has_sh
-        self._has_blast_card = bool((blast_r > 0.0).any().item())
-        self._has_direct_sh_card = bool((sh_card & SG.is_direct_fire(card)).any().item()) if has_sh else False
+        flags = torch.stack((sh_card.any(), (blast_r > 0).any(), (sh_card & SG.is_direct_fire(card)).any()))
+        self._has_sh_card, self._has_blast_card, self._has_direct_sh_card = flags.tolist()
         self._blast_r_card = blast_r
         self._card_ref = None if is_inf else card
         self._card_ver = ver
@@ -1211,40 +1234,11 @@ class HybridTacticEngine:
                 want_mel = want_mel & (~did_rep_r) & ((t4_act_r == _TV4.ACT_KEEP) | (t4_act_r < 0))
             rest_mel = want_mel
             mel_side_eff = mel_side_saved
-            if self.is_v2 and N > 0 and bool(want_mel.any()):
-                st_cap = int(OR.c_orders()["strikers"])
-                rest_mel = torch.zeros_like(want_mel)
-                mel_ap_eff = mel_ap_saved
-                cur_atk_cnt = torch.zeros((B, N), dtype=torch.long, device=raw.device)
-                flank_held = torch.zeros((B, N, 3), dtype=torch.bool, device=raw.device)
-                atk_now = self.tac.active[:, None] & (self.tac.skill == SC.ATTACK) & (self.tac.tgt >= 0)
-                for r_a, n_a in atk_now.nonzero(as_tuple=False).tolist():
-                    b_a = int(self.tac.bi[r_a].item())
-                    t_a = int(self.tac.tgt[r_a, n_a].item())
-                    if 0 <= t_a < N:
-                        cur_atk_cnt[b_a, t_a] += 1
-                        sd_a = int(self.tac.side[r_a, n_a].item())
-                        ap_a = int(self.tac.approach[r_a, n_a].item())
-                        fl_a = ap_a if ap_a > 0 else sd_a
-                        if 1 <= fl_a <= 2:
-                            flank_held[b_a, t_a, fl_a] = True
-                for r_i, n_i in want_mel.nonzero(as_tuple=False).tolist():
-                    b_i = int(self.tac.bi[r_i].item())
-                    t_i = int(mel_tgt_saved[r_i, n_i].item())
-                    if 0 <= t_i < N and int(cur_atk_cnt[b_i, t_i].item()) < st_cap:
-                        rest_mel[r_i, n_i] = True
-                        cur_atk_cnt[b_i, t_i] += 1
-                        sd_i = int(mel_side_eff[r_i, n_i].item())
-                        ap_i = int(mel_ap_eff[r_i, n_i].item())
-                        fl_i = ap_i if ap_i > 0 else sd_i
-                        if 1 <= fl_i <= 2:
-                            if bool(flank_held[b_i, t_i, fl_i].item()):
-                                if 1 <= ap_i <= 2:
-                                    mel_ap_eff[r_i, n_i] = 0
-                                if 1 <= sd_i <= 2:
-                                    mel_side_eff[r_i, n_i] = 0
-                            else:
-                                flank_held[b_i, t_i, fl_i] = True
+            if self.is_v2 and N > 0:
+                rest_mel, mel_side_eff, mel_ap_eff = _restore_melee(
+                    self.tac, want_mel, mel_tgt_saved, mel_side_saved, mel_ap_saved, B, N,
+                    int(OR.c_orders()["strikers"]),
+                )
                 self.tac.approach[:] = torch.where(rest_mel, mel_ap_eff, self.tac.approach)
             same_mel = cand_rm & (~rest_mel) & (self.tac.tgt == mel_tgt_saved)
             self.tac.skill[:] = torch.where(rest_mel, mel_sk_saved, self.tac.skill)
@@ -1318,32 +1312,20 @@ def snap_passable_orders(
     if not bool(blk.any()):
         return intended
 
-    pairs = blk.nonzero(as_tuple=False).tolist()
-    xs_out = xs.clone()
-    zs_out = zs.clone()
-    xs_cpu = xs.detach().cpu().numpy()
-    zs_cpu = zs.detach().cpu().numpy()
-    ux_cpu = raw_u[..., _V.I["x"]].detach().cpu().numpy()
-    uz_cpu = raw_u[..., _V.I["z"]].detach().cpu().numpy()
-    ax_cpu = ar["x"].detach().cpu().numpy()
-    az_cpu = ar["z"].detach().cpu().numpy()
-    ab_cpu = ar["b"].detach().cpu().numpy()
-    af_cpu = ar["front"].detach().cpu().numpy()
-    ad_cpu = ar["depth"].detach().cpu().numpy()
-    changed = False
-
-    for b, i in pairs:
-        nv = nav_list[b] if b < len(nav_list) else None
-        if nv is None or not getattr(nv, "has_terrain", False):
-            continue
-        tx, tz = float(xs_cpu[b, i]), float(zs_cpu[b, i])
-        ux, uz = float(ux_cpu[b, i]), float(uz_cpu[b, i])
-        ax, az = float(ax_cpu[b, i]), float(az_cpu[b, i])
+    # The exact nearest-passable search uses the CPU nav map. Transfer only
+    # obstructed requests together, and upload all repaired points together.
+    bi, ui = blk.nonzero(as_tuple=True)
+    data = torch.stack((bi, ui, xs[bi, ui], zs[bi, ui], raw_u[bi, ui, _V.I["x"]],
+                        raw_u[bi, ui, _V.I["z"]], *(ar[k][bi, ui] for k in ("x", "z", "b", "front", "depth"))), 1)
+    fixes = []
+    for b, i, tx, tz, ux, uz, ax, az, angle, front, depth in data.tolist():
+        b, i = int(b), int(i)
+        nv = nav_list[b]
         area_fn = None
         if math.hypot(tx - ax, tz - az) <= 2.0:
-            ab = math.radians(float(ab_cpu[b, i]))
-            hf = 0.5 * float(af_cpu[b, i])
-            hd = 0.5 * float(ad_cpu[b, i])
+            ab = math.radians(angle)
+            hf = 0.5 * front
+            hd = 0.5 * depth
             ca, sa = math.cos(ab), math.sin(ab)
 
             def _in_ar(px: float, pz: float, _ax=ax, _az=az, _ca=ca, _sa=sa, _hf=hf, _hd=hd) -> bool:
@@ -1358,12 +1340,14 @@ def snap_passable_orders(
             toward_xy=(ux, uz), area_check=area_fn, quantize_decimals=1,
         )
         if pt is not None:
-            xs_out[b, i] = float(pt[0])
-            zs_out[b, i] = float(pt[1])
-            changed = True
+            fixes.append((b, i, float(pt[0]), float(pt[1])))
 
-    if not changed:
+    if not fixes:
         return intended
+    xs_out, zs_out = xs.clone(), zs.clone()
+    row, slot, x, z = xs.new_tensor(fixes).unbind(1)
+    idx = row.long(), slot.long()
+    xs_out[idx], zs_out[idx] = x, z
     return _O.Orders(
         intended.kind, xs_out, zs_out, intended.target, intended.run,
         intended.ability, intended.cast_target, intended.face, intended.width,
