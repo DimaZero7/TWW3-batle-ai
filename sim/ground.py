@@ -148,8 +148,11 @@ def on(u):
 
 
 def _device(dev):
-    key = (str(dev), len(terrain._MAPS))          # (a map registered since: the stacked layers again)
+    key = (str(dev), len(terrain._MAPS))
     if key not in _DEV:
+        for old in list(_DEV):
+            if old[0] == key[0]:
+                del _DEV[old]
         Rm = max(g.shape[0] for g, *_ in terrain._MAPS)
         Cm = max(g.shape[1] for g, *_ in terrain._MAPS)
         M = len(terrain._MAPS)

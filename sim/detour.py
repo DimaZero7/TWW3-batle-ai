@@ -29,6 +29,7 @@ The battle (torch, battle.py; the state's pa_* records, terrain.set_map):
                                     start -> c_i -> ... -> c_j -> goal
 """
 import math
+from functools import lru_cache
 
 import numpy as np
 
@@ -324,7 +325,11 @@ STATE = ("pa_x", "pa_z", "pa_r", "pa_n", "pa_i", "pa_gx", "pa_gz", "pa_sx", "pa_
 
 def cfg_of(params):
     """terrain.passable.detour (sim/config/sim.json) over DEFAULTS, or None when it is off or absent."""
-    pc = params.sim["terrain"].get("passable") or {}
+    return config(params.sim)
+
+
+def config(sim):
+    pc = sim.get("terrain", {}).get("passable") or {}
     d = pc.get("detour")
     if not d:
         return None
@@ -429,11 +434,12 @@ def _stack(cfg, dev):
             if ground.has_passable(k):
                 F = _map(k, cfg)[1][0]
                 a[k, :F.shape[0], :F.shape[1]] = F
-        t = lambda v, dt=torch.float32: torch.tensor(v, dtype=dt, device=dev)       # noqa: E731
-        _DEV[(str(dev),) + key] = (torch.from_numpy(a.reshape(-1)).to(dev), t([m[1] for m in terrain._MAPS]),
-                                   t([m[2] for m in terrain._MAPS]), t([m[3] for m in terrain._MAPS]),
-                                   t([g.shape[0] for g, *_ in terrain._MAPS], torch.int64),
-                                   t([g.shape[1] for g, *_ in terrain._MAPS], torch.int64), Rm, Cm)
+        # Share the already materialized metadata, including row/column counts.
+        _, R, C, X0, Z0, S, _, _ = terrain._device(dev)
+        for old in list(_DEV):
+            if old[:2] == (str(dev), "stack"):
+                del _DEV[old]
+        _DEV[(str(dev),) + key] = (torch.from_numpy(a.reshape(-1)).to(dev), X0, Z0, S, R, C, Rm, Cm)
     return _DEV[(str(dev),) + key]
 
 
@@ -497,6 +503,20 @@ def _margin(Fd, x0, z0, step, R, C, ax, az, bx, bz, thr, t):
     return (_bil(Fd, x0, z0, step, R, C, px, pz) - thr[:, None]).amin(1)
 
 
+@lru_cache(maxsize=32)
+def _samples(count, device, dtype):
+    return torch.linspace(0.0, 1.0, count, device=device, dtype=dtype)
+
+
+@lru_cache(maxsize=64)
+def _origin(x0, z0, step, device, dtype):
+    return torch.tensor((x0, z0, step), device=device, dtype=dtype)
+
+
+def _ray_block(Fd, origin, R, C, rays, t):
+    return _margin(Fd, *origin.unbind(), R, C, *rays.unbind(), t)
+
+
 def _clear_t(Fd, geo, ax, az, bx, bz, thr, h, chunk=1 << 22, margin=False):
     """[n] bool (torch): the straight lines a -> b keep the clearance above thr at every sample (h m apart at most);
     margin: also [n] the least clearance over thr along each line."""
@@ -506,11 +526,25 @@ def _clear_t(Fd, geo, ax, az, bx, bz, thr, h, chunk=1 << 22, margin=False):
         return (out, torch.zeros(0, dtype=ax.dtype, device=ax.device)) if margin else out
     # (as many samples as the map's diagonal needs, whatever the lines: no wait for the device to say the longest)
     S = int(math.ceil(math.hypot(geo[3], geo[4]) * geo[2] / h)) + 2
-    t = torch.linspace(0.0, 1.0, S, device=ax.device, dtype=ax.dtype)
+    t = _samples(S, ax.device, ax.dtype)
     rows = max(1, chunk // S)
-    fn = _kernel("margin", _margin, ax.device)
-    marg = torch.cat([fn(Fd, *geo, ax[k:k + rows], az[k:k + rows], bx[k:k + rows], bz[k:k + rows], thr[k:k + rows], t)
-                      for k in range(0, n, rows)])
+    args = (ax, az, bx, bz, thr)
+    if ax.is_cuda:
+        # Keep small queries cheap. Padding is discarded before testing visibility.
+        rows = min(rows, 128 if n <= 128 else 2048)
+        fn = _kernel("margin", _ray_block, ax.device)
+        origin = _origin(*geo[:3], ax.device, ax.dtype)
+        parts = []
+        for k in range(0, n, rows):
+            rays = torch.stack([v[k:k + rows] for v in args])
+            count = rays.shape[1]
+            if count < rows:
+                rays = torch.nn.functional.pad(rays, (0, rows - count))
+            parts.append(fn(Fd, origin, *geo[3:], rays, t)[:count])
+        marg = torch.cat(parts)
+    else:
+        marg = torch.cat([_margin(Fd, *geo, *(v[k:k + rows] for v in args), t)
+                          for k in range(0, n, rows)])
     out = marg > 0
     return (out, marg) if margin else out
 
@@ -627,15 +661,19 @@ def _eager(fn):
 
 
 @_eager
-def plan(u, need, gx, gz, front, cfg):
+def plan(u, need, gx, gz, front, cfg, *, compiled=False):
     """New ways for the units need [B, N] to the goals gx, gz (the battle's frame) at their fronts' growth; in place
     (the state's pa_* records)."""
-    if not bool(need.any()):
+    b, n = need.nonzero(as_tuple=True)
+    if not b.numel():
+        # Match the nonempty branch's out-of-place writes across the graph break.
+        if compiled:
+            for key in STATE:
+                u[key] = u[key].clone()
         return
     from sim import ground, terrain
     B, N = need.shape
     dev = need.device
-    b, n = need.nonzero(as_tuple=True)
     M = b.shape[0]
     mid = u["terr"][b, n].long()
     X, Z = terrain.to_map(u, u["x"], u["z"])
@@ -709,7 +747,9 @@ def steer(u, params, gx, gz, follow, front, dt, clock=None, bounds=None):
     if ec is not None:
         # (the escape, below: a unit walking to its escape point neither plans nor walks a way meanwhile)
         add_escape_state(u)
-        esc, hold = _escape_on(u, ec, params, gx, gz, follow, dt, clock, bounds)
+        # Capture before entering compiler-disabled helpers.
+        esc, hold = _escape_on(u, ec, params, gx, gz, follow, dt, clock, bounds,
+                               compiled=torch.compiler.is_compiling())
         follow = follow & ~esc & ~hold
     ok = u["pa_ok"] & follow
     dx, dz = gx - u["x"], gz - u["z"]
@@ -736,7 +776,7 @@ def steer(u, params, gx, gz, follow, front, dt, clock=None, bounds=None):
         k = max(1, int(round(float(cfg["plan_every_s"]) / float(dt))))
         need = need & ((torch.round(clock / float(dt)).long() % k) == 0)[:, None]
     u["pa_ok"] = ok
-    plan(u, need, gx, gz, front, cfg)
+    plan(u, need, gx, gz, front, cfg, compiled=torch.compiler.is_compiling())
     base = (torch.arange(N, device=gx.device) * P)[None, :]
     spd = torch.sqrt(u["vx"] ** 2 + u["vz"] ** 2)
     reach = torch.clamp(spd * dt, min=float(cfg["reach_m"]))
@@ -821,7 +861,7 @@ def _in_field(u, x, z, margin, routers, bounds):
 
 
 @_eager
-def _escape_on(u, ec, params, gx, gz, follow, dt, clock=None, bounds=None):
+def _escape_on(u, ec, params, gx, gz, follow, dt, clock=None, bounds=None, *, compiled=False):
     """(on, hold) [B, N]: the units walking to an escape point this step, the followers that hold (sim/config/sim.json
     terrain.passable.detour.escape_why; sim/evidence/detour_escape/rows.md). Eligible: a follower, or a router when
     `routers`. A unit whose LAST STEP WAS REFUSED by the 'cannot stand' stop (es_rt = that step's clock, set by spoil -
@@ -903,6 +943,9 @@ def _escape_on(u, ec, params, gx, gz, follow, dt, clock=None, bounds=None):
         u["es_dz"] = torch.where(start, uz[k.squeeze(2)], u["es_dz"])
         u["es_ht"] = torch.where(start, torch.zeros_like(u["es_ht"]), u["es_ht"])
         on = torch.where(new, got, on)
+    elif compiled:
+        # Keep the snapshot alias contract of the new-escape branch.
+        u["es_x"], u["es_z"] = u["es_x"].clone(), u["es_z"].clone()
     on = on & ~hold
     u["es_on"] = on
     u["es_t"] = torch.where(elig, u["es_t"] + float(dt), u["es_t"])

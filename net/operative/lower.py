@@ -323,23 +323,21 @@ class Tacticians:
         tile = self.tile[idx]
         new_all = mine & ~able & ~out
         back_all = cur_mine & able & out
-        col_ev = (new_all | back_all).any(0)
-        if bool(col_ev.any()):
-            k_ar = torch.arange(idx.shape[0], device=self.dev)
-            for j in col_ev.nonzero()[:, 0].tolist():
+        # Drops compete for tiles in slot order. Fetch all event flags together.
+        events = torch.stack((new_all.any(0), back_all.any(0)), 1).tolist()
+        for j, (has_new, has_back) in enumerate(events):
+            if has_new:
                 new = new_all[:, j]
-                if bool(new.any()):
-                    before = tiles.mask.clone()
-                    tiles.drop(new, last[:, j, 0], last[:, j, 1])
-                    gone = before & ~tiles.mask
-                    tile[:, j] = torch.where(new, gone.float().argmax(1), tile[:, j])
-                    out[:, j] = out[:, j] | new
+                before = tiles.mask
+                tiles.drop(new, last[:, j, 0], last[:, j, 1])
+                gone = before & ~tiles.mask
+                tile[:, j] = torch.where(new, gone.float().argmax(1), tile[:, j])
+                out[:, j] = out[:, j] | new
+            if has_back:
                 back = back_all[:, j]
-                if bool(back.any()):
-                    m = tiles.mask.clone()
-                    m[k_ar[back], tile[back, j]] = True
-                    tiles.mask = m
-                    out[:, j] = out[:, j] & ~back
+                restore = torch.where(back, tile[:, j], 0)[:, None]
+                tiles.mask = tiles.mask.scatter(1, restore, tiles.mask.gather(1, restore) | back[:, None])
+                out[:, j] = out[:, j] & ~back
         self.dead_pending[idx] = False
         self.last[idx], self.out[idx], self.tile[idx] = last, out, tile
         self.tmask[idx] = tiles.mask
@@ -683,20 +681,16 @@ class Tacticians:
                 + (gz[:, :, None] - S[..., TR.I["z"]][:, None, :]) ** 2
             )                                                                                # [r, Gm, N]
             ch_att = on_my & (order["skill"] == 2) & (order["tgt"] >= 0) & order["chase"]
-            ch_drop = torch.zeros_like(ch_att)
-            if bool(ch_att.any()):
-                tc_ch = order["tgt"].clamp(min=0)
-                ch_dist = dist_gn.gather(2, tc_ch[..., None])[..., 0]
-                ch_age = (now - order["born"]).clamp(min=0.0)
-                ch_drop = ch_att & ((ch_dist > ch_leash_m) | (ch_age > ch_max_age_s))
-                if bool(ch_drop.any()):
-                    for ri, gi in ch_drop.nonzero().tolist():
-                        tslot = int(order["tgt"][ri, gi].item())
-                        if tslot >= 0:
-                            self.chase_cd_until[idx[ri], tslot] = now + ch_cd_s
-                    order["skill"] = torch.where(ch_drop, torch.zeros_like(order["skill"]), order["skill"])
-                    order["tgt"] = torch.where(ch_drop, torch.full_like(order["tgt"], -1), order["tgt"])
-                    order["chase"] = order["chase"] & ~ch_drop
+            tc_ch = order["tgt"].clamp(min=0)
+            ch_dist = dist_gn.gather(2, tc_ch[..., None])[..., 0]
+            ch_age = (now - order["born"]).clamp(min=0.0)
+            ch_drop = ch_att & ((ch_dist > ch_leash_m) | (ch_age > ch_max_age_s))
+            cooldown = self.chase_cd_until[idx]
+            dropped = torch.zeros_like(cooldown, dtype=torch.long).scatter_add_(1, tc_ch, ch_drop.long())
+            self.chase_cd_until[idx] = torch.where(dropped > 0, now + ch_cd_s, cooldown)
+            order["skill"] = order["skill"].masked_fill(ch_drop, 0)
+            order["tgt"] = order["tgt"].masked_fill(ch_drop, -1)
+            order["chase"] = order["chase"] & ~ch_drop
             self._count("ended_chase_leash", idx, ch_drop)
             cd_ok_n = (now >= self.chase_cd_until[idx])                                      # [r, N]
             ch_ok_n = (dist_gn <= ch_leash_m) & cd_ok_n[:, None, :]                          # [r, Gm, N]
@@ -1261,6 +1255,7 @@ class Units:
         self.face0 = torch.full((B, N), float("nan"), device=dev)
         self.move_t = torch.full((B, N), -float("inf"), device=dev)
         self.fresh = torch.zeros((B, N), dtype=torch.bool, device=dev)
+        self._fresh_pending = False
         self.bi, self.ii = own.nonzero(as_tuple=True)
         self.n = 0
 
@@ -1288,6 +1283,7 @@ class Units:
             o = tac.orders_of()
             self.skill = torch.where(o["on"], o["skill"], self.skill)
             self.prio = torch.where(o["on"], o["tgt"], self.prio)
+            self._fresh_pending = True
             self.fresh = self.fresh | (o["on"] & ((o["born"] != self.born) | (o["approach"] != self.approach)))
             self.approach = torch.where(o["on"], o["approach"], self.approach)
             self.born = torch.where(o["on"], o["born"], self.born)
@@ -1563,14 +1559,16 @@ class Units:
         tactic_chain.py) one code. A new flank order (fresh, drill T0-2) gets here its walk guard (scripts.walk_limit) and
         the target's facing at its birth (scripts.birth)."""
         from net.unit import scripts as SC
-        if bool(self.fresh.any()):
+        # Only write() can set fresh. No CUDA read or flank work between tactic ticks.
+        if getattr(self, "_fresh_pending", True):
             fl = self.fresh & (self.approach > 0)
-            if bool(fl.any()):
+            if fl.is_cuda or bool(fl.any()):
                 lim, d = SC.walk_limit(raw_u, self.prio, self.approach)
                 self.walk_s = torch.where(fl, lim, self.walk_s)
                 self.walk_d = torch.where(fl, d, self.walk_d)
                 self.face0 = torch.where(fl, SC.birth(raw_u, self.prio), self.face0)
             self.fresh = torch.zeros_like(self.fresh)
+            self._fresh_pending = False
         return {"skill": self.skill, "area": ar, "target": self.prio, "pace": self.pace,
                 "last": self.intended,           # (its own order in force: the last one given)
                 "arrived": self.arrived,         # (True once unit has reached its current frame; reset on frame move)

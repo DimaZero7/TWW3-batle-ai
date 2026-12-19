@@ -1,8 +1,6 @@
 """One map-space deployment contract for sim and companion. Bearings in degrees from +z."""
 from __future__ import annotations
 
-import hashlib
-from collections import OrderedDict
 import math
 from dataclasses import dataclass, replace
 
@@ -78,19 +76,35 @@ class Deployment:
 
     def apply(self, state, uid_to_slot, battle=0):
         """Install the result into the simulator before building the first observation."""
-        slots = uid_to_slot
-        if set(slots) != {p.uid for p in self.places}:
+        apply_deployments(state, [(battle, self, uid_to_slot)])
+
+
+def apply_deployments(state, deployments):
+    """Validate all UID partitions before writing. One transfer and refresh per batch."""
+    if not deployments:
+        return
+    u = state.u
+    own = ((u["side"] == 1) & (u["men"] > 0) & ~u["gone"]).tolist()
+    rows, slots, values = [], [], []
+    selected = []
+    for battle, plan, mapping in deployments:
+        if mapping is None or set(mapping) != {p.uid for p in plan.places}:
             raise ValueError("Deployment requires one slot per UID")
-        selected = [slots[p.uid] for p in self.places]
-        own = ((state.u["side"][battle] == 1) & (state.u["men"][battle] > 0)
-               & ~state.u["gone"][battle]).nonzero(as_tuple=True)[0]
-        if sorted(selected) != own.tolist():
+        if sorted(mapping[p.uid] for p in plan.places) != [i for i, on in enumerate(own[battle]) if on]:
             raise ValueError("Invalid own deployment slots")
-        for p in self.places:
-            for field, value in zip(("x", "z", "b", "width", "ox", "oz"),
-                                    (p.x, p.z, p.heading, p.width, p.x, p.z)):
-                state.u[field][battle, slots[p.uid]] = value
-        stealth.refresh_start(state.u, state.cfg, battles=torch.arange(state.B, device=state.device) == battle)
+        selected.append(battle)
+        for p in plan.places:
+            rows.append(battle)
+            slots.append(mapping[p.uid])
+            values.append((p.x, p.z, p.heading, p.width))
+    if rows:
+        index = torch.tensor([rows, slots], device=state.device).unbind()
+        x, z, heading, width = u["x"].new_tensor(values).unbind(1)
+        for name, value in zip(("x", "z", "b", "width", "ox", "oz"), (x, z, heading, width, x, z)):
+            u[name][index] = value
+    mask = torch.zeros(state.B, dtype=torch.bool, device=state.device)
+    mask[selected] = True
+    stealth.refresh_start(u, state.cfg, battles=mask)
 
 
 def _rotate(x, z, bearing):
@@ -216,26 +230,9 @@ def _direct_check(st, places, params, engagement):
     return set((closed[0, :n] & direct).nonzero(as_tuple=True)[0].tolist())
 
 
-_LOS_MAP_IDS = OrderedDict()
-
-
 def _los_map_id(grid, x0, z0, step):
-    data = np.ascontiguousarray(grid, dtype=np.float32)
-    key = (data.shape, float(x0), float(z0), float(step), hashlib.sha256(data).digest())
-    if key in _LOS_MAP_IDS:
-        _LOS_MAP_IDS.move_to_end(key)
-        return _LOS_MAP_IDS[key]
-    # Only recycle private LOS slots. Evicting just the hash would still grow
-    # terrain's host list and its padded device tensor on every new map.
-    if len(_LOS_MAP_IDS) < 64:
-        mid = terrain.register(data.copy(), x0, z0, step)
-    else:
-        _, mid = _LOS_MAP_IDS.popitem(last=False)
-        terrain._MAPS[mid] = (data.copy(), float(x0), float(z0), float(step))
-        terrain.set_frame(mid, x0, x0+(data.shape[1]-1)*step, z0, z0+(data.shape[0]-1)*step)
-        terrain._DEV.clear()
-    _LOS_MAP_IDS[key] = mid
-    return mid
+    """Return a local terrain handle accepted by terrain.set_map."""
+    return terrain.LocalHeights.from_grid(grid, x0, z0, step)
 
 
 @torch.no_grad()

@@ -22,6 +22,7 @@ import torch
 
 from net.common import branch_rollout as BR
 from net.common import reissue
+from net.common import remaining_value as RV
 from net.common import vision_v2 as V2
 from net.operative import cfg as ocfg
 from net.operative import env as OEN
@@ -141,6 +142,7 @@ def _slice_units(u_src: LW.Units, st_new: S.State, card_new: torch.Tensor, P: An
     u.spacing = u_src.spacing
     u.cad = u_src.cad
     u.n = int(u_src.n)
+    u._fresh_pending = getattr(u_src, "_fresh_pending", True)
     u.wlim = tuple(v[idx].clone() for v in u_src.wlim)
     u.ubuf = u_src.ubuf[:, idx].clone()
     u.in_force = _slice_orders_full(u_src.in_force, idx)
@@ -230,6 +232,48 @@ def _slice_engine(
     return dst
 
 
+class CampaignTracker(RV.CampaignTracker):
+    """Stage 3 opt-in. The rollout owns the stall clock, including on CRN forks."""
+
+    def __init__(self, rollout, *, disable_stall_termination: bool = False, **kwargs):
+        super().__init__(rollout, **kwargs)
+        if disable_stall_termination:
+            rollout.disable_stall_termination = True
+
+    def gather(self, idx_list):
+        # The base gather constructs a base instance explicitly.
+        dst = type(self).__new__(type(self))
+        vars(dst).update(vars(super().gather(idx_list)))
+        return dst
+
+
+def compact_live(roll, tracker):
+    """Return (rollout, tracker, original rows) for a greedy continuation.
+
+    Call after tracker.update(). Keep the full tracker and scatter_live() at
+    the end. For successive compactions compose row indices and scatter the
+    current results before dropping more rows. Empty indices signal completion.
+    """
+    live = (~tracker.frozen).nonzero(as_tuple=True)[0]
+    if live.numel() == 0:
+        return roll, tracker, live
+    # Poisson draws use the shared generator, independent of BATTLE_ID.
+    if live.numel() * 2 > roll.B or (roll.P.sim.get("noise") or {}).get("blows"):
+        return roll, tracker, torch.arange(roll.B, device=live.device)
+    if not (roll.greedy_op and roll.greedy_tac):
+        raise ValueError("Compaction requires greedy policies to preserve sampling order")
+    rows = live.tolist()
+    return roll.gather(rows), tracker.gather(rows), live
+
+
+def scatter_live(full, part, indices):
+    """Restore terminal results in original battle order without touching dropped rows."""
+    if full is not part and indices.numel():
+        for key in ("frozen", "outcome", "u_term"):
+            getattr(full, key).index_copy_(0, indices, getattr(part, key))
+    return full
+
+
 class HybridRollout:
     """Mutable full-stack hybrid battle state that steps 1s at a time and clones/gathers bit-identically."""
 
@@ -246,12 +290,14 @@ class HybridRollout:
         player_factory: Optional[Callable[[Any], Any]] = None,
         check_parcels: bool = False,
         stage3_intent: bool = False,
+        disable_stall_termination: bool = False,
         widen_shooter_lord_targets: Optional[bool] = None,
         rel_backbone: Optional[Any] = None,
         rel_mix: float = 0.0,
         wave1_retreat_safe: Optional[bool] = None,
         tactic_rel_backbone: Optional[Any] = None,
     ):
+        self.disable_stall_termination = bool(disable_stall_termination)
         self.P = P
         self.device = device
         self.op_net = op_net
@@ -266,16 +312,18 @@ class HybridRollout:
             widen_eff = bool(widen_shooter_lord_targets)
         self.greedy_op = bool(greedy_op)
         self.greedy_tac = bool(greedy_tac)
+        self.player_factory = player_factory
         self.check_parcels = bool(check_parcels)
         self.parcels = self.parcel_errors = self.audit_errors = 0
         self.contract_errors = self.keep_drift_episodes = 0
         self.audit_issues: List[Dict[str, Any]] = []
 
         self.st: S.State = batch_spec["st"]
+        sim_battle.prepare(self.st, P)
         self.plans: Optional[List[Any]] = batch_spec.get("plans")
         self.uid_to_slot = None
         if stage3_intent:
-            from net.strategist.realizer import Deployment
+            from net.strategist.realizer import Deployment, apply_deployments
             if self.plans is None or len(self.plans) != self.st.B:
                 raise ValueError("Stage 3 requires a plan per battle")
             mappings = batch_spec.get("uid_to_slot")
@@ -285,11 +333,10 @@ class HybridRollout:
                 raise ValueError("Expected one uid_to_slot mapping per battle")
             if mappings is not None:
                 self.uid_to_slot = [dict(slots) for slots in mappings]
-            for b, plan in enumerate(self.plans):
-                if isinstance(plan, Deployment):
-                    if self.uid_to_slot is None:
-                        raise ValueError("Deployment requires uid_to_slot")
-                    plan.apply(self.st, uid_to_slot=self.uid_to_slot[b], battle=b)
+            apply_deployments(self.st, [
+                (b, plan, None if self.uid_to_slot is None else self.uid_to_slot[b])
+                for b, plan in enumerate(self.plans) if isinstance(plan, Deployment)
+            ])
         self.st_root: S.State = BR._slice_state(self.st, list(range(self.st.B)))
         self.card: torch.Tensor = batch_spec["card"]
         self.destroy: torch.Tensor = batch_spec["destroy"].clone()
@@ -397,6 +444,7 @@ class HybridRollout:
 
         dst = HybridRollout.__new__(HybridRollout)
         dst.P = self.P
+        dst.disable_stall_termination = self.disable_stall_termination
         dst.device = dev
         dst.op_net = self.op_net if op_net is None else op_net
         dst.tac_net = self.tac_net if tac_net is None else tac_net
@@ -406,6 +454,7 @@ class HybridRollout:
         dst.tactic_rel_backbone = getattr(self, "tactic_rel_backbone", None)
         dst.rel_mix = float(self.rel_mix)
         dst.skip_op_once = bool(getattr(self, "skip_op_once", False))
+        dst.player_factory = self.player_factory if player_factory is None else player_factory
         dst.greedy_op = self.greedy_op if greedy_op is None else bool(greedy_op)
         dst.greedy_tac = self.greedy_tac if greedy_tac is None else bool(greedy_tac)
         dst.check_parcels = self.check_parcels
@@ -446,7 +495,7 @@ class HybridRollout:
 
         dst.engine = _slice_engine(
             self.engine, idx, idx_list, dst.tac_net,
-            is_op_v2=dst._is_op_v2, player_factory=player_factory, greedy=dst.greedy_tac,
+            is_op_v2=dst._is_op_v2, player_factory=dst.player_factory, greedy=dst.greedy_tac,
         )
         dst.units = _slice_units(self.units, dst.st, dst.card, self.P, idx, own_side=1)
         if any(s == "selfplay" for s in dst.en_scripts):
@@ -486,6 +535,7 @@ class HybridRollout:
         inp = OIN.build(
             raw_t, self.card, self.side_t, self.axes, self.groups if groups is None else groups, self.cmd_t,
             bounds=self.st.bounds, K=self.K, card_layers=not self._is_op_v2,
+            v2_only=self._is_op_v2 and self.rel_backbone is not None,
         )
         if self.rel_backbone is not None:
             from net.common import rel_backbone_v2 as _RB2
@@ -562,7 +612,7 @@ class HybridRollout:
         """
         sec = self.sec
         fin_now, win_now, loss_now = OP_T._battle_done_and_winner(self.st)
-        if stall_s > 0 and sec % self.tac_every == 0 and sec > 0:
+        if not self.disable_stall_termination and stall_s > 0 and sec % self.tac_every == 0 and sec > 0:
             cur_hp = OP_T._army_hp_sum(self.st)
             dmg_ok = (self.last_hp - cur_hp) >= 0.004
             self.last_hp = torch.where(dmg_ok, cur_hp, self.last_hp)
@@ -573,12 +623,15 @@ class HybridRollout:
                     torch.full_like(self.last_dmg_sec, float(stall_s)),
                     torch.full_like(self.last_dmg_sec, float(max(180, int(stall_s)))),
                 )
-                self.stalled = self.stalled | ((~fin_now) & (~self.stalled) & ((float(sec) - self.last_dmg_sec) >= st_lim))
+                self.stalled = self.stalled | (~fin_now & ~self.st.done & ((float(sec) - self.last_dmg_sec) >= st_lim))
 
         done_eff = self.term_paid | fin_now | self.stalled
-        self.last_done_eff = done_eff
         just_fin = done_eff & ~self.term_paid
-        if bool(just_fin.any()):
+        # Keep physical timeouts unpaid for RV.rollout_outcome_kind.
+        done_eff = done_eff | self.st.done
+        self.last_done_eff = done_eff
+        pay, finished = torch.stack((just_fin.any(), done_eff.all())).tolist()
+        if pay:
             cur_trade = BR.trade_score(self.st, self.st_root)
             is_st_j = self.stalled & ~fin_now
             is_att_b = self.st.attacker == 1
@@ -595,7 +648,7 @@ class HybridRollout:
             self.term_sec = torch.where(just_fin, torch.full_like(self.term_sec, int(sec)), self.term_sec)
             self.term_paid = self.term_paid | just_fin
 
-        if bool(done_eff.all()):
+        if finished:
             self.sec = sec + 1
             return done_eff
 
@@ -697,7 +750,8 @@ class HybridRollout:
         cur_trade = BR.trade_score(self.st, self.st_root)
         is_att_b = self.st.attacker == 1
         done_end = fin_end | self.stalled
-        timeout_end = (torch.ones_like(fin_end) if timeout_on_horizon else torch.zeros_like(fin_end)) & (~self.term_paid) & (~done_end)
+        at_limit = self.st.done | timeout_on_horizon
+        timeout_end = at_limit & ~self.term_paid & ~done_end
         is_st_e = self.stalled & ~fin_end
         is_to_e = timeout_end & ~done_end
         if fair_timeout:
