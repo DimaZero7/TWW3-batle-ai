@@ -92,6 +92,28 @@ def test_deploy_wire_and_direct_los():
             assert bool(terrain.ground_closed(st.u, pw, aim, TP.P)[0, 0]) == (before and heights is not None)
 
 
+def test_direct_los_ridge_across_entire_zone():
+    zone = dict(x=0., z=0., b=0., front=90., depth=40.)
+    units = [DeployUnit(17, GUN, (-22., 0.), 24.), DeployUnit(31, SPEAR, (20., 0.), 36.)]
+    plan = ParametricPlan(tuple(GroupSpec(i, u.start, 0., 50., 20., "PRESSURE", (u.uid,))
+                                for i, u in enumerate(units)), (0., 100.), SPEAR)
+    ridge = np.zeros((301, 301), np.float32)
+    ridge[185:216, :] = 50.  # z=35..65, beyond the zone and before the target
+    nav = NavMap(heights=(ridge, -150., -150., 1.))
+    result = realize_plan(plan, units, zone, nav)
+
+    assert result.direct_los_unresolved == (17,)
+    assert result.los_repaired == ()
+    assert result.places == realize_plan(plan, units, zone, NavMap()).places
+    assert sorted(p.uid for p in result.places) == [17, 31]
+    for p in result.places:
+        assert inside(zone, p)
+        assert not nav.formation_blocked(p.x, p.z, p.heading, p.front, p.depth)
+    gaps = geometry.rect_gap(*(torch.tensor([[getattr(p, k) for p in result.places]])
+                               for k in ("x", "z", "heading", "front", "depth")))[0]
+    assert gaps[0, 1] >= 2.
+
+
 def test_permuted_deployment_slots_and_group_capacity():
     ids = [105, 119, 101, 114, 100, 103, 106, 104, 109, 110, 108]
     slots = {uid: slot for slot, uid in enumerate(ids)}

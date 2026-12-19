@@ -74,6 +74,7 @@ class Deployment:
     places: tuple[Placement, ...]
     groups: tuple[IntentState, ...]
     los_repaired: tuple[int, ...]
+    direct_los_unresolved: tuple[int, ...] = ()
 
     def apply(self, state, uid_to_slot, battle=0):
         """Install the result into the simulator before building the first observation."""
@@ -317,6 +318,7 @@ def realize_plan(plan: ParametricPlan, units, zone, nav: NavMap | None = None, *
                 raise ValueError(f"No legal deployment for UID {p.uid}")
 
     repaired = []
+    unresolved = ()
     if bool((st.u["direct"][:, :len(roster)] & (st.u["range"][:, :len(roster)] > 0)).any()):
         if nav.heights is not None:
             nav._los_map = _los_map_id(*nav.heights)
@@ -345,11 +347,14 @@ def realize_plan(plan: ParametricPlan, units, zone, nav: NavMap | None = None, *
                     continue
                 break
             else:
-                raise ValueError(f"No clear local direct LOS for UIDs {[roster[i].uid for i in sorted(pending)]}")
+                # Failed trials restored the last legal formation.
+                unresolved = tuple(sorted(roster[i].uid for i in pending))
+                break
 
     def realized(g):
         team = [placed[i] for i in g.members]
         centre = tuple(math.fsum(getattr(p, k) for p in team)/len(team) for k in ("x", "z"))
         return replace(g, goal=(*centre, team[0].heading, *g.goal[3:]))
 
-    return Deployment(tuple(placed[u.uid] for u in roster), tuple(map(realized, groups)), tuple(repaired))
+    return Deployment(tuple(placed[u.uid] for u in roster), tuple(map(realized, groups)),
+                      tuple(repaired), direct_los_unresolved=unresolved)
