@@ -144,6 +144,8 @@ def test_legacy_and_atomic_replay(tmp_path):
     path = tmp_path/"legacy.pt"
     torch.save(dict(net=legacy, kind=ckpt.KIND_V2), path)
     upgraded = ckpt.restore(path)[0].eval()
+    for model in (op, upgraded):
+        assert model.stage3.kind.bias.tolist() == [2., 0., 0., 0.]
     after, _ = upgraded(inp, ctx, stage3_intent=False, **kwargs)
     assert len(original["kl_steps"]) == len(after["kl_steps"]) > 0
     for (_, logits, _), (_, restored, _) in zip(original["kl_steps"], after["kl_steps"]):
@@ -200,14 +202,15 @@ def test_crn_bank_replays_exactly():
     inp = fork._build_op_input(raw, 15)
     ctx = net.ctx_of(inp, raw, fork.axes, fork.groups)
     order = HR.cyclic_g_order(0, fork.G, fork.groups.on)
-    out = trainer.proposals(fork, inp, ctx, order, 6)
-    assert out["stage3"]["atomic"].tolist() == [0, 0, 0, 1, 2, 3]
-    assert out["task"].sum(1).tolist() == [0, 1, 2, 2, 2, 2]
+    for iteration, pair in enumerate(([1, 3], [2, 1], [2, 3])):
+        out = trainer.proposals(fork, inp, ctx, order, 6, iteration)
+        assert out["stage3"]["atomic"].tolist() == [0, 0, 0, 0, *pair]
+        assert out["task"].sum(1).tolist() == [0, 1, 1, 2, 2, 2]
     replay = trainer.replay(op, dict(inputs=inp, ctx=ctx, order=order, act=out["act"], stage3=out["stage3"]))
     torch.testing.assert_close(replay["lp"], out["lp"])
     fork.apply_op(out["new"], out["task"], out["moved"], raw, stage3_action=out["stage3"])
     assert fork.engine.intents[0] == root.engine.intents[0]
-    assert any(g.sync_to >= 0 for g in fork.engine.intents[2].values())
+    assert any(g.sync_to >= 0 for g in fork.engine.intents[3].values())
     assert fork.parcel_errors == fork.contract_errors == 0
 
 

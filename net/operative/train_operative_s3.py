@@ -22,8 +22,8 @@ FORKS = (15, 30, 60, 90, 150)
 
 
 @torch.no_grad()
-def proposals(roll, inputs, ctx, order, k):
-    """KEEP, MOVE, synchronized MOVE, then one proposal per transaction type.
+def proposals(roll, inputs, ctx, order, k, iteration=0):
+    """KEEP, two sampled MOVEs, synchronized MOVE, then rotating transaction pairs.
     The same masked autoregressive decoder produces geometry and strict replay labels.
     """
     on = roll.groups.on
@@ -32,14 +32,18 @@ def proposals(roll, inputs, ctx, order, k):
     first = torch.rand(b, g, device=on.device).masked_fill(~on, -1.).argmax(1)
     other = on & (torch.arange(g, device=on.device) != first[:, None])
     partner = torch.rand(b, g, device=on.device).masked_fill(~other, -1.).argmax(1)
-    coordinated = (branch == 2) & other.any(1)
+    coordinated = (branch == 3) & other.any(1)
     keep = torch.zeros_like(on, dtype=torch.long)
     idx = torch.arange(b, device=on.device)
     keep[idx, first] = (branch != 0).long()
     keep[idx[coordinated], partner[coordinated]] = v2.GR.MOVE
     # Infeasible transactions use an ordinary sampled move. They never reassign
     # a free unit or remove the last member of a source.
-    kind = (branch-2).clamp(min=0) % 4
+    # (SPLIT, SWAP), (TRANSFER, SPLIT), (TRANSFER, SWAP).
+    phase = (idx // k + iteration) % 3
+    kind = torch.where(branch == 4, 1 + (phase != 0).long(), 0)
+    kind = torch.where(branch == 5, 3 - 2 * (phase == 1).long(), kind)
+    kind = torch.where(branch >= 6, (branch-2) % 4, kind)
     n = roll.groups.members().sum(2)
     src = n > 1
     space = on & (n < int(tactic_cfg()["max_group"]))
@@ -168,7 +172,7 @@ def adapter_objective(model, records, utility, informative=None, min_u_spread=.0
 
 
 @torch.no_grad()
-def collect(rt, sec):
+def collect(rt, sec, iteration=0):
     args = rt.args
     # Declare the matched mission clock before deployment, including for the
     # strategist. Only a genuine terminal or this deadline can produce a label.
@@ -194,7 +198,7 @@ def collect(rt, sec):
     inputs = roll._build_op_input(raw, sec)
     ctx = v2.ONN.ctx_of(inputs, raw, roll.axes, roll.groups)
     order = v2.HR.cyclic_g_order(roll.op_step_idx, roll.G, roll.groups.on)
-    out = proposals(roll, inputs, ctx, order, args.K)
+    out = proposals(roll, inputs, ctx, order, args.K, iteration)
     roll.apply_op(out["new"], out["task"], out["moved"], raw, stage3_action=out["stage3"])
     # Compare committed orders, ignoring sampled fields masked by KEEP.
     states = roll.engine.intents
@@ -222,6 +226,36 @@ def replay(model, bank):
     return out
 
 
+class OperativeRuntime(shared.Runtime):
+    val_counts = None
+
+    def advance(self, roll, tracker, end, **kwargs):
+        if self.val_counts is None:
+            return super().advance(roll, tracker, end, **kwargs)
+
+        def count_tick(module, inputs, output):
+            live = ~tracker.frozen & inputs[1].own.any(1)
+            atomic = output[0]["stage3"]["atomic"]
+            self.val_counts.add_((F.one_hot(atomic, 4) * live[:, None]).sum(0))
+
+        with roll.op_net.register_forward_hook(count_tick):
+            return super().advance(roll, tracker, end, **kwargs)
+
+    def validate(self):
+        self.val_counts = torch.zeros(4, dtype=torch.long, device=self.args.device)
+        try:
+            macro = super().validate()
+            counts = self.val_counts.tolist()
+            reforms = dict(zip(("SPLIT", "TRANSFER", "SWAP"), counts[1:]))
+            rate = sum(reforms.values()) / max(1, sum(counts))
+            print(f"val_reform_rate={rate:.2%} val_reforms={reforms}", flush=True)
+            return macro
+        finally:
+            self.val_counts = None
+            if torch.device(self.args.device).type == "cuda":
+                torch.cuda.empty_cache()
+
+
 def main(argv=None):
     p = shared.parser()
     p.add_argument("--strat-ckpt", required=True)
@@ -235,7 +269,7 @@ def main(argv=None):
         p.error("--branch-max-sec below --max-sec requires --smoke")
     if not forks or args.K < 6 or (args.branch_max_sec is not None and args.branch_max_sec < 1):
         p.error("Need --max-sec > 15, --K >= 6 and a positive branch budget")
-    rt = shared.Runtime(args)
+    rt = OperativeRuntime(args)
     rt.strat = shared.GN.load_generic_strategist(args.strat_ckpt, args.device)
     ref = copy.deepcopy(rt.op).requires_grad_(False)
 
@@ -250,7 +284,7 @@ def main(argv=None):
     opt = torch.optim.AdamW(params, lr=args.lr)
 
     def update(iteration):
-        bank = collect(rt, forks[(iteration-1) % len(forks)])
+        bank = collect(rt, forks[(iteration-1) % len(forks)], iteration-1)
         if bank is None:
             return False
         with torch.no_grad():
@@ -294,7 +328,13 @@ def main(argv=None):
         os.replace(op_tmp, op)
         os.replace(tac_tmp, tac)
 
-    shared.train(rt, update, save)
+    def run_iteration(iteration):
+        updated = update(iteration)
+        if not updated and torch.device(args.device).type == "cuda":
+            torch.cuda.empty_cache()
+        return updated
+
+    shared.train(rt, run_iteration, save)
 
 
 if __name__ == "__main__":

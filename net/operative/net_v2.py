@@ -167,6 +167,7 @@ class Stage3Heads(nn.Module):
         for layer in (self.kind, self.groups, self.units, self.coord, self.trend[-1]):
             nn.init.zeros_(layer.weight)
             nn.init.zeros_(layer.bias)
+        nn.init.constant_(self.kind.bias[:1], 2.0)  # NONE prior, ~71% with all kinds legal
 
     def forward(self, enc):
         summary = enc["summary"]
@@ -284,6 +285,7 @@ class OperativeNet2(nn.Module):
             # Only a wholly absent extension denotes a legacy checkpoint.
             for name, value in self.stage3.state_dict().items():
                 state_dict[key+name] = value if name.startswith("trend.0.") else torch.zeros_like(value)
+            state_dict[key+"kind.bias"][0] = 2.0
         super()._load_from_state_dict(state_dict, prefix, *args, **kwargs)
 
     @staticmethod
