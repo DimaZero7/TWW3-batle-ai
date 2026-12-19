@@ -67,6 +67,20 @@ def field_ok(x, z, front, depth, heading, field):
            (lf.abs() + ef[:, None] <= field["depth"][:, None] / 2 + TOL)
 
 
+def reachable_turns(gx, gz, n, line, headings, near_m, field):
+    """Which turns admit a full live grid within half a window of the group?"""
+    front, depth = size(n, line)
+    es, ef = extents(front[:, None], depth[:, None], headings, field["b"][:, None])
+    gs, gf = Z.local(gx, gz, field["x"], field["z"], field["b"])
+    hs, hf = field["front"] / 2, field["depth"] / 2
+    # Distance from the field-clipped centroid (parcel.check) to the rectangle
+    # of legal zone centres. At a corner both offsets can be compulsory.
+    ds = (es - (hs - gs.abs()).clamp_min(0)[:, None]).clamp_min(0)
+    df = (ef - (hf - gf.abs()).clamp_min(0)[:, None]).clamp_min(0)
+    return ((es <= hs[:, None]) & (ef <= hf[:, None])
+            & (ds.square() + df.square() <= (near_m[:, None] / 2).square()))
+
+
 def inside(px, pz, front, depth, heading, field):
     """(x, z) [R]: the centre pushed inside the field along the field's axes (the least shift)."""
     ls, lf = Z.local(px, pz, field["x"], field["z"], field["b"])
@@ -96,4 +110,17 @@ def clamp(gx, gz, qx, qz, near_m, front, depth, heading, field):
         ls = (x*c - z*s).clamp(-hs, hs)
         lf = (x*s + z*c).clamp(-hf, hf)
         px, pz = cx + ls*c + lf*s, cz - ls*s + lf*c
-    return px, pz
+    # A final push inside the field can undo the radial limit. For a missed
+    # intersection, reserve the compulsory displacement on each axis before
+    # spending the remaining radius along the other. The preceding radial
+    # projection already bounds the two free components together.
+    far = (px - gx).square() + (pz - gz).square() > (near_m / 2).square()
+    gs = (gx - cx)*c - (gz - cz)*s
+    gf = (gx - cx)*s + (gz - cz)*c
+    ds = (gs.abs() - hs).clamp_min(0)
+    df = (gf.abs() - hf).clamp_min(0)
+    rs = (lim.square() - df.square()).clamp_min(0).sqrt()
+    rf = (lim.square() - ds.square()).clamp_min(0).sqrt()
+    ls = (gs + (ls - gs).clamp(-rs, rs)).clamp(-hs, hs)
+    lf = (gf + (lf - gf).clamp(-rf, rf)).clamp(-hf, hf)
+    return torch.where(far, cx + ls*c + lf*s, px), torch.where(far, cz - ls*s + lf*c, pz)

@@ -589,15 +589,23 @@ def choose(enc, inp, ctx, heads, act=None, greedy=False, labels=None,
         seed = torch.where(tt < K, ctx.slot.gather(1, tt.clamp(max=K - 1)[:, None])[:, 0], torch.full_like(tt, -1))
         seed = torch.where(a, seed, torch.full_like(seed, -1))
         tgt = TG.grow(raw, idx, seed, ctx.cand, gx, gz, near_m)
-        base = TG.base_heading(raw, idx, tgt, gx, gz, axes.heading)
-        ok = TG.turn_ok(raw, idx, tgt, base, near_m, gx, gz)
-        bad = ~ok[:, 0] & a
+
+        def legal_turns(target):
+            base = TG.base_heading(raw, idx, target, gx, gz, axes.heading)
+            target_ok = TG.turn_ok(raw, idx, target, base, near_m, gx, gz)
+            # Test the live grid: oversized retained tiles can be refitted below.
+            reachable = SP.reachable_turns(gx, gz, n_al, line, TG.headings(base), near_m, axes.field)
+            return base, target_ok & reachable, target_ok[:, 0]
+
+        base, ok, base_ok = legal_turns(tgt)
+        bad = (~base_ok | ~ok.any(1)) & a
         if bool(bad.any()):
             only = torch.zeros_like(tgt)
             only[idx[bad], seed[bad].clamp(min=0)] = seed[bad] >= 0
             tgt = torch.where(bad[:, None], only, tgt)
-            base = TG.base_heading(raw, idx, tgt, gx, gz, axes.heading)
-            ok = TG.turn_ok(raw, idx, tgt, base, near_m, gx, gz)
+            base, ok, _ = legal_turns(tgt)
+            if bool((a & ~ok.any(1)).any()):
+                raise ValueError("No legal turn for the live grid and target seed")
         ok = ok | ~a[:, None]
         trows = tgt.gather(1, ctx.slot.clamp(min=0)) & ctx.enemy
         h = h + heads.tmix(_mean(units, trows[:, None])[:, 0])

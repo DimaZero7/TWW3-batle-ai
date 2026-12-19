@@ -290,6 +290,56 @@ def test_crn_bank_replays_exactly():
     assert fork.parcel_errors == fork.contract_errors == 0
 
 
+@torch.no_grad()
+def test_stage3_move_after_split_at_field_edge():
+    from net.tactic import raw as TR
+
+    army = parity.skirmish(generals=True)
+    units = army["sides"][1]["units"]
+    units.extend(dict(units[1], x=x) for x in (-120., -90., 90., 120.))
+    plan = (IntentState(0, tuple(range(9)), (0., -60., 0., 240., 240.), "CONTROL", -1, 0., "WALK"),)
+    op = net_v2.OperativeNet2().eval()
+    root = rollout(op, TacticNet4().eval(), scenario.build([army], parity.P), plan)
+    root.ensure_initial_deployment(root.seer.peek(root.st), root.last_done_eff)
+    roll = root.gather([0, 0])
+    raw = roll.seer.peek(roll.st)
+    roll.groups.age[roll.groups.on] = roll.op_every
+
+    def decide(sec, atomic, act=None):
+        roll.sec = sec
+        inp = roll._build_op_input(raw, sec)
+        ctx = net.ctx_of(inp, raw, roll.axes, roll.groups)
+        out, _ = op(inp, ctx, act=act, greedy=not atomic, stage3_intent=True, max_changes=4,
+                    stage3_action=dict(atomic=torch.full((2,), atomic)))
+        return roll.apply_op(out["new"], out["task"], out["moved"], raw, stage3_action=out["stage3"])
+
+    decide(15, 1)
+    assert roll.groups.counts()[:, 0].tolist() == [8, 8]
+    assert roll.parcel_errors == roll.contract_errors == 0
+
+    # A routing group's centroid is clamped at the edge (line) or corner (square).
+    # The next MOVE aims along the edge or requests a 45-degree square.
+    mine = roll.groups.member == 0
+    edge = roll.axes.field["front"][0] / 2
+    raw[..., TR.I["r"]][mine] = 1
+    raw[..., TR.I["x"]][mine] = edge + 1
+    raw[..., TR.I["z"]][mine] = 0
+    raw[1, mine[1], TR.I["z"]] = edge + 1
+    act = dict.fromkeys(net.HEADS)
+    act["keep"] = torch.zeros_like(roll.groups.on, dtype=torch.long)
+    act["keep"][:, 0] = net.GR.MOVE
+    act["form"] = torch.zeros_like(act["keep"])
+    act["form"][0, 0] = net.LINE
+    act["target"] = torch.full_like(act["keep"], roll.K)  # no enemy
+    act["turn"] = torch.zeros_like(act["keep"])
+    act["turn"][1, 0] = 2
+    act["cell"] = torch.full_like(act["keep"], 31)
+    parcels, _ = decide(60, 0, act)
+    assert parcels.group.tolist() == [0, 0]
+    assert parcels.line.tolist() == [True, False]
+    assert roll.parcel_errors == roll.contract_errors == 0
+
+
 @pytest.mark.parametrize("winner", [0, 1, 2, 3])
 def test_four_epoch_terminal_reform_unlock(winner):
     import copy

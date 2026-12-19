@@ -560,7 +560,15 @@ class HybridRollout:
         if self.check_parcels and idx.numel():
             errs = PC.check(raw, parcels, OEN.field_dict(self.axes, None))
             self.parcels += len(errs)
-            self.parcel_errors += sum(bool(e) for e in errs)
+            bad = sum(bool(e) for e in errs)
+            if bad and self.engine.stage3_intent:
+                for row, errors in enumerate(errs):
+                    if errors:
+                        bi, gid = int(parcels.bi[row]), int(parcels.group[row])
+                        atomic = int(stage3_action["atomic"][bi]) if stage3_action is not None else None
+                        print(f"Stage 3 parcel sec={self.sec} battle={bi} group={gid} atomic={atomic} "
+                              f"members={parcels.mine[row].nonzero().flatten().tolist()} errors={errors}", flush=True)
+            self.parcel_errors += bad
         if self.check_parcels:
             d_eff = self.last_done_eff if done_eff is None else done_eff
             self.engine.record_audit(raw, OEN.field_dict(self.axes, None), is_t0=False, live_mask=~d_eff)
