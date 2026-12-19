@@ -3,7 +3,6 @@ from __future__ import annotations
 
 import argparse
 import copy
-import inspect
 import json
 import math
 import random
@@ -118,10 +117,7 @@ def train_batches(pool, size, rng):
 
 
 def campaign_tracker(roll):
-    tracker = v2.RV.CampaignTracker
-    options = ({"disable_stall_termination": True}
-               if "disable_stall_termination" in inspect.signature(tracker).parameters else {})
-    return tracker(roll, **options)
+    return v2.HS.CampaignTracker(roll, disable_stall_termination=True)
 
 
 def observable_scene(entry, nav, limit=600):
@@ -238,18 +234,39 @@ class Runtime:
         return roll, inputs, torch.tensor(modes, device=args.device), GN.stack_traces(samples, args.device)
 
     @torch.no_grad()
-    def advance(self, roll, tracker, end, *, terminal=True, observe=None):
+    def advance(self, roll, tracker, end, *, terminal=True, observe=None, on_compact=None):
+        # Only terminal scores survive compaction. Prefixes and trend/replay buffers
+        # need the original rollout. Compiled kernels specialize on batch size.
+        compact = (terminal and observe is None and self.args.no_compile
+                   and roll.greedy_op and roll.greedy_tac and "selfplay" not in roll.en_scripts
+                   and not (roll.P.sim.get("noise") or {}).get("blows"))
+        full, active_rows = tracker, None
         while roll.sec < end and not bool(tracker.frozen.all()):
-            roll.step_second(self.step, stall_s=0)
+            roll.step_second(self.step)
             tracker.update(roll, timeout_on_horizon=terminal and roll.sec == end)
             if observe:
                 observe(roll, tracker)
+            if compact and roll.sec < end and roll.sec % 15 == 0:
+                live = int((~tracker.frozen).sum())
+                if 0 < live <= roll.B // 2:
+                    # gather resets audit counters. Check each segment before dropping it.
+                    v2._check_crn_errors("Stage 3", roll.parcel_errors, roll.contract_errors)
+                    if active_rows is not None:
+                        v2.HS.scatter_live(full, tracker, active_rows)
+                    roll, tracker, rows = v2.HS.compact_live(roll, tracker)
+                    active_rows = rows if active_rows is None else active_rows[rows]
+                    if on_compact is not None:
+                        on_compact(tracker)
             if roll.sec % 60 == 0:
-                print(f"sim={roll.sec}/{end} terminal={int(tracker.frozen.sum())}/{roll.B}", flush=True)
+                total = full.frozen.numel()
+                done = total - roll.B + int(tracker.frozen.sum())
+                print(f"sim={roll.sec}/{end} terminal={done}/{total}", flush=True)
         v2._check_crn_errors("Stage 3", roll.parcel_errors, roll.contract_errors)
-        if terminal and not bool(tracker.frozen.all()):
+        if active_rows is not None:
+            v2.HS.scatter_live(full, tracker, active_rows)
+        if terminal and not bool(full.frozen.all()):
             raise RuntimeError("Unfinished CRN labels")
-        return tracker.u_term
+        return full.u_term
 
     @torch.no_grad()
     def validate(self):

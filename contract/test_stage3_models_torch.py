@@ -479,3 +479,47 @@ def test_30s_debut():
     assert len(calls) >= 6 and roll.parcel_errors == roll.contract_errors == 0
     assert sorted(i for g in states.values() for i in g.members) == list(range(len(own)))
     assert torch.equal(roll.engine.tac._intent_vec[sorted(states)], encode_intent_features(states.values()))
+
+
+@torch.no_grad()
+def test_stage3_realized_reform_to_physical_timeout():
+    from net.common import hybrid_snapshot as HS
+    from net.strategist import train_generic_strat as train
+
+    army = parity.skirmish(gap=440., generals=True)
+    own = [DeployUnit(i, u["key"], (u["x"], u["z"]), u.get("width"))
+           for i, u in enumerate(army["sides"][1]["units"])]
+    nav = NavMap(heights=(np.zeros((129, 129), np.float32), -512., -512., 8.))
+    model = GN.GenericStrategistNet().eval()
+    maps = tuple(map(id, terrain._MAPS))
+    devices = {k: id(v) for k, v in terrain._DEV.items()}
+    plan, _ = model.deploy(own, [], ZONE, nav, GN.mission("destroy", 1, nav), params=parity.P)
+    assert isinstance(nav._los_map, terrain.LocalHeights)
+    assert tuple(map(id, terrain._MAPS)) == maps
+    assert {k: id(v) for k, v in terrain._DEV.items()} == devices
+
+    op = net_v2.OperativeNet2().eval()
+    op.stage3.kind.bias[1:] = 3.  # Prefer any legal reform over NONE.
+    st = scenario.build([army], parity.P)
+    roll = rollout(op, TacticNet4().eval(), st, plan, {u.uid: u.uid for u in own})
+    tracker = train.campaign_tracker(roll)
+    assert isinstance(tracker, HS.CampaignTracker) and roll.disable_stall_termination
+    rt = train.Runtime.__new__(train.Runtime)
+    rt.args = SimpleNamespace(no_compile=True)
+    rt.step = battle.stepper("cpu", compile=False)
+    actions = []
+
+    def record(module, inputs, output):
+        actions.append(output[0]["stage3"]["atomic"].item())
+
+    with op.register_forward_hook(record):
+        rt.advance(roll, tracker, roll.op_every + 1, terminal=False)
+    assert len(actions) == 1 and actions[0] in (1, 2, 3)
+    assert not tracker.frozen.any()
+
+    # Start the last physical second with the training horizon still open.
+    roll.st.t.fill_(parity.P.limit_s - .5)
+    scores = rt.advance(roll, tracker, roll.sec + 5)
+    assert roll.st.done.all() and tracker.frozen.all() and not roll.stalled.any()
+    assert tracker.outcome.item() == int(train.v2.RV.CR.OutcomeKind.TIMEOUT_ATT)
+    assert torch.isfinite(scores).all()

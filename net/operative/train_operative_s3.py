@@ -79,7 +79,7 @@ class Trends:
                                 roll.finalize_outcome(timeout_on_horizon=False)["trade"])
 
     def targets(self, roll, tracker):
-        end = roll.finalize_outcome()
+        end = roll.finalize_outcome(timeout_on_horizon=True)
         q, trade = [], []
         for dt in (60, 180):
             phi, done, value = self.samples.get(dt, (tracker.u_term, tracker.frozen, end["trade"]))
@@ -117,7 +117,7 @@ def capture_adapter_tick(rt, roll, tracker, end):
         return out
 
     with patch.object(rt.tac, "act", capture), patch.object(rt.tac, "forward", hook):
-        roll.step_second(rt.step, stall_s=0)
+        roll.step_second(rt.step)
     tracker.update(roll, timeout_on_horizon=roll.sec == end)
     for rec in records:
         bi, rows, old = rec.pop("meta")
@@ -264,13 +264,17 @@ class OperativeRuntime(shared.Runtime):
         if self.val_counts is None:
             return super().advance(roll, tracker, end, **kwargs)
 
+        def on_compact(part):
+            nonlocal tracker
+            tracker = part
+
         def count_tick(module, inputs, output):
             live = ~tracker.frozen & inputs[1].own.any(1)
             atomic = output[0]["stage3"]["atomic"]
             self.val_counts.add_((F.one_hot(atomic, 4) * live[:, None]).sum(0))
 
         with roll.op_net.register_forward_hook(count_tick):
-            return super().advance(roll, tracker, end, **kwargs)
+            return super().advance(roll, tracker, end, on_compact=on_compact, **kwargs)
 
     def validate(self):
         self.val_counts = torch.zeros(4, dtype=torch.long, device=self.args.device)
