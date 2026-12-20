@@ -2171,19 +2171,24 @@ _CUDA_GRAPH_MAX = 16
 
 
 def _params_graph_sig(params):
-    """Digest of mutable params/sim fields for CUDA Graph key invalidation (handles nested dicts safely)."""
+    """Digest of mutable params/sim/abilities fields for CUDA Graph key invalidation (handles nested dicts safely)."""
     raw = json.dumps(params.sim, sort_keys=True, separators=(",", ":"), default=str).encode("utf-8")
+    ab_raw = json.dumps(getattr(params, "abilities", None), sort_keys=True, separators=(",", ":"),
+                        default=str).encode("utf-8")
     return (float(params.dt), float(params.limit_s), float(getattr(params, "map_half", 0.0)),
-            hashlib.blake2b(raw, digest_size=16).digest())
+            hashlib.blake2b(raw, digest_size=16).digest(),
+            hashlib.blake2b(ab_raw, digest_size=16).digest())
 
 
 def _ext_cache_sig():
     detour_dev = getattr(detour, "_DEV", {})
+    ab_dev = getattr(abilities, "_TABLE_DEV", {})
     return (
         tuple((k, id(v)) for k, v in sorted(detour._STACK.items(), key=lambda kv: repr(kv[0]))),
         tuple((k, id(v)) for k, v in sorted(detour_dev.items(), key=lambda kv: repr(kv[0]))),
         tuple((k, id(v)) for k, v in sorted(terrain._DEV.items(), key=lambda kv: repr(kv[0]))),
         tuple((k, id(v)) for k, v in sorted(ground._DEV.items(), key=lambda kv: repr(kv[0]))),
+        tuple((k, id(v)) for k, v in sorted(ab_dev.items(), key=lambda kv: repr(kv[0]))),
     )
 
 
@@ -2194,7 +2199,7 @@ def _is_cuda_graph_safe(st, params):
     if core_trace.HOOK is not None or abilities.RECEIVED is not None:
         return False
     if (getattr(st, "has_artillery", True) or getattr(st, "has_magic", True)
-            or getattr(st, "has_abilities", True) or getattr(st, "has_active_vortices", True)):
+            or getattr(st, "has_active_vortices", True)):
         return False
     if getattr(st, "has_passable", True) and "pa_n" in st.u:
         cfg = detour.cfg_of(params)
@@ -2229,10 +2234,12 @@ def _copy_state_meta(dst, src):
     dst.cfg = src.cfg
 
 
-def _run_cuda_graph(inner, st, ord_, params, dt):
+def _run_cuda_graph(inner, st, ord_, params, dt, cg_stats=None):
     from sim.state import State
     key = _cuda_graph_key(st, ord_, params, dt)
     if key in _CUDA_GRAPH_BAD:
+        if cg_stats is not None:
+            cg_stats["fallbacks"] += 1
         return inner(st, ord_, params, dt)
     entry = _CUDA_GRAPHS.get(key)
     meta_names = ("t", "attacker", "done", "winner", "lord_dead_s")
@@ -2272,16 +2279,22 @@ def _run_cuda_graph(inner, st, ord_, params, dt):
                     out_meta = (st_buf.t, st_buf.attacker, st_buf.done, st_buf.winner, st_buf.lord_dead_s)
             cur_stream.wait_stream(side)
         except RuntimeError:
+            if cg_stats is not None:
+                cg_stats["errors"] += 1
+                cg_stats["fallbacks"] += 1
             if len(_CUDA_GRAPH_BAD) >= _CUDA_GRAPH_MAX * 4:
                 _CUDA_GRAPH_BAD.clear()
             _CUDA_GRAPH_BAD.add(key)
             return inner(st, ord_, params, dt)
         dirty_keys = tuple(k for k in out_u if out_u[k] is not in_u.get(k))
-        # Retain explicit references to external map/clearance tensors captured by the graph.
-        ext_refs = (dict(detour._STACK), dict(getattr(detour, "_DEV", {})), dict(terrain._DEV), dict(ground._DEV))
+        # Retain explicit references to external map/clearance/ability tensors captured by the graph.
+        ext_refs = (dict(detour._STACK), dict(getattr(detour, "_DEV", {})), dict(terrain._DEV),
+                    dict(ground._DEV), dict(getattr(abilities, "_TABLE_DEV", {})))
         entry = (graph, in_u, in_meta, ord_buf, out_u, out_meta, dirty_keys, ext_refs)
         key_store = _cuda_graph_key(st, ord_, params, dt)
         _CUDA_GRAPHS[key_store] = entry
+        if cg_stats is not None:
+            cg_stats["captures"] += 1
     graph, in_u, in_meta, ord_buf, out_u, out_meta, dirty_keys, _ext_refs = entry
     for k, v in st.u.items():
         in_u[k].copy_(v)
@@ -2290,6 +2303,8 @@ def _run_cuda_graph(inner, st, ord_, params, dt):
     for k in O.FIELDS:
         getattr(ord_buf, k).copy_(getattr(ord_, k))
     graph.replay()
+    if cg_stats is not None:
+        cg_stats["replays"] += 1
     for k in dirty_keys:
         st.u[k] = out_u[k].clone()
     st.t, st.attacker, st.done, st.winner, st.lord_dead_s = (t.clone() for t in out_meta)
@@ -2301,6 +2316,8 @@ def _prepare_compiled_caches(st, params, dt_):
     prepare(st, params)
     if getattr(st, "has_passable", False):
         st._detour_plan_due, st._detour_escape_due = detour.due_flags(st.u, st.t, params, dt_, ~st.done)
+    if getattr(st, "has_abilities", True) or abilities.RECEIVED is not None:
+        abilities.table(params, st.device)
     _eye_bool(st.N, st.device)
     _arange_long(st.N, st.device)
     crowd = params.sim["morale"].get("rout_crowd")
@@ -2336,17 +2353,23 @@ def stepper(device, compile=None, cuda_graph=False):
             _COMPILED["inner"] = compiled(step)
         inner = _COMPILED["inner"]
 
+        cg_stats = {"replays": 0, "captures": 0, "fallbacks": 0, "errors": 0} if use_cg else None
+
         def advance(st, orders, params=None, dt=None):
             params = params or load()
             dt_ = dt or params.dt
             _prepare_compiled_caches(st, params, dt_)
             try:
                 if use_cg and _is_cuda_graph_safe(st, params):
-                    return _run_cuda_graph(inner, st, orders, params, dt_)
+                    return _run_cuda_graph(inner, st, orders, params, dt_, cg_stats=cg_stats)
+                if cg_stats is not None:
+                    cg_stats["fallbacks"] += 1
                 return inner(st, orders, params, dt)
             finally:
                 vars(st).pop("_detour_plan_due", None)
                 vars(st).pop("_detour_escape_due", None)
+        if cg_stats is not None:
+            advance.cg_stats = cg_stats
         _COMPILED[cache_key] = advance
     return _COMPILED[cache_key]
 

@@ -890,8 +890,11 @@ def test_waveB_stepper_cuda_graph_fallback_and_safety(monkeypatch):
         return s
 
     assert battle._is_cuda_graph_safe(make_fake(), p)
+    assert battle._is_cuda_graph_safe(make_fake(has_abilities=True), p)
     assert battle._is_cuda_graph_safe(make_fake(has_passable=True, _detour_plan_due=False, _detour_escape_due=False), p)
-    for bad in ("has_artillery", "has_magic", "has_abilities", "has_active_vortices"):
+    assert battle._is_cuda_graph_safe(
+        make_fake(has_abilities=True, has_passable=True, _detour_plan_due=False, _detour_escape_due=False), p)
+    for bad in ("has_artillery", "has_magic", "has_active_vortices"):
         assert not battle._is_cuda_graph_safe(make_fake(**{bad: True}), p)
     assert not battle._is_cuda_graph_safe(make_fake(has_passable=True, _detour_plan_due=True), p)
     assert not battle._is_cuda_graph_safe(make_fake(has_passable=True, _detour_escape_due=True), p)
@@ -902,6 +905,7 @@ def test_waveB_stepper_cuda_graph_fallback_and_safety(monkeypatch):
     monkeypatch.setattr(core_trace, "HOOK", None)
     monkeypatch.setattr(abilities, "RECEIVED", torch.zeros(1))
     assert not battle._is_cuda_graph_safe(make_fake(), p)
+    assert not battle._is_cuda_graph_safe(make_fake(has_abilities=True), p)
     monkeypatch.setattr(abilities, "RECEIVED", None)
 
     # Key invalidation reacts to _meta_version, bounds, dt, flags, params mutation, stream id, and ext caches.
@@ -924,10 +928,43 @@ def test_waveB_stepper_cuda_graph_fallback_and_safety(monkeypatch):
     p.sim["terrain"]["passable"]["detour"]["fmax_m"] = orig_fmax + 1.0
     assert battle._cuda_graph_key(st, ord_, p, p.dt) != k0
     p.sim["terrain"]["passable"]["detour"]["fmax_m"] = orig_fmax
-    # P1-7: changing detour._STACK invalidates key.
-    monkeypatch.setitem(detour._STACK, ("__probe__",), object())
-    assert battle._cuda_graph_key(st, ord_, p, p.dt) != k0
-    monkeypatch.undo()
+    # P1-7: changing detour._STACK or abilities._TABLE_DEV invalidates key.
+    with monkeypatch.context() as mp:
+        mp.setitem(detour._STACK, ("__probe__",), object())
+        assert battle._cuda_graph_key(st, ord_, p, p.dt) != k0
+    with monkeypatch.context() as mp:
+        mp.setitem(abilities._TABLE_DEV, ("__probe__",), object())
+        assert battle._cuda_graph_key(st, ord_, p, p.dt) != k0
+    # abilities.table() caches tensor on same (params, device), refreshes on mutation, and A->B->A keys stay distinct
+    # even when both A and B are already cached in abilities._TABLE_DEV.
+    t_ab0 = abilities.table(p, "cpu")
+    t_ab1 = abilities.table(p, "cpu")
+    assert t_ab0 is t_ab1
+    first_ab = abilities.keys(p)[0]
+    orig_rng = p.abilities[first_ab]["range_m"]
+    p.abilities[first_ab]["range_m"] = orig_rng + 1.0
+    try:
+        t_ab2 = abilities.table(p, "cpu")
+        assert t_ab2 is not t_ab0
+        k_ab_b = battle._cuda_graph_key(st, ord_, p, p.dt)
+    finally:
+        p.abilities[first_ab]["range_m"] = orig_rng
+    t_ab3 = abilities.table(p, "cpu")
+    assert t_ab3 is t_ab0
+    # Both A and B are now in abilities._TABLE_DEV: _params_graph_sig keeps A and B distinct.
+    k_ab_a1 = battle._cuda_graph_key(st, ord_, p, p.dt)
+    assert k_ab_a1 != k_ab_b
+    p.abilities[first_ab]["range_m"] = orig_rng + 1.0
+    try:
+        assert battle._cuda_graph_key(st, ord_, p, p.dt) == k_ab_b
+    finally:
+        p.abilities[first_ab]["range_m"] = orig_rng
+    k_ab_a2 = battle._cuda_graph_key(st, ord_, p, p.dt)
+    assert k_ab_a2 == k_ab_a1 and k_ab_a2 != k_ab_b
+    # cache_size_limit raised to avoid Dynamo recompile_limit (8) overflow.
+    from sim import compiled as sim_compiled
+    sim_compiled.eager_numerics()
+    assert torch._dynamo.config.cache_size_limit >= 64
     # P1-6: stream id is included in key on CUDA devices.
     fake_st = make_fake()
     fake_st.B = st.B
@@ -956,10 +993,11 @@ def test_waveB_stepper_cuda_graph_fallback_and_safety(monkeypatch):
     battle.prepare(st_pre, p)
     st_pre._detour_plan_due = False
     st_pre._detour_escape_due = False
-    monkeypatch.setattr(detour, "due_flags", lambda *a, **kw: pytest.fail("due_flags re-called with precomputed flags"))
-    battle.step(st_pre, orders.hold(st_pre.B, st_pre.N), p)
+    with monkeypatch.context() as mp:
+        mp.setattr(detour, "due_flags", lambda *a, **kw: pytest.fail("due_flags re-called with precomputed flags"))
+        battle.step(st_pre, orders.hold(st_pre.B, st_pre.N), p)
     assert not hasattr(st_pre, "_detour_plan_due") and not hasattr(st_pre, "_detour_escape_due")
-    # P1-8: RuntimeError during CUDA Graph capture marks key bad and falls back to compiled inner.
+    # P1-8: RuntimeError during CUDA Graph capture marks key bad, updates cg_stats, and falls back to compiled inner.
     battle._CUDA_GRAPHS.clear()
     battle._CUDA_GRAPH_BAD.clear()
     stream_val[0] = 33
@@ -968,9 +1006,82 @@ def test_waveB_stepper_cuda_graph_fallback_and_safety(monkeypatch):
     def fake_inner(s, o, pr, dt_):
         fallback_calls.append(1)
         return s
-    battle._run_cuda_graph(fake_inner, fake_st, ord_, p, p.dt)
+    stats = {"replays": 0, "captures": 0, "fallbacks": 0, "errors": 0}
+    battle._run_cuda_graph(fake_inner, fake_st, ord_, p, p.dt, cg_stats=stats)
     assert len(fallback_calls) == 1
+    assert stats == {"replays": 0, "captures": 0, "fallbacks": 1, "errors": 1}
     bad_key = battle._cuda_graph_key(fake_st, ord_, p, p.dt)
     assert bad_key in battle._CUDA_GRAPH_BAD
-    battle._run_cuda_graph(fake_inner, fake_st, ord_, p, p.dt)
+    battle._run_cuda_graph(fake_inner, fake_st, ord_, p, p.dt, cg_stats=stats)
     assert len(fallback_calls) == 2
+    assert stats == {"replays": 0, "captures": 0, "fallbacks": 2, "errors": 1}
+
+    # Verify detour.steer keeps pa_* / es_x,es_z aliasing consistent across (plan_due, escape_due) breaks
+    # and battle.step keeps done battles bit-exact.
+    st_al = scenario.build([dict(sides={1: dict(units=[dict(key=SPEAR, x=0., z=-40., b=0., general=True)]),
+                                        2: dict(units=[dict(key=SPEAR, x=0., z=70., b=180., general=True)])})] * 2,
+                           p, per_side=2)
+    terrain.set_map(st_al, _make_obstacle_map(blocked=wall, slope=0.0))
+    battle.prepare(st_al, p)
+    st_al.done[1] = True
+    done_ref = {k: v[1].clone() for k, v in st_al.u.items()}
+    ord_al = orders.hold(st_al.B, st_al.N)
+    ord_al.kind[:, 0] = orders.MOVE
+    ord_al.x[:, 0] = 0.0
+    ord_al.z[:, 0] = 40.0
+    ord_al.run[:, 0] = True
+    for _ in range(3):
+        battle.step(st_al, ord_al, p)
+    for name, ref_t in done_ref.items():
+        assert_bits(st_al.u[name][1], ref_t)
+    has_esc = detour.escape_of(detour.cfg_of(p)) is not None
+    with monkeypatch.context() as mp:
+        mp.setattr(torch.compiler, "is_compiling", lambda: True)
+        follow_al = torch.zeros_like(st_al.u["r"])
+        follow_al[0, 0] = True
+        front_al = torch.full_like(st_al.u["x"], 10.0)
+        gx_al = torch.zeros_like(st_al.u["x"])
+        gz_al = torch.full_like(st_al.u["z"], 40.0)
+        for pd, ed in ((True, False), (False, True), (True, True)):
+            u_al = {k: v.clone() for k, v in st_al.u.items()}
+            before_al = dict(u_al)
+            detour.steer(u_al, p, gx_al, gz_al, follow_al, front_al, p.dt, st_al.t, st_al.bounds,
+                         plan_due=pd, escape_due=ed)
+            for k in detour.STATE:
+                assert u_al[k] is not before_al[k], f"{k} aliased for plan_due={pd}, escape_due={ed}"
+            if has_esc:
+                for k in ("es_x", "es_z"):
+                    assert u_al[k] is not before_al[k], f"{k} aliased for plan_due={pd}, escape_due={ed}"
+        u_nb = {k: v.clone() for k, v in st_al.u.items()}
+        before_nb = dict(u_nb)
+        detour.steer(u_nb, p, gx_al, gz_al, follow_al, front_al, p.dt, st_al.t, st_al.bounds,
+                     plan_due=False, escape_due=False)
+        for k in ("pa_c", "pa_m", "pa_r", "pa_x", "pa_z", "pa_gx", "pa_gz", "pa_nf", "pa_sx", "pa_sz"):
+            assert u_nb[k] is before_nb[k]
+
+    # Verify stepper(cuda_graph=True) attaches cg_stats and tracks captures, replays, and fallbacks.
+    import contextlib
+    battle._CUDA_GRAPHS.clear()
+    battle._CUDA_GRAPH_BAD.clear()
+    monkeypatch.setattr(battle, "_COMPILED", {})
+    monkeypatch.setattr(sim_compiled, "compiled", lambda fn, dynamic=False: (lambda s, o, pr, dt_: s))
+    monkeypatch.setattr(battle, "_prepare_compiled_caches", lambda *a, **kw: None)
+    monkeypatch.setattr(torch.cuda, "current_stream", lambda dev=None: SimpleNamespace(cuda_stream=77, wait_stream=lambda s: None))
+    monkeypatch.setattr(torch.cuda, "Stream", lambda device=None: SimpleNamespace(wait_stream=lambda s: None))
+    monkeypatch.setattr(torch.cuda, "stream", lambda s: contextlib.nullcontext())
+    monkeypatch.setattr(torch.cuda, "CUDAGraph", lambda: SimpleNamespace(replay=lambda: None))
+    monkeypatch.setattr(torch.cuda, "graph", lambda g, stream=None: contextlib.nullcontext())
+    adv_cg = battle.stepper("cuda", compile=True, cuda_graph=True)
+    assert adv_cg.cg_stats == {"replays": 0, "captures": 0, "fallbacks": 0, "errors": 0}
+    fake_st.has_abilities = True
+    fake_st._detour_plan_due = False
+    fake_st._detour_escape_due = False
+    adv_cg(fake_st, ord_, p, p.dt)
+    assert adv_cg.cg_stats == {"replays": 1, "captures": 1, "fallbacks": 0, "errors": 0}
+    fake_st._detour_plan_due = False
+    fake_st._detour_escape_due = False
+    adv_cg(fake_st, ord_, p, p.dt)
+    assert adv_cg.cg_stats == {"replays": 2, "captures": 1, "fallbacks": 0, "errors": 0}
+    fake_st.has_magic = True
+    adv_cg(fake_st, ord_, p, p.dt)
+    assert adv_cg.cg_stats == {"replays": 2, "captures": 1, "fallbacks": 1, "errors": 0}

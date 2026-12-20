@@ -23,7 +23,9 @@ def eager_numerics():
     """Inductor divides fp32 exactly, as eager (set once, before a compile; a global switch of torch._inductor)."""
     if _DONE:
         return
+    import torch._dynamo.config as dynamo
     import torch._inductor.config as inductor
+    dynamo.cache_size_limit = max(getattr(dynamo, "cache_size_limit", 8), 64)
     inductor.eager_numerics.division_rounding = True
     _DONE.append(True)
 

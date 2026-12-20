@@ -54,6 +54,7 @@ of the abilities of OTHER units on each unit in the last step - a friend's aura 
 it; effects.py adds the innate auras' (`fx_rx`: Hold the Line); State.observation() gives their union.
 Only json here and in slot_keys(); the tensors need torch.
 """
+import hashlib
 import math
 
 try:
@@ -235,11 +236,24 @@ def row(params, key):
     return out
 
 
+_TABLE_DEV = {}
+
+
 def table(params, device):
     """[A + 1, COLS]: every ability; the last row (index -1) is no ability."""
     rows = [row(params, k) for k in keys(params)]
     empty = [0.0] * len(HEAD) + [1.0 if s in MULT else 0.0 for _ in GROUPS for s in STATS]
-    return torch.tensor(rows + [empty], device=device)
+    data = rows + [empty]
+    dev = torch.device(device)
+    sig = hashlib.blake2b(repr(data).encode("utf-8"), digest_size=16).digest()
+    key = (str(dev), sig)
+    t = _TABLE_DEV.get(key)
+    if t is None:
+        t = torch.tensor(data, device=dev)
+        if len(_TABLE_DEV) >= 16:
+            _TABLE_DEV.clear()
+        _TABLE_DEV[key] = t
+    return t
 
 
 def apply(u, params, dt, standing, engaged, dist, same_side, use=None, fx_speed=None):

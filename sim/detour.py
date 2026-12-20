@@ -832,12 +832,21 @@ def steer(u, params, gx, gz, follow, front, dt, clock=None, bounds=None, *, plan
     if ec is not None:
         # (the escape, below: a unit walking to its escape point neither plans nor walks a way meanwhile)
         add_escape_state(u)
+    compiled = torch.compiler.is_compiling()
+    if compiled and (plan_due is not False or (ec is not None and escape_due is not False)):
+        # Keep tensor aliasing vs step()'s snapshot `old` invariant across (plan_due, escape_due) graph breaks.
+        if plan_due is False:
+            for k in STATE:
+                u[k] = u[k].clone()
+        if ec is not None and escape_due is False:
+            u["es_x"], u["es_z"] = u["es_x"].clone(), u["es_z"].clone()
+    if ec is not None:
         if escape_due is False:
             esc, hold = _escape_step_pure(u, ec, params, gx, gz, follow, dt, clock, bounds, on_pass=on_pass)
         else:
             # Capture before entering compiler-disabled helpers.
             esc, hold = _escape_on(u, ec, params, gx, gz, follow, dt, clock, bounds,
-                                   compiled=torch.compiler.is_compiling(), on_pass=on_pass)
+                                   compiled=compiled, on_pass=on_pass)
         follow = follow & ~esc & ~hold
     ok = u["pa_ok"] & follow
     dx, dz = gx - u["x"], gz - u["z"]
@@ -865,7 +874,7 @@ def steer(u, params, gx, gz, follow, front, dt, clock=None, bounds=None, *, plan
         if clock is not None:
             k = max(1, int(round(float(cfg["plan_every_s"]) / float(dt))))
             need = need & ((torch.round(clock / float(dt)).long() % k) == 0)[:, None]
-        plan(u, need, gx, gz, front, cfg, compiled=torch.compiler.is_compiling())
+        plan(u, need, gx, gz, front, cfg, compiled=compiled)
     base = (torch.arange(N, device=gx.device) * P)[None, :]
     spd = torch.sqrt(u["vx"] ** 2 + u["vz"] ** 2)
     reach = torch.clamp(spd * dt, min=float(cfg["reach_m"]))
