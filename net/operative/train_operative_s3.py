@@ -24,7 +24,7 @@ FORKS = (15, 30, 60, 90, 150)
 
 
 @torch.no_grad()
-def proposals(roll, inputs, ctx, order, k, iteration=0, *, sample_inherit_speed=False):
+def proposals(roll, inputs, ctx, order, k, iteration=0, *, sample_inherit_speed=False, coord_has_adapter=None):
     """KEEP, two sampled MOVEs, synchronized MOVE, then rotating transaction pairs.
     The same masked autoregressive decoder produces geometry and strict replay labels.
     """
@@ -52,8 +52,11 @@ def proposals(roll, inputs, ctx, order, k, iteration=0, *, sample_inherit_speed=
     keep = torch.zeros_like(on, dtype=torch.long)
     keep[idx, first] = ((branch != 0) & (kind == 0)).long()
     keep[idx[coordinated], partner[coordinated]] = v2.GR.MOVE
+    if coord_has_adapter is None:
+        coord_has_adapter = bool(getattr(roll.op_net, "_coord_has_adapter", True))
     sync = torch.zeros_like(keep)
-    sync[idx[coordinated], first[coordinated]] = partner[coordinated]+2
+    if coord_has_adapter:
+        sync[idx[coordinated], first[coordinated]] = partner[coordinated]+2
     # Lower/T4 execute pace="any" only; keep speed=0 (inherit) instead of dead WALK/RUN.
     speed = torch.zeros_like(keep)
     action = dict(atomic=kind, sync=sync, speed=speed)
@@ -61,6 +64,7 @@ def proposals(roll, inputs, ctx, order, k, iteration=0, *, sample_inherit_speed=
     act["keep"] = keep
     with v2.HS.bf16_modules(bool(getattr(roll, "bf16_nets", False)), roll.device, roll.op_net):
         out, _ = roll.op_net(inputs, ctx, act=act, greedy=False, stage3_intent=True, stage3_action=action,
+                             collect_kl=True, coord_has_adapter=coord_has_adapter,
                              verbs_open=v2.HR.HYBRID_VERBS_OPEN, max_changes=v2.HR.HYBRID_MAX_CHANGES,
                              g_order=order)
     if bool(out["task"][::k].any()) or not torch.equal(out["stage3"]["atomic"], kind):
@@ -230,7 +234,8 @@ def collect(rt, sec, iteration=0):
     ctx = v2.ONN.ctx_of(inputs, raw, roll.axes, roll.groups)
     order = v2.HR.cyclic_g_order(roll.op_step_idx, roll.G, roll.groups.on)
     out = proposals(roll, inputs, ctx, order, args.K, iteration,
-                    sample_inherit_speed=getattr(args, "sample_inherit_speed", False))
+                    sample_inherit_speed=getattr(args, "sample_inherit_speed", False),
+                    coord_has_adapter=getattr(args, "coord_has_adapter", None))
     roll.apply_op(out["new"], out["task"], out["moved"], raw, stage3_action=out["stage3"])
     # Compare committed orders, ignoring sampled fields masked by KEEP.
     states = roll.engine.intents
@@ -259,16 +264,20 @@ def collect(rt, sec, iteration=0):
               f"unique_winners={[(winners[unique] == i).sum().item() for i in range(4)]}", flush=True)
     if not bool(mask.any()):
         return None
+    behavior_atomic_lp = _atomic_lp_table(out)
     return dict(mask=mask, inputs=inputs, ctx=ctx, order=order, act=out["act"], stage3=out["stage3"],
                 utility=u, destroy=roll.destroy[::args.K], trend=trends.targets(roll, trk)[::args.K],
-                behavior_lp=out["lp"].detach(), records=list(winning_records(records, u, mask)))
+                behavior_lp=out["lp"].detach(),
+                behavior_atomic_lp=behavior_atomic_lp.detach() if behavior_atomic_lp is not None else None,
+                records=list(winning_records(records, u, mask)))
 
 
-def replay(model, bank, *, bf16_nets=False):
+def replay(model, bank, *, bf16_nets=False, coord_has_adapter=None):
     dev = next(model.parameters()).device
     with v2.HS.bf16_modules(bf16_nets, dev, model):
         out, _ = model(bank["inputs"], bank["ctx"], act=bank["act"], stage3_action=bank["stage3"],
                        greedy=True, stage3_intent=True, strict_given=True, collect_kl=True,
+                       coord_has_adapter=coord_has_adapter,
                        verbs_open=v2.HR.HYBRID_VERBS_OPEN, max_changes=v2.HR.HYBRID_MAX_CHANGES,
                        g_order=bank["order"])
     if bool(out["masked_given"].any()) or not bool(torch.isfinite(out["lp"]).all()):
@@ -277,6 +286,12 @@ def replay(model, bank, *, bf16_nets=False):
 
 
 COORD_FIELDS = ("effect", "sync", "lead", "speed")
+
+
+def resolve_coord_init_inherit(value, legacy_op_source: bool) -> float:
+    if value is None:
+        return 2.5 if legacy_op_source else 0.0
+    return float(value)
 
 
 @torch.no_grad()
@@ -380,19 +395,71 @@ def atomic_winners(kinds, u):
     return winner, unique
 
 
+def _atomic_lp_table(kl_steps_or_out):
+    steps = kl_steps_or_out["kl_steps"] if isinstance(kl_steps_or_out, dict) else kl_steps_or_out
+    for name, scores, _ in steps:
+        if name == "atomic":
+            return scores.float().log_softmax(-1)
+    return None
+
+
 def bank_policy(out, bank, atomic_ce_weight: float = 0.0):
-    """Listwise terminal preferences on matched CRN branch utilities (no double-counted PPO clip)."""
+    """Two-level CRN preference with unified per-parent scale and Simpson's-paradox-free atomic odds."""
     u, mask = bank["utility"], bank["mask"]
-    delta = ((out["lp"]-bank["behavior_lp"])/out["n_choices"].clamp_min(1)).view_as(u)[mask]
-    u = u[mask]
-    loss = shared.preference(delta, u, bank["destroy"][mask])
+    n_parents, k = u.shape
+    cur_table = _atomic_lp_table(out["kl_steps"])
+    if cur_table is None:
+        raise RuntimeError("bank_policy requires collect_kl=True ('atomic' step in out['kl_steps'])")
+    beh_table = bank.get("behavior_atomic_lp")
+    if beh_table is None and "collect_o2" in bank:
+        beh_table = _atomic_lp_table(bank["collect_o2"])
+    if beh_table is None and "start" in bank:
+        beh_table = _atomic_lp_table(bank["start"])
+    if beh_table is None:
+        beh_table = cur_table.detach()
+    else:
+        beh_table = beh_table.detach().float()
+    kinds_all = bank["stage3"]["atomic"]
+    cur_atomic_lp = cur_table.gather(-1, kinds_all.unsqueeze(-1)).squeeze(-1)
+    beh_atomic_lp = beh_table.gather(-1, kinds_all.unsqueeze(-1)).squeeze(-1)
+    # Single denominator per parent avoids the 4x KEEP vs REFORM step-size bias.
+    scale = out["n_choices"].view(n_parents, k).float().mean(dim=1, keepdim=True).clamp_min(1.0)
+    delta_other = (((out["lp"].float() - cur_atomic_lp)
+                    - (bank["behavior_lp"].float() - beh_atomic_lp)).view(n_parents, k) / scale)[mask]
+    u_m = u[mask]
+    destroy_m = bank["destroy"][mask]
+    loss_other = shared.preference(delta_other, u_m, destroy_m)
+    # Compare each proposed REFORM kind directly against the best NONE outcome (max of KEEP/MOVE),
+    # eliminating spurious REFORM gradient when KEEP loses to MOVE and REFORM ties MOVE.
+    kinds_m = kinds_all.view(n_parents, k)[mask]
+    scale_m = scale[mask]
+    none_mask = kinds_m == 0
+    ref_mask = kinds_m > 0
+    has_none = none_mask.any(dim=1, keepdim=True)
+    pair_valid = ref_mask & has_none
+    if bool(pair_valid.any()):
+        u_none = torch.where(has_none, u_m.masked_fill(~none_mask, float("-inf")).amax(dim=1, keepdim=True),
+                             torch.zeros_like(u_m[:, :1]))
+        cur_m = cur_table.view(n_parents, k, -1)[mask]
+        beh_m = beh_table.view(n_parents, k, -1)[mask]
+        cur_ref = cur_m.gather(-1, kinds_m.unsqueeze(-1)).squeeze(-1)
+        beh_ref = beh_m.gather(-1, kinds_m.unsqueeze(-1)).squeeze(-1)
+        d_pair = ((cur_ref - beh_ref) - (cur_m[:, :, 0] - beh_m[:, :, 0])) / scale_m
+        p_pair = torch.sigmoid((u_m - u_none) / 0.25)
+        pair_loss = -(p_pair * F.logsigmoid(5.0 * d_pair) + (1.0 - p_pair) * F.logsigmoid(-5.0 * d_pair))
+        per_scene_atom = (pair_loss * pair_valid).sum(dim=1) / pair_valid.sum(dim=1).clamp_min(1)
+        has_ref = pair_valid.any(dim=1)
+        loss_atomic = torch.stack([per_scene_atom[m & has_ref].mean()
+                                   for m in (destroy_m, ~destroy_m) if (m & has_ref).any()]).mean()
+    else:
+        loss_atomic = loss_other.new_zeros(())
+    loss = loss_other + loss_atomic
     if not atomic_ce_weight:
         return loss
     # Optional direct kind label for unique terminal winners.
     atomic = next(x for name, x, _ in out["kl_steps"] if name == "atomic")
-    kinds = bank["stage3"]["atomic"].view_as(bank["utility"])[mask]
-    winner, unique = atomic_winners(kinds, u)
-    ce = F.cross_entropy(atomic[::u.shape[1]][mask], winner, reduction="none")
+    winner, unique = atomic_winners(kinds_m, u_m)
+    ce = F.cross_entropy(atomic[::k][mask], winner, reduction="none")
     return loss + atomic_ce_weight * (ce*unique).sum()/unique.sum().clamp_min(1)
 
 
@@ -400,12 +467,14 @@ def head_kl(current, legacy, start, mask, kl_mode: str = "max"):
     """Per-head KL aggregated for each budget, evaluated on the same teacher-forced prefixes."""
     if kl_mode not in ("max", "mean"):
         raise ValueError(f"Unsupported kl_mode={kl_mode!r}")
+    thresh = v2.ONN.NEG * 0.5
     totals = {}
     for (name, x, used), old, initial in zip(current, legacy, start, strict=True):
         tag, y, valid = old if name in v2.ONN.HEADS else initial
         if tag != name:
             raise RuntimeError("Misaligned KL prefixes")
-        keep = used & valid & mask.repeat_interleave(used.numel()//len(mask)).view_as(used)
+        n_valid = ((x > thresh) & (y > thresh)).sum(-1)
+        keep = used & valid & (n_valid > 1) & mask.repeat_interleave(used.numel()//len(mask)).view_as(used)
         lp = x.float().log_softmax(-1)
         div = (lp.exp()*(lp-y.float().log_softmax(-1))).sum(-1)
         pair = torch.stack(((div*keep).sum(), keep.sum()))
@@ -425,12 +494,13 @@ def replay_epochs(rt, opt, ref, banks):
     kl_mode = getattr(args, "kl_mode", "max")
     atomic_ce_weight = float(getattr(args, "atomic_ce_weight", 0.0))
     bf16 = bool(getattr(args, "bf16_nets", False))
+    coord_has_adapter = getattr(args, "coord_has_adapter", None)
     with torch.no_grad():
         for i in reversed(range(len(banks))):
             bank = banks[i]
             if "legacy" not in bank:
-                bank["legacy"] = replay(ref, bank, bf16_nets=bf16)["kl_steps"]
-            bank["start"] = replay(rt.op, bank, bf16_nets=bf16)["kl_steps"]
+                bank["legacy"] = replay(ref, bank, bf16_nets=bf16, coord_has_adapter=coord_has_adapter)["kl_steps"]
+            bank["start"] = replay(rt.op, bank, bf16_nets=bf16, coord_has_adapter=coord_has_adapter)["kl_steps"]
             if "collect_o2" in bank:
                 drift = head_kl(bank["start"], bank["collect_o2"], bank["collect_o2"], bank["mask"], kl_mode=kl_mode)
                 if bank["records"]:
@@ -453,15 +523,20 @@ def replay_epochs(rt, opt, ref, banks):
 
     def objective():
         anchor_kl_coef = float(getattr(args, "anchor_kl_coef", 0.05))
-        policies, auxiliary, anchors, budgets = [], [], [], []
+        s3_anchor_kl_coef = float(getattr(args, "s3_anchor_kl_coef", 0.02))
+        policies, auxiliary, anchors, s3_anchors, budgets = [], [], [], [], []
         for bank in banks:
-            out = replay(rt.op, bank, bf16_nets=bf16)
+            out = replay(rt.op, bank, bf16_nets=bf16, coord_has_adapter=coord_has_adapter)
             mask = bank["mask"]
             policies.append(bank_policy(out, bank, atomic_ce_weight=atomic_ce_weight))
             # Hard trust-region KL gate is strictly per-iteration (vs bank["start"]), never deadlocking on iter-0.
             kl = head_kl(out["kl_steps"], bank["start"], bank["start"], mask, kl_mode=kl_mode)
-            if anchor_kl_coef > 0.:
-                anchors.append(head_kl(out["kl_steps"], bank["legacy"], bank["start"], mask, kl_mode=kl_mode)[0])
+            if anchor_kl_coef > 0. or s3_anchor_kl_coef > 0.:
+                iter0_kl = head_kl(out["kl_steps"], bank["legacy"], bank["legacy"], mask, kl_mode=kl_mode)
+                if anchor_kl_coef > 0.:
+                    anchors.append(iter0_kl[0])
+                if s3_anchor_kl_coef > 0.:
+                    s3_anchors.append(iter0_kl[1])
             y, pred = bank["trend"][mask], out["trend"][::args.K][mask]
             aux = F.mse_loss(pred[:, :4], y[:, :4])+F.binary_cross_entropy_with_logits(pred[:, 4:], y[:, 4:])
             if bank["records"]:
@@ -473,6 +548,8 @@ def replay_epochs(rt, opt, ref, banks):
         total_aux = .1*torch.stack(auxiliary).mean()
         if anchors:
             total_aux = total_aux + anchor_kl_coef * torch.stack(anchors).mean()
+        if s3_anchors:
+            total_aux = total_aux + s3_anchor_kl_coef * torch.stack(s3_anchors).mean()
         return torch.stack(policies).mean(), total_aux, torch.stack(budgets).amax(0)
 
     caps = (args.kl_cap, args.s3_kl_cap)
@@ -483,23 +560,27 @@ def main(argv=None):
     p = shared.parser()
     p.add_argument("--strat-ckpt", required=True)
     p.add_argument("--branch-max-sec", type=int)
-    p.add_argument("--coord-init-inherit", type=float, default=0.,
-                   help="Trainable initial inherit bias for a legacy O2 checkpoint only")
+    p.add_argument("--coord-init-inherit", type=float, default=None,
+                   help="Trainable initial inherit bias for a legacy O2 checkpoint only (default: 2.5 on legacy, 0.0 on stage3)")
     p.add_argument("--sample-inherit-speed", action="store_true")
     p.add_argument("--atomic-ce-weight", type=float, default=0.0,
                    help="Optional auxiliary CE weight on atomic kind for unique terminal winners (default 0.0)")
     p.add_argument("--s3-lr-mult", type=float, default=10.)
     p.add_argument("--s3-kl-cap", type=float, default=.15)
+    p.add_argument("--s3-anchor-kl-coef", type=float, default=0.02,
+                   help="Soft KL regularization for Stage 3 heads toward frozen iter-0 policy (default 0.02)")
     p.set_defaults(buffer_banks=3)
-    p.add_argument("--freeze-legacy-iters", type=int, default=0)
+    p.add_argument("--freeze-legacy-iters", type=int, default=2)
     adapter = p.add_mutually_exclusive_group()
     adapter.add_argument("--train-t4-adapter", action="store_true")
     adapter.add_argument("--freeze-t4-adapter", action="store_true")
     args = p.parse_args(argv)
-    if not math.isfinite(args.coord_init_inherit) or args.coord_init_inherit < 0:
+    if args.coord_init_inherit is not None and (not math.isfinite(args.coord_init_inherit) or args.coord_init_inherit < 0):
         p.error("--coord-init-inherit must be finite and nonnegative")
     if not math.isfinite(args.atomic_ce_weight) or args.atomic_ce_weight < 0:
         p.error("--atomic-ce-weight must be finite and nonnegative")
+    if not math.isfinite(args.s3_anchor_kl_coef) or args.s3_anchor_kl_coef < 0:
+        p.error("--s3-anchor-kl-coef must be finite and nonnegative")
     if min(args.s3_lr_mult, args.s3_kl_cap, args.buffer_banks) <= 0 or args.freeze_legacy_iters < 0:
         p.error("Invalid stage 3 replay or optimizer configuration")
     forks = [s for s in FORKS if s < args.max_sec]
@@ -508,9 +589,11 @@ def main(argv=None):
     if not forks or args.K < 6 or (args.branch_max_sec is not None and args.branch_max_sec < 1):
         p.error("Need --max-sec > 15, --K >= 6 and a positive branch budget")
     rt = OperativeRuntime(args)
+    args.coord_init_inherit = resolve_coord_init_inherit(args.coord_init_inherit, rt.legacy_op_source)
     init_coord_inherit(rt, args.coord_init_inherit)
     print(f"coord_init_inherit={args.coord_init_inherit} sample_inherit_speed={args.sample_inherit_speed} "
-          f"atomic_ce_weight={args.atomic_ce_weight} kl_mode={args.kl_mode}",
+          f"atomic_ce_weight={args.atomic_ce_weight} s3_anchor_kl_coef={args.s3_anchor_kl_coef} "
+          f"freeze_legacy_iters={args.freeze_legacy_iters} kl_mode={args.kl_mode}",
           flush=True)
     rt.strat = shared.GN.load_generic_strategist(args.strat_ckpt, args.device)
     ref = copy.deepcopy(rt.op).requires_grad_(False)
@@ -519,7 +602,11 @@ def main(argv=None):
         return float(rt.tac.intent_adapter.W2.weight.detach().abs().max())
 
     args.train_t4_adapter |= not args.freeze_t4_adapter and w2_max() == 0.
-    print(f"train_t4_adapter={args.train_t4_adapter} adapter_w2_max={w2_max()}", flush=True)
+    args.coord_has_adapter = bool(args.train_t4_adapter or w2_max() > 0.)
+    rt.op._coord_has_adapter = args.coord_has_adapter
+    ref._coord_has_adapter = args.coord_has_adapter
+    print(f"train_t4_adapter={args.train_t4_adapter} coord_has_adapter={args.coord_has_adapter} "
+          f"adapter_w2_max={w2_max()}", flush=True)
     opt = optimizer(rt.op, rt.tac, args)
     banks = deque(maxlen=args.buffer_banks)
 

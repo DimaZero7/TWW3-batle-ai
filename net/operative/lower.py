@@ -117,7 +117,7 @@ class Tacticians:
         self.out = torch.zeros((R, N), dtype=torch.bool, device=device)
         self.last = torch.zeros((R, N, 2), device=device)
         self.tile = torch.zeros((R, N), dtype=torch.long, device=device)
-        self.fell = 0.0
+        self._fell_t = 0.0
         self.ticks = 0
         self.lcnt = {}
         self.anchor = torch.full((R,), -1, dtype=torch.long, device=device)
@@ -152,6 +152,15 @@ class Tacticians:
         self._pos_reposition_open = False
         self._pos_full_raw = None
         self._pos_nav = None
+
+    @property
+    def fell(self):
+        v = getattr(self, "_fell_t", 0.0)
+        return float(v.item()) if torch.is_tensor(v) else float(v)
+
+    @fell.setter
+    def fell(self, value):
+        self._fell_t = value.detach().to(torch.float64) if torch.is_tensor(value) else float(value)
 
     def step_hist(self, raw, now):
         """Update 10s (2 tactic ticks) observable (hp, mp) delta ONCE per unique tactic tick `now`.
@@ -378,7 +387,7 @@ class Tacticians:
             areas = U.world(prev, tiles) if has_prev else None
             inp = TIN.build(raw, card, p, tiles, areas, bounds=self._bounds_of(bounds, idx), rows=K)
             out, _, ctx = self.net(inp, self.order[idx], p, tiles, prev=prev if has_prev else None, greedy=self.greedy)
-        self.fell += float(out["fell"].sum())
+        self._fell_t = getattr(self, "_fell_t", 0.0) + out["fell"].detach().to(torch.float64).sum()
         self.ticks += r
         new = out["frames"]
         on = new["on"] & (my >= 0)
@@ -486,10 +495,9 @@ class Tacticians:
                             & ~self.ranged_row[idx][:, None]
                             & ~((self.anchor[idx] >= 0) & self.lord_ok[idx])[:, None]
                         )
-                        if bool(lord_illegal.any()):
-                            order["skill"] = torch.where(lord_illegal, torch.zeros_like(order["skill"]), order["skill"])
-                            order["tgt"] = torch.where(lord_illegal, torch.full_like(order["tgt"], -1), order["tgt"])
-                            order["hunt"] = order["hunt"] & ~lord_illegal
+                        order["skill"] = torch.where(lord_illegal, torch.zeros_like(order["skill"]), order["skill"])
+                        order["tgt"] = torch.where(lord_illegal, torch.full_like(order["tgt"], -1), order["tgt"])
+                        order["hunt"] = order["hunt"] & ~lord_illegal
                 self._count("ended_on_rout", idx, end)
             else:
                 gone = r_t | ~alive_t
@@ -518,9 +526,8 @@ class Tacticians:
                 on_my & order["hunt"] & (order["skill"] == 2) & (order["tgt"] >= 0)
                 & (order["tgt"] == order["hunt_tgt"]) & me_in_m_h & (d_ht_h > 35.0)
             )
-            if bool(intercepted_h.any()):
-                order["skill"] = torch.where(intercepted_h, torch.zeros_like(order["skill"]), order["skill"])
-                order["tgt"] = torch.where(intercepted_h, torch.full_like(order["tgt"], -1), order["tgt"])
+            order["skill"] = torch.where(intercepted_h, torch.zeros_like(order["skill"]), order["skill"])
+            order["tgt"] = torch.where(intercepted_h, torch.full_like(order["tgt"], -1), order["tgt"])
             me_free_h = (
                 (me_h[..., TR.I["alive"]] > 0)
                 & ~(me_h[..., TR.I["r"]] > 0)
@@ -876,8 +883,7 @@ class Tacticians:
         # (prevents stale second shield anchor if a routed shield unit later rallies!).
         rep_on_g = rep_on_g & fx.able
         arrived_or_melee = rep_on_g & (now < rep_until_g) & ((dist_rep_g <= 12.0) | fx.g_m)
-        if bool(arrived_or_melee.any()):
-            rep_until_g = torch.where(arrived_or_melee, torch.full_like(rep_until_g, now - 1e-3), rep_until_g)
+        rep_until_g = torch.where(arrived_or_melee, torch.full_like(rep_until_g, now - 1e-3), rep_until_g)
         rep_until_g = torch.where(fx.able, rep_until_g, torch.full_like(rep_until_g, -1e9))
         in_transit_g = rep_on_g & (now < rep_until_g) & (dist_rep_g > 12.0) & ~fx.g_m & fx.able
         cd_active_g = on_my & (now < rep_cd_g)
@@ -1036,18 +1042,17 @@ class Tacticians:
         in_transit_post = (rep_on_g & (now < rep_until_g) & fx.able & ~fx.g_m & (do_pos | in_transit_g))
         did_rep_post = moving_pos
         t4_act_g = out["action"].to(self.dev).long() if torch.is_tensor(out.get("action")) else torch.full_like(skill, -1)
-        if bool(moving_pos.any()):
-            skill = torch.where(moving_pos, torch.zeros_like(skill), skill)
-            tgt = torch.where(moving_pos, torch.full_like(tgt, -1), tgt)
-            side = torch.where(moving_pos, torch.full_like(side, -1), side)
-            approach = torch.where(moving_pos, torch.zeros_like(approach), approach)
-            change = change | do_pos
+        skill = torch.where(moving_pos, torch.zeros_like(skill), skill)
+        tgt = torch.where(moving_pos, torch.full_like(tgt, -1), tgt)
+        side = torch.where(moving_pos, torch.full_like(side, -1), side)
+        approach = torch.where(moving_pos, torch.zeros_like(approach), approach)
+        change = change | do_pos
         pace_new = torch.where(
             moving_pos,
             torch.full_like(pace_prev, Nt.PACE_FAST),
             torch.where(rep_on_g & (pace_prev == Nt.PACE_FAST), torch.full_like(pace_prev, Nt.PACE_ANY), pace_prev),
         )
-        self.fell += float(out["fell"].sum())
+        self._fell_t = getattr(self, "_fell_t", 0.0) + out["fell"].detach().to(torch.float64).sum()
         self.ticks += r
         bi = self.bi[idx]
         for name, v in cnt.items():
@@ -1138,16 +1143,15 @@ class Tacticians:
                     if torch.is_tensor(rec.get("in_transit")):
                         rec["in_transit"] = torch.where(rb_g, torch.zeros_like(rec["in_transit"]), rec["in_transit"])
         rem = drop_mask & ~rb_m
-        if bool(rem.any()):
-            self.reposition_on[:] = torch.where(rem, torch.zeros_like(self.reposition_on), self.reposition_on)
-            self.reposition_until[:] = torch.where(rem, torch.full_like(self.reposition_until, -1e9), self.reposition_until)
-            self.in_transit[:] = self.in_transit & ~rem
-            self.did_reposition[:] = self.did_reposition & ~rem
-            self.pace[:] = torch.where(
-                rem & (self.pace == Nt.PACE_FAST),
-                torch.full_like(self.pace, Nt.PACE_ANY),
-                self.pace,
-            )
+        self.reposition_on[:] = torch.where(rem, torch.zeros_like(self.reposition_on), self.reposition_on)
+        self.reposition_until[:] = torch.where(rem, torch.full_like(self.reposition_until, -1e9), self.reposition_until)
+        self.in_transit[:] = self.in_transit & ~rem
+        self.did_reposition[:] = self.did_reposition & ~rem
+        self.pace[:] = torch.where(
+            rem & (self.pace == Nt.PACE_FAST),
+            torch.full_like(self.pace, Nt.PACE_ANY),
+            self.pace,
+        )
 
     def counts(self):
         """{name: [B]} the level's counts (self.cnt) summed over each battle's rows; the lord's (lcnt, per battle)."""
@@ -1179,11 +1183,10 @@ class Tacticians:
         tiles = ZN.Tiles(self.cx, self.cz, self.heading, self.rows, self.cols, self.tmask)
         w = U.world({**self.fr, "on": self.fr_on}, tiles)
         rep_m = self.reposition_on & self.mine & self.active[:, None]
-        if bool(rep_m.any()):
-            w["x"] = torch.where(rep_m, self.reposition_x, w["x"])
-            w["z"] = torch.where(rep_m, self.reposition_z, w["z"])
-            w["front"] = torch.where(rep_m, torch.full_like(w["front"], 32.0), w["front"])
-            w["depth"] = torch.where(rep_m, torch.full_like(w["depth"], 32.0), w["depth"])
+        w["x"] = torch.where(rep_m, self.reposition_x, w["x"])
+        w["z"] = torch.where(rep_m, self.reposition_z, w["z"])
+        w["front"] = torch.where(rep_m, torch.full_like(w["front"], 32.0), w["front"])
+        w["depth"] = torch.where(rep_m, torch.full_like(w["depth"], 32.0), w["depth"])
         w["on"] = (self.fr_on | self.reposition_on) & self.mine & self.active[:, None]
         w["sb"] = self.heading[:, None].expand_as(w["x"])
         return w

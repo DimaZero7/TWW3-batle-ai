@@ -935,18 +935,16 @@ class TacticNet4(nn.Module):
                 is_rep_l.append(sl_res["is_rep"])
                 has_open_l.append(sl_res["has_open"])
 
-                act_g = sl_res["act_choice"]
-                rel_g = active[:, g] & ((act_g == ACT_HOLD) | (act_g == ACT_REPOSITION))
-                if bool(rel_g.any()):
+                if K > 0:
+                    act_g = sl_res["act_choice"]
+                    rel_g = active[:, g] & ((act_g == ACT_HOLD) | (act_g == ACT_REPOSITION))
                     w.release(g, rel_g)
-                att_g = sl_res["is_att"] & (sl_res["tgt_choice"] >= 0)
-                if bool(att_g.any()):
+                    att_g = sl_res["is_att"] & (sl_res["tgt_choice"] >= 0)
                     tgt_c_g = sl_res["tgt_choice"].clamp(min=0)
                     # Preserve existing approach when re-selecting the already active target (1:1 with orders.masks:577-585)
                     same_atk_g = (fx.order["skill"][:, g] == SC.ATTACK) & (w.t_row[:, g] == tgt_c_g)
                     new_att_g = att_g & (~same_atk_g)
-                    if bool(new_att_g.any()):
-                        w.give(g, tgt_c_g, new_att_g, approach=sl_res["side_choice"])
+                    w.give(g, tgt_c_g, new_att_g, approach=sl_res["side_choice"])
 
             legal = torch.stack(leg_seq, dim=1)
             walk_used = torch.stack(walk_seq, dim=1)

@@ -381,22 +381,21 @@ class Unit:
                 # assigned frame instead of stopping mid-choke to shoot — UNLESS an enemy is dangerously close (<=75m)
                 # or (in calm mode) the shooter is already actively firing (`last.kind == O.ATTACK`).
                 sh_att = att_go & is_rng & ammo_ok & ~f.melee & ~too_far
-                if bool((sh_att & ~in_frame).any()):
-                    B_n, N_n = x.shape
-                    eye_n = torch.eye(N_n, dtype=torch.bool, device=raw.device)[None]
-                    side_n = _c(raw, "side")
-                    ally_sh = (side_n[:, :, None] == side_n[:, None, :]) & f.standing[:, None, :] & is_rng[:, None, :] & ~eye_n
-                    d_cc = torch.sqrt((x[:, :, None] - x[:, None, :]) ** 2 + (z[:, :, None] - z[:, None, :]) ** 2)
-                    big = torch.full_like(d_cc, 1e9)
-                    d_ally_sh = torch.where(ally_sh, d_cc, big).amin(2)
-                    d_near_en = torch.where(f.foe, d_cc, big).amin(2)
-                    already_firing = (
-                        (last.kind == O.ATTACK)
-                        if (self.shooter_calm and last is not None)
-                        else torch.zeros_like(own)
-                    )
-                    keep_move = sh_att & ~in_frame & ~already_firing & ((dist > 22.0) | (d_ally_sh < 24.0)) & (d_near_en > 75.0)
-                    o = _set(o, keep_move, O.MOVE, x=ar["x"], z=ar["z"], run=run_to, face=course)
+                B_n, N_n = x.shape
+                eye_n = torch.eye(N_n, dtype=torch.bool, device=raw.device)[None]
+                side_n = _c(raw, "side")
+                ally_sh = (side_n[:, :, None] == side_n[:, None, :]) & f.standing[:, None, :] & is_rng[:, None, :] & ~eye_n
+                d_cc = torch.sqrt((x[:, :, None] - x[:, None, :]) ** 2 + (z[:, :, None] - z[:, None, :]) ** 2)
+                big = torch.full_like(d_cc, 1e9)
+                d_ally_sh = torch.where(ally_sh, d_cc, big).amin(2)
+                d_near_en = torch.where(f.foe, d_cc, big).amin(2)
+                already_firing = (
+                    (last.kind == O.ATTACK)
+                    if (self.shooter_calm and last is not None)
+                    else torch.zeros_like(own)
+                )
+                keep_move = sh_att & ~in_frame & ~already_firing & ((dist > 22.0) | (d_ally_sh < 24.0)) & (d_near_en > 75.0)
+                o = _set(o, keep_move, O.MOVE, x=ar["x"], z=ar["z"], run=run_to, face=course)
         # attack round the target's flank (drill T0-2; module doc 'attack'): WALK to P, then the attack above
         ap = order.get("approach")
         self.trace = None
@@ -475,7 +474,7 @@ class Unit:
                 hold_wd_lim = 42.0
             gap_nr = f.gap_to(n_r)
             screened = torch.zeros_like(own)
-            if self.shooter_calm and bool(can_wd.any()):
+            if self.shooter_calm:
                 # Safely screened behind melee if a standing own melee unit is closer to n_r by >= 15m and threat > 22m
                 side_n = _c(raw, "side")
                 ally_mel = (side_n[:, :, None] == side_n[:, None, :]) & f.standing[:, None, :] & (~is_rng)[:, None, :]
@@ -499,35 +498,34 @@ class Unit:
                 hold_wd = own & is_rng & ammo_ok & ~f.melee & was_wd & still_moving_wd & (n_any >= 0) & (f.gap_to(n_any) <= hold_wd_lim)
                 stay_wd = stay_wd | hold_wd
             threat = enter_wd | stay_wd
-            if bool(threat.any()):
-                foe_fb = (f.foe & ~too_fast) if self.shooter_calm else f.foe
-                n_use = torch.where(n_r >= 0, n_r, f.nearest(foe_fb))
-                nc = n_use.clamp(min=0)
-                wx, wz = x - x.gather(1, nc), z - z.gather(1, nc)
+            foe_fb = (f.foe & ~too_fast) if self.shooter_calm else f.foe
+            n_use = torch.where(n_r >= 0, n_r, f.nearest(foe_fb))
+            nc = n_use.clamp(min=0)
+            wx, wz = x - x.gather(1, nc), z - z.gather(1, nc)
+            wn = torch.sqrt(wx * wx + wz * wz).clamp(min=1e-6)
+            if self.shooter_calm:
+                # Never withdraw FORWARD toward the enemy line along course: flip/project backward along (-fc_x, -fc_z)!
+                fc_x = torch.sin(course * V.DEG)
+                fc_z = torch.cos(course * V.DEG)
+                fwd_dot = wx * fc_x + wz * fc_z
+                bad_fwd = fwd_dot > 0.25 * wn
+                bx = wx - 2.0 * fwd_dot * fc_x
+                bz = wz - 2.0 * fwd_dot * fc_z
+                wx = torch.where(bad_fwd, bx, wx)
+                wz = torch.where(bad_fwd, bz, wz)
                 wn = torch.sqrt(wx * wx + wz * wz).clamp(min=1e-6)
+            dst_x, dst_z = x + wx / wn * wd_dist, z + wz / wn * wd_dist
+            wd_face = f.bearing(n_use)
+            if last is not None:
+                keep_pt = stay_wd & ((last.x - x) ** 2 + (last.z - z) ** 2 > reissue.MOVE_M ** 2)
                 if self.shooter_calm:
-                    # Never withdraw FORWARD toward the enemy line along course: flip/project backward along (-fc_x, -fc_z)!
-                    fc_x = torch.sin(course * V.DEG)
-                    fc_z = torch.cos(course * V.DEG)
-                    fwd_dot = wx * fc_x + wz * fc_z
-                    bad_fwd = fwd_dot > 0.25 * wn
-                    bx = wx - 2.0 * fwd_dot * fc_x
-                    bz = wz - 2.0 * fwd_dot * fc_z
-                    wx = torch.where(bad_fwd, bx, wx)
-                    wz = torch.where(bad_fwd, bz, wz)
-                    wn = torch.sqrt(wx * wx + wz * wz).clamp(min=1e-6)
-                dst_x, dst_z = x + wx / wn * wd_dist, z + wz / wn * wd_dist
-                wd_face = f.bearing(n_use)
-                if last is not None:
-                    keep_pt = stay_wd & ((last.x - x) ** 2 + (last.z - z) ** 2 > reissue.MOVE_M ** 2)
-                    if self.shooter_calm:
-                        ldx, ldz = last.x - x, last.z - z
-                        ldn = torch.sqrt(ldx * ldx + ldz * ldz).clamp(min=1e-6)
-                        keep_pt = keep_pt & ((ldx * fc_x + ldz * fc_z) <= 0.25 * ldn)
-                    dst_x = torch.where(keep_pt, last.x, dst_x)
-                    dst_z = torch.where(keep_pt, last.z, dst_z)
-                    wd_face = torch.where(keep_pt & (last.face >= 0), last.face, wd_face)
-                o = _set(o, threat, O.WITHDRAW, x=dst_x, z=dst_z, run=True, face=wd_face)
+                    ldx, ldz = last.x - x, last.z - z
+                    ldn = torch.sqrt(ldx * ldx + ldz * ldz).clamp(min=1e-6)
+                    keep_pt = keep_pt & ((ldx * fc_x + ldz * fc_z) <= 0.25 * ldn)
+                dst_x = torch.where(keep_pt, last.x, dst_x)
+                dst_z = torch.where(keep_pt, last.z, dst_z)
+                wd_face = torch.where(keep_pt & (last.face >= 0), last.face, wd_face)
+            o = _set(o, threat, O.WITHDRAW, x=dst_x, z=dst_z, run=True, face=wd_face)
         # idle ranged facing reflex: after WITHDRAW / target loss / zone shift, turn stationary non-firing shooter
         # on HOLD toward the nearest live seen enemy whenever off-front >= threshold (30 deg legacy; 45 deg in
         # shooter_calm, and ALWAYS turn if facing >= 60 deg backwards regardless of distance!).

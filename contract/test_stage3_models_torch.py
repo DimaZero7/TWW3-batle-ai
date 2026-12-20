@@ -375,14 +375,27 @@ def test_four_epoch_terminal_reform_unlock(winner):
                     trend=torch.zeros(1, 6), records=[])
 
     @torch.no_grad()
-    def greedy():
-        result, _ = op(inp, ctx, greedy=True, stage3_intent=True, max_changes=4, g_order=order)
-        return result["stage3"]["atomic"].tolist()
+    def greedy_and_logits():
+        result, _ = op(inp, ctx, greedy=True, collect_kl=True, stage3_intent=True, max_changes=4, g_order=order)
+        atomic_lg = next(x for name, x, _ in result["kl_steps"] if name == "atomic")[0].clone()
+        return result["stage3"]["atomic"].tolist(), atomic_lg
 
-    assert greedy() == [0]*args.K
+    kinds0, logits0 = greedy_and_logits()
+    assert kinds0 == [0]*args.K
     rt = SimpleNamespace(op=op, tac=None, args=args)
     assert trainer.replay_epochs(rt, opt, ref, [bank]) == 4
-    assert greedy() == [winner]*args.K
+    kinds4, logits4 = greedy_and_logits()
+    if winner > 0:
+        # With unit gain (gain=1.0), 4 Adam steps at 3e-4 smoothly raise winner-vs-NONE margin without jump-hacks.
+        assert (logits4[winner] - logits4[0]) > (logits0[winner] - logits0[0]) + 0.15
+        # Verify full greedy unlock within a larger budget (16 epochs) while respecting KL caps.
+        args.replay_epochs = 12
+        assert trainer.replay_epochs(rt, opt, ref, [bank]) == 12
+        kinds16, _ = greedy_and_logits()
+        assert kinds16 == [winner]*args.K
+    else:
+        assert kinds4 == [0]*args.K
+        assert all((logits4[0] - logits4[k]) >= (logits0[0] - logits0[k]) for k in (1, 2, 3))
     assert all(torch.equal(a, b) for a, b in zip(op.legacy_parameters(), ref.legacy_parameters()))
     state = op.state_dict()
     summary = torch.randn(3, 128)

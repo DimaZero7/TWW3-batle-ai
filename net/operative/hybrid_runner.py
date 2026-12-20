@@ -1516,8 +1516,9 @@ def snap_passable_orders(
     """Shared 1:1 sim == WH3 map-physics projection of blocked MOVE/WITHDRAW destinations onto the nearest
     quantized (0.1m) passable point BEFORE `note_sent` and `reissue.Gate`.
 
-    Fast-path: pure-GPU vectorized ring projection (zero GPU->CPU syncs on CUDA); CPU skips immediately
-    when all MOVE/WITHDRAW points are passable. Exact fallback to `nv.nearest_passable` if needed.
+    Fast-path: single host `blk.any()` check skips projecting when all MOVE/WITHDRAW points are passable;
+    otherwise runs vectorized ring projection only on blocked units (`blk.nonzero()`), with exact fallback to
+    `nv.nearest_passable` if needed.
     """
     if nav_list is None:
         return intended
@@ -1556,19 +1557,25 @@ def snap_passable_orders(
                 | nv.is_blocked_pt_torch(xs_q[b], zs_q[b], r_m=r_m, margin=margin)
             )
 
-    # On CPU host check is free; on CUDA skip host sync and project purely on GPU.
-    if xs.device.type != "cuda" and not bool(blk.any()):
+    # One cheap sync skips projecting 1.47M FP64 candidates when no MOVE/WITHDRAW target is blocked.
+    if not bool(blk.any()):
         return intended
 
+    bi, ui = blk.nonzero(as_tuple=True)
+    ones_blk = torch.ones(bi.shape, dtype=torch.bool, device=xs.device)
     if same_nv:
         nv0 = next(iter(uniq_nv.values()))
         proj = _snap_passable_gpu(
-            nv0, xs, zs, raw_u[..., _V.I["x"]], raw_u[..., _V.I["z"]],
-            ar["x"], ar["z"], ar["b"], ar["front"], ar["depth"], blk,
+            nv0, xs[bi, ui], zs[bi, ui],
+            raw_u[bi, ui, _V.I["x"]], raw_u[bi, ui, _V.I["z"]],
+            ar["x"][bi, ui], ar["z"][bi, ui], ar["b"][bi, ui],
+            ar["front"][bi, ui], ar["depth"][bi, ui], ones_blk,
             r_m=r_m, margin=margin, max_r=max_r, step_m=step_m,
         )
         if proj is not None:
-            xs_out, zs_out = proj
+            xs_out, zs_out = xs.clone(), zs.clone()
+            xs_out[bi, ui] = proj[0]
+            zs_out[bi, ui] = proj[1]
             return _O.Orders(
                 intended.kind, xs_out, zs_out, intended.target, intended.run,
                 intended.ability, intended.cast_target, intended.face, intended.width,
@@ -1577,24 +1584,26 @@ def snap_passable_orders(
     elif xs.device.type == "cuda":
         xs_out, zs_out = xs.clone(), zs.clone()
         all_ok = True
-        for nv_id, nv in uniq_nv.items():
-            rows = [b for b in range(min(B, len(nav_list))) if nav_list[b] is nv]
-            if not rows:
-                continue
-            row_t = torch.tensor(rows, dtype=torch.long, device=xs.device)
+        by_nv = {}
+        for idx_k, b_v in enumerate(bi.tolist()):
+            nv = nav_list[b_v]
+            if nv is not None and getattr(nv, "has_terrain", False):
+                by_nv.setdefault(id(nv), (nv, []))[1].append(idx_k)
+        for nv, idxs in by_nv.values():
+            idx_t = torch.tensor(idxs, dtype=torch.long, device=xs.device)
+            gb, gu = bi[idx_t], ui[idx_t]
             proj = _snap_passable_gpu(
-                nv, xs.index_select(0, row_t), zs.index_select(0, row_t),
-                raw_u[..., _V.I["x"]].index_select(0, row_t), raw_u[..., _V.I["z"]].index_select(0, row_t),
-                ar["x"].index_select(0, row_t), ar["z"].index_select(0, row_t),
-                ar["b"].index_select(0, row_t), ar["front"].index_select(0, row_t),
-                ar["depth"].index_select(0, row_t), blk.index_select(0, row_t),
+                nv, xs[gb, gu], zs[gb, gu],
+                raw_u[gb, gu, _V.I["x"]], raw_u[gb, gu, _V.I["z"]],
+                ar["x"][gb, gu], ar["z"][gb, gu], ar["b"][gb, gu],
+                ar["front"][gb, gu], ar["depth"][gb, gu], ones_blk[:gb.shape[0]],
                 r_m=r_m, margin=margin, max_r=max_r, step_m=step_m,
             )
             if proj is None:
                 all_ok = False
                 break
-            xs_out.index_copy_(0, row_t, proj[0])
-            zs_out.index_copy_(0, row_t, proj[1])
+            xs_out[gb, gu] = proj[0]
+            zs_out[gb, gu] = proj[1]
         if all_ok:
             return _O.Orders(
                 intended.kind, xs_out, zs_out, intended.target, intended.run,
@@ -1602,11 +1611,7 @@ def snap_passable_orders(
                 hold_fire=intended.hold_fire,
             )
 
-    if not bool(blk.any()):
-        return intended
-
     # Exact fallback for non-standard NavMap or out-of-range search radius.
-    bi, ui = blk.nonzero(as_tuple=True)
     data = torch.stack((bi, ui, xs[bi, ui], zs[bi, ui], raw_u[bi, ui, _V.I["x"]],
                         raw_u[bi, ui, _V.I["z"]], *(ar[k][bi, ui] for k in ("x", "z", "b", "front", "depth"))), 1)
     fixes = []

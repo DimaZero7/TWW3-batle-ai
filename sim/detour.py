@@ -769,9 +769,104 @@ def _frame_table(dev, dtype, bounds):
     return tab
 
 
-def due_flags(u, clock, params, dt, live=None):
+def _plan_need_sup(u, params, cfg, active_b, orders):
+    """Conservative superset of steer()'s `need [B, N]` mask computed before step() physics.
+    Guaranteed zero false negatives when magic cast_move is inactive: checks both the previous order
+    (covering refused/kept orders) and the incoming order (covering newly accepted orders), using an
+    upper bound on formation frontage so `sure` never falsely suppresses a real replan."""
+    from sim import geometry, ground, orders as O
+    dev = u["x"].device
+    B, N = u["x"].shape
+    on_pass = None
+    if "terr" in u:
+        if ground.has_passable():
+            p_tab = passable_table(dev)
+            mid = u["terr"][:, 0]
+            on_pass = (p_tab[mid.clamp(min=0)] & (mid >= 0))[:, None]
+            if "es_on" in u:
+                on_pass = on_pass | u["es_on"].any(dim=1, keepdim=True)
+            if "es_hold" in u:
+                on_pass = on_pass | u["es_hold"].any(dim=1, keepdim=True)
+            if "es_rt" in u:
+                on_pass = on_pass | (u["es_rt"] > -1e8).any(dim=1, keepdim=True)
+            if "pa_c" in u:
+                on_pass = on_pass | (u["pa_c"] > 0).any(dim=1, keepdim=True)
+        else:
+            return torch.zeros((), dtype=torch.bool, device=dev)
+    active = active_b[:, None]
+    if on_pass is not None:
+        active = active & on_pass
+    present = active & (u["side"] > 0) & (u["men"] > 0) & ~u["gone"]
+    ux, uz = u["x"], u["z"]
+    spacing = float(params.sim["formation"]["spacing_m"])
+    front_ub = geometry.dims(u, spacing)[0]
+    if "ow" in u:
+        front_ub = torch.maximum(front_ub, u["ow"].clamp(min=0))
+    ow_ord = getattr(orders, "width", None)
+    if ow_ord is not None:
+        front_ub = torch.maximum(front_ub, ow_ord.to(dev).clamp(min=0))
+    r_ub = front_ub / 2 + float(cfg["pad_m"]) + float(cfg["r_step_m"])
+    has_terr = "terr" in u
+    clr_s = clear_here(u, ux, uz, cfg) if has_terr else None
+    pa_gx, pa_gz = u["pa_gx"], u["pa_gz"]
+    ax, az = u["pa_sx"], u["pa_sz"]
+    ex, ez = pa_gx - ax, pa_gz - az
+    t = (((ux - ax) * ex + (uz - az) * ez) / (ex * ex + ez * ez).clamp(min=1e-9)).clamp(0, 1)
+    off2 = (ux - ax - t * ex) ** 2 + (uz - az - t * ez) ** 2
+    pa_m = u["pa_m"]
+    m2 = pa_m.clamp(min=0) ** 2
+    pa_ok = u["pa_ok"]
+    replan_share = float(cfg["replan_share"])
+    goal_m = float(cfg["goal_m"])
+
+    ok_new = orders.kind.to(dev)
+    ot_new = orders.target.to(dev)
+    ox_new = orders.x.to(dev)
+    oz_new = orders.z.to(dev)
+    # reform.advance() shifts (x, z) of held reforming units (sim/reform.py:118-121); never skip plan()
+    # when an attacker or its ATTACK target has an active or newly starting width re-form.
+    reforming = torch.zeros_like(present)
+    if "wnew" in u:
+        alive_r = (u["men"] > 0) & ~u["gone"]
+        reforming = (u["wnew"] >= 0) & alive_r
+        if ow_ord is not None and "ow" in u and "wmin_k" in u:
+            ow_dev = ow_ord.to(dev)
+            new_ref = ((ok_new != O.KEEP) & (ow_dev >= 0)
+                       & (u["men0"] > 1) & (u["wmin_k"] > 0)
+                       & ((ow_dev - u["ow"]).abs() > 1e-3) & alive_r)
+            reforming = reforming | new_ref
+
+    def _need_for(kind, tgt, ox, oz):
+        pt = (kind == O.MOVE) | (kind == O.WITHDRAW)
+        at = (kind == O.ATTACK) & (tgt >= 0)
+        cand = present & (pt | at)
+        tc = tgt.clamp(min=0, max=max(0, N - 1))
+        gx = torch.where(pt, ox, torch.where(at, ux.gather(1, tc), ux))
+        gz = torch.where(pt, oz, torch.where(at, uz.gather(1, tc), uz))
+        dx, dz = gx - ux, gz - uz
+        L = torch.sqrt(dx * dx + dz * dz)
+        if clr_s is not None:
+            gx_s = torch.where(cand, gx, ux)
+            gz_s = torch.where(cand, gz, uz)
+            sure = cand & ((clr_s + clear_here(u, gx_s, gz_s, cfg) - L) / 2 > r_ub)
+        else:
+            sure = torch.zeros_like(cand)
+        tol = torch.clamp(replan_share * L, min=goal_m)
+        dg2 = (gx - pa_gx) ** 2 + (gz - pa_gz) ** 2
+        moved = torch.where(pa_m >= 0, (dg2 > m2) | (off2 > m2), dg2 > tol * tol)
+        ref_risk = reforming | (at & reforming.gather(1, tc))
+        return cand & (ref_risk | (~sure & (~pa_ok | moved)))
+
+    old_ox = torch.where(u["sk_shown"], u["sk_ox"], u["ox"]) if "sk_shown" in u else u["ox"]
+    old_oz = torch.where(u["sk_shown"], u["sk_oz"], u["oz"]) if "sk_shown" in u else u["oz"]
+    need_old = _need_for(u["order_kind"], u["order_target"], old_ox, old_oz)
+    need_new = _need_for(ok_new, ot_new, ox_new, oz_new)
+    return (need_old | need_new).any()
+
+
+def due_flags(u, clock, params, dt, live=None, orders=None, has_magic=None):
     """Outside a compiled frame: (plan_due, escape_due) Python bools for the batch at clock [B] and step dt.
-    Uses at most one host sync so 0.5s substeps and non-refusal steps run as a single unbroken Inductor graph."""
+    Uses at most one host sync so 0.5s substeps and non-replan/non-refusal steps run as a single unbroken graph."""
     cfg = cfg_of(params)
     if cfg is None or "pa_n" not in u:
         return False, False
@@ -779,16 +874,27 @@ def due_flags(u, clock, params, dt, live=None):
     ec = escape_of(cfg)
     has_es = ec is not None and "es_rt" in u
     if k == 1:
+        p_t = torch.ones_like(clock, dtype=torch.bool) if live is None else live
+    else:
+        p_t = (torch.round(clock / float(dt)).long() % k) == 0
+        if live is not None:
+            p_t = p_t & live
+    can_narrow = False
+    if orders is not None:
+        from sim import magic
+        magic_risk = magic.on(params) and ("cast_k" in u) and (has_magic is not False)
+        can_narrow = not magic_risk
+    if can_narrow:
+        p_due = _plan_need_sup(u, params, cfg, p_t, orders)
+    elif k == 1:
         if has_es:
             e_t = (u["es_rt"] - (clock[:, None] - float(dt))).abs() < 0.25 * float(dt)
             if live is not None:
                 e_t = e_t & live[:, None]
             return True, bool(e_t.any().item())
         return True, False
-    p_t = (torch.round(clock / float(dt)).long() % k) == 0
-    if live is not None:
-        p_t = p_t & live
-    p_due = p_t.any()
+    else:
+        p_due = p_t.any()
     if has_es:
         e_t = (u["es_rt"] - (clock[:, None] - float(dt))).abs() < 0.25 * float(dt)
         if live is not None:

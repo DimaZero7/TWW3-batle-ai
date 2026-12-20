@@ -6,9 +6,11 @@ morale (wavering, rout, rally) -> fatigue -> movement -> the observed flags -> i
 A side loses when none of its units stands (all dead, routing, shattered or gone); at the time
 limit the defender wins (the side that is not the attacker).
 """
+import copy
 import hashlib
 import json
 import math
+import weakref
 
 import torch
 
@@ -255,7 +257,8 @@ def step(st, orders, params=None, dt=None):
         has_pre_due = (getattr(st, "_detour_plan_due", None) is not None
                        or getattr(st, "_detour_escape_due", None) is not None)
         if getattr(st, "has_passable", False) and not has_pre_due:
-            st._detour_plan_due, st._detour_escape_due = detour.due_flags(st.u, st.t, params, dt, ~st.done)
+            st._detour_plan_due, st._detour_escape_due = detour.due_flags(
+                st.u, st.t, params, dt, ~st.done, orders=orders, has_magic=getattr(st, "has_magic", True))
     u = st.u
     old = dict(u)
     live = ~st.done
@@ -2170,14 +2173,71 @@ _CUDA_GRAPH_BAD = set()
 _CUDA_GRAPH_MAX = 16
 
 
-def _params_graph_sig(params):
-    """Digest of mutable params/sim/abilities fields for CUDA Graph key invalidation (handles nested dicts safely)."""
-    raw = json.dumps(params.sim, sort_keys=True, separators=(",", ":"), default=str).encode("utf-8")
-    ab_raw = json.dumps(getattr(params, "abilities", None), sort_keys=True, separators=(",", ":"),
-                        default=str).encode("utf-8")
-    return (float(params.dt), float(params.limit_s), float(getattr(params, "map_half", 0.0)),
+_PARAMS_SIG_CACHE = {}
+_PARAMS_SIG_MAX = 16
+_PARAMS_SIG_VERSIONS = 8
+
+
+_strict_eq = abilities._strict_eq
+_build_strict_guard = abilities._build_strict_guard
+_matches_strict_guard = abilities._matches_strict_guard
+
+
+def _compute_params_graph_sig(sim_obj, ab_obj, dt_f, lim_f, half_f):
+    raw = json.dumps(sim_obj, sort_keys=True, separators=(",", ":"), default=str).encode("utf-8")
+    ab_raw = json.dumps(ab_obj, sort_keys=True, separators=(",", ":"), default=str).encode("utf-8")
+    return (dt_f, lim_f, half_f,
             hashlib.blake2b(raw, digest_size=16).digest(),
             hashlib.blake2b(ab_raw, digest_size=16).digest())
+
+
+def _params_graph_sig(params):
+    """Digest of mutable params/sim/abilities fields for CUDA Graph key invalidation (handles nested dicts safely).
+    Fast path pairs C-level == with flat type/sign/container guards (exact _strict_eq semantics); digest uses snapshot."""
+    dt_f = float(params.dt)
+    lim_f = float(params.limit_s)
+    half_f = float(getattr(params, "map_half", 0.0))
+    sim = params.sim
+    ab = getattr(params, "abilities", None)
+    pid = id(params)
+    rec = _PARAMS_SIG_CACHE.get(pid)
+    if rec is not None:
+        p_ref, versions = rec
+        if p_ref() is params:
+            for i, (sim_snap, ab_snap, sim_g, ab_g, d_v, l_v, h_v, sig) in enumerate(versions):
+                if (_strict_eq(d_v, dt_f) and _strict_eq(l_v, lim_f) and _strict_eq(h_v, half_f)
+                        and _matches_strict_guard(sim, sim_snap, sim_g)
+                        and _matches_strict_guard(ab, ab_snap, ab_g)):
+                    if i:
+                        versions.insert(0, versions.pop(i))
+                    return sig
+        else:
+            del _PARAMS_SIG_CACHE[pid]
+            rec = None
+    # Snapshot first, then hash the snapshot itself to avoid mutation races between hash and snapshot.
+    try:
+        p_ref = weakref.ref(params)
+        sim_snap = copy.deepcopy(sim)
+        ab_snap = copy.deepcopy(ab)
+        sim_g = _build_strict_guard(sim_snap)
+        ab_g = _build_strict_guard(ab_snap)
+    except Exception:
+        return _compute_params_graph_sig(sim, ab, dt_f, lim_f, half_f)
+    sig = _compute_params_graph_sig(sim_snap, ab_snap, dt_f, lim_f, half_f)
+    if rec is None:
+        if len(_PARAMS_SIG_CACHE) >= _PARAMS_SIG_MAX:
+            for k in list(_PARAMS_SIG_CACHE):
+                if _PARAMS_SIG_CACHE[k][0]() is None:
+                    del _PARAMS_SIG_CACHE[k]
+            if len(_PARAMS_SIG_CACHE) >= _PARAMS_SIG_MAX:
+                _PARAMS_SIG_CACHE.clear()
+        _PARAMS_SIG_CACHE[pid] = (p_ref, [(sim_snap, ab_snap, sim_g, ab_g, dt_f, lim_f, half_f, sig)])
+    else:
+        versions = rec[1]
+        versions.insert(0, (sim_snap, ab_snap, sim_g, ab_g, dt_f, lim_f, half_f, sig))
+        if len(versions) > _PARAMS_SIG_VERSIONS:
+            del versions[_PARAMS_SIG_VERSIONS:]
+    return sig
 
 
 def _ext_cache_sig():
@@ -2194,7 +2254,7 @@ def _ext_cache_sig():
 
 def _is_cuda_graph_safe(st, params):
     """True when one compiled step(st, ...) executes zero @_eager/host-sync branches and is CUDA Graph capture-safe."""
-    if st.device.type != "cuda":
+    if st.device.type != "cuda" or torch.is_inference_mode_enabled():
         return False
     if core_trace.HOOK is not None or abilities.RECEIVED is not None:
         return False
@@ -2287,17 +2347,50 @@ def _run_cuda_graph(inner, st, ord_, params, dt, cg_stats=None):
             _CUDA_GRAPH_BAD.add(key)
             return inner(st, ord_, params, dt)
         dirty_keys = tuple(k for k in out_u if out_u[k] is not in_u.get(k))
+        dirty_set = frozenset(dirty_keys)
+        clean_keys = tuple(k for k in in_u if k not in dirty_set)
         # Retain explicit references to external map/clearance/ability tensors captured by the graph.
         ext_refs = (dict(detour._STACK), dict(getattr(detour, "_DEV", {})), dict(terrain._DEV),
                     dict(ground._DEV), dict(getattr(abilities, "_TABLE_DEV", {})))
-        entry = (graph, in_u, in_meta, ord_buf, out_u, out_meta, dirty_keys, ext_refs)
+        entry = {
+            "graph": graph,
+            "in_u": in_u,
+            "in_meta": in_meta,
+            "ord_buf": ord_buf,
+            "out_u": out_u,
+            "out_meta": out_meta,
+            "dirty_keys": dirty_keys,
+            "clean_keys": clean_keys,
+            "static_ptrs": {},
+            "ext_refs": ext_refs,
+        }
         key_store = _cuda_graph_key(st, ord_, params, dt)
         _CUDA_GRAPHS[key_store] = entry
         if cg_stats is not None:
             cg_stats["captures"] += 1
-    graph, in_u, in_meta, ord_buf, out_u, out_meta, dirty_keys, _ext_refs = entry
-    for k, v in st.u.items():
-        in_u[k].copy_(v)
+    graph = entry["graph"]
+    in_u = entry["in_u"]
+    in_meta = entry["in_meta"]
+    ord_buf = entry["ord_buf"]
+    out_u = entry["out_u"]
+    out_meta = entry["out_meta"]
+    dirty_keys = entry["dirty_keys"]
+    clean_keys = entry["clean_keys"]
+    static_ptrs = entry["static_ptrs"]
+    for k in clean_keys:
+        v = st.u[k]
+        if torch.is_inference(v):
+            in_u[k].copy_(v)
+            static_ptrs.pop(k, None)
+            continue
+        ptr = v.data_ptr()
+        ver = v._version
+        prev = static_ptrs.get(k)
+        if prev is None or prev[1] != ptr or prev[2] != ver or prev[0]() is not v:
+            in_u[k].copy_(v)
+            static_ptrs[k] = (weakref.ref(v), ptr, ver)
+    for k in dirty_keys:
+        in_u[k].copy_(st.u[k])
     for dst, m in zip(in_meta, meta_names):
         dst.copy_(getattr(st, m))
     for k in O.FIELDS:
@@ -2311,11 +2404,12 @@ def _run_cuda_graph(inner, st, ord_, params, dt, cg_stats=None):
     return st
 
 
-def _prepare_compiled_caches(st, params, dt_):
+def _prepare_compiled_caches(st, params, dt_, ord_=None):
     st.cfg = params.sim
     prepare(st, params)
     if getattr(st, "has_passable", False):
-        st._detour_plan_due, st._detour_escape_due = detour.due_flags(st.u, st.t, params, dt_, ~st.done)
+        st._detour_plan_due, st._detour_escape_due = detour.due_flags(
+            st.u, st.t, params, dt_, ~st.done, orders=ord_, has_magic=getattr(st, "has_magic", True))
     if getattr(st, "has_abilities", True) or abilities.RECEIVED is not None:
         abilities.table(params, st.device)
     _eye_bool(st.N, st.device)
@@ -2358,7 +2452,7 @@ def stepper(device, compile=None, cuda_graph=False):
         def advance(st, orders, params=None, dt=None):
             params = params or load()
             dt_ = dt or params.dt
-            _prepare_compiled_caches(st, params, dt_)
+            _prepare_compiled_caches(st, params, dt_, ord_=orders)
             try:
                 if use_cg and _is_cuda_graph_safe(st, params):
                     return _run_cuda_graph(inner, st, orders, params, dt_, cg_stats=cg_stats)

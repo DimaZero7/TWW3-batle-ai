@@ -108,7 +108,8 @@ def fixed_stepper(step, compile_b, *, buckets=None):
     _META_U_KEYS = ("terr", "tpx", "tpz", "tpr", "_tcos", "_tsin", "_los_grid", "_los_geo")
     _MECH_FLAG_NAMES = (
         "has_abilities", "has_active_vortices", "has_artillery", "has_magic",
-        "has_trees", "has_direct", "has_contact_fx", "_trees_ver",
+        "has_trees", "has_direct", "has_contact_fx", "has_passable",
+        "_trees_ver", "_passable_ver",
     )
 
     def _clear_cache():

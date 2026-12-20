@@ -152,21 +152,20 @@ REFORMS = ("NONE", "SPLIT", "TRANSFER", "SWAP")
 
 
 class AtomicKind(nn.Linear):
-    """Use a larger input scale while keeping checkpoint weights in original logit units."""
-    gain = 4.
+    """Unit input scale so Adam updates match original logit units."""
+    gain = 1.
 
     def forward(self, summary):
-        # Four 3e-4 Adam steps on a unit-RMS, 128-wide input can otherwise
-        # move a pairwise margin by only about 0.31 against the 0.5 prior.
-        return super().forward(summary*self.gain)
+        return super().forward(summary)
 
     def _save_to_state_dict(self, destination, prefix, keep_vars):
         super()._save_to_state_dict(destination, prefix, keep_vars)
-        destination[prefix+"weight"] = destination[prefix+"weight"]*self.gain
+        if self.gain != 1.:
+            destination[prefix+"weight"] = destination[prefix+"weight"]*self.gain
 
     def _load_from_state_dict(self, state_dict, prefix, *args, **kwargs):
         key = prefix+"weight"
-        if key in state_dict:
+        if key in state_dict and self.gain != 1.:
             state_dict[key] = state_dict[key]/self.gain
         super()._load_from_state_dict(state_dict, prefix, *args, **kwargs)
 
@@ -208,11 +207,11 @@ class _Decision:
         self.greedy, self.collect = greedy, collect
         self.score = return_aux or collect or torch.is_grad_enabled() or not greedy or bool(given)
         self.act, self.steps = {}, []
-        self.lp = heads["kind"].new_zeros(len(ctx.own))
+        self.lp = heads["kind"].new_zeros(len(ctx.own), dtype=torch.float32)
         self.count = torch.zeros_like(self.lp)
         self.bad = torch.zeros_like(self.lp, dtype=torch.bool)
 
-    def pick(self, name, logits, legal, use):
+    def pick(self, name, logits, legal, use, *, record_kl: bool = True):
         valid = legal | ~use[..., None]
         scores = logits.masked_fill(~valid, ONN.NEG)
         choice = ONN._pick(scores, self.given.get(name), self.greedy, strict=False)
@@ -220,12 +219,14 @@ class _Decision:
             self.bad |= ((choice != self.given[name]) & use).reshape(len(use), -1).any(1)
         choice = torch.where(use, choice, 0)
         self.act[name] = choice
+        has_choice = valid.sum(-1) > 1
+        score_use = use & has_choice
         if self.score:
-            lp = scores.log_softmax(-1).gather(-1, choice.unsqueeze(-1)).squeeze(-1)
-            self.lp = self.lp + (lp*use).reshape(len(use), -1).sum(1)
-            self.count += use.reshape(len(use), -1).sum(1)
-        if self.collect:
-            self.steps.append((name, scores.flatten(0, -2), use.flatten()))
+            lp = scores.float().log_softmax(-1).gather(-1, choice.unsqueeze(-1)).squeeze(-1)
+            self.lp = self.lp + (lp*score_use).reshape(len(use), -1).sum(1)
+            self.count += score_use.reshape(len(use), -1).sum(1)
+        if self.collect and record_kl:
+            self.steps.append((name, scores.flatten(0, -2), score_use.flatten()))
         return choice
 
     def reform(self, budget):
@@ -256,21 +257,28 @@ class _Decision:
         new = torch.where(active[:, None] & (col == first[:, None]), dst[:, None], rows)
         return torch.where((kind == 3)[:, None] & (col == second[:, None]), src[:, None], new), active
 
-    def coordinate(self, out):
+    def coordinate(self, out, *, coord_has_adapter: bool = True):
         new, use = out["new"], out["task"]
         g = new.G
         effect, sync, lead, pace = self.h["coord"].split((5, GR.GMAX+2, 14, 3), -1)
-        partners = new.on[:, None, :] & ~torch.eye(g, dtype=torch.bool, device=use.device)
-        valid = F.pad(partners, (2, 0), value=True)
-        self.pick("sync", sync[..., :g+2], valid, use)
+        if coord_has_adapter:
+            partners = new.on[:, None, :] & ~torch.eye(g, dtype=torch.bool, device=use.device)
+            valid = F.pad(partners, (2, 0), value=True)
+            self.pick("sync", sync[..., :g+2], valid, use)
+        else:
+            self.act["sync"] = torch.zeros_like(use, dtype=torch.long)
         # Ground O2/T4 to Stage 2's trained action space: verbs ("hold", "destroy") and pace="any".
         effect_valid = torch.ones_like(effect, dtype=torch.bool)
         effect_valid[..., 3:] = False
         speed_valid = torch.zeros_like(pace, dtype=torch.bool)
         speed_valid[..., 0] = True
         self.pick("effect", effect, effect_valid, use)
-        self.pick("lead", lead, torch.ones_like(lead, dtype=torch.bool), use)
-        self.pick("speed", pace, speed_valid, use)
+        if coord_has_adapter:
+            self.pick("lead", lead, torch.ones_like(lead, dtype=torch.bool), use)
+        else:
+            self.act["lead"] = torch.zeros_like(use, dtype=torch.long)
+        # Static single-choice mask: skip kl_steps without a CUDA host sync.
+        self.pick("speed", pace, speed_valid, use, record_kl=False)
         # Zero inherits V2 verb/pace. Explicit choices drive both T4 and IntentState.
         for key, field, vocabulary, names in (
             ("effect", new.verb, DC.VERBS, ("hold", "destroy", "tie", "avoid")),
@@ -283,7 +291,7 @@ class _Decision:
             self.act[key+"_slot"] = self.ctx.slot.gather(1, self.act[key][:, None])[:, 0].clamp_min(0)
         out["stage3"] = self.act
         out["trend"] = self.h["trend"]
-        out["lp"] = out["lp"] + self.lp
+        out["lp"] = out["lp"].float() + self.lp
         out["n_choices"] = out["n_choices"] + self.count
         out["masked_given"] |= self.bad
         if self.collect:
@@ -308,6 +316,7 @@ class OperativeNet2(nn.Module):
 
         with torch.random.fork_rng(devices=[]):
             self.stage3 = Stage3Heads(self.d_model)
+        self._coord_has_adapter = True
 
     def stage3_parameters(self):
         return self.stage3.parameters()
@@ -361,6 +370,7 @@ class OperativeNet2(nn.Module):
         return_aux: bool = True,
         stage3_intent: bool = False,
         stage3_action=None,
+        coord_has_adapter: Optional[bool] = None,
     ) -> Tuple[Dict[str, Any], Dict[str, torch.Tensor]]:
         inp_e = self._with_group_oh(inp, ctx)
         enc = self.enc(inp_e)
@@ -435,7 +445,9 @@ class OperativeNet2(nn.Module):
         if oob_given is not None:
             out["masked_given"] = out["masked_given"] | oob_given
         if stage3_intent:
-            decision.coordinate(out)
+            if coord_has_adapter is None:
+                coord_has_adapter = bool(getattr(self, "_coord_has_adapter", True))
+            decision.coordinate(out, coord_has_adapter=coord_has_adapter)
         return out, enc
 
 

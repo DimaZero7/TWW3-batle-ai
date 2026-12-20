@@ -398,11 +398,12 @@ def choose(enc, inp, ctx, heads, act=None, greedy=False, labels=None,
         elif is_2d_order:
             ord_t = torch.as_tensor(g_order, dtype=torch.long, device=dev)
             b_ar = torch.arange(B, device=dev)
+            act_any = on[b_ar[:, None], ord_t].any(0).tolist()
             for step_s in range(int(ord_t.shape[1])):
+                if not act_any[step_s]:
+                    continue
                 gs = ord_t[:, step_s]
                 act_g = on[b_ar, gs]
-                if not bool(act_g.any()):
-                    continue
                 can_move = first_b | (used_ch < int(max_changes))
                 can_ref = first_b | (used_ch + 2 <= int(max_changes))
                 if force_keep is not None:

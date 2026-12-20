@@ -54,8 +54,10 @@ of the abilities of OTHER units on each unit in the last step - a friend's aura 
 it; effects.py adds the innate auras' (`fx_rx`: Hold the Line); State.observation() gives their union.
 Only json here and in slot_keys(); the tensors need torch.
 """
+import copy
 import hashlib
 import math
+import weakref
 
 try:
     import torch
@@ -237,22 +239,202 @@ def row(params, key):
 
 
 _TABLE_DEV = {}
+_TABLE_PARAMS_CACHE = {}
+_TABLE_CACHE_MAX = 16
+_TABLE_VERSIONS_MAX = 8
+
+
+def _strict_eq(a, b):
+    """Recursive type-sensitive, dict-order-independent equality: distinguishes 1/True/1.0, +0.0/-0.0 (keys & values),
+    and treats NaN == NaN."""
+    ta = type(a)
+    if ta is not type(b):
+        return False
+    if ta is dict:
+        if len(a) != len(b):
+            return False
+        same_order = True
+        for (ka, va), (kb, vb) in zip(a.items(), b.items()):
+            if not _strict_eq(ka, kb) or not _strict_eq(va, vb):
+                same_order = False
+                break
+        if same_order:
+            return True
+        b_items = list(b.items())
+        used = [False] * len(b_items)
+        for ka, va in a.items():
+            found = False
+            for j, (kb, vb) in enumerate(b_items):
+                if not used[j] and _strict_eq(ka, kb) and _strict_eq(va, vb):
+                    used[j] = True
+                    found = True
+                    break
+            if not found:
+                return False
+        return True
+    if ta is list or ta is tuple:
+        if len(a) != len(b):
+            return False
+        for va, vb in zip(a, b):
+            if not _strict_eq(va, vb):
+                return False
+        return True
+    if ta is float:
+        if a != b:
+            return math.isnan(a) and math.isnan(b)
+        return math.copysign(1.0, a) == math.copysign(1.0, b)
+    return a == b
+
+
+def _build_strict_guard(snap):
+    """Precompute flat type/sign path checks strictly from the deepcopied snapshot (no live-object refs)."""
+    node_checks = []
+    has_nan = False
+    has_num_key = False
+    seen = set()
+    stack = [((), snap)]
+    while stack:
+        path, c = stack.pop()
+        cid = id(c)
+        if cid in seen:
+            continue
+        seen.add(cid)
+        tc = type(c)
+        checks = []
+        if tc is dict:
+            for k, v in c.items():
+                tk = type(k)
+                if tk is bool or tk is int or tk is float:
+                    has_num_key = True
+                tv = type(v)
+                if tv is bool or tv is int or tv is float:
+                    s = 0.0
+                    if tv is float:
+                        if v == 0.0:
+                            s = math.copysign(1.0, v)
+                        elif math.isnan(v):
+                            has_nan = True
+                    checks.append((k, tv, s))
+                elif tv is dict or tv is list or tv is tuple:
+                    stack.append((path + (k,), v))
+        elif tc is list or tc is tuple:
+            for i, v in enumerate(c):
+                tv = type(v)
+                if tv is bool or tv is int or tv is float:
+                    s = 0.0
+                    if tv is float:
+                        if v == 0.0:
+                            s = math.copysign(1.0, v)
+                        elif math.isnan(v):
+                            has_nan = True
+                    checks.append((i, tv, s))
+                elif tv is dict or tv is list or tv is tuple:
+                    stack.append((path + (i,), v))
+        if checks:
+            node_checks.append((path, tuple(checks)))
+    return (tuple(node_checks), has_nan, has_num_key)
+
+
+def _matches_strict_guard(obj, snap, guard):
+    if guard is None:
+        return _strict_eq(snap, obj)
+    node_checks, has_nan, has_num_key = guard
+    if obj != snap:
+        return _strict_eq(snap, obj) if has_nan else False
+    if has_num_key:
+        return _strict_eq(snap, obj)
+    _t = type
+    _cs = math.copysign
+    for path, checks in node_checks:
+        c = obj
+        for p in path:
+            c = c[p]
+        for k, t, s in checks:
+            v = c[k]
+            if _t(v) is not t:
+                return _strict_eq(snap, obj)
+            if s and _cs(1.0, v) != s:
+                return _strict_eq(snap, obj)
+    return True
 
 
 def table(params, device):
     """[A + 1, COLS]: every ability; the last row (index -1) is no ability."""
-    rows = [row(params, k) for k in keys(params)]
+    if not _TABLE_DEV and _TABLE_PARAMS_CACHE:
+        _TABLE_PARAMS_CACHE.clear()
+    dev = torch.device(device)
+    dev_s = str(dev)
+    ab = params.abilities
+    sim = getattr(params, "sim", None)
+    has_sim_ab = isinstance(sim, dict) and ("abilities" in sim)
+    sim_ab = sim["abilities"] if has_sim_ab else None
+    ck = (id(params), dev_s)
+    rec = _TABLE_PARAMS_CACHE.get(ck)
+    if rec is not None:
+        p_ref, versions = rec
+        if p_ref() is params:
+            for i, (ab_snap, sim_ab_snap, ab_g, sa_g, has_sa_v, key, t_ref) in enumerate(versions):
+                cached_t = t_ref()
+                if cached_t is None or _TABLE_DEV.get(key) is not cached_t:
+                    del versions[i]
+                    break
+                if (has_sa_v == has_sim_ab
+                        and _matches_strict_guard(ab, ab_snap, ab_g)
+                        and _matches_strict_guard(sim_ab, sim_ab_snap, sa_g)):
+                    if i:
+                        versions.insert(0, versions.pop(i))
+                    return cached_t
+        else:
+            del _TABLE_PARAMS_CACHE[ck]
+            rec = None
+    # Snapshot first, then build rows/tensor strictly from the snapshot to avoid mutation races.
+    snap_ok = False
+    try:
+        p_ref = weakref.ref(params)
+        ab_snap = copy.deepcopy(ab)
+        sim_ab_snap = copy.deepcopy(sim_ab)
+        ab_g = _build_strict_guard(ab_snap)
+        sa_g = _build_strict_guard(sim_ab_snap)
+        snap_ok = True
+    except Exception:
+        ab_snap, sim_ab_snap = ab, sim_ab
+    if snap_ok:
+        from types import SimpleNamespace
+        p_src = SimpleNamespace(abilities=ab_snap, sim={"abilities": sim_ab_snap} if has_sim_ab else {})
+    else:
+        p_src = params
+    rows = [row(p_src, k) for k in keys(p_src)]
     empty = [0.0] * len(HEAD) + [1.0 if s in MULT else 0.0 for _ in GROUPS for s in STATS]
     data = rows + [empty]
-    dev = torch.device(device)
     sig = hashlib.blake2b(repr(data).encode("utf-8"), digest_size=16).digest()
-    key = (str(dev), sig)
+    key = (dev_s, sig)
     t = _TABLE_DEV.get(key)
     if t is None:
         t = torch.tensor(data, device=dev)
         if len(_TABLE_DEV) >= 16:
             _TABLE_DEV.clear()
+            _TABLE_PARAMS_CACHE.clear()
+            rec = None
         _TABLE_DEV[key] = t
+    if not snap_ok:
+        return t
+    try:
+        t_ref = weakref.ref(t)
+    except TypeError:
+        return t
+    if rec is None:
+        if len(_TABLE_PARAMS_CACHE) >= _TABLE_CACHE_MAX:
+            for k in list(_TABLE_PARAMS_CACHE):
+                if _TABLE_PARAMS_CACHE[k][0]() is None:
+                    del _TABLE_PARAMS_CACHE[k]
+            if len(_TABLE_PARAMS_CACHE) >= _TABLE_CACHE_MAX:
+                _TABLE_PARAMS_CACHE.clear()
+        _TABLE_PARAMS_CACHE[ck] = (p_ref, [(ab_snap, sim_ab_snap, ab_g, sa_g, has_sim_ab, key, t_ref)])
+    else:
+        versions = rec[1]
+        versions.insert(0, (ab_snap, sim_ab_snap, ab_g, sa_g, has_sim_ab, key, t_ref))
+        if len(versions) > _TABLE_VERSIONS_MAX:
+            del versions[_TABLE_VERSIONS_MAX:]
     return t
 
 

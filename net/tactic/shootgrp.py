@@ -339,8 +339,10 @@ def apply_blast_stop(out, raw, card, shooters, own_all, tac=None, has_blast=None
     - Fast-paths with 0.0 diff whenever no blast shooter is present."""
     if has_blast is False:
         return out
+    if out.x.shape[1] == 0 or (tac is not None and tac.G == 0):
+        return out
     is_blast, unsafe = blast_unsafe_targets(raw, card, shooters, own_all, blast_r=blast_r)
-    if not bool(is_blast.any()):
+    if has_blast is None and not bool(is_blast.any()):
         return out
     from sim import orders as O
     I = TR.I
@@ -382,8 +384,6 @@ def apply_blast_stop(out, raw, card, shooters, own_all, tac=None, has_blast=None
     oor_fallback_unsafe = has_att & ~att_unsafe & ~att_in_rng & any_unsafe_in_rng
     stop_hard = att_unsafe | faw_unsafe
     stop_hf = stop_hard | oor_fallback_unsafe
-    if not bool(stop_hf.any()):
-        return out
 
     out = out.clone()
     # Preserve MOVE/WITHDRAW when blast safety fires: hold fire while moving instead of freezing a retreating shooter in place!
@@ -394,13 +394,12 @@ def apply_blast_stop(out, raw, card, shooters, own_all, tac=None, has_blast=None
     out.target = torch.where(stop_kind, torch.full_like(out.target, -1), out.target)
     hf = torch.zeros_like(stop_hf) if out.hold_fire is None else out.hold_fire.clone()
     out.hold_fire = hf | stop_hf
-    if tac is not None and bool(att_unsafe.any()):
+    if tac is not None:
         # Clear stale active attack order in Tacticians store across whichever active group owns each unsafe shooter
         B, G, N = tac.B, tac.G, tac.N
         s_m = att_unsafe[:, None, :].expand(B, G, N).reshape(B * G, N) & tac.mine & tac.active[:, None]
-        if bool(s_m.any()):
-            tac.skill = torch.where(s_m, torch.full_like(tac.skill, SC.HOLD), tac.skill)
-            tac.tgt = torch.where(s_m, torch.full_like(tac.tgt, -1), tac.tgt)
+        tac.skill = torch.where(s_m, torch.full_like(tac.skill, SC.HOLD), tac.skill)
+        tac.tgt = torch.where(s_m, torch.full_like(tac.tgt, -1), tac.tgt)
     return out
 
 
