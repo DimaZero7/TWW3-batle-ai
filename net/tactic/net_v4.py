@@ -213,6 +213,21 @@ def _blocked_path(nav, x, z, mid_x, mid_z):
     ).any(dim=-1)
 
 
+_POS_CONSTS: Dict[torch.device, Tuple[torch.Tensor, torch.Tensor, torch.Tensor]] = {}
+
+
+def _pos_consts(dev: torch.device) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    t = _POS_CONSTS.get(dev)
+    if t is None:
+        with torch.inference_mode(False):
+            shifts = torch.tensor(POS_STATIC_SHIFTS, dtype=torch.float32, device=dev)
+            fan_angles = torch.tensor(RETREAT_FAN_ANGLES_DEG, dtype=torch.float32, device=dev)
+            tie_pref = torch.linspace(0.5, 0.0, fan_angles.shape[0], device=dev)[None, None, :]
+        t = (shifts, fan_angles, tie_pref)
+        _POS_CONSTS[dev] = t
+    return t
+
+
 def compute_pos_candidates_and_features(
     raw: torch.Tensor,
     card75: torch.Tensor,
@@ -256,7 +271,7 @@ def compute_pos_candidates_and_features(
     is_shield_inf_g = (~is_ranged_g) & (~is_lord_g) & (~is_art_g) & (card75[..., SG.SHIELD_COL].float().gather(1, sl_c) >= 0.30)
     ammo_ok = raw[..., I["ammo"]].float().gather(1, sl_c) > 0.0
 
-    shifts = torch.tensor(POS_STATIC_SHIFTS, dtype=torch.float32, device=dev)  # [5, 2]
+    shifts, fan_angles, tie_pref = _pos_consts(dev)  # [5, 2], [F], [1, 1, F]
     hd_bg = heading[:, None].expand(B, G) if heading.ndim == 1 else heading
     h_exp = hd_bg[:, :, None].expand(B, G, 5)
     tx, tz = Z.world(
@@ -268,7 +283,6 @@ def compute_pos_candidates_and_features(
     )
 
     # RETREAT_SAFE (anchor 1): 7-ray threat fan up to 50m across ALL visible enemies
-    fan_angles = torch.tensor(RETREAT_FAN_ANGLES_DEG, dtype=torch.float32, device=dev)
     F_cnt = fan_angles.shape[0]
     hr = (hd_bg[:, :, None] + fan_angles[None, None, :]) * (math.pi / 180.0)
     fx_pts = ux[:, :, None] + 50.0 * torch.sin(hr)
@@ -326,7 +340,6 @@ def compute_pos_candidates_and_features(
             fan_ok[rows] &= ~_blocked_path(nv, fx_map[rows], fz_map[rows], fx_mid[rows], fz_mid[rows])
 
     retreat_fan_ok = fan_ok.any(dim=-1)  # False when ALL fan rays blocked or unsafe!
-    tie_pref = torch.linspace(0.5, 0.0, F_cnt, device=dev)[None, None, :]
     fan_score = torch.where(fan_ok, torch.minimum(min_fan_gap, min_seg_gap + 10.0) + tie_pref, min_fan_gap - 1e4)
     best_fan_idx = fan_score.argmax(dim=-1)
     tx[:, :, POS_RETREAT_SAFE] = fx_pts.gather(2, best_fan_idx[..., None])[..., 0]

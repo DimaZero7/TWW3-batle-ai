@@ -72,7 +72,9 @@ def _clear(s, f, hw, hd, o, zs, zf):
     tol = TOL
     inside = ((s-hw >= -zs-tol) & (s+hw <= zs+tol)
               & (f-hd >= -zf-tol) & (f+hd <= zf+tol))
-    if not bool(o["on"].any()):
+    if o["on"].shape[1] == 0:
+        return inside
+    if o["on"].device.type == "cpu" and not bool(o["on"].any()):
         return inside
     shape = (s.shape[0],) + (1,)*(s.ndim-1) + (o["on"].shape[1],)
     ds = (s[..., None]-o["s"].reshape(shape)).abs() - (hw[..., None]+o["hw"].reshape(shape))
@@ -103,15 +105,16 @@ def place(s0, f0, hw, hd, zs, zf, cell, o):
             s = torch.where(lap & along_s, s + torch.where(s >= o["s"][:, m].view(sh), -ds, ds), s)
             f = torch.where(lap & ~along_s, f + torch.where(f >= o["f"][:, m].view(sh), -df, df), f)
     s, f = torch.minimum(torch.maximum(s, -zs + hw), zs - hw), torch.minimum(torch.maximum(f, -zf + hd), zf - hd)
+    use_sync_skip = s.device.type == "cpu"
     for m in range(M):
         on = _on(o, m, s)
         ds, df = _gaps(s, f, hw, hd, o, m)
         go_s = on & (ds > TOL) & (ds < cell - TOL) & (df < -TOL)
         go_f = on & (df > TOL) & (df < cell - TOL) & (ds < -TOL)
-        if bool(go_s.any()):
+        if not use_sync_skip or bool(go_s.any()):
             t = s + torch.where(s >= o["s"][:, m].view(sh), -ds, ds)
             s = torch.where(go_s & _clear(t, f, hw, hd, o, zs, zf), t, s)
-        if bool(go_f.any()):
+        if not use_sync_skip or bool(go_f.any()):
             t = f + torch.where(f >= o["f"][:, m].view(sh), -df, df)
             f = torch.where(go_f & _clear(s, t, hw, hd, o, zs, zf), t, f)
     t = _snap(s, hw, zs, cell)
@@ -222,23 +225,91 @@ class Seq:
         out[ask] = free >= need[ask].view(-1, 1, 1)
         return out
 
-    def place(self, j, width_m, depth_m, need):
+    def place(self, j, width_m, depth_m, need, _obs=None):
         """(open, s, f) [R, C, C] for unit place j (not committed yet: its own frame is no obstacle) and a size (m, [R]);
         need [R]: the units still to choose after it."""
         hw, hd = (width_m / 2).view(-1, 1, 1), (depth_m / 2).view(-1, 1, 1)
         zs, zf, cell = self.zs.view(-1, 1, 1), self.zf.view(-1, 1, 1), self.cell.view(-1, 1, 1)
-        ok, s, f = place(self.s0, self.f0, hw, hd, zs, zf, cell, self.obstacles())
+        obs = self.obstacles() if _obs is None else _obs
+        ok, s, f = place(self.s0, self.f0, hw, hd, zs, zf, cell, obs)
         return ok & self.room(s, f, hw, hd, need), s, f
+
+    def _place_subset(self, idx, width_m, depth_m, need, obs=None):
+        hw, hd = (width_m / 2).view(-1, 1, 1), (depth_m / 2).view(-1, 1, 1)
+        zs = self.zs[idx].view(-1, 1, 1)
+        zf = self.zf[idx].view(-1, 1, 1)
+        cell = self.cell[idx].view(-1, 1, 1)
+        if obs is None:
+            full_obs = self.obstacles()
+            sub_o = {k: v[idx] for k, v in full_obs.items()}
+            if sub_o["on"].shape[1] > 0:
+                keep = sub_o["on"].any(0)
+                obs = {k: v[:, keep] for k, v in sub_o.items()}
+            else:
+                obs = sub_o
+        ok, s, f = place(self.s0[idx], self.f0[idx], hw, hd, zs, zf, cell, obs)
+        room_ok = torch.ones_like(s, dtype=torch.bool)
+        ask = need > 0
+        if bool(ask.any()):
+            g_idx = idx[ask]
+            qs_g, qf_g = self.qs[g_idx], self.qf[g_idx]
+            s_g, f_g = self.s[g_idx], self.f[g_idx]
+            hw_g, hd_g, on_g = self.hw[g_idx], self.hd[g_idx], self.on[g_idx]
+            ov_g = ((qs_g[..., None] - s_g[:, None, None]).abs() < self.q_half + hw_g[:, None, None] - TOL) & \
+                   ((qf_g[..., None] - f_g[:, None, None]).abs() < self.q_half + hd_g[:, None, None] - TOL) & on_g[:, None, None]
+            base = self.left[g_idx][:, :, None] & ~ov_g.any(-1)
+            qs, qf = qs_g[:, None, None], qf_g[:, None, None]
+            ov = ((s[ask][..., None, None] - qs).abs() < hw[ask][..., None, None] + self.q_half - TOL) & \
+                 ((f[ask][..., None, None] - qf).abs() < hd[ask][..., None, None] + self.q_half - TOL)
+            free = (base[:, None, None] & ~ov).any(-1).sum(-1)
+            room_ok[ask] = free >= need[ask].view(-1, 1, 1)
+        return ok & room_ok, s, f, obs
 
     def place_or_least(self, j, width_m, depth_m, need, able):
         """place(), and the last resort: (open, s, f, width_m, depth_m, fell back [R]). able [R]: the groups whose unit j
         chooses at all (the others' answers are never used)."""
-        ok, s, f = self.place(j, width_m, depth_m, need)
+        if not bool(able.all()):
+            idx = able.nonzero(as_tuple=True)[0]
+            if idx.numel() == 0:
+                z_b = torch.zeros((self.R, self.C, self.C), dtype=torch.bool, device=self.dev)
+                return z_b, self.s0, self.f0, width_m, depth_m, torch.zeros((self.R,), dtype=torch.bool, device=self.dev)
+            wm_s, dm_s, nd_s = width_m[idx], depth_m[idx], need[idx]
+            ok_s, s_s, f_s, obs_s = self._place_subset(idx, wm_s, dm_s, nd_s)
+            none_s = ~ok_s.flatten(1).any(1)
+            if bool(none_s.any()):
+                low = steps(self.dev)[0]
+                wm_s = torch.where(none_s, low, wm_s)
+                dm_s = torch.where(none_s, low, dm_s)
+                ok2, s2, f2, _ = self._place_subset(idx, wm_s, dm_s, nd_s, obs=obs_s)
+                k = none_s.view(-1, 1, 1)
+                ok_s = torch.where(k, ok2, ok_s)
+                s_s = torch.where(k, s2, s_s)
+                f_s = torch.where(k, f2, f_s)
+                lost_s = ~ok_s.flatten(1).any(1)
+                if bool(lost_s.any()):
+                    r = int(idx[lost_s.nonzero()[0, 0]])
+                    raise ParcelError(f"group {r}: no room for unit place {j} even at the least size (the group's zone is "
+                                      "too small: the error of the level above)")
+            ok = torch.zeros((self.R, self.C, self.C), dtype=torch.bool, device=self.dev)
+            s = self.s0.clone()
+            f = self.f0.clone()
+            wm_out = width_m.clone()
+            dm_out = depth_m.clone()
+            none = torch.zeros((self.R,), dtype=torch.bool, device=self.dev)
+            ok[idx] = ok_s
+            s[idx] = s_s.to(s.dtype)
+            f[idx] = f_s.to(f.dtype)
+            wm_out[idx] = wm_s.to(wm_out.dtype)
+            dm_out[idx] = dm_s.to(dm_out.dtype)
+            none[idx] = none_s
+            return ok, s, f, wm_out, dm_out, none
+        obs = self.obstacles()
+        ok, s, f = self.place(j, width_m, depth_m, need, _obs=obs)
         none = able & ~ok.flatten(1).any(1)
         if bool(none.any()):
             low = steps(self.dev)[0]
             width_m, depth_m = torch.where(none, low, width_m), torch.where(none, low, depth_m)
-            ok2, s2, f2 = self.place(j, width_m, depth_m, need)
+            ok2, s2, f2 = self.place(j, width_m, depth_m, need, _obs=obs)
             k = none.view(-1, 1, 1)
             ok, s, f = torch.where(k, ok2, ok), torch.where(k, s2, s), torch.where(k, f2, f)
             lost = able & ~ok.flatten(1).any(1)

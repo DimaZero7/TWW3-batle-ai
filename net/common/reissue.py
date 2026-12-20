@@ -61,11 +61,12 @@ class Gate:
         z = lambda: torch.zeros((B, N), device=device)          # noqa: E731
         self.sent, self.raw, self.live_s = z(), z(), z()
 
-    def apply(self, intended, live, seconds=1.0):
+    def apply(self, intended, live, seconds=1.0, new_mask=None):
         """The orders to give for intended [B, N] (a decision's): new ones as they are, the rest the last sent (KEEP
-        stays KEEP); live [B, N] the units counted (alive, standing, ours) for seconds."""
+        stays KEEP); live [B, N] the units counted (alive, standing, ours) for seconds.
+        new_mask: optional precomputed differs(intended, self.last, ...) bool mask [B, N]."""
         th = (self.move_m, self.face_deg, self.width_m)
-        new = differs(intended, self.last, *th)
+        new = differs(intended, self.last, *th) if new_mask is None else new_mask
         self.raw += (differs(intended, self.prev, *th) & live).float()
         self.prev = intended.clone()
         keep = intended.kind == O.KEEP

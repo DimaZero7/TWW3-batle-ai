@@ -1062,15 +1062,24 @@ def _crn_train_chunks(pool, batch_size, rng):
         yield from PR.chunk_by_map(pool, batch_size, rng, shuffle=True)
 
 
-def _crn_val_jobs(args, pool):
+def _crn_val_jobs(args, pool, *, mixed_maps: bool = False):
     """Preassign opponents and reserve a fixed ID range below all training battles."""
     val_rng = random.Random(int(args.seed) + 77777)
     bid_base = _CRN_TRAIN_BID - 3 * len(pool)
     jobs = []
-    for chunk in PR.chunk_by_map(pool, args.batch_size, val_rng, shuffle=False):
-        # False selects the builder's sequential base + 3*i IDs, without CRC offsets.
-        jobs.append((TV4_TR._assign_scripts(chunk, val_rng), bid_base, False))
-        bid_base += 3 * len(chunk)
+    if mixed_maps:
+        base0 = bid_base
+        merged = []
+        for chunk in PR.chunk_by_map(pool, args.batch_size, val_rng, shuffle=False):
+            merged.extend(TV4_TR._assign_scripts(chunk, val_rng))
+        for start in range(0, len(merged), args.batch_size):
+            batch = merged[start:start + args.batch_size]
+            jobs.append((batch, base0 + 3 * start, False))
+    else:
+        for chunk in PR.chunk_by_map(pool, args.batch_size, val_rng, shuffle=False):
+            # False selects the builder's sequential base + 3*i IDs, without CRC offsets.
+            jobs.append((TV4_TR._assign_scripts(chunk, val_rng), bid_base, False))
+            bid_base += 3 * len(chunk)
     if not jobs:
         raise RuntimeError("Empty CRN validation dataset")
     return jobs

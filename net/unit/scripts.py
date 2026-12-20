@@ -113,7 +113,7 @@ def _c(raw, k):
 class Facts:
     """The facts the script goes by, from the input's columns only (module doc)."""
 
-    def __init__(self, raw):
+    def __init__(self, raw, gap=None):
         self.raw = raw
         side, alive = _c(raw, "side"), _c(raw, "alive") > 0
         self.alive = alive
@@ -122,7 +122,12 @@ class Facts:
         self.melee = _c(raw, "m") > 0
         self.enemy = (side[:, :, None] != side[:, None, :]) & (side[:, None, :] > 0)          # [B, i, j]
         self.seen = (_c(raw, "vis") > 0)[:, None, :] | ~self.enemy
-        self.gap = geometry.rect_gap(_c(raw, "x"), _c(raw, "z"), _c(raw, "b"), _c(raw, "front"), _c(raw, "depth"))
+        if gap is None:
+            from net.tactic import raw as TR
+            gap = TR.get_cached_rect_gap(raw)
+        if gap is None:
+            gap = geometry.rect_gap(_c(raw, "x"), _c(raw, "z"), _c(raw, "b"), _c(raw, "front"), _c(raw, "depth"))
+        self.gap = gap
         self.foe = self.enemy & self.standing[:, None, :] & self.seen                         # standing, seen enemies
         self.foe_chase = self.enemy & self.routing[:, None, :] & self.seen                    # routing, non-shattered, seen enemies
 
@@ -690,13 +695,15 @@ def birth(raw, tgt):
     return torch.where(tgt >= 0, b, torch.full_like(b, float("nan")))
 
 
-def sent_move(intended, gate):
+def sent_move(intended, gate, new_mask=None):
     """[B, N] the intended orders that go to the game as a new MOVE (reissue.Gate's own test against the last sent;
-    no gate: every MOVE) - before gate.apply; the level keeps the second of each for Unit.flank's move_s."""
+    no gate: every MOVE) - before gate.apply; the level keeps the second of each for Unit.flank's move_s.
+    new_mask: optional precomputed reissue.differs(intended, gate.last, ...) bool mask [B, N]."""
     mv = intended.kind == O.MOVE
     if gate is None:
         return mv
-    return mv & reissue.differs(intended, gate.last, gate.move_m, gate.face_deg, gate.width_m)
+    diff = reissue.differs(intended, gate.last, gate.move_m, gate.face_deg, gate.width_m) if new_mask is None else new_mask
+    return mv & diff
 
 
 CANCEL_COMER = None     # the exam's override of config side.cancel_comer (None: the config; exam_side TEACH2_ON)

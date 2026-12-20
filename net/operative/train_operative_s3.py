@@ -81,7 +81,7 @@ class Trends:
     """Track realized remaining utility at +60/+180 and trade relative to the fork."""
     def __init__(self, roll):
         self.start = roll.sec
-        self.trade = v2.BR.trade_score(roll.st, roll.st_root)
+        self.trade = roll.trade_score() if hasattr(roll, "trade_score") else v2.BR.trade_score(roll.st, roll.st_root)
         self.samples = {}
 
     def __call__(self, roll, tracker):
@@ -91,13 +91,18 @@ class Trends:
                                 roll.finalize_outcome(timeout_on_horizon=False)["trade"])
 
     def targets(self, roll, tracker):
-        end = roll.finalize_outcome(timeout_on_horizon=True)
+        if (hasattr(tracker, "trade") and hasattr(tracker, "stall")
+                and hasattr(tracker, "timeout") and bool(tracker.frozen.all())):
+            end_trade, end_stall, end_timeout = tracker.trade, tracker.stall, tracker.timeout
+        else:
+            end = roll.finalize_outcome(timeout_on_horizon=True)
+            end_trade, end_stall, end_timeout = end["trade"], end["stall"], end["timeout"]
         q, trade = [], []
         for dt in (60, 180):
-            phi, done, value = self.samples.get(dt, (tracker.u_term, tracker.frozen, end["trade"]))
+            phi, done, value = self.samples.get(dt, (tracker.u_term, tracker.frozen, end_trade))
             q.append(v2.RV.remaining_target(tracker.u_term, phi, done))
             trade.append(value-self.trade)
-        return torch.stack((*q, *trade, end["stall"].float(), end["timeout"].float()), 1)
+        return torch.stack((*q, *trade, end_stall.float(), end_timeout.float()), 1)
 
 
 def capture_adapter_tick(rt, roll, tracker, end):
@@ -243,6 +248,7 @@ def collect(rt, sec, iteration=0):
                              for i in range(0, len(states), args.K)], device=roll.destroy.device)
     roll.skip_op_once = True
     trends = Trends(roll)
+    trend_end = min(end, sec + 180)
     records = []
     if args.train_t4_adapter:
         for tick in range(6):
@@ -253,7 +259,10 @@ def collect(rt, sec, iteration=0):
             if tick < 5 and roll.sec < end:
                 rt.advance(roll, trk, min(end, roll.sec+roll.tac_every-1),
                            terminal=roll.sec+roll.tac_every-1 >= end, observe=trends)
-    u = rt.advance(roll, trk, end, observe=trends).view(-1, args.K)
+    if roll.sec < trend_end:
+        rt.advance(roll, trk, trend_end, terminal=trend_end >= end, observe=trends)
+    u = (rt.advance(roll, trk, end, terminal=True, observe=None)
+         if roll.sec < end else trk.u_term).view(-1, args.K)
     print(f"fork={sec} parents={len(live)} spread={float((u.amax(1)-u.amin(1)).mean()):.4f}", flush=True)
     mask = shared.informative(u, distinct, args, sec)
     if iteration == 0:
@@ -307,34 +316,61 @@ def init_coord_inherit(rt, prior):
         bias[0].fill_(prior)
 
 
-def coord_counts(roll, out, own_live):
-    """Count live group orders, zeros, and deviations from executing all residuals as zero."""
+def coord_counts_tensor(roll, out, own_live):
+    """Count live group orders, zeros, and deviations from executing all residuals as zero on-device."""
     use = out["task"] & (~roll.last_done_eff & own_live)[:, None]
     act, new, action = out["act"], out["new"], out["stage3"]
-    fields = [action[key] for key in COORD_FIELDS]
-    # Read the active orders in one batch. Resolve inherited partner/time/pace like apply_atomic_reform.
-    rows = torch.stack([use, new.on, *fields, act["verb"], new.verb, act["pace"], new.pace], -1).tolist()
-    counts = [[0]*10 for _ in range(2)]
-    for task, old, batch in zip(roll.destroy.tolist(), roll.engine.intents, rows, strict=True):
-        bucket = counts[int(task)]
-        for gid, (used, _, effect, sync, lead, speed, vb, verb, pc, pace) in enumerate(batch):
-            if not used:
-                continue
-            parent = old.get(gid)
-            partner = parent.sync_to if parent else -1
-            if partner >= 0 and not batch[partner][1]:
-                partner = -1
-            time = parent.t_effect if parent else 0.
-            paces = {"any": parent.pace if parent else "WALK", "slow": "WALK", "fast": "RUN"}
-            changed = (vb != verb, sync != 0 and sync-2 != partner,
-                       lead != 0 and (lead-1)*15 != time, paces[DC.PACES[pc]] != paces[DC.PACES[pace]])
-            bucket[0] += 1
-            # The T4 command one-hot can change even when both paces resolve to WALK.
-            bucket[9] += int(pc != pace)
-            for i, value in enumerate((effect, sync, lead, speed)):
-                bucket[1+i] += int(value == 0)
-                bucket[5+i] += int(changed[i])
-    return counts
+    effect, sync, lead, speed = (action[key] for key in COORD_FIELDS)
+    B, G = use.shape
+    dev = use.device
+    parent_partner = [[-1] * G for _ in range(B)]
+    parent_time = [[0.0] * G for _ in range(B)]
+    pace_ids = {"WALK": 0, "RUN": 1}
+    parent_pace = [[0] * G for _ in range(B)]
+    for b, old in enumerate(roll.engine.intents):
+        for gid, parent in old.items():
+            if 0 <= gid < G:
+                parent_partner[b][gid] = int(parent.sync_to)
+                parent_time[b][gid] = float(parent.t_effect)
+                pid = pace_ids.get(parent.pace)
+                if pid is None:
+                    pid = len(pace_ids)
+                    pace_ids[parent.pace] = pid
+                parent_pace[b][gid] = pid
+    partner_t = torch.tensor(parent_partner, dtype=torch.long, device=dev)
+    time_t = torch.tensor(parent_time, dtype=torch.float64, device=dev)
+    pace_t = torch.tensor(parent_pace, dtype=torch.long, device=dev)
+    partner_ok = (partner_t >= 0) & (partner_t < G) & new.on.gather(1, partner_t.clamp(0, max(0, G - 1)))
+    partner = torch.where(partner_ok, partner_t, torch.full_like(partner_t, -1))
+    # DC.PACES = ("any", "slow", "fast") -> (parent.pace, "WALK"=0, "RUN"=1)
+    pc, pace = act["pace"], new.pace
+    pc_res = torch.where(pc == 0, pace_t, (pc == 2).long())
+    pace_res = torch.where(pace == 0, pace_t, (pace == 2).long())
+    changed_verb = act["verb"] != new.verb
+    changed_sync = (sync != 0) & ((sync - 2) != partner)
+    changed_lead = (lead != 0) & (((lead - 1) * 15).to(torch.float64) != time_t)
+    changed_pace = pc_res != pace_res
+    per_bg = torch.stack((
+        use,
+        use & (effect == 0),
+        use & (sync == 0),
+        use & (lead == 0),
+        use & (speed == 0),
+        use & changed_verb,
+        use & changed_sync,
+        use & changed_lead,
+        use & changed_pace,
+        use & (pc != pace),
+    ), dim=-1).long().sum(dim=1)
+    d_mask = roll.destroy.bool()[:, None].long()
+    hold_c = (per_bg * (1 - d_mask)).sum(dim=0)
+    dest_c = (per_bg * d_mask).sum(dim=0)
+    return torch.stack((hold_c, dest_c), dim=0)
+
+
+def coord_counts(roll, out, own_live):
+    """Count live group orders, zeros, and deviations from executing all residuals as zero."""
+    return coord_counts_tensor(roll, out, own_live).tolist()
 
 
 class OperativeRuntime(shared.Runtime):
@@ -352,24 +388,23 @@ class OperativeRuntime(shared.Runtime):
             live = ~tracker.frozen & inputs[1].own.any(1)
             atomic = output[0]["stage3"]["atomic"]
             self.val_counts.add_((F.one_hot(atomic, 4) * live[:, None]).sum(0))
-            counts = coord_counts(roll, output[0], inputs[1].own.any(1))
-            for total, tick in zip(self.val_coord, counts, strict=True):
-                for i, count in enumerate(tick):
-                    total[i] += count
+            self.val_coord.add_(coord_counts_tensor(roll, output[0], inputs[1].own.any(1)))
 
         with roll.op_net.register_forward_hook(count_tick):
             return super().advance(roll, tracker, end, on_compact=on_compact, **kwargs)
 
     def validate(self):
         self.val_counts = torch.zeros(4, dtype=torch.long, device=self.args.device)
-        self.val_coord = [[0]*10 for _ in range(2)]
+        self.val_coord = torch.zeros((2, 10), dtype=torch.long, device=self.args.device)
         try:
             macro = super().validate()
-            counts = self.val_counts.tolist()
+            packed = torch.cat((self.val_counts, self.val_coord.reshape(-1))).tolist()
+            counts = packed[:4]
+            val_coord = (packed[4:14], packed[14:24])
             reforms = dict(zip(("SPLIT", "TRANSFER", "SWAP"), counts[1:]))
             rate = sum(reforms.values()) / max(1, sum(counts))
             print(f"val_reform_rate={rate:.2%} val_reforms={reforms}", flush=True)
-            for task, row in zip(("hold", "destroy"), self.val_coord, strict=True):
+            for task, row in zip(("hold", "destroy"), val_coord, strict=True):
                 n = row[0]
                 rates = [round(x/n, 6) if n else None for x in row[1:]]
                 print(f"val_coord task={task} orders={n} fields={COORD_FIELDS} "

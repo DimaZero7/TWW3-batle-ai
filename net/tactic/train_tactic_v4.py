@@ -180,13 +180,18 @@ def _build_batch_spec_from_entries(
     bid_base: int = 810_000,
     deterministic: bool = False,
 ) -> Dict[str, Any]:
-    """Group `entries` (possibly multiple maps; note all padded onto the batch's shared map for uniform terrain)."""
+    """Build a batch spec from `entries`, supporting both single-map and mixed-map batches."""
     import zlib
-    map_name = str(entries[0].get("map") or "ksl_plains_01")
+    ent_maps = [str(ent.get("map") or "ksl_plains_01") for ent in entries]
+    map_name = ent_maps[0]
     armies, plans, destroy_l, en_l, bids = [], [], [], [], []
-    nav_m = OP_T._get_nav_map(map_name)
+    nav_cache: Dict[str, Any] = {}
+    nav_list: List[Any] = []
     opps = TRAIN_OPPONENTS
-    for i, ent in enumerate(entries):
+    for i, (ent, ent_map) in enumerate(zip(entries, ent_maps)):
+        if ent_map not in nav_cache:
+            nav_cache[ent_map] = OP_T._get_nav_map(ent_map)
+        nav_list.append(nav_cache[ent_map])
         army_b = copy.deepcopy(ent["army"])
         army_b["sides"] = {int(k): v for k, v in army_b["sides"].items()}
         plan_b = copy.deepcopy(ent["plan"])
@@ -195,7 +200,7 @@ def _build_batch_spec_from_entries(
         plans.append(plan_b)
         destroy_l.append(task_s == "destroy")
         if deterministic:
-            key_s = str(ent.get("id") or f"{map_name}_{i}").encode("utf-8")
+            key_s = str(ent.get("id") or f"{ent_map}_{i}").encode("utf-8")
             h_u = zlib.crc32(key_s)
             en_l.append(str(ent.get("enemy_script") or opps[h_u % len(opps)]))
             bids.append(int(bid_base) + int(h_u % 50_000) * 3 + i)
@@ -206,16 +211,25 @@ def _build_batch_spec_from_entries(
     B = int(st.B)
     from sim import state as _SS
     st.u[_SS.BATTLE_ID] = torch.tensor(bids, dtype=torch.int64, device=device)[:, None].expand(B, st.N).clone()
-    mid = DU.map_id(map_name)
-    if mid is not None and int(mid) >= 0:
-        terrain.set_map(st, mid)
+    by_map: Dict[str, List[int]] = {}
+    for i, ent_map in enumerate(ent_maps):
+        by_map.setdefault(ent_map, []).append(i)
+    if len(by_map) == 1:
+        mid = DU.map_id(map_name)
+        if mid is not None and int(mid) >= 0:
+            terrain.set_map(st, mid)
+    else:
+        for ent_map, rows in by_map.items():
+            mid = DU.map_id(ent_map)
+            if mid is not None and int(mid) >= 0:
+                terrain.set_map(st, mid, battles=rows)
     return {
         "st": st,
         "card": UT.cards(st, device).float(),
         "destroy": torch.tensor(destroy_l, dtype=torch.bool, device=device),
         "enemy_scripts": en_l,
-        "map_name": map_name,
-        "nav_list": [nav_m] * B,
+        "map_name": map_name if len(by_map) == 1 else "mixed",
+        "nav_list": nav_list,
         "plans": plans,
     }
 

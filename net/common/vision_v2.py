@@ -280,6 +280,7 @@ def _eval_fire_geom_pairs(
     forest_samples: int = 8,
     cand_mode: bool = False,
     candidate_fast: bool = False,
+    _no_pack: bool = False,
 ) -> Tuple[torch.Tensor, torch.Tensor]:
     """Shared pair geometry, optionally restricted to the six position features."""
     I = TR.I
@@ -287,22 +288,59 @@ def _eval_fire_geom_pairs(
     Q = q_slot.shape[1]
     dev = raw.device
     _, _, mask = observable_masks(raw, side)
-    # All six candidate channels vanish for non-missile slots. Multiple parcels
-    # commonly share one battle, so pack just the active anchors into a single row.
-    if dev.type == 'cpu' and not torch.is_grad_enabled() and candidate_fast and cand_mode and B > 1 and (
-            nav_list is None or (len(nav_list) >= B and all(n is nav_list[0] for n in nav_list))
-    ) and all(t is None or torch.equal(t, t[:1].expand_as(t)) for t in (raw, card75, side, unit_h)):
+    # All six candidate channels vanish for non-missile or masked-out query slots.
+    # Pack active missile queries on both CPU and CUDA (identical-battle fast path
+    # plus general active-row/query compaction for multi-battle rollouts).
+    if not torch.is_grad_enabled() and not _no_pack and candidate_fast and cand_mode:
         keep = q_mask & (card75[..., 28].gather(1, q_slot.clamp_min(0)) > .5)
         result = raw.new_zeros((B, Q, N, 6), dtype=torch.float32)
-        if bool(keep.any()):
+        if B == 0 or Q == 0:
+            return result, mask
+        counts = keep.sum(dim=1)
+        max_q = int(counts.max().item())
+        if max_q == 0:
+            return result, mask
+        side_norm = side.to(dev)
+        if side_norm.shape[0] == 1 and B > 1:
+            side_norm = side_norm.expand(B, *side_norm.shape[1:])
+        same_nav = nav_list is None or (len(nav_list) >= B and all(n is nav_list[0] for n in nav_list))
+        if B > 1 and same_nav and all(
+            t is None or torch.equal(t, t[:1].expand_as(t)) for t in (raw, card75, side_norm, unit_h, veg_m)
+        ):
             packed, _ = _eval_fire_geom_pairs(
-                raw[:1], card75[:1], side[:1],
+                raw[:1], card75[:1], side_norm[:1],
                 *(t[keep][None] for t in (x_q, z_q, b_q, gh_q, q_slot, q_mask)),
                 unit_h=None if unit_h is None else unit_h[:1],
+                veg_m=None if veg_m is None else veg_m[:1],
                 nav_list=None if nav_list is None else nav_list[:1],
-                rays=rays, cand_mode=True, candidate_fast=True)
+                rays=rays, forest_samples=forest_samples, cand_mode=True, candidate_fast=True,
+                _no_pack=True,
+            )
             result[keep] = packed[0]
-        return result, mask
+            return result, mask
+        keep_row = counts > 0
+        if max_q < Q or not bool(keep_row.all()):
+            kr_idx = keep_row.nonzero(as_tuple=True)[0]
+            keep_act = keep.index_select(0, kr_idx)
+            order = keep_act.to(torch.int8).argsort(dim=1, descending=True, stable=True)[:, :max_q]
+            packed_nav = None if nav_list is None else [
+                nav_list[i] if i < len(nav_list) else None for i in kr_idx.tolist()
+            ]
+            packed, _ = _eval_fire_geom_pairs(
+                raw.index_select(0, kr_idx),
+                card75.index_select(0, kr_idx),
+                side_norm.index_select(0, kr_idx),
+                *(t.index_select(0, kr_idx).gather(1, order) for t in (x_q, z_q, b_q, gh_q, q_slot, q_mask)),
+                unit_h=None if unit_h is None else unit_h.index_select(0, kr_idx),
+                veg_m=None if veg_m is None else veg_m.index_select(0, kr_idx),
+                nav_list=packed_nav,
+                rays=rays, forest_samples=forest_samples, cand_mode=True, candidate_fast=True,
+                _no_pack=True,
+            )
+            out_act = raw.new_zeros((kr_idx.shape[0], Q, N, 6), dtype=torch.float32)
+            out_act.scatter_(1, order[:, :, None, None].expand(-1, -1, N, 6), packed)
+            result.index_copy_(0, kr_idx, out_act)
+            return result, mask
     pair_mask = q_mask[:, :, None] & mask[:, None, :]
 
     def _nz(t: torch.Tensor) -> torch.Tensor:
@@ -489,14 +527,16 @@ def _eval_fire_geom_pairs(
         sl = tan[..., None] - 2.*a[..., None]*xp
         flown = torch.cumsum(step*torch.sqrt(1.+sl*sl), -1)
         vg = 0. if veg_m is None else veg_m[bi, q_slot[bi, ii]].float()[:, None]
-        # Share the ray dimension while preserving ground._at map transforms.
+        # Share the ray dimension while preserving ground._at_many map transforms.
         g_k = {k: v[bi] for k, v in g_map.items()}
-        def layer(name):
-            values = GRD._at(g_k, name, px.transpose(0, 1).flatten(1), pz.transpose(0, 1).flatten(1))
+        px_f = px.transpose(0, 1).flatten(1)
+        pz_f = pz.transpose(0, 1).flatten(1)
+        top_v, base_v, lam_v = GRD._at_many(g_k, ("top", "base", "lam"), px_f, pz_f)
+        def _unpack(values):
             return values.reshape(len(bi), len(rays), samples).transpose(0, 1)
-        live = (flown > vg) & (y <= layer("top")) & (y >= layer("base")-.5)
-        keep = torch.exp(-(layer("lam")*step*live.float()).sum(-1))
-        return sum(keep.unbind(0))/len(rays)
+        live = (flown > vg) & (y <= _unpack(top_v)) & (y >= _unpack(base_v) - 0.5)
+        keep = torch.exp(-(_unpack(lam_v) * step * live.float()).sum(-1))
+        return sum(keep.unbind(0)) / len(rays)
 
     if nz.shape[0]:
         bi, ii, ji, tx, tz, ox, oz, L = bundle(nz)
@@ -542,14 +582,24 @@ def _eval_fire_geom_pairs(
     # 14. blast_unsafe (1.0 when blast-allies shooter would catch a standing non-expendable ally)
     is_blast = has_miss & stand_q & blast_allies & (blast_r_m > 0.0)
     blast_unsafe = torch.zeros_like(d)
-    if bool((is_blast[:, :, None] & opp_pair).any()):
+    has_b = (is_blast & opp_pair.any(dim=-1)).any(dim=1)
+    if bool(has_b.any()):
         ally_val = standing & mask & ~exp_mask
-        same_ally = (side_q[:, :, None] == side_l[:, None, :]) & ally_val[:, None, :]
-        gap_fj = GEO.rect_gap(xj_m, zj_m, b, front, depth)
-        inf_t = torch.full_like(gap_fj, 1e6)
-        ally_gap_ij = torch.where(same_ally[:, :, :, None], gap_fj[:, None, :, :], inf_t[:, None, :, :]).amin(dim=2)
-        blast_unsafe = (
-            is_blast[:, :, None] & opp_pair & (ally_gap_ij <= (blast_r_m[:, :, None] + SG.BLAST_FF_MARGIN_M))
+        gap_s = GEO.rect_gap(xj_m[has_b], zj_m[has_b], b[has_b], front[has_b], depth[has_b])
+        ally_s = ally_val[has_b]
+        side_l_s = side_l[has_b]
+        side_q_s = side_q[has_b]
+        is_blast_s = is_blast[has_b]
+        inf_s = torch.full_like(gap_s, 1e6)
+        ally_gap_s = torch.full((gap_s.shape[0], Q, N), 1e6, dtype=gap_s.dtype, device=dev)
+        for sv in torch.unique(side_q_s[is_blast_s]).tolist():
+            sa_f = (side_l_s == sv) & ally_s
+            min_g = torch.where(sa_f[:, :, None], gap_s, inf_s).amin(dim=1)
+            mq = is_blast_s & (side_q_s == sv)
+            ally_gap_s = torch.where(mq[:, :, None], min_g[:, None, :], ally_gap_s)
+        blast_unsafe[has_b] = (
+            is_blast_s[:, :, None] & opp_pair[has_b]
+            & (ally_gap_s <= (blast_r_m[has_b, :, None] + SG.BLAST_FF_MARGIN_M))
         ).float()
 
     if candidate_fast:
@@ -716,15 +766,51 @@ class HistoryRing1s:
         self.max_steps = int(max_steps)
         self.max_gap_s = float(max_gap_s)
         self.device = device
-        self.buf_a = torch.zeros((self.max_steps, self.B, self.N), dtype=torch.float32, device=device)
-        self.buf_hp = torch.zeros((self.max_steps, self.B, self.N), dtype=torch.float32, device=device)
-        self.buf_mp = torch.zeros((self.max_steps, self.B, self.N), dtype=torch.float32, device=device)
-        self.buf_fire = torch.zeros((self.max_steps, self.B, self.N), dtype=torch.bool, device=device)
-        self.buf_valid = torch.zeros((self.max_steps, self.B, self.N), dtype=torch.bool, device=device)
-        self.buf_step_ok = torch.zeros((self.max_steps, self.B), dtype=torch.bool, device=device)
-        self.buf_t = torch.full((self.max_steps, self.B), float("nan"), dtype=torch.float64, device=device)
-        self.last_t = torch.full((self.B,), float("nan"), dtype=torch.float64, device=device)
-        self.steps = torch.zeros((self.B,), dtype=torch.long, device=device)
+        self.head = 0
+        with torch.inference_mode(False):
+            self._buf_a = torch.zeros((self.max_steps, self.B, self.N), dtype=torch.float32, device=device)
+            self._buf_hp = torch.zeros((self.max_steps, self.B, self.N), dtype=torch.float32, device=device)
+            self._buf_mp = torch.zeros((self.max_steps, self.B, self.N), dtype=torch.float32, device=device)
+            self._buf_fire = torch.zeros((self.max_steps, self.B, self.N), dtype=torch.bool, device=device)
+            self._buf_valid = torch.zeros((self.max_steps, self.B, self.N), dtype=torch.bool, device=device)
+            self._buf_step_ok = torch.zeros((self.max_steps, self.B), dtype=torch.bool, device=device)
+            self._buf_t = torch.full((self.max_steps, self.B), float("nan"), dtype=torch.float64, device=device)
+            self._arange_m = torch.arange(self.max_steps, dtype=torch.long, device=device)
+            self.last_t = torch.full((self.B,), float("nan"), dtype=torch.float64, device=device)
+            self.steps = torch.zeros((self.B,), dtype=torch.long, device=device)
+
+    def _chron(self, buf: torch.Tensor) -> torch.Tensor:
+        if self.head == 0:
+            return buf.clone()
+        return torch.cat([buf[self.head:], buf[:self.head]], dim=0)
+
+    @property
+    def buf_a(self) -> torch.Tensor:
+        return self._chron(self._buf_a)
+
+    @property
+    def buf_hp(self) -> torch.Tensor:
+        return self._chron(self._buf_hp)
+
+    @property
+    def buf_mp(self) -> torch.Tensor:
+        return self._chron(self._buf_mp)
+
+    @property
+    def buf_fire(self) -> torch.Tensor:
+        return self._chron(self._buf_fire)
+
+    @property
+    def buf_valid(self) -> torch.Tensor:
+        return self._chron(self._buf_valid)
+
+    @property
+    def buf_step_ok(self) -> torch.Tensor:
+        return self._chron(self._buf_step_ok)
+
+    @property
+    def buf_t(self) -> torch.Tensor:
+        return self._chron(self._buf_t)
 
     def clone(self) -> "HistoryRing1s":
         return self.gather(list(range(self.B)))
@@ -734,10 +820,13 @@ class HistoryRing1s:
         dst = HistoryRing1s.__new__(HistoryRing1s)
         dst.B, dst.N = len(idx_list), self.N
         dst.max_steps, dst.max_gap_s, dst.device = self.max_steps, self.max_gap_s, self.device
-        for attr in ("buf_a", "buf_hp", "buf_mp", "buf_fire", "buf_valid", "buf_step_ok", "buf_t"):
-            setattr(dst, attr, getattr(self, attr)[:, idx].clone())
-        dst.last_t = self.last_t[idx].clone()
-        dst.steps = self.steps[idx].clone()
+        dst.head = self.head
+        with torch.inference_mode(False):
+            for attr in ("_buf_a", "_buf_hp", "_buf_mp", "_buf_fire", "_buf_valid", "_buf_step_ok", "_buf_t"):
+                setattr(dst, attr, getattr(self, attr)[:, idx].clone())
+            dst._arange_m = self._arange_m.clone() if torch.is_inference(self._arange_m) else self._arange_m
+            dst.last_t = self.last_t[idx].clone()
+            dst.steps = self.steps[idx].clone()
         return dst
 
     def push(
@@ -782,13 +871,25 @@ class HistoryRing1s:
         dt_b = t_b - self.last_t
         step_ok_now = (~has_prev) | (torch.isfinite(dt_b) & (dt_b > 0.25) & (dt_b <= self.max_gap_s))
 
-        self.buf_a = torch.cat([a_clean[None], self.buf_a[:-1]], dim=0)
-        self.buf_hp = torch.cat([hp_clean[None], self.buf_hp[:-1]], dim=0)
-        self.buf_mp = torch.cat([mp_clean[None], self.buf_mp[:-1]], dim=0)
-        self.buf_fire = torch.cat([fire_b[None], self.buf_fire[:-1]], dim=0)
-        self.buf_valid = torch.cat([valid_now[None], self.buf_valid[:-1]], dim=0)
-        self.buf_step_ok = torch.cat([step_ok_now[None], self.buf_step_ok[:-1]], dim=0)
-        self.buf_t = torch.cat([t_b[None], self.buf_t[:-1]], dim=0)
+        if torch.is_inference(self._buf_a):
+            with torch.inference_mode(False):
+                for attr in ("_buf_a", "_buf_hp", "_buf_mp", "_buf_fire", "_buf_valid", "_buf_step_ok", "_buf_t"):
+                    setattr(self, attr, getattr(self, attr).clone())
+                if torch.is_inference(self._arange_m):
+                    self._arange_m = self._arange_m.clone()
+                if torch.is_inference(self.last_t):
+                    self.last_t = self.last_t.clone()
+                if torch.is_inference(self.steps):
+                    self.steps = self.steps.clone()
+        self.head = (self.head - 1) % self.max_steps
+        h = self.head
+        self._buf_a[h].copy_(a_clean)
+        self._buf_hp[h].copy_(hp_clean)
+        self._buf_mp[h].copy_(mp_clean)
+        self._buf_fire[h].copy_(fire_b)
+        self._buf_valid[h].copy_(valid_now)
+        self._buf_step_ok[h].copy_(step_ok_now)
+        self._buf_t[h].copy_(t_b)
         self.last_t = t_b
         self.steps = self.steps + 1
 
@@ -799,23 +900,36 @@ class HistoryRing1s:
         if self.max_steps <= 5:
             return torch.zeros((self.B, self.N, 5), dtype=torch.float32, device=self.device)
 
-        # Compare t (idx 0) vs t - 5s (idx 5): require >= 6 valid 1s samples & unbroken transitions [0..4]
+        # Compare t (logical 0) vs t - 5s (logical 5): require >= 6 valid 1s samples & unbroken transitions [0..4]
+        M = self.max_steps
+        h0 = self.head
         k5 = 5
+        h5 = (h0 + k5) % M
         has_6 = self.steps >= 6
-        span_s = self.buf_t[0] - self.buf_t[k5]
-        # Steps t_0..t_4 must each have valid transition from predecessor (buf_step_ok[0..4])
+        span_s = self._buf_t[h0] - self._buf_t[h5]
+        # Steps t_0..t_4 must each have valid transition from predecessor (logical [0..k5-1])
+        if h0 + k5 <= M:
+            step_ok_k5 = self._buf_step_ok[h0 : h0 + k5].all(dim=0)
+        else:
+            idx_k5 = (h0 + self._arange_m[:k5]) % M
+            step_ok_k5 = self._buf_step_ok.index_select(0, idx_k5).all(dim=0)
         chain_ok = (
             has_6
-            & self.buf_step_ok[:k5].all(dim=0)
+            & step_ok_k5
             & torch.isfinite(span_s)
             & (span_s >= 4.0)
             & (span_s <= (5.0 + self.max_gap_s))
         )
-        win_valid = self.buf_valid[: k5 + 1].all(dim=0) & chain_ok[:, None]
+        if h0 + k5 + 1 <= M:
+            valid_k6 = self._buf_valid[h0 : h0 + k5 + 1].all(dim=0)
+        else:
+            idx_k6 = (h0 + self._arange_m[: k5 + 1]) % M
+            valid_k6 = self._buf_valid.index_select(0, idx_k6).all(dim=0)
+        win_valid = valid_k6 & chain_ok[:, None]
 
-        a_now, a_prev = self.buf_a[0], self.buf_a[k5]
-        hp_now, hp_prev = self.buf_hp[0], self.buf_hp[k5]
-        mp_now, mp_prev = self.buf_mp[0], self.buf_mp[k5]
+        a_now, a_prev = self._buf_a[h0], self._buf_a[h5]
+        hp_now, hp_prev = self._buf_hp[h0], self._buf_hp[h5]
+        mp_now, mp_prev = self._buf_mp[h0], self._buf_mp[h5]
 
         da_5s = torch.where(win_valid, (a_prev - a_now).clamp(min=0.0), torch.zeros_like(a_now))
         d_hp_5s = torch.where(win_valid, (hp_now - hp_prev).clamp(-1.0, 1.0), torch.zeros_like(hp_now))
@@ -823,22 +937,33 @@ class HistoryRing1s:
 
         # silent_aim: contiguous 1s streak where buf_valid, fire=True, da==0, AND contiguous 1s transitions
         # Note step_ok[s] guards transition (t_{s+1} -> t_s), so step s in streak requires step_ok[s-1] (or s==0).
-        step_trans = torch.ones((self.max_steps, self.B), dtype=torch.bool, device=self.device)
-        if self.max_steps > 1:
-            step_trans[1:] = self.buf_step_ok[:-1].cumprod(dim=0).bool()
-        step_idx = torch.arange(self.max_steps, device=self.device)[:, None]
+        if h0 == 0:
+            buf_a_c = self._buf_a
+            buf_fire_c = self._buf_fire
+            buf_valid_c = self._buf_valid
+            buf_step_ok_c = self._buf_step_ok
+        else:
+            order = (h0 + self._arange_m) % M
+            buf_a_c = self._buf_a.index_select(0, order)
+            buf_fire_c = self._buf_fire.index_select(0, order)
+            buf_valid_c = self._buf_valid.index_select(0, order)
+            buf_step_ok_c = self._buf_step_ok.index_select(0, order)
+        step_trans = torch.ones((M, self.B), dtype=torch.bool, device=self.device)
+        if M > 1:
+            step_trans[1:] = buf_step_ok_c[:-1].cumprod(dim=0).bool()
+        step_idx = self._arange_m[:, None]
         step_present = step_idx < self.steps[None, :]
         step_ok = (
             step_present[:, :, None]
             & step_trans[:, :, None]
-            & self.buf_valid
-            & self.buf_fire
-            & ((self.buf_a - a_now[None]).abs() < 1e-4)
+            & buf_valid_c
+            & buf_fire_c
+            & ((buf_a_c - a_now[None]).abs() < 1e-4)
         )
         streak_s = step_ok.long().cumprod(dim=0).sum(dim=0).float()
         denom_s = reload_s.to(self.device).float().clamp(min=5.0)
         silent_aim = torch.where(
-            has_miss.to(self.device).bool() & (a_now > 0) & self.buf_valid[0],
+            has_miss.to(self.device).bool() & (a_now > 0) & self._buf_valid[h0],
             (streak_s / denom_s).clamp(0.0, 1.0),
             torch.zeros_like(a_now),
         )

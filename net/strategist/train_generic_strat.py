@@ -55,6 +55,10 @@ def parser():
     p.add_argument("--n-val", type=int, default=8)
     p.add_argument("--val-maps", type=int, choices=(1, 2), default=1,
                    help="Number of trailing SPR_TRAIN_MAPS reserved for validation (default 1)")
+    p.add_argument("--val-mixed-maps", action="store_true", default=True,
+                   help="Merge validation maps into a single mixed-map batch (default on)")
+    p.add_argument("--no-val-mixed-maps", dest="val_mixed_maps", action="store_false",
+                   help="Validate each map in its own separate batch")
     p.add_argument("--lr", type=float, default=3e-5)
     p.add_argument("--kl-cap", type=float, default=.015)
     p.add_argument("--anchor-kl-coef", type=float, default=.05,
@@ -227,7 +231,9 @@ class Runtime:
         self.rng = random.Random(args.seed)
         torch.manual_seed(args.seed)
         configure_torch_runtime(args.device, args.no_compile)
-        self.P = v2.load_params()
+        self.P = copy.deepcopy(v2.load_params())
+        from sim import battle as _sim_battle
+        _sim_battle.freeze_params_cache(self.P, device=args.device)
         bundle = v2.OC.restore_bundle(args.op_ckpt, args.device)
         self.op, self.bb = bundle["net"].eval(), bundle["rel_backbone"]
         # The strict O2 restore synthesizes missing S3 parameters on the live model.
@@ -246,12 +252,18 @@ class Runtime:
         train, val = pools(args)
         self.train = train_batches(train, args.batch_size, self.rng)
         chunk_size = min(len(val), args.batch_size * args.K)
-        self.val = v2._crn_val_jobs(argparse.Namespace(seed=args.seed, batch_size=chunk_size), val)
+        mixed_val = bool(getattr(args, "val_mixed_maps", True)) and not (self.P.sim.get("noise") or {}).get("blows")
+        self.val = v2._crn_val_jobs(argparse.Namespace(seed=args.seed, batch_size=chunk_size), val, mixed_maps=mixed_val)
         for name in spr.SPR_TRAIN_MAPS:
             v2.DU.map_id(name)
         compile_b = args.batch_size * args.K
         val_sizes = {len(e) for e, _, _ in self.val}
-        buckets = sorted({*v2.PR.default_buckets(compile_b), *val_sizes})
+        val_buckets = set(val_sizes)
+        if mixed_val:
+            for s in val_sizes:
+                if s >= 16:
+                    val_buckets.add(max(1, s // 2))
+        buckets = sorted({*v2.PR.default_buckets(compile_b), *val_buckets})
         cuda_graph = bool(getattr(args, "cuda_graph", False))
         self.step = _make_runtime_stepper(args.device, args.no_compile, compile_b, buckets=buckets, cuda_graph=cuda_graph)
         if torch.device(args.device).type == "cuda" and not args.no_compile:

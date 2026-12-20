@@ -723,10 +723,15 @@ class BranchSnapshot:
         return dst
 
 
-def trade_score(st: S.State, st0: Optional[S.State] = None) -> torch.Tensor:
+def trade_score(
+    st: S.State,
+    st0: Optional[S.State] = None,
+    *,
+    root_score: Optional[torch.Tensor] = None,
+) -> torch.Tensor:
     """Opus Step 2 branch/battle score per battle [B]:
     `s = Δtrade_gold + 0.5 * Δstanding_strength` (normalized by each side's starting gold).
-    If `st0` is provided, returns `s(st) - s(st0)` (incremental change from fork)."""
+    If `st0` (or precomputed `root_score`) is provided, returns `s(st) - s(st0)` (incremental change from fork)."""
     u = st.u
     cost = u["cost"].float()
     side = u["side"]
@@ -742,6 +747,8 @@ def trade_score(st: S.State, st0: Optional[S.State] = None) -> torch.Tensor:
     own_str = (cost * hp_stand * (side == 1).float()).sum(1) / g1
     en_str = (cost * hp_stand * (side == 2).float()).sum(1) / g2
     s = (en_lost - own_lost) + 0.5 * (own_str - en_str)
+    if root_score is not None:
+        return s - root_score
     if st0 is not None:
         return s - trade_score(st0)
     return s

@@ -205,6 +205,7 @@ def fixed_stepper(step, compile_b, *, buckets=None):
     advance.reset = reset
     advance.buckets = bucket_list
     advance.select_bucket = select_bucket
+    advance.cg_stats = getattr(step, "cg_stats", None)
     return advance
 
 

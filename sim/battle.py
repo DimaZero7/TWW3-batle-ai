@@ -2191,9 +2191,31 @@ def _compute_params_graph_sig(sim_obj, ab_obj, dt_f, lim_f, half_f):
             hashlib.blake2b(ab_raw, digest_size=16).digest())
 
 
+def freeze_params_cache(params, device=None):
+    """Opt-in O(1) fast-path for immutable Params instances (caller guarantees no further mutations)."""
+    params._frozen_graph_sig = None
+    params._frozen_abilities = False
+    params._frozen_abilities_tables = None
+    sig = _params_graph_sig(params)
+    frozen_tbl = {}
+    if device is not None:
+        dev = torch.device(device)
+        dev_s = str(dev)
+        t = abilities.table(params, dev)
+        frozen_tbl[dev] = t
+        frozen_tbl[dev_s] = t
+    params._frozen_graph_sig = sig
+    params._frozen_abilities = True
+    params._frozen_abilities_tables = frozen_tbl
+    return params
+
+
 def _params_graph_sig(params):
     """Digest of mutable params/sim/abilities fields for CUDA Graph key invalidation (handles nested dicts safely).
     Fast path pairs C-level == with flat type/sign/container guards (exact _strict_eq semantics); digest uses snapshot."""
+    frozen = getattr(params, "_frozen_graph_sig", None)
+    if frozen is not None:
+        return frozen
     dt_f = float(params.dt)
     lim_f = float(params.limit_s)
     half_f = float(getattr(params, "map_half", 0.0))
@@ -2240,16 +2262,26 @@ def _params_graph_sig(params):
     return sig
 
 
-def _ext_cache_sig():
+def _frozen_abilities_table(params, device):
+    frozen = getattr(params, "_frozen_abilities_tables", None)
+    if frozen is None:
+        return None
+    return abilities.table(params, device)
+
+
+def _ext_cache_sig(frozen_ab=None):
     detour_dev = getattr(detour, "_DEV", {})
     ab_dev = getattr(abilities, "_TABLE_DEV", {})
-    return (
+    sig = (
         tuple((k, id(v)) for k, v in sorted(detour._STACK.items(), key=lambda kv: repr(kv[0]))),
         tuple((k, id(v)) for k, v in sorted(detour_dev.items(), key=lambda kv: repr(kv[0]))),
         tuple((k, id(v)) for k, v in sorted(terrain._DEV.items(), key=lambda kv: repr(kv[0]))),
         tuple((k, id(v)) for k, v in sorted(ground._DEV.items(), key=lambda kv: repr(kv[0]))),
         tuple((k, id(v)) for k, v in sorted(ab_dev.items(), key=lambda kv: repr(kv[0]))),
     )
+    if frozen_ab is not None:
+        sig = sig + (id(frozen_ab),)
+    return sig
 
 
 def _is_cuda_graph_safe(st, params):
@@ -2278,8 +2310,9 @@ def _cuda_graph_key(st, ord_, params, dt):
     flags = tuple(bool(getattr(st, name, True)) for name in _MECH_FLAGS)
     flags += (getattr(st, "_detour_plan_due", None), getattr(st, "_detour_escape_due", None))
     stream_id = int(torch.cuda.current_stream(st.device).cuda_stream) if st.device.type == "cuda" else 0
+    frozen_ab = _frozen_abilities_table(params, st.device)
     return (st.device, stream_id, st.B, st.N, getattr(st, "_meta_version", 0), map_ver,
-            flags, float(st.bounds), float(dt), _params_graph_sig(params), _ext_cache_sig(), u_sig, o_sig)
+            flags, float(st.bounds), float(dt), _params_graph_sig(params), _ext_cache_sig(frozen_ab), u_sig, o_sig)
 
 
 def _copy_state_meta(dst, src):
@@ -2350,8 +2383,9 @@ def _run_cuda_graph(inner, st, ord_, params, dt, cg_stats=None):
         dirty_set = frozenset(dirty_keys)
         clean_keys = tuple(k for k in in_u if k not in dirty_set)
         # Retain explicit references to external map/clearance/ability tensors captured by the graph.
+        frozen_ab = _frozen_abilities_table(params, st.device)
         ext_refs = (dict(detour._STACK), dict(getattr(detour, "_DEV", {})), dict(terrain._DEV),
-                    dict(ground._DEV), dict(getattr(abilities, "_TABLE_DEV", {})))
+                    dict(ground._DEV), dict(getattr(abilities, "_TABLE_DEV", {})), frozen_ab)
         entry = {
             "graph": graph,
             "in_u": in_u,

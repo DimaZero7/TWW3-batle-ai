@@ -147,6 +147,74 @@ def received_split(rx):
 
 
 # ---------------------------------------------------------------------------------------------- the simulator's side
+_SIM_LUT_TENSORS = {}
+_EXTEND_CONSTS = {}
+_GAP_CACHE = []
+
+
+def _sim_lut_tensors(ab_keys, sp_keys, dev):
+    key = (dev, ab_keys, sp_keys)
+    t = _SIM_LUT_TENSORS.get(key)
+    if t is None:
+        lut_a, lut_s = _sim_luts(ab_keys, sp_keys)
+        with torch.inference_mode(False):
+            t = (
+                torch.tensor(lut_a + [-1], device=dev),
+                torch.tensor(lut_s + [-1], device=dev),
+            )
+        if len(_SIM_LUT_TENSORS) >= 8:
+            _SIM_LUT_TENSORS.pop(next(iter(_SIM_LUT_TENSORS)))
+        _SIM_LUT_TENSORS[key] = t
+    return t
+
+
+def _extend_consts(dev):
+    t = _EXTEND_CONSTS.get(dev)
+    if t is None:
+        with torch.inference_mode(False):
+            t = (
+                torch.tensor([e[1] == "rule" for e in EFFECTS], device=dev),
+                torch.tensor([e[1] == "wait" for e in EFFECTS], device=dev),
+                torch.tensor(spell_mask(), device=dev),
+            )
+        _EXTEND_CONSTS[dev] = t
+    return t
+
+
+def _cache_rect_gap(raw_t, gap):
+    """Bounded weakref cache for immutable non-grad non-inference raw tensors (zero sync, leak-free)."""
+    import weakref
+    if raw_t.requires_grad or gap.requires_grad or torch.is_inference(raw_t) or torch.is_inference(gap):
+        return
+    try:
+        ver = raw_t._version
+        g_ver = gap._version
+    except RuntimeError:
+        return
+    alive = [(r, v, g, gv) for r, v, g, gv in _GAP_CACHE if r() is not None]
+    alive.append((weakref.ref(raw_t), ver, gap, g_ver))
+    _GAP_CACHE[:] = alive[-4:]
+
+
+def get_cached_rect_gap(raw_t):
+    """Return cached geometry.rect_gap [B, N, N] for raw_t if exact object and versions match, else None."""
+    if raw_t is None or raw_t.requires_grad or torch.is_inference(raw_t):
+        return None
+    try:
+        ver = raw_t._version
+    except RuntimeError:
+        return None
+    for r, v, g, gv in _GAP_CACHE:
+        obj = r()
+        if obj is raw_t and v == ver:
+            try:
+                if g._version == gv:
+                    return g
+            except RuntimeError:
+                return None
+    return None
+
+
 @lru_cache(maxsize=8)
 def _sim_luts(ab_keys, sp_keys):
     """The simulator's ability / spell table index -> ARSENAL index (-1: not a button)."""
@@ -180,9 +248,7 @@ def observe_sim(st, P):
         fx[..., EI["hidden"]] = u["hid"]
     alive = (u["side"] > 0) & (u["men"] > 0) & ~u["gone"]
     fx = fx & alive[..., None]
-    lut_a, lut_s = _sim_luts(tuple(SA.keys(P)), tuple(SM.keys(P)))
-    la = torch.tensor(lut_a + [-1], device=dev)
-    ls = torch.tensor(lut_s + [-1], device=dev)
+    la, ls = _sim_lut_tensors(tuple(SA.keys(P)), tuple(SM.keys(P)), dev)
     on = torch.zeros(u["x"].shape + (A,), device=dev)
     cd = torch.zeros_like(on)
     has = torch.zeros_like(u["side"]).long()
@@ -233,7 +299,7 @@ def shift_speed(base, prev, dt, own=1):
     return torch.where(ok, d / dt, torch.zeros_like(d))
 
 
-def rule_effects(raw, static, prev, dt, params, own=1):
+def rule_effects(raw, static, prev, dt, params, own=1, return_gap=False):
     """([B, N, E] bool on, [B, N, E] bool restart): the "rule" effects worked out from the raw state now (raw [B, N,
     RAW] with the base columns, spd and the terror's clock filled) and the previous snapshot, the same rule for the
     simulator and the game:
@@ -263,7 +329,7 @@ def rule_effects(raw, static, prev, dt, params, own=1):
     restart = torch.zeros_like(out)
     if prev is None:
         out[..., EI["braced"]] = static["brace_ok"].bool() & alive & ~r & ~mv
-        return out, restart
+        return (out, restart, gap) if return_gap else (out, restart)
     decay = float(params.battle.get("charge_decay_duration", 13.0))
     share = float(params.sim["charge"]["min_speed_share"])
     p_obs = _obs_mask(prev, I, own)
@@ -278,7 +344,7 @@ def rule_effects(raw, static, prev, dt, params, own=1):
     out[..., EI["terror_immune"]] = alive & (ended | ((pi > 0) & (pi + dt < TERROR_IMMUNE_S)))
     restart[..., EI["charge"]] = start
     restart[..., EI["terror_immune"]] = ended
-    return out, restart
+    return (out, restart, gap) if return_gap else (out, restart)
 
 
 def clocks(on, prev_clock, dt, restart=None):
@@ -308,17 +374,16 @@ def extend(base, obs, static, prev=None, dt=1.0, params=None, own=1):
     pclk = None if prev is None else prev[..., e0:e0 + E]
     on = obs["fx"].bool() & alive[..., None]
     raw[..., I["e_terror"]] = clocks(on, pclk, dt)[..., EI["terror"]]
-    rule, restart = rule_effects(raw, static, prev, dt, params, own=own)
-    kinds = torch.tensor([e[1] == "rule" for e in EFFECTS], device=base.device)
-    wait = torch.tensor([e[1] == "wait" for e in EFFECTS], device=base.device)
+    rule, restart, gap = rule_effects(raw, static, prev, dt, params, own=own, return_gap=True)
+    kinds, wait, spell = _extend_consts(base.device)
     on = torch.where(kinds, rule, on) & ~wait
     raw[..., e0:e0 + E] = clocks(on, pclk, dt, restart)
-    spell = torch.tensor(spell_mask(), device=base.device)
     raw[..., I["a_on0"]:I["a_on0"] + A] = torch.where(spell, torch.zeros_like(obs["a_on"]), obs["a_on"]) * alive[..., None]
     raw[..., I["a_cd0"]:I["a_cd0"] + A] = obs["a_cd"] * alive[..., None]
     raw[..., I["a_has"]] = obs["a_has"].float()
     raw[..., I["rx"]] = obs["rx"].float()
     raw[..., I["min_range"]] = static["min_range"].float()
+    _cache_rect_gap(raw, gap)
     return raw
 
 

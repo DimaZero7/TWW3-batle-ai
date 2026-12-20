@@ -360,6 +360,16 @@ def _matches_strict_guard(obj, snap, guard):
 
 def table(params, device):
     """[A + 1, COLS]: every ability; the last row (index -1) is no ability."""
+    frozen = getattr(params, "_frozen_abilities_tables", None)
+    if frozen is not None:
+        cached_t = frozen.get(device)
+        if cached_t is not None:
+            return cached_t
+        dev_s_fast = str(torch.device(device))
+        cached_t = frozen.get(dev_s_fast)
+        if cached_t is not None:
+            frozen[device] = cached_t
+            return cached_t
     if not _TABLE_DEV and _TABLE_PARAMS_CACHE:
         _TABLE_PARAMS_CACHE.clear()
     dev = torch.device(device)
@@ -417,10 +427,16 @@ def table(params, device):
             rec = None
         _TABLE_DEV[key] = t
     if not snap_ok:
+        if frozen is not None:
+            frozen[device] = t
+            frozen[dev_s] = t
         return t
     try:
         t_ref = weakref.ref(t)
     except TypeError:
+        if frozen is not None:
+            frozen[device] = t
+            frozen[dev_s] = t
         return t
     if rec is None:
         if len(_TABLE_PARAMS_CACHE) >= _TABLE_CACHE_MAX:
@@ -435,6 +451,9 @@ def table(params, device):
         versions.insert(0, (ab_snap, sim_ab_snap, ab_g, sa_g, has_sim_ab, key, t_ref))
         if len(versions) > _TABLE_VERSIONS_MAX:
             del versions[_TABLE_VERSIONS_MAX:]
+    if frozen is not None:
+        frozen[device] = t
+        frozen[dev_s] = t
     return t
 
 

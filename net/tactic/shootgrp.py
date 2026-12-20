@@ -291,7 +291,7 @@ def terrain_closed_raw(raw, card, cand_mask, nav_list=None, samples=None, rays=(
     return out
 
 
-def blast_unsafe_targets(raw, card, shooters, own_all, blast_r=None, return_gap=False):
+def blast_unsafe_targets(raw, card, shooters, own_all, blast_r=None, return_gap=False, gap=None):
     """([B, N] is_blast_shooter, [B, N, N] unsafe_pair [i, j]) using formation bounding-box edge gap
     (geometry.rect_gap) between EVERY standing non-expendable own unit (including own Lord!) and enemy j.
     Fast-paths cleanly when no shockwave ex_allies=True shooter is present."""
@@ -307,13 +307,20 @@ def blast_unsafe_targets(raw, card, shooters, own_all, blast_r=None, return_gap=
     if n_b == 0:
         unsafe = torch.zeros((B, N, N), dtype=torch.bool, device=raw.device)
         return (is_blast, unsafe, None) if return_gap else (is_blast, unsafe)
+    ally_val = own_all & stand & (card[..., EXPENDABLE_COL] < 0.5)      # [B, f] non-expendable allies (incl. Lord)
+    if gap is None:
+        gap = TR.get_cached_rect_gap(raw)
+    if gap is not None:
+        inf = torch.full_like(gap, float("inf"))
+        min_ally_gap = torch.where(ally_val[:, :, None], gap, inf).amin(1)  # [B, j]
+        unsafe = is_blast[:, :, None] & (min_ally_gap[:, None, :] <= (blast_r[:, :, None] + BLAST_FF_MARGIN_M))
+        return (is_blast, unsafe, gap) if return_gap else (is_blast, unsafe)
     from sim import geometry
     x = raw[..., I["x"]].float()
     z = raw[..., I["z"]].float()
     b_ang = raw[..., I["b"]].float()
     front = raw[..., I["front"]].float()
     depth = raw[..., I["depth"]].float()
-    ally_val = own_all & stand & (card[..., EXPENDABLE_COL] < 0.5)      # [B, f] non-expendable allies (incl. Lord)
     if n_b == B:
         gap = geometry.rect_gap(x, z, b_ang, front, depth)              # [B, f, j]
         inf = torch.full_like(gap, float("inf"))
@@ -329,7 +336,7 @@ def blast_unsafe_targets(raw, card, shooters, own_all, blast_r=None, return_gap=
     return (is_blast, unsafe, None) if return_gap else (is_blast, unsafe)
 
 
-def apply_blast_stop(out, raw, card, shooters, own_all, tac=None, has_blast=None, blast_r=None):
+def apply_blast_stop(out, raw, card, shooters, own_all, tac=None, has_blast=None, blast_r=None, gap=None):
     """Dynamic per-second Blast FF stop for shockwave ex_allies=True missile infantry (sim + bridge parity):
     - If a blast shooter's active ATTACK order (or in-force tac target) targets an enemy j with a standing
       non-expendable own unit (including own Lord) within blast_r + 4.0 m box edge gap -> immediately release
@@ -341,7 +348,7 @@ def apply_blast_stop(out, raw, card, shooters, own_all, tac=None, has_blast=None
         return out
     if out.x.shape[1] == 0 or (tac is not None and tac.G == 0):
         return out
-    is_blast, unsafe = blast_unsafe_targets(raw, card, shooters, own_all, blast_r=blast_r)
+    is_blast, unsafe = blast_unsafe_targets(raw, card, shooters, own_all, blast_r=blast_r, gap=gap)
     if has_blast is None and not bool(is_blast.any()):
         return out
     from sim import orders as O
@@ -445,6 +452,8 @@ def direct_melee_ff_enemies(raw, card, own_all, allow_shooter_rescue=False, gap=
     if n_b == 0:
         return torch.zeros_like(small_melee)
     B = small_melee.shape[0]
+    if gap is None:
+        gap = TR.get_cached_rect_gap(raw)
     if gap is not None:
         inf = torch.full_like(gap, float("inf"))
         min_ally_gap = torch.where(ally_val[:, :, None], gap, inf).amin(1)  # [B, j]
@@ -593,7 +602,9 @@ def legal_ranged(
         b_ang = raw[..., I["b"]].float()
         front = raw[..., I["front"]].float()
         depth = raw[..., I["depth"]].float()
-        edge_gap = gap_bl if gap_bl is not None else _GEO.rect_gap(x, z, b_ang, front, depth)
+        edge_gap = gap_bl if gap_bl is not None else TR.get_cached_rect_gap(raw)
+        if edge_gap is None:
+            edge_gap = _GEO.rect_gap(x, z, b_ang, front, depth)
         single = card[..., 0].float() < 0.16  # passport col 0: _log(men, 200), 0.1307 for men==1 vs >=0.2072 for men>=2
         if bool(single.any()):
             dx_g = x[:, None, :] - x[:, :, None]

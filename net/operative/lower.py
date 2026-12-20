@@ -361,14 +361,32 @@ class Tacticians:
         now = self.clock if now is None else float(now)
         self.clock = now + float(tcfg()["decide_s"])
         self._pos_rollback = None
-        on = self.active & self.mine.any(1)
+        on_pre = self.active & self.mine.any(1)
         if rows is not None:
-            on = on & rows.to(self.dev)
+            on_pre = on_pre & rows.to(self.dev)
+        on = on_pre
+        if sim is not None:
+            done_b = getattr(sim, "done", None)
+            if done_b is not None and done_b.ndim == 1 and done_b.shape[0] == self.B:
+                on = on & ~done_b.to(self.dev).bool()[self.bi]
         idx = on.nonzero()[:, 0]
         if idx.numel() == 0:
             return
         if self.player is not None:
-            return self._tick_player(raw, card, idx, now, bounds, sim, unit_legal=unit_legal)
+            ul_sub = unit_legal
+            ul_pre = False
+            if unit_legal is not None:
+                if unit_legal.shape[0] == self.B and self.B != self.R:
+                    ul_sub = unit_legal
+                    ul_pre = False
+                elif unit_legal.shape[0] == self.R:
+                    ul_sub = unit_legal[idx.to(unit_legal.device)]
+                    ul_pre = True
+                elif unit_legal.shape[0] == int(on_pre.sum().item()):
+                    ul_sub = unit_legal[on[on_pre].to(unit_legal.device)]
+                    ul_pre = True
+            return self._tick_player(raw, card, idx, now, bounds, sim,
+                                     unit_legal=ul_sub, unit_legal_preindexed=ul_pre)
         tiles = self._keep(raw, idx)
         p = self.parcel(idx)
         my = DC.my_slots(p)                                                   # [r, Gm]
@@ -414,7 +432,8 @@ class Tacticians:
         v = v.float()
         self.cnt[name][idx] += v.sum(1) if v.dim() > 1 else v
 
-    def _tick_player(self, raw, card, idx, now, bounds=None, sim=None, unit_legal=None):
+    def _tick_player(self, raw, card, idx, now, bounds=None, sim=None, unit_legal=None,
+                     unit_legal_preindexed: bool = False):
         """A tick with a player (module doc of tactic/orders.py): the causes and the exempt, the player's output, the
         code's masks, then the frames and the orders written back per slot. The View carries the rows' raw, card and
         bounds as given (a recorder's; None where the caller has none)."""
@@ -733,7 +752,7 @@ class Tacticians:
         screen_open_f = bool(getattr(self, "_shooter_screen_open", False))
         if unit_legal is not None and has_ranged:
             ul = unit_legal.to(self.dev)
-            ul_r = ul[self.bi[idx]] if ul.shape[0] == self.B else ul              # [r, N, N]
+            ul_r = ul if unit_legal_preindexed else (ul[self.bi[idx]] if ul.shape[0] == self.B else ul)  # [r, N, N]
             tc = order["tgt"].clamp(min=0)
             bad_ul = on_my & ranged[:, None] & (order["tgt"] >= 0) & ~ul_r[k, s0, tc]
             order["tgt"] = torch.where(bad_ul, torch.full_like(order["tgt"], -1), order["tgt"])
@@ -1549,10 +1568,14 @@ class Units:
                 intended = self.sticky_rule(intended, st, inside)
                 intended = self.fast_rule(intended, st)
             self.n += int(bl.numel())
-        if script:
-            self.note_sent(intended, mine, now)
+        new_mask = None
         if self.gate is not None:
-            intended = self.gate.apply(intended, mine)
+            from net.common import reissue as _RI
+            new_mask = _RI.differs(intended, self.gate.last, self.gate.move_m, self.gate.face_deg, self.gate.width_m)
+        if script:
+            self.note_sent(intended, mine, now, new_mask=new_mask)
+        if self.gate is not None:
+            intended = self.gate.apply(intended, mine, new_mask=new_mask)
         self.intended = intended
         return self.cad.delays(P.dt, B, st.device, getattr(self, "gen", None))
 
@@ -1578,10 +1601,10 @@ class Units:
                 "approach": self.approach, "chase": self.chase, "age": now - self.born, "walk_s": self.walk_s,
                 "face0": self.face0, "move_s": now - self.move_t}
 
-    def note_sent(self, intended, live, now):
+    def note_sent(self, intended, live, now, new_mask=None):
         """Before the gate: the second of each live unit's new MOVE to the game (scripts.sent_move) -> self.move_t."""
         from net.unit import scripts as SC
-        new = SC.sent_move(intended, self.gate) & live
+        new = SC.sent_move(intended, self.gate, new_mask=new_mask) & live
         self.move_t = torch.where(new, torch.zeros_like(self.move_t) + now, self.move_t)
 
     def orders(self, st, j, lands, script):

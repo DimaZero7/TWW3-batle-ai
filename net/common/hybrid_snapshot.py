@@ -239,13 +239,39 @@ class CampaignTracker(RV.CampaignTracker):
 
     def __init__(self, rollout, *, disable_stall_termination: bool = False, **kwargs):
         super().__init__(rollout, **kwargs)
+        B = int(rollout.B)
+        dev = rollout.device
+        self.trade = torch.zeros(B, dtype=torch.float32, device=dev)
+        self.stall = torch.zeros(B, dtype=torch.bool, device=dev)
+        self.timeout = torch.zeros(B, dtype=torch.bool, device=dev)
         if disable_stall_termination:
             rollout.disable_stall_termination = True
+
+    def update(self, rollout, *, timeout_on_horizon: bool = False) -> None:
+        prev_frozen = self.frozen
+        super().update(rollout, timeout_on_horizon=timeout_on_horizon)
+        just_now = self.frozen & (~prev_frozen)
+        st = rollout.st
+        fin_end, _, _ = OP_T._battle_done_and_winner(st)
+        done_end = fin_end | rollout.stalled
+        at_limit = st.done | timeout_on_horizon
+        is_st_e = rollout.stalled & ~fin_end
+        is_to_e = at_limit & ~rollout.term_paid & ~done_end
+        cur_trade = rollout.trade_score() if hasattr(rollout, "trade_score") else BR.trade_score(st, rollout.st_root)
+        final_trade = torch.where(rollout.term_paid, rollout.term_trade, cur_trade)
+        final_stall = torch.where(rollout.term_paid, rollout.term_stall, is_st_e)
+        self.trade = torch.where(just_now, final_trade, self.trade)
+        self.stall = torch.where(just_now, final_stall, self.stall)
+        self.timeout = torch.where(just_now, is_to_e, self.timeout)
 
     def gather(self, idx_list):
         # The base gather constructs a base instance explicitly.
         dst = type(self).__new__(type(self))
         vars(dst).update(vars(super().gather(idx_list)))
+        idx = torch.tensor(list(idx_list), dtype=torch.long, device=self.r0.device)
+        for key in ("trade", "stall", "timeout"):
+            if hasattr(self, key):
+                setattr(dst, key, getattr(self, key)[idx].clone())
         return dst
 
 
@@ -271,8 +297,9 @@ def compact_live(roll, tracker):
 def scatter_live(full, part, indices):
     """Restore terminal results in original battle order without touching dropped rows."""
     if full is not part and indices.numel():
-        for key in ("frozen", "outcome", "u_term"):
-            getattr(full, key).index_copy_(0, indices, getattr(part, key))
+        for key in ("frozen", "outcome", "u_term", "trade", "stall", "timeout"):
+            if hasattr(full, key) and hasattr(part, key):
+                getattr(full, key).index_copy_(0, indices, getattr(part, key))
     return full
 
 
@@ -400,6 +427,7 @@ class HybridRollout:
                 for b, plan in enumerate(self.plans) if isinstance(plan, Deployment)
             ])
         self.st_root: S.State = BR._slice_state(self.st, list(range(self.st.B)))
+        self._root_trade_cache: torch.Tensor = BR.trade_score(self.st_root)
         self.card: torch.Tensor = batch_spec["card"]
         self.destroy: torch.Tensor = batch_spec["destroy"].clone()
         self.en_scripts: List[str] = list(batch_spec["enemy_scripts"])
@@ -530,6 +558,10 @@ class HybridRollout:
 
         dst.st = BR._slice_state(self.st, idx_list, battle_id_offsets=battle_id_offsets)
         dst.st_root = BR._slice_state(self.st_root, idx_list, battle_id_offsets=battle_id_offsets)
+        src_rtc = getattr(self, "_root_trade_cache", None)
+        dst._root_trade_cache = (
+            BR.trade_score(dst.st_root) if src_rtc is None else src_rtc[idx.to(src_rtc.device)].clone()
+        )
         dst.card = self.card[idx].clone()
         dst.card75 = self.card75[idx].clone()
         dst.unit_h = None if self.unit_h is None else self.unit_h[idx].clone()
@@ -677,6 +709,15 @@ class HybridRollout:
                 self.keep_drift_episodes = int(getattr(self.engine, "keep_drift_episodes", 0))
                 self.audit_issues = list(self.engine.audit_issues)
 
+    def trade_score(self, st: Optional[S.State] = None) -> torch.Tensor:
+        """Incremental trade score relative to `self.st_root` using the cached root baseline."""
+        cur = self.st if st is None else st
+        rtc = getattr(self, "_root_trade_cache", None)
+        if rtc is None:
+            rtc = BR.trade_score(self.st_root)
+            self._root_trade_cache = rtc
+        return BR.trade_score(cur, root_score=rtc)
+
     @torch.no_grad()
     def step_second(
         self,
@@ -713,7 +754,7 @@ class HybridRollout:
         # Keep physical timeouts unpaid for RV.rollout_outcome_kind.
         done_eff = done_eff | self.st.done
         self.last_done_eff = done_eff
-        cur_trade = BR.trade_score(self.st, self.st_root)
+        cur_trade = self.trade_score()
         is_st_j = self.stalled & ~fin_now
         is_att_b = self.st.attacker == 1
         u_j = self.st.u
@@ -850,7 +891,7 @@ class HybridRollout:
     def finalize_outcome(self, *, win_bonus: float = 1.5, stall_pen: float = 0.85, timeout_on_horizon: bool = True, fair_timeout: bool = False) -> Dict[str, torch.Tensor]:
         """Return per-battle frozen outcome `(trade, win, loss, stall, total_return, lord_up)` at end of rollout."""
         fin_end, win_end, loss_end = OP_T._battle_done_and_winner(self.st)
-        cur_trade = BR.trade_score(self.st, self.st_root)
+        cur_trade = self.trade_score()
         is_att_b = self.st.attacker == 1
         done_end = fin_end | self.stalled
         at_limit = self.st.done | timeout_on_horizon

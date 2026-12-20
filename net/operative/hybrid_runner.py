@@ -1548,13 +1548,17 @@ def snap_passable_orders(
         )
     else:
         blk = torch.zeros_like(mv_mask)
+        by_nv_rows = {}
         for b in range(min(B, len(nav_list))):
             nv = nav_list[b]
             if nv is None or not getattr(nv, "has_terrain", False):
                 continue
-            blk[b] = mv_mask[b] & (
-                nv.is_blocked_pt_torch(xs[b], zs[b], r_m=r_m, margin=margin)
-                | nv.is_blocked_pt_torch(xs_q[b], zs_q[b], r_m=r_m, margin=margin)
+            by_nv_rows.setdefault(id(nv), (nv, []))[1].append(b)
+        for nv, rows in by_nv_rows.values():
+            rt = torch.tensor(rows, dtype=torch.long, device=xs.device)
+            blk[rt] = mv_mask[rt] & (
+                nv.is_blocked_pt_torch(xs[rt], zs[rt], r_m=r_m, margin=margin)
+                | nv.is_blocked_pt_torch(xs_q[rt], zs_q[rt], r_m=r_m, margin=margin)
             )
 
     # One cheap sync skips projecting 1.47M FP64 candidates when no MOVE/WITHDRAW target is blocked.

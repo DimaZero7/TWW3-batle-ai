@@ -212,15 +212,63 @@ def zone_rect(tiles):
     return {"x": tiles.cx, "z": tiles.cz, "b": tiles.heading, "front": tiles.front, "depth": tiles.depth}
 
 
+_CORNER_SIGNS = {}
+
+
+def _corner_signs(dev, dtype):
+    key = (dev, dtype)
+    t = _CORNER_SIGNS.get(key)
+    if t is None:
+        with torch.inference_mode(False):
+            t = (
+                torch.tensor((1.0, 1.0, -1.0, -1.0), device=dev, dtype=dtype),
+                torch.tensor((1.0, -1.0, 1.0, -1.0), device=dev, dtype=dtype),
+            )
+        _CORNER_SIGNS[key] = t
+    return t
+
+
 def edge_gap(S, rect):
     """[R, N] the signed distance between each slot's formation (S [R, N, RAW]) and the zone's rectangle rect [R]
-    (geometry.rect_gap: edge to edge; negative inside)."""
+    (direct 1-vs-N separating-axis + corner distance, bit-identical to geometry.rect_gap[:, -1, :-1])."""
     from sim import geometry
     I = TR.I
-    cols = [torch.cat([S[..., I[k]], rect[k2][:, None]], 1) for k, k2 in
-            (("x", "x"), ("z", "z"), ("b", "b"), ("front", "front"), ("depth", "depth"))]
-    g = geometry.rect_gap(*cols)
-    return g[:, -1, :-1]
+    def _col(k):
+        dt_k = torch.promote_types(S.dtype, rect[k].dtype)
+        return rect[k][:, None].to(dt_k), S[..., I[k]].to(dt_k)
+    xi, xj = _col("x")
+    zi, zj = _col("z")
+    bi, bj = _col("b")
+    fi, fj = _col("front")
+    di, dj = _col("depth")
+    bi, bj = bi * geometry.DEG, bj * geometry.DEG
+    hfi, hli = di / 2, fi / 2
+    hfj, hlj = dj / 2, fj / 2
+    fxi, fzi = torch.sin(bi), torch.cos(bi)
+    fxj, fzj = torch.sin(bj), torch.cos(bj)
+    dx = xj - xi
+    dz = zj - zi
+    C = (fxi * fxj + fzi * fzj).abs()
+    S_ = (fxi * fzj - fzi * fxj).abs()
+    d_fi = (dx * fxi + dz * fzi).abs()
+    d_li = (dx * fzi - dz * fxi).abs()
+    d_fj = (dx * fxj + dz * fzj).abs()
+    d_lj = (dx * fzj - dz * fxj).abs()
+    over = torch.stack((hfi + hfj * C + hlj * S_ - d_fi,
+                        hli + hfj * S_ + hlj * C - d_li,
+                        hfj + hfi * C + hli * S_ - d_fj,
+                        hlj + hfi * S_ + hli * C - d_lj), 0).min(0).values
+    sg, sl = _corner_signs(xj.device, xj.dtype)
+    kxi = xi[..., None] + sg * hfi[..., None] * fxi[..., None] + sl * hli[..., None] * fzi[..., None]
+    kzi = zi[..., None] + sg * hfi[..., None] * fzi[..., None] - sl * hli[..., None] * fxi[..., None]
+    kxj = xj[..., None] + sg * hfj[..., None] * fxj[..., None] + sl * hlj[..., None] * fzj[..., None]
+    kzj = zj[..., None] + sg * hfj[..., None] * fzj[..., None] - sl * hlj[..., None] * fxj[..., None]
+    d_ji = geometry._box_point_dist(kxj, kzj, xi[..., None], zi[..., None],
+                                     fxi[..., None], fzi[..., None], hfi[..., None], hli[..., None]).min(-1).values
+    d_ij = geometry._box_point_dist(kxi, kzi, xj[..., None], zj[..., None],
+                                     fxj[..., None], fzj[..., None], hfj[..., None], hlj[..., None]).min(-1).values
+    apart = torch.minimum(d_ji, d_ij)
+    return torch.where(over > 0, -over, apart)
 
 
 def select(raw, parcel, tiles, rows=None, reach_s=None):
