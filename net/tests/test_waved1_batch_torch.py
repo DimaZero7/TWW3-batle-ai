@@ -550,5 +550,5 @@ def test_frozen_abilities_cuda_graph_key_and_ext_refs_after_table_dev_clear():
     key2 = battle._cuda_graph_key(st, ord_, p2, 0.5)
     assert key2 != key1
     assert any(isinstance(part, tuple) and id(t2) in part for part in key2)
-    assert id(t1_ref()) in key1[10]
+    assert any(isinstance(part, tuple) and id(t1_ref()) in part for part in key1)
     assert id(t2) != id(t1_ref())
