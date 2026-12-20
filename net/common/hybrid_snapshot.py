@@ -14,6 +14,7 @@ Key invariants:
 """
 from __future__ import annotations
 
+import contextlib
 import copy
 from types import SimpleNamespace
 from typing import Any, Callable, Dict, List, Optional, Sequence
@@ -275,6 +276,55 @@ def scatter_live(full, part, indices):
     return full
 
 
+def _to_fp32(obj: Any) -> Any:
+    if torch.is_tensor(obj):
+        return obj.float() if obj.dtype == torch.bfloat16 else obj
+    if isinstance(obj, dict):
+        return {k: _to_fp32(v) for k, v in obj.items()}
+    if isinstance(obj, tuple):
+        return tuple(_to_fp32(v) for v in obj)
+    if isinstance(obj, list):
+        return [_to_fp32(v) for v in obj]
+    return obj
+
+
+@contextlib.contextmanager
+def bf16_modules(enabled: bool, device: Any, *modules: Any):
+    """Wrap ONLY the given neural module `.forward()` calls in CUDA BF16 autocast; cast outputs back to FP32.
+
+    Physics (`sim.battle.step()`), `lower.py`, geometry, and losses remain strictly FP32.
+    """
+    if not enabled or torch.device(device).type != "cuda":
+        yield
+        return
+    seen = set()
+    saved = []
+    try:
+        for mod in modules:
+            if mod is None or id(mod) in seen:
+                continue
+            seen.add(id(mod))
+            orig = mod.forward
+            had_attr = "forward" in mod.__dict__
+
+            def _make_wrapped(fn):
+                def _wrapped(*args, **kwargs):
+                    with torch.amp.autocast("cuda", dtype=torch.bfloat16):
+                        out = fn(*args, **kwargs)
+                    return _to_fp32(out)
+                return _wrapped
+
+            mod.forward = _make_wrapped(orig)
+            saved.append((mod, orig, had_attr))
+        yield
+    finally:
+        for mod, orig, had_attr in saved:
+            if had_attr:
+                mod.forward = orig
+            else:
+                mod.__dict__.pop("forward", None)
+
+
 class HybridRollout:
     """Mutable full-stack hybrid battle state that steps 1s at a time and clones/gathers bit-identically."""
 
@@ -298,8 +348,12 @@ class HybridRollout:
         wave1_retreat_safe: Optional[bool] = None,
         tactic_rel_backbone: Optional[Any] = None,
         disable_assault_fill: Optional[bool] = None,
+        bf16_nets: bool = False,
+        poll_every: int = 1,
     ):
         self.disable_stall_termination = bool(disable_stall_termination)
+        self.bf16_nets = bool(bf16_nets)
+        self.poll_every = max(1, int(poll_every))
         self.P = P
         self.device = device
         self.op_net = op_net
@@ -453,6 +507,8 @@ class HybridRollout:
         dst = HybridRollout.__new__(HybridRollout)
         dst.P = self.P
         dst.disable_stall_termination = self.disable_stall_termination
+        dst.bf16_nets = bool(getattr(self, "bf16_nets", False))
+        dst.poll_every = int(getattr(self, "poll_every", 1))
         dst.device = dev
         dst.op_net = self.op_net if op_net is None else op_net
         dst.tac_net = self.tac_net if tac_net is None else tac_net
@@ -539,6 +595,11 @@ class HybridRollout:
         )
         self._history_sec = self.sec
 
+    def _net_autocast(self):
+        if getattr(self, "bf16_nets", False) and torch.device(self.device).type == "cuda":
+            return torch.amp.autocast("cuda", dtype=torch.bfloat16)
+        return contextlib.nullcontext()
+
     def _build_op_input(self, raw_t: torch.Tensor, sec: int, hist5: Optional[torch.Tensor] = None,
                         *, groups: Optional[GR.Groups] = None, destinations=None) -> Dict[str, torch.Tensor]:
         inp = OIN.build(
@@ -551,10 +612,13 @@ class HybridRollout:
             if isinstance(self.rel_backbone, _RB2.RelEntityBackboneV2):
                 ox, oz = destinations if destinations is not None else self._current_ox_oz()
                 h5 = self.history.features(self.reload_s, self.has_miss) if hist5 is None else hist5
-                bb_out = self.engine.compute_backbone(raw_t, self.card, self.axes, self.st.bounds, now=float(sec), ox=ox, oz=oz, hist5=h5, sim=self.st)
-                inp["rel_h"] = bb_out["h"]
+                with self._net_autocast():
+                    bb_out = self.engine.compute_backbone(raw_t, self.card, self.axes, self.st.bounds, now=float(sec), ox=ox, oz=oz, hist5=h5, sim=self.st)
+                inp["rel_h"] = _to_fp32(bb_out["h"])
             else:
-                inp["rel_h"] = self.rel_backbone(raw_t, self.card, self.side_t, axes=self.axes, bounds=self.st.bounds)["h"]
+                with self._net_autocast():
+                    bb_out = self.rel_backbone(raw_t, self.card, self.side_t, axes=self.axes, bounds=self.st.bounds)
+                inp["rel_h"] = _to_fp32(bb_out["h"])
             inp["rel_mix"] = float(1.0 if self._is_op_v2 else self.rel_mix)
         return inp
 
@@ -649,25 +713,30 @@ class HybridRollout:
         # Keep physical timeouts unpaid for RV.rollout_outcome_kind.
         done_eff = done_eff | self.st.done
         self.last_done_eff = done_eff
-        pay, finished = torch.stack((just_fin.any(), done_eff.all())).tolist()
-        if pay:
-            cur_trade = BR.trade_score(self.st, self.st_root)
-            is_st_j = self.stalled & ~fin_now
-            is_att_b = self.st.attacker == 1
-            u_j = self.st.u
-            is_lord_j = (self.card[..., OP_T.TS.LORD_CARD] > 0.5) & self.own_mask
-            lord_up_j = (is_lord_j & (u_j["men"] > 0) & ~u_j["gone"] & ~u_j["r"]).any(dim=1)
-            lord_hp_j = (u_j["hp"].clamp(0.0, 1.0) * is_lord_j.float() * ((u_j["men"] > 0) & ~u_j["gone"]).float()).sum(dim=1)
-            self.term_win = torch.where(just_fin, win_now, self.term_win)
-            self.term_loss = torch.where(just_fin, loss_now | (is_st_j & is_att_b), self.term_loss)
-            self.term_stall = torch.where(just_fin, is_st_j, self.term_stall)
-            self.term_trade = torch.where(just_fin, cur_trade, self.term_trade)
-            self.term_lord_up = torch.where(just_fin, lord_up_j, self.term_lord_up)
-            self.term_lord_hp = torch.where(just_fin, lord_hp_j, self.term_lord_hp)
-            self.term_sec = torch.where(just_fin, torch.full_like(self.term_sec, int(sec)), self.term_sec)
-            self.term_paid = self.term_paid | just_fin
+        cur_trade = BR.trade_score(self.st, self.st_root)
+        is_st_j = self.stalled & ~fin_now
+        is_att_b = self.st.attacker == 1
+        u_j = self.st.u
+        is_lord_j = (self.card[..., OP_T.TS.LORD_CARD] > 0.5) & self.own_mask
+        lord_up_j = (is_lord_j & (u_j["men"] > 0) & ~u_j["gone"] & ~u_j["r"]).any(dim=1)
+        lord_hp_j = (u_j["hp"].clamp(0.0, 1.0) * is_lord_j.float() * ((u_j["men"] > 0) & ~u_j["gone"]).float()).sum(dim=1)
+        self.term_win = torch.where(just_fin, win_now, self.term_win)
+        self.term_loss = torch.where(just_fin, loss_now | (is_st_j & is_att_b), self.term_loss)
+        self.term_stall = torch.where(just_fin, is_st_j, self.term_stall)
+        self.term_trade = torch.where(just_fin, cur_trade, self.term_trade)
+        self.term_lord_up = torch.where(just_fin, lord_up_j, self.term_lord_up)
+        self.term_lord_hp = torch.where(just_fin, lord_hp_j, self.term_lord_hp)
+        self.term_sec = torch.where(just_fin, torch.full_like(self.term_sec, int(sec)), self.term_sec)
+        self.term_paid = self.term_paid | just_fin
 
-        if finished:
+        poll_every = int(getattr(self, "poll_every", 1)) if self.disable_stall_termination else 1
+        should_poll = (
+            poll_every <= 1
+            or sec % poll_every == 0
+            or sec % self.tac_every == 0
+            or sec % self.op_every == 0
+        )
+        if should_poll and bool(done_eff.all()):
             self.sec = sec + 1
             return done_eff
 
@@ -707,11 +776,13 @@ class HybridRollout:
                         self.op_step_idx, self.G,
                         active_mask=self.groups.on if self._is_op_v2 else None,
                     )
-                    o, _ = self.op_net(
-                        inp, ctx, greedy=self.greedy_op, verbs_open=HR.HYBRID_VERBS_OPEN,
-                        max_changes=HR.HYBRID_MAX_CHANGES, g_order=g_ord,
-                        **({"stage3_intent": True, "return_aux": False} if self.engine.stage3_intent and self._is_op_v2 else {}),
-                    )
+                    with self._net_autocast():
+                        o, _ = self.op_net(
+                            inp, ctx, greedy=self.greedy_op, verbs_open=HR.HYBRID_VERBS_OPEN,
+                            max_changes=HR.HYBRID_MAX_CHANGES, g_order=g_ord,
+                            **({"stage3_intent": True, "return_aux": False} if self.engine.stage3_intent and self._is_op_v2 else {}),
+                        )
+                    o = _to_fp32(o)
                     live = ~done_eff & ctx.own.any(1)
                     self.apply_op(o["new"], o["task"] & live[:, None], o["moved"], raw_t, done_eff=done_eff,
                                   stage3_action=o.get("stage3"))
@@ -721,10 +792,18 @@ class HybridRollout:
             old_daf = bool(OR.DISABLE_ASSAULT_FILL)
             OR.DISABLE_ASSAULT_FILL = bool(self.disable_assault_fill)
             try:
-                self.engine.tick_tactic(
-                    raw_t, self.card, self.st.bounds, now=float(sec), sim=self.st,
-                    axes=self.axes, ox=ox_c, oz=oz_c, hist5=hist5_cur,
-                )
+                with bf16_modules(
+                    getattr(self, "bf16_nets", False),
+                    self.device,
+                    self.tac_net,
+                    self.rel_backbone,
+                    self.tactic_rel_backbone,
+                    getattr(self.engine, "tactic_rel_backbone", None),
+                ):
+                    self.engine.tick_tactic(
+                        raw_t, self.card, self.st.bounds, now=float(sec), sim=self.st,
+                        axes=self.axes, ox=ox_c, oz=oz_c, hist5=hist5_cur,
+                    )
             finally:
                 OR.DISABLE_ASSAULT_FILL = old_daf
             if post_tactic_hook is not None:

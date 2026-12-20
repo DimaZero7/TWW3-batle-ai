@@ -74,30 +74,114 @@ def chunk_by_map(entries, batch_size, rng, *, shuffle=True, legacy_tail=False):
     return chunks
 
 
-def fixed_stepper(step, compile_b):
+def default_buckets(compile_b):
+    b = int(compile_b)
+    return tuple(sorted({b, max(1, b // 2), max(1, b // 4)}))
+
+
+def fixed_stepper(step, compile_b, *, buckets=None):
     """Pad only the simulator. Policies, opponent selection, audits and losses see real rows.
 
     The simulator mutates State in place. Keep its full storage across substeps and
     expose prefix views to the rollout, rebuilding on a new State (including CRN forks).
+    When `buckets` is provided, each batch size `B` selects the smallest bucket `>= B`
+    instead of always padding to `compile_b`.
     """
     from net.common.branch_rollout import _slice_state
+    from sim import ground
     from sim.orders import FIELDS, Orders
 
-    current = padded = None
+    if buckets is None:
+        bucket_list = (int(compile_b),)
+    else:
+        bucket_list = tuple(sorted({int(x) for x in buckets if int(x) > 0}))
+        if not bucket_list:
+            raise ValueError("buckets must contain at least one positive integer")
+        if int(compile_b) not in bucket_list:
+            bucket_list = tuple(sorted({*bucket_list, int(compile_b)}))
+
+    current = padded = current_target = None
+    cached_meta_ver = cached_layers_ver = cached_map = cached_u_keys = None
+    cached_u_refs = {}
+    cached_flags = {}
+    _MISSING = object()
+    _META_U_KEYS = ("terr", "tpx", "tpz", "tpr", "_tcos", "_tsin", "_los_grid", "_los_geo")
+    _MECH_FLAG_NAMES = (
+        "has_abilities", "has_active_vortices", "has_artillery", "has_magic",
+        "has_trees", "has_direct", "has_contact_fx", "_trees_ver",
+    )
+
+    def _clear_cache():
+        nonlocal current, padded, current_target, cached_meta_ver, cached_layers_ver, cached_map, cached_u_keys, cached_u_refs, cached_flags
+        current = padded = current_target = cached_meta_ver = cached_layers_ver = cached_map = cached_u_keys = None
+        cached_u_refs = {}
+        cached_flags = {}
+
+    def _snapshot_cache(st):
+        nonlocal cached_meta_ver, cached_layers_ver, cached_map, cached_u_keys, cached_u_refs, cached_flags
+        cached_meta_ver = getattr(st, "_meta_version", 0)
+        cached_layers_ver = ground._LAYERS_VERSION
+        cached_map = getattr(st, "map", None)
+        cached_u_keys = frozenset(st.u.keys())
+        cached_u_refs = {k: st.u[k] for k in _META_U_KEYS if k in st.u}
+        st_vars = vars(st)
+        cached_flags = {name: st_vars.get(name, _MISSING) for name in _MECH_FLAG_NAMES}
+
+    def _meta_stale(st, target_b):
+        if current is not st or current_target != target_b:
+            return True
+        if getattr(st, "_meta_version", 0) != cached_meta_ver:
+            return True
+        if ground._LAYERS_VERSION != cached_layers_ver:
+            return True
+        if getattr(st, "map", None) is not cached_map:
+            return True
+        if frozenset(st.u.keys()) != cached_u_keys:
+            return True
+        for k in _META_U_KEYS:
+            if k in st.u and st.u[k] is not cached_u_refs.get(k, _MISSING):
+                return True
+        st_vars = vars(st)
+        for name in _MECH_FLAG_NAMES:
+            if st_vars.get(name, _MISSING) is not cached_flags.get(name, _MISSING):
+                return True
+        return False
+
+    def select_bucket(b):
+        for size in bucket_list:
+            if size >= b:
+                return size
+        raise ValueError(f"B={b} exceeds compile_b={bucket_list[-1]}")
 
     def advance(st, orders, params):
-        nonlocal current, padded
+        nonlocal current, padded, current_target
         b = st.B
-        pad_n = compile_b - b
-        if pad_n < 0:
-            raise ValueError(f"B={b} exceeds compile_b={compile_b}")
+        target_b = select_bucket(b)
+        pad_n = target_b - b
         if not pad_n:
-            current = padded = None
+            _clear_cache()
             return step(st, orders, params)
-        if current is not st:
+        if _meta_stale(st, target_b):
             current = st
+            current_target = target_b
             padded = _slice_state(st, list(range(b)) + [0] * pad_n)
             padded.done[b:] = True
+            for key in ("_tcos", "_tsin"):
+                if key in st.u:
+                    v = st.u[key]
+                    padded.u[key] = torch.cat((v, v[:1].expand(pad_n, -1)), dim=0).contiguous()
+            if hasattr(st, "map"):
+                padded.map = st.map
+            st_vars = vars(st)
+            pad_vars = vars(padded)
+            for name in _MECH_FLAG_NAMES:
+                if name in st_vars:
+                    pad_vars[name] = st_vars[name]
+                else:
+                    pad_vars.pop(name, None)
+            if st_vars.get("_trees_ver", None) != ground._LAYERS_VERSION:
+                pad_vars.pop("has_trees", None)
+                pad_vars.pop("_trees_ver", None)
 
         def pad(x):
             return torch.cat((x, x[:1].expand(pad_n, -1)), dim=0)
@@ -106,26 +190,34 @@ def fixed_stepper(step, compile_b):
         st.u.update({key: value[:b] for key, value in padded.u.items()})
         for key in ("t", "attacker", "done", "winner", "lord_dead_s"):
             setattr(st, key, getattr(padded, key)[:b])
+        pad_vars = vars(padded)
+        st_vars = vars(st)
+        for name in _MECH_FLAG_NAMES:
+            if name in pad_vars:
+                st_vars[name] = pad_vars[name]
+        _snapshot_cache(st)
         return st
 
     def reset():
-        nonlocal current, padded
-        current = padded = None
+        _clear_cache()
 
     advance.reset = reset
+    advance.buckets = bucket_list
+    advance.select_bucket = select_bucket
     return advance
 
 
-def stepper(device, no_compile, compile_b):
+def stepper(device, no_compile, compile_b, *, buckets=None):
+    b_key = None if buckets is None else tuple(sorted({int(x) for x in buckets if int(x) > 0}))
     if _worker_steppers is None:
-        return _make_stepper(device, no_compile, compile_b)
-    key = (compile_b, no_compile, str(device))
+        return _make_stepper(device, no_compile, compile_b, buckets=b_key)
+    key = (compile_b, no_compile, str(device), b_key)
     if key not in _worker_steppers:
-        _worker_steppers[key] = _make_stepper(device, no_compile, compile_b)
+        _worker_steppers[key] = _make_stepper(device, no_compile, compile_b, buckets=b_key)
     return _worker_steppers[key]
 
 
-def _make_stepper(device, no_compile, compile_b):
+def _make_stepper(device, no_compile, compile_b, *, buckets=None):
     from sim import battle
     use = torch.device(device).type == "cuda" and not no_compile
     step = battle.stepper(device, compile=use)
@@ -141,7 +233,7 @@ def _make_stepper(device, no_compile, compile_b):
             return result
 
         return fixed_stepper(warm_step, compile_b)
-    return fixed_stepper(step, compile_b)
+    return fixed_stepper(step, compile_b, buckets=buckets)
 
 
 _slot = 0

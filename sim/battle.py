@@ -50,6 +50,40 @@ def threat_flags(u, pw, params, *, alive=None, standing=None):
             "bf": alive & (threat & (rel.abs() >= rear)).any(2)}
 
 
+_MECH_FLAGS = ("has_abilities", "has_active_vortices", "has_artillery", "has_magic", "has_trees", "has_direct",
+                "has_contact_fx")
+_EYE_CACHE = {}
+_ARANGE_CACHE = {}
+_CONST_CACHE = {}
+
+
+def _eye_bool(n, device):
+    key = (device, n)
+    t = _EYE_CACHE.get(key)
+    if t is None:
+        t = torch.eye(n, dtype=torch.bool, device=device)[None]
+        _EYE_CACHE[key] = t
+    return t
+
+
+def _arange_long(n, device):
+    key = (device, n)
+    t = _ARANGE_CACHE.get(key)
+    if t is None:
+        t = torch.arange(n, dtype=torch.long, device=device)
+        _ARANGE_CACHE[key] = t
+    return t
+
+
+def _const_tensor(values, dtype, device):
+    key = (device, dtype, tuple(values))
+    t = _CONST_CACHE.get(key)
+    if t is None:
+        t = torch.tensor(values, dtype=dtype, device=device)
+        _CONST_CACHE[key] = t
+    return t
+
+
 def prepare(st, params):
     """Finalize optional state and classify immutable rosters outside compiled frames."""
     u = st.u
@@ -57,34 +91,127 @@ def prepare(st, params):
         core.ensure(u)
     if "pa_n" in u and detour.escape_of(detour.cfg_of(params)) is not None:
         detour.add_escape_state(u)
-    if hasattr(st, "has_abilities") and hasattr(st, "has_active_vortices"):
+    trees_stale = getattr(st, "_trees_ver", None) != ground._LAYERS_VERSION
+    if not trees_stale and all(hasattr(st, name) for name in _MECH_FLAGS):
         return
-    # Empty scenario padding may have ability ID 0. Only present owners can fire.
-    # Include residual records so that loading an in-flight snapshot is safe.
-    active = torch.tensor([not (params.abilities[k]["passive"] or params.abilities[k].get("auto"))
-                           for k in abilities.keys(params)] + [False], device=st.device)
-    _classify_mechanics(st, active)
+    active = getattr(st, "_active_slots", None)
+    if active is None:
+        # Empty scenario padding may have ability ID 0. Only present owners can fire.
+        # Include residual records so that loading an in-flight snapshot is safe.
+        active = torch.tensor([not (params.abilities[k]["passive"] or params.abilities[k].get("auto"))
+                               for k in abilities.keys(params)] + [False], device=st.device)
+    _classify_mechanics(st, active, params)
 
 
-def _classify_mechanics(st, active):
+def _classify_mechanics(st, active, params=None):
     """Reuse only the immutable passport lookup across forks, never batch flags."""
     st._active_slots = active
     u = st.u
-    slots = torch.stack([u[f"ab{k}"] for k in range(abilities.SLOTS)])
-    has_ab = (active[slots] & (u["side"] > 0)).any()
-    for k in range(abilities.SLOTS):
-        ticking = (u[f"ab{k}_on"] > 0) | (u[f"ab{k}_cd"] > 0)
-        has_ab = has_ab | (active[slots[k]] & ticking).any()
-    for name in ("snap_s", "ab_en", "ab_rx"):
-        if name in u:
-            has_ab = has_ab | (u[name] != 0).any()
-    if "snap_ab" in u:
-        has_ab = has_ab | (u["snap_ab"] != -1).any()
-    has_vx = (u["vx_fx"] >= 0).any()
-    for name in ("vx_q1", "vx_q2", "vk_p"):
-        if name in u:
-            has_vx = has_vx | (u[name] != 0).any()
-    st.has_abilities, st.has_active_vortices = torch.stack((has_ab, has_vx)).tolist()
+    dev = st.device
+    # When both legacy flags are absent (fresh State, clone(), or invalidate_mechanic_flags()),
+    # reclassify all mechanic flags together in a single host sync.
+    trees_ver = ground._LAYERS_VERSION
+    trees_stale = getattr(st, "_trees_ver", None) != trees_ver
+    if not hasattr(st, "has_abilities") and not hasattr(st, "has_active_vortices"):
+        need = list(_MECH_FLAGS)
+    else:
+        need = [name for name in _MECH_FLAGS if not hasattr(st, name) or (name == "has_trees" and trees_stale)]
+    if not need:
+        return
+    present = u["side"] > 0
+    tensors = []
+    if "has_abilities" in need:
+        slots = torch.stack([u[f"ab{k}"] for k in range(abilities.SLOTS)])
+        has_ab = (active[slots] & present).any()
+        for k in range(abilities.SLOTS):
+            ticking = (u[f"ab{k}_on"] > 0) | (u[f"ab{k}_cd"] > 0)
+            has_ab = has_ab | (active[slots[k]] & ticking).any()
+        for name in ("snap_s", "ab_en", "ab_rx"):
+            if name in u:
+                has_ab = has_ab | (u[name] != 0).any()
+        if "snap_ab" in u:
+            has_ab = has_ab | (u["snap_ab"] != -1).any()
+        tensors.append(("has_abilities", has_ab))
+    if "has_active_vortices" in need:
+        has_vx = (u["vx_fx"] >= 0).any()
+        for name in ("vx_q1", "vx_q2", "vk_p"):
+            if name in u:
+                has_vx = has_vx | (u[name] != 0).any()
+        tensors.append(("has_active_vortices", has_vx))
+    if "has_artillery" in need:
+        has_art = torch.zeros((), dtype=torch.bool, device=dev)
+        if "eng0" in u:
+            has_art = has_art | (u["eng0"] > 0).any()
+        if "rd" in u:
+            has_art = has_art | u["rd"].any()
+        if "sh_s" in u:
+            has_art = has_art | (u["sh_s"] >= 0).any()
+        if "sh_left" in u:
+            has_art = has_art | (u["sh_left"] > 0).any()
+        if "hole_m" in u:
+            has_art = has_art | (u["hole_m"] > 0).any()
+        if "lie_p" in u:
+            has_art = has_art | (u["lie_p"] > 0).any()
+        if "art_s" in u:
+            has_art = has_art | (u["art_s"] < 1e6).any()
+        if "artd_s" in u:
+            has_art = has_art | (u["artd_s"] < 1e6).any()
+        tensors.append(("has_artillery", has_art))
+    if "has_magic" in need:
+        has_mg = torch.zeros((), dtype=torch.bool, device=dev)
+        for k in range(magic.SLOTS):
+            for name in (f"sp{k}", f"bm{k}_s"):
+                if name in u:
+                    has_mg = has_mg | (u[name] >= 0).any()
+            for name in (f"sp{k}_cd", f"sp{k}_on"):
+                if name in u:
+                    has_mg = has_mg | (u[name] > 0).any()
+        for name in ("cq_k", "cast_k"):
+            if name in u:
+                has_mg = has_mg | (u[name] >= 0).any()
+        if "bm_w" in u:
+            has_mg = has_mg | (u["bm_w"] != 0).any()
+        if "bm_hit" in u:
+            has_mg = has_mg | u["bm_hit"].any()
+        tensors.append(("has_magic", has_mg))
+    if "has_trees" in need:
+        if "terr" in u and ground.on(u):
+            g_out, _, _ = ground._device(dev)
+            mid = u["terr"][:, 0]
+            has_tr = (g_out["has_trees"][mid.clamp(min=0)] & (mid >= 0)).any()
+        else:
+            has_tr = torch.zeros((), dtype=torch.bool, device=dev)
+        tensors.append(("has_trees", has_tr))
+    if "has_direct" in need:
+        if "direct" in u and "range" in u:
+            has_dr = (u["direct"] & present & (u["range"] > 0)).any()
+        else:
+            has_dr = torch.zeros((), dtype=torch.bool, device=dev)
+        tensors.append(("has_direct", has_dr))
+    if "has_contact_fx" in need:
+        has_cfx = torch.zeros((), dtype=torch.bool, device=dev)
+        if params is not None and direct.on(params):
+            for j, i in direct.contact_rows(params):
+                if f"cfx{j}_s" in u:
+                    has_cfx = has_cfx | (u[f"cfx{j}_s"] > 0).any()
+                for owner_k in ("ex_fx", "mfx", "sfx"):
+                    if owner_k in u:
+                        has_cfx = has_cfx | ((u[owner_k] == i) & present).any()
+        elif params is None:
+            for j in range(effects.CONTACT_SLOTS):
+                if f"cfx{j}_s" in u:
+                    has_cfx = has_cfx | (u[f"cfx{j}_s"] > 0).any()
+                if f"cdd{j}_by" in u:
+                    has_cfx = has_cfx | (u[f"cdd{j}_by"] >= 0).any()
+        tensors.append(("has_contact_fx", has_cfx))
+    vals = torch.stack([t for _, t in tensors]).tolist()
+    for (name, _), v in zip(tensors, vals):
+        setattr(st, name, bool(v))
+    if "has_trees" in need:
+        had_ver = hasattr(st, "_trees_ver")
+        st._trees_ver = trees_ver
+        if trees_stale and had_ver:
+            st._meta_version = getattr(st, "_meta_version", 0) + 1
 
 
 def step(st, orders, params=None, dt=None):
@@ -108,7 +235,13 @@ def step(st, orders, params=None, dt=None):
     standing = alive & ~u["r"]
     same_side = u["side"][:, :, None] == u["side"][:, None, :]
     N = st.N
-    eye = torch.eye(N, dtype=torch.bool, device=st.device)[None]
+    eye = _eye_bool(N, st.device)
+    slot = _arange_long(N, st.device)
+    has_art = getattr(st, "has_artillery", True)
+    has_mg = getattr(st, "has_magic", True)
+    has_trees = getattr(st, "has_trees", True)
+    has_direct = getattr(st, "has_direct", True)
+    has_cfx = getattr(st, "has_contact_fx", True)
     # the units the other side sees (stealth.py: not hidden at the last step's end; all of them without stealth)
     seen = stealth.seen(u)
 
@@ -175,10 +308,19 @@ def step(st, orders, params=None, dt=None):
     # --- spells (magic.py; sim/config/sim.json magic): the winds flow, casts asked (magic.request) start, a caster out of
     # range runs in, one winding up stands; their orders here replace the given ones ---
     cast_move = None
-    if magic.on(params) and "cast_k" in u:
+    magic_on = magic.on(params) and "cast_k" in u
+    if magic_on and has_mg:
         # a cast ordered (Orders.ability SPELL_AT + k at Orders.cast_target: the network's) is asked of the caster now
         magic.request(u, orders.spell(), orders.cast_target)
         kind, tgt, run, cast_move, cast_x, cast_z = magic.steer(u, params, dt, kind, tgt, run, standing, alive, same_side)
+    elif magic_on:
+        w_cal = magic.cal(params).get("winds") or {}
+        flow_dt = float(w_cal.get("flow_per_s", 0.0)) * dt
+        flow = torch.minimum(torch.full_like(u["wm_res"], flow_dt), u["wm_res"].clamp(min=0))
+        u["wm_cur"] = u["wm_cur"] + flow
+        u["wm_res"] = u["wm_res"] - flow
+        if w_cal.get("current_cap") is not None:
+            u["wm_cur"] = u["wm_cur"].clamp(max=float(w_cal["current_cap"]))
     point = (kind == O.MOVE) | (kind == O.WITHDRAW)
     # another order than the one in force (kind, target or a point moved over 1 m): ends a latched leave (below)
     new_order = (kind != u["order_kind"]) | (tgt != u["order_target"]) | (
@@ -278,7 +420,7 @@ def step(st, orders, params=None, dt=None):
     pursue_gap = float(cal["contact"].get("pursue_gap_m") or 0.0)
     if pursue_gap > 0:
         chaser = alive & ~u["r"] & (kind == O.ATTACK) & (tgt >= 0) & (u["range"] <= 0)
-        onto = tgt[:, :, None] == torch.arange(N, device=tgt.device)[None, None, :]
+        onto = tgt[:, :, None] == slot[None, None, :]
         chase_touch = (chaser[:, :, None] & onto & (alive & u["r"])[:, None, :] & pw["enemy"]
                        & (pw["gap"] <= pursue_gap))
         chase_touch = chase_touch | chase_touch.transpose(1, 2)
@@ -294,7 +436,7 @@ def step(st, orders, params=None, dt=None):
         k_ok = alive.gather(1, k_of) & ~u["r"].gather(1, k_of)
         has = alive & u["r"] & (u["stk_n"] > 0) & (u["stk_k"] >= 0) & k_ok
         u["stk_n"] = torch.where(has, u["stk_n"], torch.zeros_like(u["stk_n"]))
-        among = has[:, None, :] & (u["stk_k"][:, None, :] == torch.arange(N, device=st.device)[None, :, None])
+        among = has[:, None, :] & (u["stk_k"][:, None, :] == slot[None, :, None])
         stuck_touch = (among | among.transpose(1, 2)) & pw["enemy"]
         touch = touch | stuck_touch
     # Leaving melee: a withdraw order, or any unit told to move contact.leave_m or more away (0: off).
@@ -388,8 +530,7 @@ def step(st, orders, params=None, dt=None):
         # contact.engage_release_why): a pair where either unit leaves (a withdraw, a far move, an attack_leave, a
         # skirmish run) or has an attack order on another unit touches only by the old hold (reach_m + hold_m). The
         # chase and the rout's stuck men keep their own contacts.
-        ar = torch.arange(N, device=tgt.device)
-        other = (kind == O.ATTACK)[:, :, None] & (tgt >= 0)[:, :, None] & (tgt[:, :, None] != ar[None, None, :])
+        other = (kind == O.ATTACK)[:, :, None] & (tgt >= 0)[:, :, None] & (tgt[:, :, None] != slot[None, None, :])
         rel = leaving[:, :, None] | other
         rel = rel | rel.transpose(1, 2)
         lim_old = geometry.contact_limit(u, pw, cal["contact"], R, spacing, engage=False)
@@ -437,8 +578,7 @@ def step(st, orders, params=None, dt=None):
         engaged_now = standing & (touch & standing[:, None, :]).any(2)
         begin_f = face_new & engaged_now & (u["men0"] > 1)
         pair_new = begin_f[:, :, None] & touch & pw["enemy"] & standing[:, None, :]
-        ar_n = torch.arange(N, device=st.device)
-        attacked = (kind == O.ATTACK)[:, :, None] & (tgt[:, :, None] == ar_n[None, None, :])
+        attacked = (kind == O.ATTACK)[:, :, None] & (tgt[:, :, None] == slot[None, None, :])
         fbk = torch.where(pair_new, torch.full_like(fbk, win),
                           torch.where(attacked | (pw["dist"] > near_m), torch.zeros_like(fbk), (fbk - dt).clamp(min=0)))
         u["fbk_s"] = fbk.reshape(st.B, N * N)
@@ -502,6 +642,7 @@ def step(st, orders, params=None, dt=None):
     innate = effects.apply(u, params, dt, standing, engaged, pw["dist"], same_side)
     # (effects.speed_add) the innate speed factor, (v - 1) sum and count: the abilities add theirs to them
     fx_speed = innate.pop(effects.SPEED, None)
+    g_share = None
     if ground.on(u):
         # the ground under the men (ground.py; a map without a ground layer: none): the database's multipliers of the
         # walk / run and the melee attack by each man's cell, laid with the step's effects (effects.restore puts them back)
@@ -650,7 +791,7 @@ def step(st, orders, params=None, dt=None):
         # strikes it while it is on its way, held while they touch - its men keep their free fight's target when the
         # unit reaches its own (reverse/notes/hold_rate.md 2.2: an action lives while its target is valid and in reach)
         fw = melee.free_way(u, strike, cal["melee"])
-        not_t = u["order_target"][:, :, None] != torch.arange(N, device=st.device)[None, None, :]
+        not_t = u["order_target"][:, :, None] != slot[None, None, :]
         begin_fw = fw[:, :, None] & not_t & strike.transpose(1, 2) & pw["enemy"]
         afw = u["afw"].view(st.B, N, N)
         u["afw"] = torch.where(begin_fw | ((afw > 0) & touch), torch.ones_like(afw), torch.zeros_like(afw)).reshape(
@@ -679,7 +820,7 @@ def step(st, orders, params=None, dt=None):
     if vx_on:
         # (vortex.up_share) the front men an enemy vortex knocked down strike nobody while they lie (x 1 elsewhere)
         rate, swing = vortex.up_share(u, rate), vortex.up_share(u, swing)
-    if artillery.on(params) and "lie_p" in u:
+    if artillery.on(params) and has_art and "lie_p" in u:
         # (artillery.lie) the men a shell without guns knocked down strike nobody while they lie (x 1 elsewhere)
         keep_up = (1 - u["lie_p"])[:, :, None]
         rate, swing = rate * keep_up, swing * keep_up
@@ -690,7 +831,7 @@ def step(st, orders, params=None, dt=None):
         raw = pw["enemy"] & both & (pw["gap"] <= lim)
         dxk, dzk = u["x"][:, :, None] - u["x"][:, None, :], u["z"][:, :, None] - u["z"][:, None, :]   # [k, j]: j to k
         into = (u["vx"][:, None, :] * dxk + u["vz"][:, None, :] * dzk) > 0
-        by_order = (kind == O.ATTACK)[:, :, None] & (tgt[:, :, None] == torch.arange(N, device=st.device)[None, None, :])
+        by_order = (kind == O.ATTACK)[:, :, None] & (tgt[:, :, None] == slot[None, None, :])
         new = (raw & into & ~by_order & standing[:, :, None] & (alive & u["r"])[:, None, :]
                & (u["men0"] > 1)[:, :, None] & (u["men0"] > 1)[:, None, :])
         cand = torch.where(new, F_men, torch.zeros_like(F_men)).clamp(max=u["men"][:, None, :])
@@ -802,7 +943,8 @@ def step(st, orders, params=None, dt=None):
         ready = ready & ~hf
         if "aim_tgt" in u:
             u["aim_tgt"] = torch.where(hf, torch.full_like(u["aim_tgt"], -1), u["aim_tgt"])
-    art_on = artillery.on(params)
+    art_cfg_on = artillery.on(params)
+    art_on = art_cfg_on and has_art
     if art_on:
         # an artillery unit fires while one of its guns has its crew (artillery.guns; sim/config/sim.json artillery)
         ready = ready & artillery.can_fire(u)
@@ -891,7 +1033,7 @@ def step(st, orders, params=None, dt=None):
     los = {}
     aimed_at = m_target
     m_target, clear, catch = missile.clear_shot(u, pw, m_target, can, tgt, kind == O.ATTACK, params, with_catch=True,
-                                                contact=touch_geo, info=los)
+                                                contact=touch_geo, info=los, has_direct=has_direct)
     if los:
         # bookkeeping (no effect on the battle): the fire the friends' men took away and the forced 45 deg arcs
         cap = torch.where((aimed_at >= 0) & (u["a"] > 0), u["men"] * dt / u["reload"].clamp(min=1e-6),
@@ -958,13 +1100,14 @@ def step(st, orders, params=None, dt=None):
                                              loaded=share, catch=catch, info=pen_info)
     trunk = None
     if ground.on(u):
-        # the trunks on the way (ground.trunk_keep: a projectile meeting a trunk past its first ~42 m stops, no damage)
-        trunk = ground.trunk_keep(u, pw, volley_target, los.get("lob"), params)
-        hp_missile = hp_missile * trunk[:, :, None]
+        if has_trees:
+            # the trunks on the way (ground.trunk_keep: a projectile meeting a trunk past its first ~42 m stops, no damage)
+            trunk = ground.trunk_keep(u, pw, volley_target, los.get("lob"), params)
+            hp_missile = hp_missile * trunk[:, :, None]
         # the cover of a target's men on forest ground (ground.missile_cover: the hits on it x forest_cover by the share
         # of its men on forest cells; the probe cover's measure)
-        hp_missile = hp_missile * ground.missile_cover(u, ground.shares(u, pw["front"], pw["depth"], params),
-                                                       params)[:, None, :]
+        cover_sh = g_share if g_share is not None else ground.shares(u, pw["front"], pw["depth"], params)
+        hp_missile = hp_missile * ground.missile_cover(u, cover_sh, params)[:, None, :]
     hp_art = kills_art = hits_art = None
     if art_on:
         # artillery's shells (artillery.py): the volleys in flight that land now - their own hits (a fixed shell) and
@@ -992,8 +1135,14 @@ def step(st, orders, params=None, dt=None):
         # (shells without guns: their knocks lay the men down, artillery.lie; none of them: no change)
         artillery.lie(u, params, dt, knocks_art)
         u["art_kd"] = u["art_kd"] + (knocks_art * pw["enemy"]).sum(2)
+    elif art_cfg_on and "cellm" in u:
+        # Keep artillery.holes.ready idle clocks (hole_t, hole_rd) bit-exact without entering eager artillery.land().
+        hc = artillery.holes_cal(params)
+        rd = artillery.ready_cal(hc) if hc else {}
+        if rd:
+            artillery.holes_ready(u, hc, dict(rd, spacing=spacing), dt, speed)
     hp_bomb = kills_bomb = None
-    if magic.on(params) and "bm0_s" in u:
+    if magic.on(params) and has_mg and "bm0_s" in u:
         # the bombardments landing this step (magic.py): the HP and the men each caster's strike takes from each unit,
         # their own kill rule; the HP counts with the missiles' below (casualties, the fight's balance, under fire: the
         # spells' projectiles are projectiles of the database)
@@ -1029,9 +1178,10 @@ def step(st, orders, params=None, dt=None):
     if dd_on or (vortex.on(params) and "vx_fx" in u) or dq_on:
         hp_fx = torch.zeros_like(hp_melee)
         kills_fx = torch.zeros_like(hp_melee)
-        if art_on:
+        if art_on or (art_cfg_on and has_cfx):
             # (02.11.2026, the Globadiers' poison: direct.from_contact) a blast's contact effect with direct damage, ticks and the rings of this step
-            hp_cd, kills_cd = direct.from_contact(u, params, dt, art_info.get("touch"))
+            touch_cd = art_info.get("touch") if art_on else torch.zeros_like(hp_melee)
+            hp_cd, kills_cd = direct.from_contact(u, params, dt, touch_cd)
             if hp_cd is not None:
                 hp_fx, kills_fx = hp_fx + hp_cd, kills_fx + kills_cd
         if dq_on:
@@ -1406,7 +1556,6 @@ def step(st, orders, params=None, dt=None):
     # an enemy is in it while in melee contact with the unit (touch: the game's contact list) or while one of the two
     # shoots at the other (aimed: the fire task with its target on top of the shooter's task stack, 0x142f59498 both
     # ways); reverse/notes/morale_module.md 2.6
-    slot = torch.arange(N, device=st.device)
     aimed = (firing & (m_target >= 0))[:, :, None] & (m_target.clamp(min=0)[:, :, None] == slot[None, None, :])
     t_end = st.t + dt
     rel = (touch | aimed | aimed.transpose(1, 2)) & pw["enemy"] & alive[:, None, :] & alive[:, :, None]
@@ -1622,8 +1771,10 @@ def step(st, orders, params=None, dt=None):
         near = (pw["dist"] < float(crowd["m"])) & standing[:, None, :] & ~eye
         n_own = (near & same_side).sum(2).clamp(max=len(crowd["own"]) - 1)
         n_en = (near & ~same_side & (u["side"][:, None, :] > 0)).sum(2).clamp(max=len(crowd["enemy"]) - 1)
-        f_own = torch.tensor(crowd["own"], dtype=want.dtype, device=want.device)[n_own]
-        f_en = torch.tensor(crowd["enemy"], dtype=want.dtype, device=want.device)[n_en]
+        c_own = _const_tensor(crowd["own"], want.dtype, want.device)
+        c_en = _const_tensor(crowd["enemy"], want.dtype, want.device)
+        f_own = c_own[n_own]
+        f_en = c_en[n_en]
         slow = routing & (u["men0"] > 1) & ~r_pin
         want = torch.where(slow, want * torch.minimum(f_own, f_en), want)
         if cal["contact"].get("move_crowd"):
@@ -1631,7 +1782,7 @@ def step(st, orders, params=None, dt=None):
             # own's shares; a lord or a friend on the move does not count (not measured: the one lane's friend stood)
             still = (torch.sqrt(u["vx"] ** 2 + u["vz"] ** 2) <= 0.3) & (u["men0"] > 1)
             n_st = (near & same_side & still[:, None, :]).sum(2).clamp(max=len(crowd["own"]) - 1)
-            f_st = torch.tensor(crowd["own"], dtype=want.dtype, device=want.device)[n_st]
+            f_st = c_own[n_st]
             want = torch.where(moving & ~routing & ~engaged & (u["men0"] > 1), want * f_st, want)
     moving = moving | routing
     # A unit in melee closes up to its nearest opponent (walking) until the formations touch.
@@ -1714,7 +1865,7 @@ def step(st, orders, params=None, dt=None):
         tcal = params.sim["terrain"]
         g = terrain.slope(u, u["x"], u["z"], dxw / dw, dzw / dw, float(tcal["slope_L_m"]))
         want = want * terrain.speed_factor(g, float(tcal["speed_down_max"]))
-        if ground.on(u):
+        if ground.on(u) and has_trees:
             # the trunks in the way (ground.trunk_speed: each man's detour round the trunks he meets; strider and
             # ignore_trees pass through)
             want = want * ground.trunk_speed(u, pw["front"], pw["depth"], params)
@@ -1813,8 +1964,7 @@ def step(st, orders, params=None, dt=None):
         side = torch.where(thru, torch.where(c >= 0, 0.0, 180.0), torch.where(s >= 0, 90.0, -90.0)) * geometry.DEG
         into = ob + side + math.pi                                     # against the outward normal of that side
         sq = (u["men0"] > 1) & (u["men0"].gather(1, anc) > 1)
-        n_slot = torch.arange(u["men"].shape[1], device=anc.device)[None, :]
-        attacked = (kind.gather(1, anc) == O.ATTACK) & (tgt.gather(1, anc) == n_slot)
+        attacked = (kind.gather(1, anc) == O.ATTACK) & (tgt.gather(1, anc) == slot[None, :])
         seen = geometry.wrap(torch.atan2(ax_ - u["x"], az_ - u["z"]) - u["b"] * geometry.DEG).abs()
         outside = seen > float(cal["contact"]["front_deg"]) * geometry.DEG
         face_opp = face_opp & (~sq | on_t | (attacked & outside))
@@ -1990,6 +2140,12 @@ def stepper(device, compile=None):
             params = params or load()
             st.cfg = params.sim
             prepare(st, params)
+            _eye_bool(st.N, st.device)
+            _arange_long(st.N, st.device)
+            crowd = params.sim["morale"].get("rout_crowd")
+            if crowd:
+                _const_tensor(crowd["own"], st.u["x"].dtype, st.device)
+                _const_tensor(crowd["enemy"], st.u["x"].dtype, st.device)
             if "terr" in st.u and terrain._MAPS:
                 terrain._device(st.device)
                 if ground.on(st.u):

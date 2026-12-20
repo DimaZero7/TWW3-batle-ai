@@ -1111,7 +1111,7 @@ def friend_lines(u, pw, target, params, contact=None, lob=None):
 
 
 def clear_shot(u, pw, target, can_shoot, order_target, order_attack, params, with_catch=False, contact=None,
-               info=None):
+               info=None, has_direct=None):
     """The line of fire past friends (module docstring): (target [B, N], clear [B, N] share of the men
     that shoot) and, with_catch, the shots' catch by friends between ([B, N, N], None without missile.arc_los).
     With missile.friend_los (the game's rules, "Friends in the way"): a unit whose line of fire is closed (friend_rays)
@@ -1183,24 +1183,30 @@ def clear_shot(u, pw, target, can_shoot, order_target, order_attack, params, wit
         clear = 1 - blocked
         if with_catch and arc_on:
             # the bullets that pass below a friend's heads by the spread hit him (friend_catch): direct fire only
-            catch = _lines(u, pw, target, params, True)[1]
+            catch = (torch.zeros_like(pw["enemy"], dtype=u["x"].dtype)
+                     if has_direct is False else _lines(u, pw, target, params, True)[1])
         if info is not None:
             info.update(blocked=blocked, held=held, lob=lob)
     else:
-        ratio = params.battle.get("unit_firing_line_of_sight_considered_obstructed_ratio", 0.75)
-        blocked, catch = _lines(u, pw, target, params, arc_on)
-        bad = direct & (target >= 0) & (blocked >= ratio)
-        exclude = torch.zeros_like(pw["enemy"]).scatter_(2, target.clamp(min=0)[:, :, None], True) & bad[:, :, None]
-        again = choose_target(u, pw, can_shoot & bad, order_target, order_attack, exclude=exclude, per_man=per_man,
-                              reach=reach)
-        target = torch.where(bad, again, target)
-        blocked2, catch2 = _lines(u, pw, target, params, arc_on)
-        blocked = torch.where(bad, blocked2, blocked)
-        if catch is not None:
-            catch = torch.where(bad[:, :, None], catch2, catch)
-        held = direct & (target >= 0) & (blocked >= ratio)
-        target = torch.where(held, torch.full_like(target, -1), target)
-        clear = torch.where(direct, 1 - blocked, torch.ones_like(blocked))
+        if has_direct is False:
+            clear = torch.ones_like(u["x"])
+            if with_catch and arc_on:
+                catch = torch.zeros_like(pw["enemy"], dtype=u["x"].dtype)
+        else:
+            ratio = params.battle.get("unit_firing_line_of_sight_considered_obstructed_ratio", 0.75)
+            blocked, catch = _lines(u, pw, target, params, arc_on)
+            bad = direct & (target >= 0) & (blocked >= ratio)
+            exclude = torch.zeros_like(pw["enemy"]).scatter_(2, target.clamp(min=0)[:, :, None], True) & bad[:, :, None]
+            again = choose_target(u, pw, can_shoot & bad, order_target, order_attack, exclude=exclude, per_man=per_man,
+                                  reach=reach)
+            target = torch.where(bad, again, target)
+            blocked2, catch2 = _lines(u, pw, target, params, arc_on)
+            blocked = torch.where(bad, blocked2, blocked)
+            if catch is not None:
+                catch = torch.where(bad[:, :, None], catch2, catch)
+            held = direct & (target >= 0) & (blocked >= ratio)
+            target = torch.where(held, torch.full_like(target, -1), target)
+            clear = torch.where(direct, 1 - blocked, torch.ones_like(blocked))
     if per_man is not None:
         # only the ranks within range of the target's nearest men shoot (rank_share)
         share = rank_share(u, pw, *reach).gather(2, target.clamp(min=0)[:, :, None]).squeeze(2)

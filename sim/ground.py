@@ -41,7 +41,10 @@ MOVE_BOX_M = 5              # the box the trunks' density for the men's way is t
 LAM_BOX_M = 3               # the box the projectiles' stopping density is spread over (the paths' spread)
 
 _LAYERS = {}                # map id -> host arrays (same shape as its height grid)
+_LAYERS_VERSION = 0         # bumped whenever _LAYERS changes so prepared States refresh has_trees
 _DEV = {}                   # device -> stacked tensors
+_PTS_CACHE = {}             # (device, dtype, nf, nd) -> (A, D)
+_K_CACHE = {}               # (device, dtype, M) -> k midpoints
 
 
 def classes_of(codes, names):
@@ -115,6 +118,8 @@ def register_layers(map_id, ground=None, names=None, trunks=None, blocked=None):
     _LAYERS[map_id] = {"cls": cls, "trees": trunks is not None and len(trunks["x"]) > 0,
                        "ground": ground is not None, "blk": blk, "passable": blocked is not None,
                        **dict(zip(("lam", "top", "base", "s0", "s1", "s2"), trunk_grids(trunks, g.shape, x0, z0, step)))}
+    global _LAYERS_VERSION
+    _LAYERS_VERSION += 1
     _DEV.clear()
 
 
@@ -172,11 +177,10 @@ def _device(dev):
     return _DEV[key]
 
 
-def _at(u, name, x, z):
-    """The layer `name` at points x, z [B, ...] of each battle's map (the node at floor; held at the grid's edge); the
-    layer's empty value on a flat battle."""
+def _at_many(u, names, x, z):
+    """The layers `names` at points x, z [B, ...] of each battle's map with a single map transform and grid index."""
     out, Rm, Cm = _device(x.device)
-    G, R, C, X0, Z0, S, _, _ = terrain._device(x.device)
+    _, R, C, X0, Z0, S, _, _ = terrain._device(x.device)
     x, z = terrain.to_map(u, x, z)                  # (a battle laid on the map in its own frame: terrain.set_map place)
     mid = u["terr"][:, 0]
     flat = mid < 0
@@ -186,9 +190,20 @@ def _at(u, name, x, z):
     j = torch.floor((z - Z0[m].view(sh)) / S[m].view(sh)).long()
     i = torch.minimum(i.clamp(min=0), C[m].view(sh) - 1)
     j = torch.minimum(j.clamp(min=0), R[m].view(sh) - 1)
-    v = out[name][((m.view(sh) * Rm + j) * Cm + i).reshape(-1)].view(x.shape)
-    empty = {"cls": 0, "lam": 0, "top": -1e9, "base": 1e9}.get(name, 0)
-    return torch.where(flat.view(sh), torch.full_like(v, empty), v)
+    idx = ((m.view(sh) * Rm + j) * Cm + i).reshape(-1)
+    flat_v = flat.view(sh)
+    res = []
+    for name in names:
+        v = out[name][idx].view(x.shape)
+        empty = {"cls": 0, "lam": 0, "top": -1e9, "base": 1e9}.get(name, 0)
+        res.append(torch.where(flat_v, torch.full_like(v, empty), v))
+    return tuple(res)
+
+
+def _at(u, name, x, z):
+    """The layer `name` at points x, z [B, ...] of each battle's map (the node at floor; held at the grid's edge); the
+    layer's empty value on a flat battle."""
+    return _at_many(u, (name,), x, z)[0]
 
 
 def has_passable(map_id=None):
@@ -219,10 +234,16 @@ def points(u, front, depth, nf, nd):
     b = u["b"] * math.pi / 180
     fx, fz = torch.sin(b), torch.cos(b)
     sx, sz = torch.cos(b), -torch.sin(b)
-    a = (torch.arange(nf, device=b.device, dtype=b.dtype) + 0.5) / nf - 0.5
-    c = (torch.arange(nd, device=b.device, dtype=b.dtype) + 0.5) / nd - 0.5
-    A = (a[:, None] * torch.ones_like(c)[None, :]).reshape(-1)
-    D = (torch.ones_like(a)[:, None] * c[None, :]).reshape(-1)
+    pkey = (b.device, b.dtype, nf, nd)
+    ad = _PTS_CACHE.get(pkey)
+    if ad is None:
+        a = (torch.arange(nf, device=b.device, dtype=b.dtype) + 0.5) / nf - 0.5
+        c = (torch.arange(nd, device=b.device, dtype=b.dtype) + 0.5) / nd - 0.5
+        A = (a[:, None] * torch.ones_like(c)[None, :]).reshape(-1)
+        D = (torch.ones_like(a)[:, None] * c[None, :]).reshape(-1)
+        ad = (A, D)
+        _PTS_CACHE[pkey] = ad
+    A, D = ad
     ox = A[None, None, :] * front[..., None]
     od = D[None, None, :] * depth[..., None]
     return (u["x"][..., None] + sx[..., None] * ox + fx[..., None] * od,
@@ -291,7 +312,7 @@ def trunk_speed(u, front, depth, params):
     tc = params.sim["terrain"]["trees"]
     nf, nd = (int(v) for v in params.sim["terrain"]["ground"]["points"])
     px, pz = points(u, front, depth, nf, nd)
-    s0, s1, s2 = _at(u, "s0", px, pz), _at(u, "s1", px, pz), _at(u, "s2", px, pz)
+    s0, s1, s2 = _at_many(u, ("s0", "s1", "s2"), px, pz)
     ratio = u["body_ratio"] if "body_ratio" in u else torch.ones_like(u["radius"])
     R = (u["radius"] * torch.where(ratio > 0, ratio, torch.ones_like(ratio)))[..., None]
     loss = 2 * float(tc["detour"]) * (s2 + 2 * R * s1 + R * R * s0)
@@ -301,9 +322,17 @@ def trunk_speed(u, front, depth, params):
     return torch.where(through, torch.ones_like(f), f)
 
 
-def _trunk_rays(u, pw, target, lob, params, rays, veg_on=True):
-    """([B, N] per ray: the trunks' sum of lam x step along it, ...), has [B]: the rays of trunk_keep (its docstring;
-    veg_on False: the trunks count from the muzzle - the line of fire's check, trunk_lob)."""
+def _ray_k(device, dtype, M):
+    key = (device, dtype, M)
+    k = _K_CACHE.get(key)
+    if k is None:
+        k = (torch.arange(M, device=device, dtype=dtype) + 0.5) / M
+        _K_CACHE[key] = k
+    return k
+
+
+def _trunk_rays_core(u, pw, target, params, rays, with_lob=False, lob=None, veg_on=True):
+    """Shared geometry + single (lam, top, base) fetch per ray for trunk_keep / trunk_lob."""
     from sim import missile
     out, _, _ = _device(u["x"].device)
     tc = params.sim["terrain"]["trees"]
@@ -320,9 +349,6 @@ def _trunk_rays(u, pw, target, lob, params, rays, veg_on=True):
     sx, sz = torch.cos(b), -torch.sin(b)
     ha = float(fcfg.get("aim_frac", 0.75)) * u["height"].gather(1, t[..., 0])
     tx, tz = u["x"] + dx * reach, u["z"] + dz * reach
-    # terrain.trees.fan (absent: off - every ray to the target's nearest man): the shooters' projectiles go to the
-    # target's men across its whole front (the game's memory, sim/evidence/diag_mem/missile: the paths fan out over the span the
-    # shooter sees, front |cos phi| + depth |sin phi|), so each ray ends at its own share of that span, across the line
     span = None
     if tc.get("fan"):
         rel = pw["rel_j"].gather(2, t)[..., 0]
@@ -331,37 +357,67 @@ def _trunk_rays(u, pw, target, lob, params, rays, veg_on=True):
     h_t = terrain.height(u, tx, tz) + ha
     v = u["muzzle_v"].clamp(min=1.0)
     veg = u["veg_m"] if ("veg_m" in u and veg_on) else torch.zeros_like(v)
-    k = (torch.arange(M, device=v.device, dtype=v.dtype) + 0.5) / M
-    sums = []
+    k = _ray_k(v.device, v.dtype, M)
+    sums_cur, sums_low_noveg, sums_lob_veg = [], [], []
     for r in rays:
         ox = u["x"] + fx * pw["depth"] / 2 + sx * r * pw["front"]
         oz = u["z"] + fz * pw["depth"] / 2 + sz * r * pw["front"]
         h0 = terrain.height(u, ox, oz) + hm
         ex, ez, h_e = tx, tz, h_t
         if span is not None:
-            # (fan) the ray's end r x span across the line of fire (its right: (cos th, -sin th))
-            ex, ez = tx + torch.cos(th) * r * span, tz - torch.sin(th) * r * span
+            ex, ez = tx + dz * r * span, tz - dx * r * span
             h_e = terrain.height(u, ex, ez) + ha
         L = torch.sqrt((ex - ox) ** 2 + (ez - oz) ** 2).clamp(min=1.0)
         dh = h_e - h0
-        tan = missile._arc_tan(v, L, dh)
-        if lob is not None:
-            tan = torch.where(lob, torch.ones_like(tan), tan)
-        a = ((tan * L - dh) / (L * L)).clamp(min=0)
-        xs = L[..., None] * k
-        y = h0[..., None] + tan[..., None] * xs - a[..., None] * xs * xs
-        # the path flown to each sample (the arc's length: horizontal x sqrt(1 + slope2), the slope tan - 2 a x)
-        sl = tan[..., None] - 2 * a[..., None] * xs
-        step = (L / M)[..., None]
-        flown = torch.cumsum(step * torch.sqrt(1 + sl * sl), -1)
         px = ox[..., None] + (ex - ox)[..., None] * k
         pz = oz[..., None] + (ez - oz)[..., None] * k
-        lam = _at(u, "lam", px, pz)
-        live = (flown > veg[..., None]) & (y <= _at(u, "top", px, pz)) & (y >= _at(u, "base", px, pz) - 0.5)
-        sums.append((lam * step * live.float()).sum(-1))
+        lam, top, base = _at_many(u, ("lam", "top", "base"), px, pz)
+        step = (L / M)[..., None]
+        lam_step = lam * step
+        if with_lob:
+            # Low arc evaluated once for both veg_on=True and veg_on=False (trunk_lob).
+            tan_low = missile._arc_tan(v, L, dh)
+            a_l = ((tan_low * L - dh) / (L * L)).clamp(min=0)
+            xs = L[..., None] * k
+            y_l = h0[..., None] + tan_low[..., None] * xs - a_l[..., None] * xs * xs
+            sl_l = tan_low[..., None] - 2 * a_l[..., None] * xs
+            flown_l = torch.cumsum(step * torch.sqrt(1 + sl_l * sl_l), -1)
+            band_l = (y_l <= top) & (y_l >= base - 0.5)
+            s_low_veg = (lam_step * ((flown_l > veg[..., None]) & band_l).float()).sum(-1)
+            s_low_noveg = (lam_step * ((flown_l > 0) & band_l).float()).sum(-1)
+            # 45-degree lob arc reusing the exact same (px, pz, lam, top, base).
+            tan_up = torch.ones_like(tan_low)
+            a_u = ((tan_up * L - dh) / (L * L)).clamp(min=0)
+            y_u = h0[..., None] + tan_up[..., None] * xs - a_u[..., None] * xs * xs
+            sl_u = tan_up[..., None] - 2 * a_u[..., None] * xs
+            flown_u = torch.cumsum(step * torch.sqrt(1 + sl_u * sl_u), -1)
+            band_u = (y_u <= top) & (y_u >= base - 0.5)
+            s_lob_veg = (lam_step * ((flown_u > veg[..., None]) & band_u).float()).sum(-1)
+            sums_cur.append(s_low_veg if lob is None else torch.where(lob, s_lob_veg, s_low_veg))
+            sums_low_noveg.append(s_low_noveg)
+            sums_lob_veg.append(s_lob_veg)
+        else:
+            tan = missile._arc_tan(v, L, dh)
+            if lob is not None:
+                tan = torch.where(lob, torch.ones_like(tan), tan)
+            a = ((tan * L - dh) / (L * L)).clamp(min=0)
+            xs = L[..., None] * k
+            y = h0[..., None] + tan[..., None] * xs - a[..., None] * xs * xs
+            sl = tan[..., None] - 2 * a[..., None] * xs
+            flown = torch.cumsum(step * torch.sqrt(1 + sl * sl), -1)
+            live = (flown > veg[..., None]) & (y <= top) & (y >= base - 0.5)
+            sums_cur.append((lam_step * live.float()).sum(-1))
     mid = u["terr"][:, 0].clamp(min=0)
     has = out["has_trees"][mid] & (u["terr"][:, 0] >= 0)
-    return sums, has
+    if with_lob:
+        return sums_cur, sums_low_noveg, sums_lob_veg, has
+    return sums_cur, has
+
+
+def _trunk_rays(u, pw, target, lob, params, rays, veg_on=True):
+    """([B, N] per ray: the trunks' sum of lam x step along it, ...), has [B]: the rays of trunk_keep (its docstring;
+    veg_on False: the trunks count from the muzzle - the line of fire's check, trunk_lob)."""
+    return _trunk_rays_core(u, pw, target, params, rays, with_lob=False, lob=lob, veg_on=veg_on)
 
 
 def trunk_keep(u, pw, target, lob, params, rays=(-0.5, 0.0, 0.5)):
@@ -375,14 +431,21 @@ def trunk_keep(u, pw, target, lob, params, rays=(-0.5, 0.0, 0.5)):
     keep is the lob's and the low arc's by that share. 1 where the battle's map has no trees or there is no target."""
     if not on(u) or target is None:
         return torch.ones_like(u["x"])
-    sums, has = _trunk_rays(u, pw, target, lob, params, rays)
-    keep = sum(torch.exp(-x) for x in sums) / len(rays)
-    q = trunk_lob(u, pw, target, lob, params, rays)
-    if q is not None:
-        up = torch.ones_like(lob) if lob is not None else torch.ones_like(target, dtype=torch.bool)
-        s_lob, _ = _trunk_rays(u, pw, target, up, params, rays)
+    if ((params.sim.get("terrain") or {}).get("trees") or {}).get("los"):
+        sums, s_low_noveg, s_lob, has = _trunk_rays_core(u, pw, target, params, rays, with_lob=True, lob=lob,
+                                                         veg_on=True)
+        keep = sum(torch.exp(-x) for x in sums) / len(rays)
+        p = [1 - torch.exp(-x) for x in s_low_noveg]
+        q = p[0] * p[1] + p[0] * p[2] + p[1] * p[2] - 2 * p[0] * p[1] * p[2] if len(p) == 3 else (sum(p) / len(p))
+        arcing = ~u["direct"] if "direct" in u else torch.ones_like(target, dtype=torch.bool)
+        if lob is not None:
+            arcing = arcing & ~lob
+        q = torch.where(arcing & (target >= 0), q, torch.zeros_like(q))
         keep_lob = sum(torch.exp(-x) for x in s_lob) / len(rays)
         keep = q * keep_lob + (1 - q) * keep
+    else:
+        sums, has = _trunk_rays(u, pw, target, lob, params, rays)
+        keep = sum(torch.exp(-x) for x in sums) / len(rays)
     # (no unit's attribute takes part in the game's check: the Wood Elves' arrows have the same 42 m - trees.md 1)
     return torch.where(has[:, None] & (target >= 0), keep, torch.ones_like(keep))
 

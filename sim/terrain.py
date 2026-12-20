@@ -170,6 +170,13 @@ def set_map(st, map_id, battles=None, place=None):
             u[k] = torch.zeros_like(u["x"])
         v = torch.as_tensor(v, dtype=u["x"].dtype, device=st.device).expand(st.B)
         u[k] = torch.where(sel[:, None], v[:, None].expand_as(u[k]), u[k])
+    if "tpr" in u:
+        a = u["tpr"][:, 0] * (math.pi / 180)
+        u["_tcos"] = torch.cos(a)[:, None].expand_as(u["tpr"]).contiguous()
+        u["_tsin"] = torch.sin(a)[:, None].expand_as(u["tpr"]).contiguous()
+    vars(st).pop("has_trees", None)
+    vars(st).pop("_trees_ver", None)
+    st._meta_version = getattr(st, "_meta_version", 0) + 1
     if bool((sel & (st.t == 0)).any()):
         from sim import stealth
         stealth.refresh_start(u, getattr(st, "cfg", None) or {}, battles=sel & (st.t == 0))
@@ -183,8 +190,11 @@ def to_map(u, x, z):
     if "tpx" not in u:
         return x, z
     sh = (-1,) + (1,) * (x.dim() - 1)
-    a = u["tpr"][:, 0].view(sh) * (math.pi / 180)
-    c, s = torch.cos(a), torch.sin(a)
+    if "_tcos" in u and "_tsin" in u:
+        c, s = u["_tcos"][:, 0].view(sh), u["_tsin"][:, 0].view(sh)
+    else:
+        a = u["tpr"][:, 0].view(sh) * (math.pi / 180)
+        c, s = torch.cos(a), torch.sin(a)
     return x * c + z * s + u["tpx"][:, 0].view(sh), -x * s + z * c + u["tpz"][:, 0].view(sh)
 
 

@@ -5,6 +5,7 @@ import argparse
 import copy
 import json
 import math
+import os
 import random
 import sys
 from pathlib import Path
@@ -41,6 +42,10 @@ def parser():
     p.add_argument("--auto-mission", action="store_true",
                    help="Assign mission by role (attacker=destroy, defender=hold) without inverted pairs")
     p.add_argument("--no-compile", action="store_true")
+    p.add_argument("--check-parcels-train", action="store_true",
+                   help="Run parcel/audit checks during inner training rollouts (always enabled in validate())")
+    p.add_argument("--bf16-nets", action="store_true",
+                   help="Use CUDA BF16 autocast for neural net forwards only (physics stays FP32)")
     p.add_argument("--ood-pool", type=Path)
     p.add_argument("--n-train", type=int, default=96)
     p.add_argument("--n-val", type=int, default=8)
@@ -152,6 +157,30 @@ def observable_scene(entry, nav, limit=600):
     return own, enemy, zone, nav, ctx
 
 
+def configure_torch_runtime(device, no_compile=False):
+    torch.set_num_threads(1)
+    if torch.device(device).type == "cuda":
+        torch.set_float32_matmul_precision("high")
+        if not no_compile:
+            os.environ.setdefault("TORCHINDUCTOR_COMPILE_THREADS", "8")
+            try:
+                import torch._inductor.config as inductor_cfg
+                inductor_cfg.max_fusion_size = 16
+            except (ImportError, AttributeError):
+                pass
+
+
+def _should_compact(roll_b, live, step):
+    if not (0 < live <= roll_b // 2):
+        return False
+    buckets = getattr(step, "buckets", None)
+    if not buckets:
+        return True
+    cur_b = step.select_bucket(roll_b)
+    smaller = [b for b in buckets if b < cur_b]
+    return bool(smaller) and live <= max(smaller)
+
+
 class Runtime:
     def __init__(self, args):
         if (min(args.n_train, args.n_val, args.batch_size, args.K) < 2
@@ -175,7 +204,7 @@ class Runtime:
         args.out_dir.mkdir(exist_ok=True, parents=True)
         self.rng = random.Random(args.seed)
         torch.manual_seed(args.seed)
-        torch.set_num_threads(1)
+        configure_torch_runtime(args.device, args.no_compile)
         self.P = v2.load_params()
         bundle = v2.OC.restore_bundle(args.op_ckpt, args.device)
         self.op, self.bb = bundle["net"].eval(), bundle["rel_backbone"]
@@ -198,7 +227,13 @@ class Runtime:
         self.val = v2._crn_val_jobs(argparse.Namespace(seed=args.seed, batch_size=chunk_size), val)
         for name in spr.SPR_TRAIN_MAPS:
             v2.DU.map_id(name)
-        self.step = v2.PR.stepper(args.device, args.no_compile, args.batch_size*args.K)
+        compile_b = args.batch_size * args.K
+        val_sizes = {len(e) for e, _, _ in self.val}
+        buckets = sorted({*v2.PR.default_buckets(compile_b), *val_sizes})
+        self.step = v2.PR.stepper(args.device, args.no_compile, compile_b, buckets=buckets)
+        if torch.device(args.device).type == "cuda" and not args.no_compile:
+            print(f"compile_buckets={buckets} bf16_nets={bool(getattr(args, 'bf16_nets', False))} "
+                  f"check_parcels_train={bool(getattr(args, 'check_parcels_train', False))}", flush=True)
         self.bid = v2._CRN_TRAIN_BID
         self.flank_counts = [0, 0, 0]
 
@@ -233,7 +268,9 @@ class Runtime:
             rows.append(GN.observation(own, enemy, zone, nav, ctx))
             scenes.append((own, zone, nav, self.P))
         inputs = GN.batch_inputs(rows, args.device)
-        logits, means = (t.cpu() for t in self.strat(*inputs))
+        bf16 = bool(getattr(args, "bf16_nets", False))
+        with v2.HS.bf16_modules(bf16, args.device, self.strat):
+            logits, means = (t.float().cpu() for t in self.strat(*inputs))
         plans, modes, samples, indices, slots = [], [], [], [], []
         distinct, rejected, fallback = [], 0, 0
         for i, scene in enumerate(scenes):
@@ -275,29 +312,35 @@ class Runtime:
             for key in ("nav_list", "enemy_scripts"):
                 spec[key] = [spec[key][i] for i in indices]
         spec.update(plans=[p if p.places else p.groups for p in plans], uid_to_slot=slots)
+        check_parcels = (val_bid is not None) or bool(getattr(args, "check_parcels_train", False))
         roll = v2.HS.HybridRollout(spec, self.op, self.tac, self.P, args.device, stage3_intent=True,
-                                   rel_backbone=self.bb, rel_mix=1., check_parcels=True,
+                                   rel_backbone=self.bb, rel_mix=1., check_parcels=check_parcels,
                                    wave1_retreat_safe=self.flags["wave1_retreat_safe"],
-                                   disable_assault_fill=self.flags["disable_assault_fill"])
+                                   disable_assault_fill=self.flags["disable_assault_fill"],
+                                   bf16_nets=bf16, poll_every=5)
         roll.distinct_plans = torch.tensor(distinct, device=args.device)
         return roll, inputs, torch.tensor(modes, device=args.device), GN.stack_traces(samples, args.device)
 
     @torch.no_grad()
     def advance(self, roll, tracker, end, *, terminal=True, observe=None, on_compact=None):
         # Only terminal scores survive compaction. Prefixes and trend/replay buffers
-        # need the original rollout. Compiled kernels specialize on batch size.
-        compact = (terminal and observe is None and self.args.no_compile
+        # need the original rollout. Under torch.compile, compact only across compiled buckets.
+        compact = (terminal and observe is None
                    and roll.greedy_op and roll.greedy_tac and "selfplay" not in roll.en_scripts
                    and not (roll.P.sim.get("noise") or {}).get("blows"))
         full, active_rows = tracker, None
-        while roll.sec < end and not bool(tracker.frozen.all()):
+        start_sec = roll.sec
+        poll_every = int(getattr(roll, "poll_every", 5)) if roll.disable_stall_termination else 1
+        while roll.sec < end:
+            if (poll_every <= 1 or roll.sec == start_sec or roll.sec % poll_every == 0) and bool(tracker.frozen.all()):
+                break
             roll.step_second(self.step)
             tracker.update(roll, timeout_on_horizon=terminal and roll.sec == end)
             if observe:
                 observe(roll, tracker)
             if compact and roll.sec < end and roll.sec % 15 == 0:
                 live = int((~tracker.frozen).sum())
-                if 0 < live <= roll.B // 2:
+                if _should_compact(roll.B, live, self.step):
                     # gather resets audit counters. Check each segment before dropping it.
                     v2._check_crn_errors("Stage 3", roll.parcel_errors, roll.contract_errors)
                     if active_rows is not None:
@@ -463,14 +506,16 @@ def main(argv=None):
         del roll
         parent, modes, samples = informative_actions(mask, args.K, modes, samples)
         u = u[mask]
-        with torch.no_grad():
+        bf16 = bool(getattr(args, "bf16_nets", False))
+        with torch.no_grad(), v2.HS.bf16_modules(bf16, args.device, rt.strat, anchor):
             behavior = rt.strat(*inputs)
             ref = anchor(*inputs) if anchor is not None else None
             lp0, _ = GN.action_stats(behavior, behavior, parent, modes, samples)
         anchor_kl_coef = float(getattr(args, "anchor_kl_coef", 0.0))
 
         def objective():
-            cur = rt.strat(*inputs)
+            with v2.HS.bf16_modules(bf16, args.device, rt.strat):
+                cur = rt.strat(*inputs)
             lp, kl_step = GN.action_stats(cur, behavior, parent, modes, samples)
             loss = preference((lp-lp0).view_as(u), u, destroy)
             aux = 0.

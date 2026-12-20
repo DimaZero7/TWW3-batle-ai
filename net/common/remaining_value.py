@@ -193,6 +193,96 @@ def rollout_outcome_kind(
     return out
 
 
+def _terminal_u_nosync(
+    st: Any,
+    outcome: torch.Tensor,
+    *,
+    r0: torch.Tensor,
+    is_attacker: torch.Tensor,
+    own_side: int = 1,
+    cfg: CR.CampaignRewardConfig = CR.DEFAULT_CONFIG,
+) -> torch.Tensor:
+    """Exact sync-free equivalent of `CR.state_terminal_utility(...)["U"]` for masked updates.
+
+    Avoids the unconditional `.item()` check in `campaign_reward.compute_terminal_utility`.
+    """
+    u = st.u
+    men, men0, hp, cost, side = u["men"], u["men0"], u["hp"], u["cost"], u["side"]
+    c = cost.float().clamp(min=0.0)
+    h = hp.float().clamp(0.0, 1.0)
+    out_i = outcome.long()
+
+    en_side = 2 if int(own_side) == 1 else 1
+    m_own = (side == int(own_side)).to(c.dtype)
+    m_en = (side == en_side).to(c.dtype)
+    g_own = (c * m_own).sum(dim=-1).clamp(min=1e-6)
+    g_en = (c * m_en).sum(dim=-1).clamp(min=1e-6)
+    a_e, a_o, _ = CR.side_weights(r0.to(c.dtype), cfg)
+
+    is_win = out_i == int(CR.OutcomeKind.ROUT_WIN)
+    is_loss = out_i == int(CR.OutcomeKind.ROUT_LOSS)
+    is_t_att = out_i == int(CR.OutcomeKind.TIMEOUT_ATT)
+    is_t_def = out_i == int(CR.OutcomeKind.TIMEOUT_DEF)
+    is_mutual = out_i == int(CR.OutcomeKind.MUTUAL_DESTRUCTION)
+    is_generic_stall = out_i == int(CR.OutcomeKind.STALL)
+    att_b = is_attacker.bool()
+    is_stall_att = (out_i == int(CR.OutcomeKind.STALL_ATT)) | (is_generic_stall & att_b)
+    is_stall_def = (out_i == int(CR.OutcomeKind.STALL_DEF)) | (is_generic_stall & ~att_b)
+    is_terminal = is_win | is_loss | is_t_att | is_t_def | is_mutual | is_stall_att | is_stall_def
+
+    zero_b = torch.zeros_like(g_own)
+    thr_own = torch.where(
+        is_win,
+        torch.full_like(g_own, cfg.wipe_thresh_winner),
+        torch.where(is_loss, torch.full_like(g_own, cfg.wipe_thresh_loser), zero_b),
+    )
+    thr_en = torch.where(
+        is_win,
+        torch.full_like(g_own, cfg.wipe_thresh_loser),
+        torch.where(is_loss, torch.full_like(g_own, cfg.wipe_thresh_winner), zero_b),
+    )
+    thr_unit = torch.where(side == int(own_side), thr_own.unsqueeze(-1), thr_en.unsqueeze(-1))
+
+    present = (side != 0).to(c.dtype)
+    wipe = CR.unit_wipe_exact(men, men0, thr_unit, cfg=cfg) * present
+    l_frac = CR.unit_loss_frac(h, wipe, cfg=cfg) * present
+
+    E = ((c * l_frac * m_en).sum(dim=-1) / g_en).clamp(0.0, 1.0)
+    O = ((c * l_frac * m_own).sum(dim=-1) / g_own).clamp(0.0, 1.0)
+    X = a_e * E - a_o * O
+
+    H_e = ((c * (1.0 - h).clamp(0.0, 1.0) * m_en).sum(dim=-1) / g_en).clamp(0.0, 1.0)
+    g = (H_e / max(cfg.timeout_dmg_gate, 1e-6)).clamp(0.0, 1.0)
+
+    stall_pen_val = max(float(cfg.stall_penalty), float(cfg.outcome_weight))
+    u_base = torch.where(
+        is_win,
+        cfg.outcome_weight + X,
+        torch.where(
+            is_loss,
+            -cfg.outcome_weight + X,
+            torch.where(
+                is_mutual,
+                X,
+                torch.where(
+                    is_t_att,
+                    cfg.timeout_att_base + X - cfg.timeout_att_camp_penalty * (1.0 - g),
+                    torch.where(
+                        is_t_def,
+                        -cfg.timeout_def_camp_penalty * (1.0 - g) + cfg.timeout_def_trade_scale * g * X,
+                        torch.where(
+                            is_stall_att,
+                            torch.full_like(X, -stall_pen_val),
+                            zero_b,
+                        ),
+                    ),
+                ),
+            ),
+        ),
+    )
+    return torch.where(is_terminal, u_base, zero_b).float()
+
+
 class CampaignTracker:
     """Tracks frozen `campaign_reward` terminal utilities on the EXACT second each battle terminates.
 
@@ -223,19 +313,17 @@ class CampaignTracker:
         oc = rollout_outcome_kind(rollout, timeout_on_horizon=timeout_on_horizon, own_side=self.own_side)
         is_term = oc != int(CR.OutcomeKind.ONGOING)
         just_now = is_term & (~self.frozen)
-        if bool(just_now.any()):
-            res = CR.state_terminal_utility(
-                rollout.st,
-                oc,
-                r0=self.r0,
-                is_attacker=(rollout.st.attacker == self.own_side),
-                allow_non_terminal=True,
-                own_side=self.own_side,
-                cfg=self.cfg,
-            )
-            self.u_term = torch.where(just_now, res["U"].float(), self.u_term)
-            self.outcome = torch.where(just_now, oc, self.outcome)
-            self.frozen = self.frozen | just_now
+        u_now = _terminal_u_nosync(
+            rollout.st,
+            oc,
+            r0=self.r0,
+            is_attacker=(rollout.st.attacker == self.own_side),
+            own_side=self.own_side,
+            cfg=self.cfg,
+        )
+        self.u_term = torch.where(just_now, u_now, self.u_term)
+        self.outcome = torch.where(just_now, oc, self.outcome)
+        self.frozen = self.frozen | just_now
 
     def gather(self, idx_list: Any) -> "CampaignTracker":
         idx = torch.tensor(list(idx_list), dtype=torch.long, device=self.r0.device)

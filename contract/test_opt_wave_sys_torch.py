@@ -335,3 +335,266 @@ def test_detour_ray_padding_and_layout():
         padded = torch.nn.functional.pad(rays.contiguous(), (0, 128 - n))
         actual = detour._ray_block(grid, origin, 17, 23, padded, samples)
         assert_bits(actual[:n], expected)
+
+
+def test_abilities_bits_compilable_exact():
+    # Must not be wrapped by torch.compiler.disable anymore.
+    assert not getattr(abilities.bits, "_torchdynamo_disable", False)
+    assert getattr(abilities.bits, "__name__", "") == "bits"
+    for n in (0, 1, 7, 8, 9, 13, 31, 32, 61, 62):
+        if n == 0:
+            flags = torch.zeros((3, 4, 0), dtype=torch.bool)
+            out = abilities.bits(flags)
+            assert out.dtype == torch.int64 and out.shape == (3, 4) and (out == 0).all()
+            continue
+        cases = [
+            torch.zeros((2, 3, n), dtype=torch.bool),
+            torch.ones((2, 3, n), dtype=torch.bool),
+            torch.rand((4, 5, n)) > 0.5,
+        ]
+        # Single-bit sweep including highest bit positions.
+        eye = torch.eye(n, dtype=torch.bool)
+        cases.append(eye)
+        for flags in cases:
+            expected = (flags.long() << torch.arange(n, device=flags.device)).sum(-1)
+            actual = abilities.bits(flags)
+            assert_bits(actual, expected)
+
+
+def test_terrain_to_map_cached_trig_exact():
+    B, N = 5, 4
+    angles = torch.tensor([0.0, 17.5, 90.0, -133.25, 312.7], dtype=torch.float32)
+    tpx = torch.tensor([0.0, 15.25, -42.5, 101.0, -7.75], dtype=torch.float32)
+    tpz = torch.tensor([0.0, -23.0, 88.125, -5.5, 33.0], dtype=torch.float32)
+    u_uncached = {
+        "tpx": tpx[:, None].expand(B, N).contiguous(),
+        "tpz": tpz[:, None].expand(B, N).contiguous(),
+        "tpr": angles[:, None].expand(B, N).contiguous(),
+    }
+    a = angles * (np.pi / 180.0)
+    u_cached = dict(
+        u_uncached,
+        _tcos=torch.cos(a)[:, None].expand(B, N).contiguous(),
+        _tsin=torch.sin(a)[:, None].expand(B, N).contiguous(),
+    )
+    for shape in ((B, N), (B, N, 12)):
+        x = torch.randn(shape) * 150.0
+        z = torch.randn(shape) * 150.0
+        rx0, rz0 = terrain.to_map(u_uncached, x, z)
+        rx1, rz1 = terrain.to_map(u_cached, x, z)
+        assert_bits(rx1, rx0)
+        assert_bits(rz1, rz0)
+
+
+def _make_wooded_map(with_trees=True):
+    grid = np.zeros((101, 101), np.float32)
+    ys, xs = np.mgrid[0:101, 0:101]
+    grid[:] = 0.02 * (xs - 50.0) + 0.015 * (ys - 50.0)
+    mid = terrain.register(grid, -100.0, -100.0, 2.0)
+    gcodes = np.zeros((101, 101), np.uint8)
+    gcodes[35:65, 35:65] = 1
+    names = ["grass", "forest"]
+    if with_trees:
+        tx = np.linspace(-20.0, 20.0, 25, dtype=np.float32)
+        tz = np.linspace(-15.0, 15.0, 25, dtype=np.float32)
+        gx, gz = np.meshgrid(tx, tz)
+        trunks = {
+            "x": gx.reshape(-1),
+            "z": gz.reshape(-1),
+            "y": np.zeros(gx.size, np.float32),
+            "r": np.full(gx.size, 0.7, np.float32),
+            "h": np.full(gx.size, 12.0, np.float32),
+        }
+    else:
+        trunks = None
+    from sim import ground
+    ground.register_layers(mid, ground=gcodes, names=names, trunks=trunks)
+    return mid
+
+
+def test_ground_fused_trunk_keep_exact():
+    from sim import geometry, ground
+    p = load()
+    mid = _make_wooded_map(with_trees=True)
+    ARCH = "wh_main_emp_inf_crossbowmen"
+    def line(z, b):
+        return dict(units=[dict(key=ARCH, x=x, z=z, b=b, general=i == 0)
+                           for i, x in enumerate((-10., 10.))])
+    st = scenario.build([dict(sides={1: line(-45., 0.), 2: line(45., 180.)})] * 2, p, per_side=2)
+    terrain.set_map(st, mid, place=(torch.tensor([0.0, 5.0]), torch.tensor([0.0, -3.0]), torch.tensor([0.0, 27.0])))
+    pw = geometry.pairwise(st.u, p.sim["formation"]["spacing_m"],
+                           rect=bool(p.sim["contact"].get("rect_gap")),
+                           melee_depth=geometry.melee_depth(p.sim))
+    target = torch.tensor([[2, 3, 0, 1], [3, -1, 1, 0]], dtype=torch.long)
+    lob_none = None
+    lob_mix = torch.tensor([[False, True, False, False], [True, False, True, False]], dtype=torch.bool)
+
+    def ref_trunk_keep(u, pw_, tg, lb, pr, rays=(-0.5, 0.0, 0.5)):
+        sums, has = ground._trunk_rays(u, pw_, tg, lb, pr, rays)
+        keep = sum(torch.exp(-x) for x in sums) / len(rays)
+        q = ground.trunk_lob(u, pw_, tg, lb, pr, rays)
+        if q is not None:
+            up = torch.ones_like(lb) if lb is not None else torch.ones_like(tg, dtype=torch.bool)
+            s_lob, _ = ground._trunk_rays(u, pw_, tg, up, pr, rays)
+            keep_lob = sum(torch.exp(-x) for x in s_lob) / len(rays)
+            keep = q * keep_lob + (1 - q) * keep
+        return torch.where(has[:, None] & (tg >= 0), keep, torch.ones_like(keep))
+
+    for lb in (lob_none, lob_mix):
+        assert_bits(ground.trunk_keep(st.u, pw, target, lb, p), ref_trunk_keep(st.u, pw, target, lb, p))
+    # Also verify fused s0/s1/s2 in trunk_speed matches individual _at calls.
+    nf, nd = (int(v) for v in p.sim["terrain"]["ground"]["points"])
+    px, pz = ground.points(st.u, pw["front"], pw["depth"], nf, nd)
+    s0, s1, s2 = ground._at_many(st.u, ("s0", "s1", "s2"), px, pz)
+    assert_bits(s0, ground._at(st.u, "s0", px, pz))
+    assert_bits(s1, ground._at(st.u, "s1", px, pz))
+    assert_bits(s2, ground._at(st.u, "s2", px, pz))
+
+
+def _attack_orders(B, N, target):
+    ord_ = orders.hold(B, N)
+    ord_.kind = torch.where(target >= 0, torch.full_like(target, orders.ATTACK), torch.full_like(target, orders.HOLD))
+    ord_.target = target
+    ord_.run = target >= 0
+    return ord_
+
+
+def test_waveA_battle_gating_parity(monkeypatch):
+    from sim import artillery, ground, magic, missile
+    p = load()
+    mid_flat = _make_wooded_map(with_trees=False)
+    mid_tree = _make_wooded_map(with_trees=True)
+    ARCH = "wh_main_emp_inf_crossbowmen"
+
+    def line(z, b, key=SPEAR):
+        return dict(units=[dict(key=key, x=x, z=z, b=b, general=i == 0)
+                           for i, x in enumerate((-20., 20.))])
+
+    # 1) Treeless map, pure melee + arcing shooters: artillery, magic, trees, direct all False.
+    fast = scenario.build([dict(sides={1: line(-60., 0., ARCH), 2: line(60., 180., SPEAR)})] * 2, p, per_side=3)
+    terrain.set_map(fast, mid_flat, place=(torch.tensor([0.0, 4.0]), torch.tensor([0.0, -6.0]), torch.tensor([0.0, 31.5])))
+    ref = fast.clone()
+    # Force all new flags True on ref so the full un-gated paths execute.
+    for flag in battle._MECH_FLAGS:
+        setattr(ref, flag, True)
+    order = _attack_orders(fast.B, fast.N, torch.tensor([[3, 4, -1, 0, 1, -1]] * 2, dtype=torch.long))
+    battle.prepare(fast, p)
+    assert not fast.has_artillery and not fast.has_magic and not fast.has_trees and not fast.has_direct
+
+    for _ in range(5):
+        battle.step(ref, order, p)
+
+    def boom(*args, **kwargs):
+        pytest.fail("Gated empty mechanic dispatched")
+
+    monkeypatch.setattr(artillery, "land", boom)
+    monkeypatch.setattr(artillery, "launch", boom)
+    monkeypatch.setattr(artillery, "aim_holed", boom)
+    monkeypatch.setattr(magic, "steer", boom)
+    monkeypatch.setattr(magic, "bombard", boom)
+    monkeypatch.setattr(ground, "trunk_keep", boom)
+    monkeypatch.setattr(ground, "trunk_lob", boom)
+    monkeypatch.setattr(ground, "trunk_speed", boom)
+    monkeypatch.setattr(missile, "_lines", boom)
+
+    for _ in range(5):
+        battle.step(fast, order, p)
+
+    for name in ref.u:
+        assert_bits(fast.u[name], ref.u[name])
+    for name in ("t", "done", "winner", "lord_dead_s"):
+        assert_bits(getattr(fast, name), getattr(ref, name))
+
+    # 2) Wooded map with direct shooters: has_trees=True, has_direct=True; multi-step bit-exact parity.
+    monkeypatch.undo()
+    wood = scenario.build([dict(sides={1: line(-40., 0., GUN), 2: line(40., 180., ARCH)})] * 2, p, per_side=3)
+    terrain.set_map(wood, mid_tree, place=(torch.tensor([0.0, -3.0]), torch.tensor([0.0, 2.0]), torch.tensor([0.0, -18.0])))
+    wood_ref = wood.clone()
+    for flag in battle._MECH_FLAGS:
+        setattr(wood_ref, flag, True)
+    battle.prepare(wood, p)
+    assert wood.has_trees and wood.has_direct and not wood.has_artillery and not wood.has_magic
+    ord_w = _attack_orders(wood.B, wood.N, torch.tensor([[3, 4, -1, 0, 1, -1]] * 2, dtype=torch.long))
+    # Verify ground.shares is deduplicated inside battle.step (1 call before stealth.update).
+    from sim import stealth
+    orig_shares = ground.shares
+    shares_calls = [0]
+    def counted_shares(*args, **kwargs):
+        shares_calls[0] += 1
+        return orig_shares(*args, **kwargs)
+    orig_stealth = stealth.update
+    battle_shares_before_stealth = []
+    def spy_stealth(*args, **kwargs):
+        battle_shares_before_stealth.append(shares_calls[0])
+        return orig_stealth(*args, **kwargs)
+    monkeypatch.setattr(ground, "shares", counted_shares)
+    monkeypatch.setattr(stealth, "update", spy_stealth)
+    for _ in range(6):
+        shares_calls[0] = 0
+        battle.step(wood, ord_w, p)
+        assert battle_shares_before_stealth[-1] == 1
+        battle.step(wood_ref, ord_w, p)
+    for name in wood_ref.u:
+        assert_bits(wood.u[name], wood_ref.u[name])
+
+    # 3) Switching map invalidates has_trees and bumps _meta_version; register_layers refreshes prepared State;
+    #    mutating artillery/magic + invalidate_mechanic_flags refreshes flags and bumps _meta_version.
+    monkeypatch.undo()
+    mv0 = getattr(wood, "_meta_version", 0)
+    terrain.set_map(wood, mid_flat)
+    assert getattr(wood, "_meta_version", 0) == mv0 + 1
+    battle.prepare(wood, p)
+    assert not wood.has_trees
+    mv1 = getattr(wood, "_meta_version", 0)
+    tx = np.linspace(-20.0, 20.0, 10, dtype=np.float32)
+    tz = np.linspace(-15.0, 15.0, 10, dtype=np.float32)
+    gx, gz = np.meshgrid(tx, tz)
+    trunks = {
+        "x": gx.reshape(-1),
+        "z": gz.reshape(-1),
+        "y": np.zeros(gx.size, np.float32),
+        "r": np.full(gx.size, 0.7, np.float32),
+        "h": np.full(gx.size, 12.0, np.float32),
+    }
+    ground.register_layers(mid_flat, trunks=trunks)
+    battle.prepare(wood, p)
+    assert wood.has_trees and getattr(wood, "_meta_version", 0) == mv1 + 1
+    mv2 = getattr(wood, "_meta_version", 0)
+    wood.u["sh_s"][0, 0] = 1.0
+    wood.u["bm0_s"][0, 0] = 0.5
+    wood.invalidate_mechanic_flags()
+    assert getattr(wood, "_meta_version", 0) == mv2 + 1
+    battle.prepare(wood, p)
+    assert wood.has_artillery and wood.has_magic
+    fork = HS.BR._slice_state(wood, [0, 1])
+    assert fork.has_artillery and fork.has_magic and fork.has_trees and fork.has_direct
+
+
+def test_waveA_contact_fx_residual_dot_parity():
+    from sim import direct
+    p = load()
+    rows = direct.contact_rows(p)
+    assert rows, "expected at least one direct contact effect (Poisoned Wind)"
+    slot_j, _ = rows[0]
+
+    def line(z, b):
+        return dict(units=[dict(key=SPEAR, x=0.0, z=z, b=b, general=True)])
+
+    fast = scenario.build([dict(sides={1: line(-80., 0.), 2: line(80., 180.)})] * 2, p, per_side=2)
+    # Poisoned Wind: duration_s=12.0, every_s=4.0; start at full duration and run 5.0 s (10 steps) to cross tick at 4.0 s.
+    fast.u[f"cfx{slot_j}_s"][0, 0] = 12.0
+    fast.u[f"cdd{slot_j}_by"][0, 0] = 2
+    hp0 = float(fast.u["hp"][0, 0])
+    ref = fast.clone()
+    for flag in battle._MECH_FLAGS:
+        setattr(ref, flag, True)
+    battle.prepare(fast, p)
+    assert not fast.has_artillery and fast.has_contact_fx
+    order = orders.hold(fast.B, fast.N)
+    for _ in range(10):
+        battle.step(fast, order, p)
+        battle.step(ref, order, p)
+    assert float(fast.u["cdd_sum"][0, 0]) > 0.0
+    assert hp0 - float(fast.u["hp"][0, 0]) > 0.0
+    for name in ref.u:
+        assert_bits(fast.u[name], ref.u[name])

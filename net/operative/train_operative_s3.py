@@ -59,9 +59,10 @@ def proposals(roll, inputs, ctx, order, k, iteration=0, *, sample_inherit_speed=
     action = dict(atomic=kind, sync=sync, speed=speed)
     act = dict.fromkeys(v2.ONN.HEADS)
     act["keep"] = keep
-    out, _ = roll.op_net(inputs, ctx, act=act, greedy=False, stage3_intent=True, stage3_action=action,
-                         verbs_open=v2.HR.HYBRID_VERBS_OPEN, max_changes=v2.HR.HYBRID_MAX_CHANGES,
-                         g_order=order)
+    with v2.HS.bf16_modules(bool(getattr(roll, "bf16_nets", False)), roll.device, roll.op_net):
+        out, _ = roll.op_net(inputs, ctx, act=act, greedy=False, stage3_intent=True, stage3_action=action,
+                             verbs_open=v2.HR.HYBRID_VERBS_OPEN, max_changes=v2.HR.HYBRID_MAX_CHANGES,
+                             g_order=order)
     if bool(out["task"][::k].any()) or not torch.equal(out["stage3"]["atomic"], kind):
         raise RuntimeError("Branch bank violated KEEP or atomic legality")
     if iteration == 0:
@@ -149,13 +150,14 @@ def capture_adapter_tick(rt, roll, tracker, end):
 
 
 @torch.no_grad()
-def counterfactual_delta(model, record):
+def counterfactual_delta(model, record, *, bf16_nets=False):
     """Change only the encoded effect time and synchronization partner."""
     vec = record["inp"]["intent_vec"].clone()
     vec[..., 8] = torch.where(vec[..., 8] < .5, 1., 0.)
     vec[..., 9] = torch.where(vec[..., 9] >= 0, -1., (vec[..., 7] == 0).float()/8)
     other = dict(record, inp=dict(record["inp"], intent_vec=vec))
-    a, b = (v2.TV4_TR._reference_logits(model, r) for r in (record, other))
+    with v2.HS.bf16_modules(bf16_nets, vec.device, model):
+        a, b = (v2.TV4_TR._reference_logits(model, r) for r in (record, other))
     return max(float((a[k]-b[k]).abs().max()) for k in a if a[k].numel())
 
 
@@ -176,7 +178,7 @@ def winning_records(records, utility, mask):
         yield subset(record)
 
 
-def adapter_objective(model, records, utility, informative=None, min_u_spread=.05):
+def adapter_objective(model, records, utility, informative=None, min_u_spread=.05, *, bf16_nets=False):
     top = utility == utility.amax(1, keepdim=True)
     spread = utility.amax(1)-utility.amin(1)
     eligible = utility.isfinite().all(1) & (spread >= min_u_spread) & (top.sum(1) == 1)
@@ -186,14 +188,15 @@ def adapter_objective(model, records, utility, informative=None, min_u_spread=.0
         return 0., 0.
     winners = top & eligible[:, None]
     losses, kls = [], []
-    for record in records:
-        out = v2.TV4_TR._replay_tactic4(model, record)
-        bi = record["bi"]
-        best = winners.flatten()[bi]
-        valid = out["actor_valid_mask"] & best[:, None]
-        if bool(valid.any()):
-            losses.append(-out["lp_group"][valid].mean())
-            kls.append(v2.TV4_TR._compute_tactic4_kl(out, record["old_logits"], valid))
+    with v2.HS.bf16_modules(bf16_nets, utility.device, model):
+        for record in records:
+            out = v2.TV4_TR._replay_tactic4(model, record)
+            bi = record["bi"]
+            best = winners.flatten()[bi]
+            valid = out["actor_valid_mask"] & best[:, None]
+            if bool(valid.any()):
+                losses.append(-out["lp_group"][valid].mean())
+                kls.append(v2.TV4_TR._compute_tactic4_kl(out, record["old_logits"], valid))
     if not losses:
         return 0., 0.
     return torch.stack(losses).mean(), torch.stack(kls).mean()
@@ -261,11 +264,13 @@ def collect(rt, sec, iteration=0):
                 behavior_lp=out["lp"].detach(), records=list(winning_records(records, u, mask)))
 
 
-def replay(model, bank):
-    out, _ = model(bank["inputs"], bank["ctx"], act=bank["act"], stage3_action=bank["stage3"],
-                   greedy=True, stage3_intent=True, strict_given=True, collect_kl=True,
-                   verbs_open=v2.HR.HYBRID_VERBS_OPEN, max_changes=v2.HR.HYBRID_MAX_CHANGES,
-                   g_order=bank["order"])
+def replay(model, bank, *, bf16_nets=False):
+    dev = next(model.parameters()).device
+    with v2.HS.bf16_modules(bf16_nets, dev, model):
+        out, _ = model(bank["inputs"], bank["ctx"], act=bank["act"], stage3_action=bank["stage3"],
+                       greedy=True, stage3_intent=True, strict_given=True, collect_kl=True,
+                       verbs_open=v2.HR.HYBRID_VERBS_OPEN, max_changes=v2.HR.HYBRID_MAX_CHANGES,
+                       g_order=bank["order"])
     if bool(out["masked_given"].any()) or not bool(torch.isfinite(out["lp"]).all()):
         raise RuntimeError("Illegal or nonfinite Stage 3 replay")
     return out
@@ -419,25 +424,27 @@ def replay_epochs(rt, opt, ref, banks):
     args = rt.args
     kl_mode = getattr(args, "kl_mode", "max")
     atomic_ce_weight = float(getattr(args, "atomic_ce_weight", 0.0))
+    bf16 = bool(getattr(args, "bf16_nets", False))
     with torch.no_grad():
         for i in reversed(range(len(banks))):
             bank = banks[i]
             if "legacy" not in bank:
-                bank["legacy"] = replay(ref, bank)["kl_steps"]
-            bank["start"] = replay(rt.op, bank)["kl_steps"]
+                bank["legacy"] = replay(ref, bank, bf16_nets=bf16)["kl_steps"]
+            bank["start"] = replay(rt.op, bank, bf16_nets=bf16)["kl_steps"]
             if "collect_o2" in bank:
                 drift = head_kl(bank["start"], bank["collect_o2"], bank["collect_o2"], bank["mask"], kl_mode=kl_mode)
                 if bank["records"]:
                     for record, logits in zip(bank["records"], bank["collect_t4"], strict=True):
                         record["old_logits"] = logits
                     _, div = adapter_objective(rt.tac, bank["records"], bank["utility"],
-                                               bank["mask"], args.min_u_spread)
+                                               bank["mask"], args.min_u_spread, bf16_nets=bf16)
                     drift[1] += div
                 if drift[0] > 2 * args.kl_cap or drift[1] > 2 * args.s3_kl_cap:
                     del banks[i]
                     continue
-            for record in bank["records"]:
-                record["old_logits"] = v2.TV4_TR._reference_logits(rt.tac, record)
+            with v2.HS.bf16_modules(bf16, getattr(args, "device", None) or next(rt.op.parameters()).device, rt.tac):
+                for record in bank["records"]:
+                    record["old_logits"] = v2.TV4_TR._reference_logits(rt.tac, record)
             if "collect_o2" not in bank:
                 bank["collect_o2"] = bank["start"]
                 bank["collect_t4"] = tuple(r["old_logits"] for r in bank["records"])
@@ -448,7 +455,7 @@ def replay_epochs(rt, opt, ref, banks):
         anchor_kl_coef = float(getattr(args, "anchor_kl_coef", 0.05))
         policies, auxiliary, anchors, budgets = [], [], [], []
         for bank in banks:
-            out = replay(rt.op, bank)
+            out = replay(rt.op, bank, bf16_nets=bf16)
             mask = bank["mask"]
             policies.append(bank_policy(out, bank, atomic_ce_weight=atomic_ce_weight))
             # Hard trust-region KL gate is strictly per-iteration (vs bank["start"]), never deadlocking on iter-0.
@@ -458,7 +465,7 @@ def replay_epochs(rt, opt, ref, banks):
             y, pred = bank["trend"][mask], out["trend"][::args.K][mask]
             aux = F.mse_loss(pred[:, :4], y[:, :4])+F.binary_cross_entropy_with_logits(pred[:, 4:], y[:, 4:])
             if bank["records"]:
-                loss, div = adapter_objective(rt.tac, bank["records"], bank["utility"], mask, args.min_u_spread)
+                loss, div = adapter_objective(rt.tac, bank["records"], bank["utility"], mask, args.min_u_spread, bf16_nets=bf16)
                 aux = aux + loss
                 kl = torch.stack((kl[0], kl[1]+div))
             auxiliary.append(aux)
@@ -524,7 +531,7 @@ def main(argv=None):
             return 0
         banks.append(bank)
         accepted = replay_epochs(rt, opt, ref, banks)
-        delta = max((counterfactual_delta(rt.tac, r) for r in bank["records"]), default=None)
+        delta = max((counterfactual_delta(rt.tac, r, bf16_nets=bool(args.bf16_nets)) for r in bank["records"]), default=None)
         print(f"banks={len(banks)} adapter_records={len(bank['records'])} "
               f"adapter_w2_max={w2_max()} counterfactual_logit_delta={delta}", flush=True)
         return accepted

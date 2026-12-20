@@ -166,14 +166,10 @@ def find_orphans(raw, parcel, own_side=None):
             row_s = torch.where(parcel.mine, side[parcel.bi], torch.zeros_like(side[parcel.bi])).amax(1)
             own_s.scatter_reduce_(0, parcel.bi, row_s, reduce="amax", include_self=True)
 
+    is_orphan = alive & (own_s[:, None] > 0) & (side == own_s[:, None]) & (cnt == 0)
     orphans = {}
-    for b in range(B):
-        sb = int(own_s[b].item())
-        if sb <= 0:
-            continue
-        miss = (alive[b] & (side[b] == sb) & (cnt[b] == 0)).nonzero()[:, 0].tolist()
-        if miss:
-            orphans[b] = miss
+    for b, s_idx in is_orphan.nonzero(as_tuple=False).tolist():
+        orphans.setdefault(b, []).append(s_idx)
     return orphans
 
 
@@ -203,24 +199,28 @@ def audit(
         S = raw[parcel.bi]
         alive = S[..., TR.I["alive"]] > 0
         dead_m = parcel.mine & ~alive
-        for r in dead_m.any(1).nonzero()[:, 0].tolist():
-            dead_in_mine[int(r)] = dead_m[r].nonzero()[:, 0].tolist()
+        for r, s_idx in dead_m.nonzero(as_tuple=False).tolist():
+            dead_in_mine.setdefault(r, []).append(s_idx)
 
     orphans = find_orphans(raw, parcel, own_side=own_side)
 
     widen_errors = []
     if pre_widen_parcel is not None and R > 0 and pre_widen_parcel.bi.shape[0] > 0:
         pre_errs = check(raw, pre_widen_parcel, field=field, groups_of_battle=False, near_rule=near_rule)
-        pre_map = {}
-        for rp in range(int(pre_widen_parcel.bi.shape[0])):
-            key = (int(pre_widen_parcel.bi[rp].item()), int(pre_widen_parcel.group[rp].item()))
-            pre_map[key] = (pre_widen_parcel.target[rp], set(pre_errs[rp]))
-        for r in range(R):
-            key = (int(parcel.bi[r].item()), int(parcel.group[r].item()))
+        pre_bi_g = torch.stack((pre_widen_parcel.bi, pre_widen_parcel.group), dim=1).tolist()
+        pre_tgt_cpu = pre_widen_parcel.target.cpu()
+        pre_map = {
+            (pbi, pg): (pre_tgt_cpu[rp], set(pre_errs[rp]))
+            for rp, (pbi, pg) in enumerate(pre_bi_g)
+        }
+        cur_bi_g = torch.stack((parcel.bi, parcel.group), dim=1).tolist()
+        cur_tgt_cpu = parcel.target.cpu()
+        for r, (cbi, cg) in enumerate(cur_bi_g):
+            key = (cbi, cg)
             if key not in pre_map:
                 continue
             pre_tgt, pre_e = pre_map[key]
-            if not torch.equal(parcel.target[r], pre_tgt):
+            if not torch.equal(cur_tgt_cpu[r], pre_tgt):
                 new_e = [msg for msg in errs[r] if msg not in pre_e]
                 if new_e:
                     widen_errors.append({

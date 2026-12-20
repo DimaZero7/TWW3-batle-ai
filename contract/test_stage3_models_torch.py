@@ -916,3 +916,329 @@ def test_stage3_realized_reform_to_physical_timeout():
     assert roll.st.done.all() and tracker.frozen.all() and not roll.stalled.any()
     assert tracker.outcome.item() == int(train.v2.RV.CR.OutcomeKind.TIMEOUT_ATT)
     assert torch.isfinite(scores).all()
+
+
+@torch.no_grad()
+def test_campaign_tracker_nosync_matches_reference():
+    from net.common import campaign_reward as CR, remaining_value as RV
+
+    # Build a synthetic batch of 6 battles covering every terminal outcome + ongoing.
+    B, N = 6, 4
+    def _mk_state():
+        return SimpleNamespace(
+            B=B,
+            device=torch.device("cpu"),
+            attacker=torch.tensor([1, 2, 1, 2, 1, 1], dtype=torch.long),
+            done=torch.tensor([False, False, False, False, True, False], dtype=torch.bool),
+            u={
+                "men": torch.tensor([
+                    [100., 80., 0., 0.],     # b0: rout win (all enemy gone/dead)
+                    [0., 0., 100., 60.],     # b1: rout loss
+                    [50., 50., 50., 50.],    # b2: stall att
+                    [50., 50., 50., 50.],    # b3: stall def
+                    [60., 40., 70., 30.],    # b4: timeout att
+                    [40., 40., 40., 40.],    # b5: ongoing
+                ]),
+                "men0": torch.full((B, N), 100.),
+                "hp": torch.tensor([
+                    [1.0, 0.8, 0.0, 0.0],
+                    [0.0, 0.0, 1.0, 0.6],
+                    [0.5, 0.5, 0.5, 0.5],
+                    [0.5, 0.5, 0.5, 0.5],
+                    [0.6, 0.4, 0.7, 0.3],
+                    [0.4, 0.4, 0.4, 0.4],
+                ]),
+                "cost": torch.full((B, N), 500.),
+                "side": torch.tensor([[1, 1, 2, 2]] * B, dtype=torch.long),
+                "gone": torch.zeros((B, N), dtype=torch.bool),
+                "r": torch.zeros((B, N), dtype=torch.bool),
+            },
+        )
+
+    st = _mk_state()
+    st_root = _mk_state()
+    st_root.u["men"].fill_(100.)
+    st_root.u["hp"].fill_(1.0)
+    st_root.done.fill_(False)
+    roll = SimpleNamespace(
+        st=st,
+        st_root=st_root,
+        B=B,
+        device=torch.device("cpu"),
+        term_paid=torch.tensor([False, False, False, False, False, False]),
+        term_win=torch.zeros(B, dtype=torch.bool),
+        term_loss=torch.zeros(B, dtype=torch.bool),
+        term_stall=torch.zeros(B, dtype=torch.bool),
+        stalled=torch.tensor([False, False, True, True, False, False]),
+    )
+    trk = RV.CampaignTracker(roll, own_side=1)
+    # Ongoing step (none finished yet) keeps everything unfrozen and zero.
+    oc_all = RV.rollout_outcome_kind(roll, timeout_on_horizon=False, own_side=1)
+    expected = CR.state_terminal_utility(
+        st, oc_all, r0=trk.r0, is_attacker=(st.attacker == 1), allow_non_terminal=True, own_side=1,
+    )["U"].float()
+    trk.update(roll, timeout_on_horizon=False)
+    assert trk.frozen.tolist() == [True, True, True, True, True, False]
+    assert torch.equal(trk.u_term, expected)
+    assert torch.equal(trk.outcome, oc_all)
+
+    # Mutate HP on already-frozen battles; second update must NOT overwrite frozen utilities.
+    saved_u = trk.u_term.clone()
+    st.u["hp"][:5] = 0.0
+    trk.update(roll, timeout_on_horizon=True)
+    assert trk.frozen.all()
+    assert torch.equal(trk.u_term[:5], saved_u[:5])
+    assert trk.outcome[5].item() == int(CR.OutcomeKind.TIMEOUT_ATT)
+
+
+@torch.no_grad()
+def test_bucketed_fixed_stepper_and_compact_live_parity():
+    from net.common import parallel_rollout as PR
+    from net.strategist import train_generic_strat as train
+
+    assert PR.default_buckets(48) == (12, 24, 48)
+    raw_step = battle.stepper("cpu", compile=False)
+    seen_b = []
+
+    def spy_step(st, orders, params):
+        seen_b.append(int(st.B))
+        return raw_step(st, orders, params)
+
+    b_step = PR.fixed_stepper(spy_step, 48, buckets=[12, 16, 24, 48])
+    assert b_step.buckets == (12, 16, 24, 48)
+    assert b_step.select_bucket(16) == 16
+    assert b_step.select_bucket(15) == 16
+    assert b_step.select_bucket(24) == 24
+    assert b_step.select_bucket(25) == 48
+    assert b_step.select_bucket(1) == 12
+    assert not train._should_compact(48, 25, b_step)
+    assert train._should_compact(48, 24, b_step)
+    assert not train._should_compact(24, 13, b_step)
+    assert train._should_compact(24, 12, b_step)
+    assert not train._should_compact(12, 6, b_step)
+
+    # Verify bucketed stepper pads and bucketed compact_live matches uncompacted rollout bit-exactly.
+    n_battles = 4
+    armies = [parity.skirmish(gap=440., generals=True) for _ in range(n_battles)]
+    plans, maps = [], []
+    with torch.random.fork_rng(devices=[]):
+        torch.manual_seed(321)
+        strat = GN.GenericStrategistNet().eval()
+        for idx in range(n_battles):
+            own = [DeployUnit(i, u["key"], (u["x"], u["z"]), u.get("width"))
+                   for i, u in enumerate(armies[idx]["sides"][1]["units"])]
+            nav = NavMap()
+            plan, _ = strat.deploy(own, [], ZONE, nav, GN.mission("destroy", 1, nav), params=parity.P)
+            plans.append(plan)
+            maps.append({u.uid: u.uid for u in own})
+    op = net_v2.OperativeNet2().eval()
+    tac = TacticNet4().eval()
+    bb = RelEntityBackboneV2().eval()
+
+    def _mk_roll():
+        st = scenario.build(armies, parity.P)
+        spec = dict(
+            st=st,
+            card=cards(st, "cpu").float(),
+            destroy=torch.ones(n_battles, dtype=torch.bool),
+            enemy_scripts=["nearest"] * n_battles,
+            nav_list=[NavMap() for _ in range(n_battles)],
+            plans=[p.groups for p in plans],
+            uid_to_slot=maps,
+        )
+        from net.common import hybrid_snapshot as HS
+        return HS.HybridRollout(spec, op, tac, parity.P, "cpu", stage3_intent=True,
+                                rel_backbone=bb, rel_mix=1., check_parcels=True)
+
+    r_ref = _mk_roll()
+    r_bkt = _mk_roll()
+    t_ref = train.campaign_tracker(r_ref)
+    t_bkt = train.campaign_tracker(r_bkt)
+
+    # First advance 2s so forced termination lands on a non-5s tick (t=2).
+    for _ in range(2):
+        r_ref.step_second(raw_step)
+        t_ref.update(r_ref)
+        r_bkt.step_second(raw_step)
+        t_bkt.update(r_bkt)
+    r_ref.st.u["gone"][0] |= r_ref.en_mask[0]
+    r_ref.st.u["gone"][1] |= r_ref.own_mask[1]
+    r_bkt.st.u["gone"][0] |= r_bkt.en_mask[0]
+    r_bkt.st.u["gone"][1] |= r_bkt.own_mask[1]
+
+    small_step = PR.fixed_stepper(spy_step, 4, buckets=[2, 4])
+    rt_bkt = train.Runtime.__new__(train.Runtime)
+    rt_bkt.args = SimpleNamespace(no_compile=False)
+    rt_bkt.step = small_step
+
+    # Reference runs uncompacted via raw step_second loop
+    while r_ref.sec < 20:
+        r_ref.step_second(raw_step)
+        t_ref.update(r_ref, timeout_on_horizon=r_ref.sec == 20)
+    u_bkt = rt_bkt.advance(r_bkt, t_bkt, 20)
+    assert torch.equal(u_bkt, t_ref.u_term)
+    assert torch.equal(t_bkt.outcome, t_ref.outcome)
+    assert torch.equal(t_bkt.frozen, t_ref.frozen)
+    assert 2 in seen_b and 4 in seen_b
+    # Validate() with n_val=32 across 2 maps gets 2 chunks of 16 -> bucket 16 (not 48)
+    assert b_step.select_bucket(16) == 16
+
+
+@torch.no_grad()
+def test_vectorized_parcel_find_orphans_and_audit():
+    from net.tactic import parcel as PC, raw as TR
+
+    B, N = 3, 6
+    raw = torch.zeros((B, N, len(TR.RAW)), dtype=torch.float32)
+    raw[..., TR.I["alive"]] = 1.0
+    raw[..., TR.I["side"]] = torch.tensor([
+        [1, 1, 1, 2, 2, 0],
+        [1, 1, 0, 2, 2, 0],
+        [2, 2, 2, 1, 1, 0],
+    ], dtype=torch.float32)
+    raw[0, 1, TR.I["alive"]] = 0.0  # dead slot in battle 0
+    raw[..., TR.I["x"]] = torch.arange(N, dtype=torch.float32)[None] * 10.0
+    raw[..., TR.I["front"]] = 10.0
+    raw[..., TR.I["depth"]] = 10.0
+    raw[..., TR.I["vis"]] = 1.0
+
+    # Battle 0: mine=[0,1] (slot 1 dead -> dead_in_mine; slot 2 alive side 1 -> orphan)
+    # Battle 1: mine=[0,1] (complete, no orphans)
+    # Battle 2: own_side=0 (no parcel row & inferred own_side=0 -> skipped when own_side=None)
+    p = PC.Parcel(
+        bi=torch.tensor([0, 1], dtype=torch.long),
+        mine=torch.tensor([
+            [True, True, False, False, False, False],
+            [True, True, False, False, False, False],
+        ]),
+        target=torch.tensor([
+            [False, False, False, True, False, False],
+            [False, False, False, True, False, False],
+        ]),
+        cx=torch.tensor([10.0, 10.0]),
+        cz=torch.tensor([0.0, 0.0]),
+        sin=torch.tensor([0.0, 0.0]),
+        cos=torch.tensor([1.0, 1.0]),
+        line=torch.tensor([True, True]),
+        group=torch.tensor([0, 0], dtype=torch.long),
+    )
+    assert PC.find_orphans(raw, p, own_side=None) == {0: [2]}
+    assert PC.find_orphans(raw, p, own_side=1) == {0: [2], 2: [3, 4]}
+    assert PC.find_orphans(raw, p, own_side=torch.tensor([1, 1, 0])) == {0: [2]}
+
+    # Pre-widen parcel had compact single target; widened parcel adds far disconnected enemy (slot 4 at x=1000).
+    raw[1, 4, TR.I["x"]] = 1000.0
+    p_wide = PC.Parcel(
+        bi=p.bi.clone(),
+        mine=p.mine.clone(),
+        target=torch.tensor([
+            [False, False, False, True, False, False],
+            [False, False, False, True, True, False],
+        ]),
+        cx=p.cx.clone(), cz=p.cz.clone(), sin=p.sin.clone(), cos=p.cos.clone(),
+        line=p.line.clone(), group=p.group.clone(),
+    )
+    rep = PC.audit(raw, p_wide, near_rule=False, pre_widen_parcel=p)
+    assert not rep["ok"]
+    assert rep["orphans"] == {0: [2]}
+    assert rep["dead_in_mine"] == {0: [1]}
+    assert rep["n_widen_errors"] == 1
+    assert rep["widen_errors"][0]["row"] == 1 and rep["widen_errors"][0]["bi"] == 1
+
+
+@torch.no_grad()
+def test_fixed_stepper_refreshes_padded_after_meta_changes(monkeypatch):
+    from net.common import parallel_rollout as PR
+    from sim import ground, orders as O
+
+    monkeypatch.setattr(terrain, "_MAPS", [])
+    monkeypatch.setattr(terrain, "_DEV", {})
+    monkeypatch.setattr(terrain, "FRAMES", {})
+    monkeypatch.setattr(ground, "_LAYERS", {})
+    monkeypatch.setattr(ground, "_DEV", {})
+    monkeypatch.setattr(ground, "_LAYERS_VERSION", 0)
+    # Build a height grid with a noticeable slope so terrain height/rotation changes physics.
+    h_grid = np.linspace(0.0, 20.0, 65, dtype=np.float32)[:, None] * np.ones((1, 65), dtype=np.float32)
+    mid = terrain.register(h_grid, -512.0, -512.0, 16.0)
+
+    armies = [parity.skirmish(gap=120., generals=True), parity.skirmish(gap=120., generals=True)]
+    st_ref = scenario.build(armies, parity.P)
+    st_pad = scenario.build(armies, parity.P)
+    battle.prepare(st_ref, parity.P)
+    battle.prepare(st_pad, parity.P)
+
+    raw_step = battle.stepper("cpu", compile=False)
+    seen_padded = []
+
+    def spy_step(st, orders, params):
+        seen_padded.append(st)
+        return raw_step(st, orders, params)
+
+    padded_step = PR.fixed_stepper(spy_step, 4)
+    ords = O.hold(2, st_ref.N, device="cpu")
+
+    # Step 0 primes cached padded state on fixed_stepper.
+    raw_step(st_ref, ords, parity.P)
+    padded_step(st_pad, ords, parity.P)
+    p0 = seen_padded[-1]
+
+    # Step 1 (no meta changes) must reuse cached padded state without rebuilding.
+    raw_step(st_ref, ords, parity.P)
+    padded_step(st_pad, ords, parity.P)
+    assert seen_padded[-1] is p0
+
+    # 1) Mutate terrain/place via set_map() mid-rollout (updates terr, tpx/tpz/tpr, _tcos/_tsin, pops has_trees).
+    place = (torch.tensor([10.0, -25.0]), torch.tensor([15.0, 30.0]), torch.tensor([35.0, 120.0]))
+    terrain.set_map(st_ref, mid, place=place)
+    terrain.set_map(st_pad, mid, place=place)
+    raw_step(st_ref, ords, parity.P)
+    padded_step(st_pad, ords, parity.P)
+    p1 = seen_padded[-1]
+    assert p1 is not p0, "fixed_stepper did not rebuild padded after set_map()"
+    for k in ("terr", "tpx", "tpz", "tpr", "_tcos", "_tsin"):
+        assert k in st_pad.u and k in st_ref.u
+        assert torch.equal(st_pad.u[k], st_ref.u[k]), f"mismatch on {k} after set_map"
+
+    # 1b) Register tree layers AFTER priming padded_step; padded must refresh has_trees=True and match raw_step.
+    trunks = {
+        "x": np.array([0.0], np.float32),
+        "z": np.array([0.0], np.float32),
+        "r": np.array([1.0], np.float32),
+        "y": np.array([10.0], np.float32),
+        "h": np.array([12.0], np.float32),
+    }
+    ground.register_layers(mid, trunks=trunks)
+    raw_step(st_ref, ords, parity.P)
+    padded_step(st_pad, ords, parity.P)
+    p_trees = seen_padded[-1]
+    assert p_trees is not p1, "fixed_stepper did not rebuild padded after ground.register_layers()"
+    assert bool(st_ref.has_trees) and bool(st_pad.has_trees)
+    assert getattr(st_pad, "_trees_ver", None) == ground._LAYERS_VERSION
+    for k in st_ref.u:
+        assert torch.equal(st_pad.u[k], st_ref.u[k]), f"mismatch on {k} after register_layers"
+
+    # 2) Edit ability/meta state and call invalidate_mechanic_flags(); verify padded refreshes & matches unpadded.
+    for st in (st_ref, st_pad):
+        st.u["vx_fx"][0, 0] = -1
+        st.has_abilities = torch.tensor(False)
+        st.invalidate_mechanic_flags()
+    raw_step(st_ref, ords, parity.P)
+    padded_step(st_pad, ords, parity.P)
+    p2 = seen_padded[-1]
+    assert p2 is not p_trees, "fixed_stepper did not rebuild padded after invalidate_mechanic_flags()"
+    for flag in ("has_abilities", "has_active_vortices", "has_trees"):
+        a, b = getattr(st_pad, flag, None), getattr(st_ref, flag, None)
+        if torch.is_tensor(a) and torch.is_tensor(b):
+            assert torch.equal(a, b), f"mismatch on flag {flag}"
+        else:
+            assert a == b, f"mismatch on flag {flag}"
+    for k in st_ref.u:
+        assert torch.equal(st_pad.u[k], st_ref.u[k]), f"mismatch on {k} after invalidate_mechanic_flags"
+    for attr in ("t", "attacker", "done", "winner", "lord_dead_s"):
+        assert torch.equal(getattr(st_pad, attr), getattr(st_ref, attr))
+
+    # 3) Explicit _meta_version bump alone must also force a rebuild.
+    st_pad._meta_version = int(getattr(st_pad, "_meta_version", 0)) + 1
+    raw_step(st_ref, ords, parity.P)
+    padded_step(st_pad, ords, parity.P)
+    assert seen_padded[-1] is not p2, "fixed_stepper did not rebuild padded after _meta_version bump"
