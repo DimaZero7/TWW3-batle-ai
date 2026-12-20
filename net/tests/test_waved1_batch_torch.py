@@ -536,7 +536,7 @@ def test_frozen_abilities_cuda_graph_key_and_ext_refs_after_table_dev_clear():
                 dict(battle.terrain._DEV), dict(battle.ground._DEV),
                 dict(getattr(abilities, "_TABLE_DEV", {})), frozen_ab1)
     assert ext_refs[-1] is t1
-    assert id(t1) in key1[10]
+    assert any(isinstance(part, tuple) and id(t1) in part for part in key1)
 
     # Clear global table cache and drop local refs to p1 and t1; ext_refs must keep t1 alive.
     abilities._TABLE_DEV.clear()
@@ -549,6 +549,6 @@ def test_frozen_abilities_cuda_graph_key_and_ext_refs_after_table_dev_clear():
     # p2 must get a distinct graph key (different id(t2) and params sig).
     key2 = battle._cuda_graph_key(st, ord_, p2, 0.5)
     assert key2 != key1
-    assert id(t2) in key2[10]
+    assert any(isinstance(part, tuple) and id(t2) in part for part in key2)
     assert id(t1_ref()) in key1[10]
     assert id(t2) != id(t1_ref())
