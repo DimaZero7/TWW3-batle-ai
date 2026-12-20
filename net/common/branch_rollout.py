@@ -860,20 +860,27 @@ def _resolve_enemy_script(name: str) -> Callable[[S.State], O.Orders]:
 
 
 class _LazySliceDict:
-    """Read-only lazy view over `st.u`: slices `src[key][idx]` only on first access and caches per call.
+    """Read-only lazy view over `st.u`: uses zero-copy slice view when contiguous or `index_select` otherwise.
     Writes via `__setitem__` go strictly to the local cache and never mutate the underlying `st.u`."""
-    __slots__ = ("_src", "_idx", "_cache")
+    __slots__ = ("_src", "_idx", "_sl", "_cache")
 
-    def __init__(self, src: Dict[str, Any], idx: torch.Tensor):
+    def __init__(self, src: Dict[str, Any], idx: torch.Tensor, sl: Optional[slice] = None):
         self._src = src
         self._idx = idx
+        self._sl = sl
         self._cache: Dict[str, Any] = {}
 
     def __getitem__(self, key: str) -> Any:
         cache = self._cache
         if key in cache:
             return cache[key]
-        v = self._src[key][self._idx]
+        val = self._src[key]
+        if self._sl is not None:
+            v = val[self._sl]
+        elif torch.is_tensor(val):
+            v = val.index_select(0, self._idx)
+        else:
+            v = val[self._idx]
         cache[key] = v
         return v
 
@@ -888,7 +895,13 @@ class _LazySliceDict:
         if key in cache:
             return cache[key]
         if key in self._src:
-            v = self._src[key][self._idx]
+            val = self._src[key]
+            if self._sl is not None:
+                v = val[self._sl]
+            elif torch.is_tensor(val):
+                v = val.index_select(0, self._idx)
+            else:
+                v = val[self._idx]
             cache[key] = v
             return v
         return default
@@ -931,17 +944,37 @@ def _supports_sides(fn: Callable[..., Any]) -> bool:
         return False
 
 
-def _slice_state_readonly(st: S.State, idx: torch.Tensor, idx_list: Sequence[int]) -> S.State:
+def _slice_state_readonly(
+    st: S.State,
+    idx: torch.Tensor,
+    idx_list: Sequence[int],
+    *,
+    sl: Optional[slice] = None,
+) -> S.State:
     """Lightweight read-only slice of `st` for pure-functional enemy scripts (lazy `u` view, no `.clone()`, no `deepcopy(cfg)`)."""
+    if sl is not None:
+        t = st.t[sl]
+        attacker = st.attacker[sl]
+        done = st.done[sl]
+        winner = st.winner[sl]
+        lord_dead_s = st.lord_dead_s[sl]
+        keys = st.keys[sl]
+    else:
+        t = st.t.index_select(0, idx)
+        attacker = st.attacker.index_select(0, idx)
+        done = st.done.index_select(0, idx)
+        winner = st.winner.index_select(0, idx)
+        lord_dead_s = st.lord_dead_s.index_select(0, idx)
+        keys = [st.keys[i] for i in idx_list]
     return S.State(
-        u=_LazySliceDict(st.u, idx),
-        t=st.t[idx],
-        attacker=st.attacker[idx],
-        done=st.done[idx],
-        winner=st.winner[idx],
-        lord_dead_s=st.lord_dead_s[idx],
+        u=_LazySliceDict(st.u, idx, sl),
+        t=t,
+        attacker=attacker,
+        done=done,
+        winner=winner,
+        lord_dead_s=lord_dead_s,
         bounds=st.bounds,
-        keys=[st.keys[i] for i in idx_list],
+        keys=keys,
         cfg=st.cfg,
     )
 
@@ -963,30 +996,39 @@ def make_enemy_fn(names: Sequence[str], *, sides: Tuple[int, ...] = (2,)) -> Cal
     groups = []
     for nm in unique:
         idx_l = [i for i, x in enumerate(names_t) if x == nm]
+        sl = slice(idx_l[0], idx_l[-1] + 1) if idx_l == list(range(idx_l[0], idx_l[-1] + 1)) else None
         fn = _resolve_enemy_script(nm)
-        groups.append((nm, fn, _supports_sides(fn), idx_l))
-    idx_cache: Dict[Tuple[str, Any], torch.Tensor] = {}
+        groups.append((nm, fn, _supports_sides(fn), idx_l, sl))
+    field_names = tuple(O.FIELDS)
+    dev_cache: Dict[Any, Tuple[Tuple[Any, ...], ...]] = {}
 
     def mixed(st: S.State) -> O.Orders:
         if int(st.B) != len(names_t):
             raise ValueError(f"make_enemy_fn batch size mismatch: st.B={st.B} != len(names)={len(names_t)}")
 
-        out = O.hold(st.B, st.N, st.device)
         dev = st.device
-        for nm, fn, has_sides, idx_l in groups:
-            ck = (nm, dev)
-            idx_t = idx_cache.get(ck)
-            if idx_t is None:
-                idx_t = torch.tensor(idx_l, dtype=torch.long, device=dev)
-                idx_cache[ck] = idx_t
-            sub_st = _slice_state_readonly(st, idx_t, idx_l)
+        compiled_groups = dev_cache.get(dev)
+        if compiled_groups is None:
+            compiled_groups = tuple(
+                (fn, has_sides, idx_l, sl, torch.tensor(idx_l, dtype=torch.long, device=dev))
+                for _nm, fn, has_sides, idx_l, sl in groups
+            )
+            dev_cache[dev] = compiled_groups
+
+        out = O.hold(st.B, st.N, dev)
+        for fn, has_sides, idx_l, sl, idx_t in compiled_groups:
+            sub_st = _slice_state_readonly(st, idx_t, idx_l, sl=sl)
             sub_o = fn(sub_st, sides=sides) if has_sides else fn(sub_st)
-            for fld in O.FIELDS:
-                getattr(out, fld)[idx_t] = getattr(sub_o, fld)
-            if getattr(sub_o, "hold_fire", None) is not None:
-                if out.hold_fire is None:
-                    out.hold_fire = torch.zeros((st.B, st.N), dtype=torch.bool, device=dev)
-                out.hold_fire[idx_t] = sub_o.hold_fire
+            if sl is not None:
+                for fld in field_names:
+                    src = getattr(sub_o, fld)
+                    if src is not None:
+                        getattr(out, fld)[sl].copy_(src)
+            else:
+                for fld in field_names:
+                    src = getattr(sub_o, fld)
+                    if src is not None:
+                        getattr(out, fld).index_copy_(0, idx_t, src)
         return out
 
     return mixed

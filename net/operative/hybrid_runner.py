@@ -1326,6 +1326,181 @@ class HybridTacticEngine:
         )
 
 
+_SNAP_RING_CACHE: Dict[Tuple[str, float, float], Tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]] = {}
+_SNAP_RING_24 = tuple((math.sin(2.0 * math.pi * i / 24.0), math.cos(2.0 * math.pi * i / 24.0)) for i in range(24))
+
+
+def _get_snap_ring(dev: torch.device, max_r: float, step_m: float):
+    st = max(float(step_m), 2.0)
+    n_rings = int(math.floor((float(max_r) + 1e-6) / st))
+    if n_rings <= 0 or n_rings > 128 or float(max_r) > 500.0:
+        return None
+    key = (str(dev), float(n_rings), st)
+    cached = _SNAP_RING_CACHE.get(key)
+    if cached is not None:
+        return cached
+    dxs, dzs, r_ids, a_ids = [], [], [], []
+    for ri in range(n_rings):
+        rad = (ri + 1) * st
+        for ai, (s, c) in enumerate(_SNAP_RING_24):
+            dxs.append(rad * s)
+            dzs.append(rad * c)
+            r_ids.append(ri)
+            a_ids.append(ai)
+    cached = (
+        torch.tensor(dxs, dtype=torch.float64, device=dev),
+        torch.tensor(dzs, dtype=torch.float64, device=dev),
+        torch.tensor(r_ids, dtype=torch.int64, device=dev),
+        torch.tensor(a_ids, dtype=torch.int64, device=dev),
+    )
+    _SNAP_RING_CACHE[key] = cached
+    return cached
+
+
+def _round3_exact_int64(d: torch.Tensor) -> torch.Tensor:
+    """Exact Python `round(float(d), 3) * 1000` for non-negative FP64 `d` via Veltkamp TwoProd by 2000."""
+    q = torch.floor(d * 1000.0)
+    odd = 2.0 * q + 1.0
+    p_hi = d * 2000.0
+    c = 134217729.0 * d
+    d_hi = c - (c - d)
+    d_lo = d - d_hi
+    p_lo = (d_hi * 2000.0 - p_hi) + d_lo * 2000.0
+    res = (p_hi - odd) + p_lo
+    q_i = q.to(torch.int64)
+    up = (res > 0.0) | ((res == 0.0) & ((q_i & 1) == 1))
+    return q_i + up.to(torch.int64)
+
+
+def _snap_passable_gpu(
+    nv: Any,
+    xs: torch.Tensor,
+    zs: torch.Tensor,
+    ux: torch.Tensor,
+    uz: torch.Tensor,
+    ar_x: torch.Tensor,
+    ar_z: torch.Tensor,
+    ar_b: torch.Tensor,
+    ar_front: torch.Tensor,
+    ar_depth: torch.Tensor,
+    blk: torch.Tensor,
+    *,
+    r_m: float,
+    margin: float,
+    max_r: float,
+    step_m: float,
+) -> Optional[Tuple[torch.Tensor, torch.Tensor]]:
+    """Pure-GPU exact twin of `NavMap.nearest_passable` (zero GPU->CPU syncs!).
+    Returns `(new_xs, new_zs)` matching `xs.shape`/`xs.dtype`, or `None` if fallback is required."""
+    if not (hasattr(nv, "_b_arr") and hasattr(nv, "_b_dilated_torch")):
+        return None
+    x0, x1, z0, z1 = nv.bounds(margin)
+    orig_shape = xs.shape
+    xs_f = xs.reshape(-1)
+    zs_f = zs.reshape(-1)
+    blk_f = blk.reshape(-1)
+    if nv._b_arr is None:
+        cx = torch.round(xs_f.to(torch.float64).clamp(x0, x1) * 10.0) / 10.0
+        cz = torch.round(zs_f.to(torch.float64).clamp(z0, z1) * 10.0) / 10.0
+        return (
+            torch.where(blk_f, cx.to(xs.dtype), xs_f).reshape(orig_shape),
+            torch.where(blk_f, cz.to(zs.dtype), zs_f).reshape(orig_shape),
+        )
+    dev = xs.device
+    ring = _get_snap_ring(dev, max_r, step_m)
+    if ring is None:
+        return None
+    dx_off, dz_off, r_idx, _a_idx = ring
+    dk = str(dev)
+    r_cells = int(math.ceil(float(r_m) / nv._bst))
+    dil = nv._b_dilated_torch.get((dk, r_cells))
+    if dil is None:
+        b_t = nv._b_arr_torch.get(dk)
+        if b_t is None:
+            b_t = torch.from_numpy(nv._b_arr).to(device=dev)
+            nv._b_arr_torch[dk] = b_t
+        if r_cells > 0:
+            dil = (torch.nn.functional.max_pool2d((b_t > 0).float()[None, None], kernel_size=2 * r_cells + 1, stride=1, padding=r_cells)[0, 0] > 0.5)
+        else:
+            dil = b_t > 0
+        nv._b_dilated_torch[(dk, r_cells)] = dil
+
+    bx0_f32 = float(nv._bx0)
+    bz0_f32 = float(nv._bz0)
+    bst_f32 = float(nv._bst)
+    bw, bh = int(nv._bw), int(nv._bh)
+    bw_m1, bh_m1 = bw - 1, bh - 1
+    deg2rad = math.pi / 180.0
+
+    xs_d = xs_f.to(torch.float64)
+    zs_d = zs_f.to(torch.float64)
+    ux_d = ux.reshape(-1).to(torch.float64)
+    uz_d = uz.reshape(-1).to(torch.float64)
+    ax_d = ar_x.reshape(-1).to(torch.float64)
+    az_d = ar_z.reshape(-1).to(torch.float64)
+    ab_d = ar_b.reshape(-1).to(torch.float64) * deg2rad
+    hf_d = 0.5 * ar_front.reshape(-1).to(torch.float64)
+    hd_d = 0.5 * ar_depth.reshape(-1).to(torch.float64)
+
+    total = xs_f.numel()
+    chunk = 2048
+    out_x = xs_f.clone()
+    out_z = zs_f.clone()
+    r_row = r_idx[None, :]
+    dx_row = dx_off[None, :]
+    dz_row = dz_off[None, :]
+    cand_idx_row = torch.arange(dx_off.numel(), device=dev, dtype=torch.int64)[None, :]
+    big_i64 = 1 << 62
+
+    for s in range(0, total, chunk):
+        e = min(s + chunk, total)
+        m = e - s
+        xf = xs_d[s:e, None]
+        zf = zs_d[s:e, None]
+        cx = torch.round((xf + dx_row) * 10.0) / 10.0
+        cz = torch.round((zf + dz_row) * 10.0) / 10.0
+        oob = (cx < x0) | (cx > x1) | (cz < z0) | (cz > z1)
+        ix = torch.floor((cx.to(torch.float32) - bx0_f32) / bst_f32).to(torch.long)
+        iz = torch.floor((cz.to(torch.float32) - bz0_f32) / bst_f32).to(torch.long)
+        in_g = (ix >= 0) & (ix < bw) & (iz >= 0) & (iz < bh)
+        passable = (~oob) & in_g & (~dil[iz.clamp(0, bh_m1), ix.clamp(0, bw_m1)])
+
+        # Exact Python round(d, 3) * 1000 in int64: zero boundary drift, zero 21-bit overflow.
+        dg = _round3_exact_int64(torch.hypot(cx - xf, cz - zf))
+        dr = _round3_exact_int64(torch.hypot(cx - ux_d[s:e, None], cz - uz_d[s:e, None]))
+
+        use_area = (torch.hypot(xs_d[s:e] - ax_d[s:e], zs_d[s:e] - az_d[s:e]) <= 2.0)[:, None]
+        ca = torch.cos(ab_d[s:e])[:, None]
+        sa = torch.sin(ab_d[s:e])[:, None]
+        dx_a = cx - ax_d[s:e, None]
+        dz_a = cz - az_d[s:e, None]
+        s_l = dx_a * ca - dz_a * sa
+        f_l = dx_a * sa + dz_a * ca
+        in_ar = use_area & (s_l.abs() <= hf_d[s:e, None]) & (f_l.abs() <= hd_d[s:e, None])
+
+        # Exact 2-pass lexicographic selection matching NavMap.nearest_passable (no bit-packing):
+        # 1) prefer in_ar if any passable candidate satisfies it, else all passable;
+        # 2) if (~use_area) or using in_ar, restrict to earliest ring containing a candidate;
+        # 3) min exact round(d_orig, 3), then min exact round(d_ref, 3), then lowest unique (ring, angle) index.
+        has_in_ar = (passable & in_ar).any(dim=1, keepdim=True)
+        cand = torch.where(has_in_ar, passable & in_ar, passable)
+        use_ring_pri = has_in_ar | (~use_area)
+        min_ring = r_row.masked_fill(~cand, big_i64).amin(dim=1, keepdim=True)
+        cand = torch.where(use_ring_pri, cand & (r_row == min_ring), cand)
+        min_dg = dg.masked_fill(~cand, big_i64).amin(dim=1, keepdim=True)
+        cand = cand & (dg == min_dg)
+        min_dr = dr.masked_fill(~cand, big_i64).amin(dim=1, keepdim=True)
+        cand = cand & (dr == min_dr)
+        best_c = cand_idx_row.masked_fill(~cand, big_i64).argmin(dim=1)
+        has_pt = passable.any(dim=1)
+        row_ar = torch.arange(m, device=dev)
+        fix = blk_f[s:e] & has_pt
+        out_x[s:e] = torch.where(fix, cx[row_ar, best_c].to(xs.dtype), xs_f[s:e])
+        out_z[s:e] = torch.where(fix, cz[row_ar, best_c].to(zs.dtype), zs_f[s:e])
+
+    return out_x.reshape(orig_shape), out_z.reshape(orig_shape)
+
+
 def snap_passable_orders(
     intended,
     raw_u: torch.Tensor,
@@ -1341,7 +1516,8 @@ def snap_passable_orders(
     """Shared 1:1 sim == WH3 map-physics projection of blocked MOVE/WITHDRAW destinations onto the nearest
     quantized (0.1m) passable point BEFORE `note_sent` and `reissue.Gate`.
 
-    Fast-path: runs GPU `blocked_mask_torch` first; 0 CPU work when all MOVE/WITHDRAW points are passable.
+    Fast-path: pure-GPU vectorized ring projection (zero GPU->CPU syncs on CUDA); CPU skips immediately
+    when all MOVE/WITHDRAW points are passable. Exact fallback to `nv.nearest_passable` if needed.
     """
     if nav_list is None:
         return intended
@@ -1358,8 +1534,12 @@ def snap_passable_orders(
     zs = intended.z
     xs_q = torch.round(xs.to(torch.float64) * 10.0) / 10.0
     zs_q = torch.round(zs.to(torch.float64) * 10.0) / 10.0
+    same_nv = len(uniq_nv) == 1 and all(
+        b < len(nav_list) and nav_list[b] is not None and getattr(nav_list[b], "has_terrain", False)
+        for b in range(B)
+    )
 
-    if len(uniq_nv) == 1 and all(b < len(nav_list) and nav_list[b] is not None and getattr(nav_list[b], "has_terrain", False) for b in range(B)):
+    if same_nv:
         nv0 = next(iter(uniq_nv.values()))
         blk = mv_mask & (
             nv0.is_blocked_pt_torch(xs, zs, r_m=r_m, margin=margin)
@@ -1376,11 +1556,56 @@ def snap_passable_orders(
                 | nv.is_blocked_pt_torch(xs_q[b], zs_q[b], r_m=r_m, margin=margin)
             )
 
+    # On CPU host check is free; on CUDA skip host sync and project purely on GPU.
+    if xs.device.type != "cuda" and not bool(blk.any()):
+        return intended
+
+    if same_nv:
+        nv0 = next(iter(uniq_nv.values()))
+        proj = _snap_passable_gpu(
+            nv0, xs, zs, raw_u[..., _V.I["x"]], raw_u[..., _V.I["z"]],
+            ar["x"], ar["z"], ar["b"], ar["front"], ar["depth"], blk,
+            r_m=r_m, margin=margin, max_r=max_r, step_m=step_m,
+        )
+        if proj is not None:
+            xs_out, zs_out = proj
+            return _O.Orders(
+                intended.kind, xs_out, zs_out, intended.target, intended.run,
+                intended.ability, intended.cast_target, intended.face, intended.width,
+                hold_fire=intended.hold_fire,
+            )
+    elif xs.device.type == "cuda":
+        xs_out, zs_out = xs.clone(), zs.clone()
+        all_ok = True
+        for nv_id, nv in uniq_nv.items():
+            rows = [b for b in range(min(B, len(nav_list))) if nav_list[b] is nv]
+            if not rows:
+                continue
+            row_t = torch.tensor(rows, dtype=torch.long, device=xs.device)
+            proj = _snap_passable_gpu(
+                nv, xs.index_select(0, row_t), zs.index_select(0, row_t),
+                raw_u[..., _V.I["x"]].index_select(0, row_t), raw_u[..., _V.I["z"]].index_select(0, row_t),
+                ar["x"].index_select(0, row_t), ar["z"].index_select(0, row_t),
+                ar["b"].index_select(0, row_t), ar["front"].index_select(0, row_t),
+                ar["depth"].index_select(0, row_t), blk.index_select(0, row_t),
+                r_m=r_m, margin=margin, max_r=max_r, step_m=step_m,
+            )
+            if proj is None:
+                all_ok = False
+                break
+            xs_out.index_copy_(0, row_t, proj[0])
+            zs_out.index_copy_(0, row_t, proj[1])
+        if all_ok:
+            return _O.Orders(
+                intended.kind, xs_out, zs_out, intended.target, intended.run,
+                intended.ability, intended.cast_target, intended.face, intended.width,
+                hold_fire=intended.hold_fire,
+            )
+
     if not bool(blk.any()):
         return intended
 
-    # The exact nearest-passable search uses the CPU nav map. Transfer only
-    # obstructed requests together, and upload all repaired points together.
+    # Exact fallback for non-standard NavMap or out-of-range search radius.
     bi, ui = blk.nonzero(as_tuple=True)
     data = torch.stack((bi, ui, xs[bi, ui], zs[bi, ui], raw_u[bi, ui, _V.I["x"]],
                         raw_u[bi, ui, _V.I["z"]], *(ar[k][bi, ui] for k in ("x", "z", "b", "front", "depth"))), 1)

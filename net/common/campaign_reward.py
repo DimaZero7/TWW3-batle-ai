@@ -336,7 +336,7 @@ def compute_terminal_utility(
         )
 
     is_generic_stall = out_i == int(OutcomeKind.STALL)
-    if bool(is_generic_stall.any().item()) and is_attacker is None:
+    if is_attacker is None and bool(is_generic_stall.any().item()):
         raise ValueError("OutcomeKind.STALL requires `is_attacker` boolean tensor (or use STALL_ATT / STALL_DEF).")
 
     en_side = 2 if int(own_side) == 1 else 1

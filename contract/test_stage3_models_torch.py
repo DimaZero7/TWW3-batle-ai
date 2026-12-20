@@ -1242,3 +1242,318 @@ def test_fixed_stepper_refreshes_padded_after_meta_changes(monkeypatch):
     raw_step(st_ref, ords, parity.P)
     padded_step(st_pad, ords, parity.P)
     assert seen_padded[-1] is not p2, "fixed_stepper did not rebuild padded after _meta_version bump"
+
+
+def test_campaign_reward_is_attacker_skips_stall_sync(monkeypatch):
+    from net.common import campaign_reward as CR
+
+    armies = [parity.skirmish(generals=True) for _ in range(4)]
+    st = scenario.build(armies, parity.P)
+    men_mult = torch.ones_like(st.u["men0"], dtype=torch.float32)
+    is_s1 = st.u["side"] == 1
+    is_s2 = st.u["side"] == 2
+    men_mult[0] = torch.where(is_s1[0], 0.8, torch.where(is_s2[0], 0.1, 0.0))
+    men_mult[1] = torch.where(is_s1[1], 0.1, torch.where(is_s2[1], 0.85, 0.0))
+    men_mult[2] = torch.where(st.u["side"][2] > 0, 0.9, 0.0)
+    men_mult[3] = torch.where(st.u["side"][3] > 0, 0.55, 0.0)
+    st.u["men"] = (st.u["men0"].float() * men_mult).to(st.u["men"].dtype)
+    outcome = torch.tensor([
+        int(CR.OutcomeKind.ROUT_WIN),
+        int(CR.OutcomeKind.ROUT_LOSS),
+        int(CR.OutcomeKind.STALL),
+        int(CR.OutcomeKind.TIMEOUT_ATT),
+    ], dtype=torch.long)
+    is_att = torch.tensor([True, False, True, True], dtype=torch.bool)
+
+    ref = CR.compute_terminal_utility_np(
+        st.u["men"].numpy(), st.u["men0"].numpy(), st.u["hp"].numpy(),
+        st.u["cost"].numpy(), st.u["side"].numpy(), outcome.numpy(),
+        is_attacker=is_att.numpy(), allow_non_terminal=True,
+    )
+
+    real_item = torch.Tensor.item
+    item_calls = 0
+
+    def spy_item(self):
+        nonlocal item_calls
+        item_calls += 1
+        return real_item(self)
+
+    monkeypatch.setattr(torch.Tensor, "item", spy_item)
+    out = CR.state_terminal_utility(st, outcome, is_attacker=is_att, allow_non_terminal=True)
+    assert item_calls == 0, f"Unexpected .item() sync calls: {item_calls}"
+    assert np.allclose(out["u_base"].numpy(), ref["u_base"], atol=1e-5)
+    assert np.allclose(out["u_total"].numpy(), ref["u_total"], atol=1e-5)
+
+    with pytest.raises(ValueError, match="OutcomeKind.STALL requires"):
+        CR.state_terminal_utility(st, outcome, is_attacker=None, allow_non_terminal=True)
+
+
+def test_snap_passable_gpu_exact_parity():
+    from net.unit import view as V
+    from sim import orders as O
+
+    # Open/flat map: zero-change identity
+    flat_nv = NavMap(blocked=None, heights=(np.zeros((16, 16), np.float32), -256.0, -256.0, 32.0), map_half=256.0)
+    B, N = 2, 6
+    kind = torch.tensor([[O.MOVE, O.WITHDRAW, O.HOLD, O.ATTACK, O.MOVE, O.MOVE],
+                         [O.MOVE, O.MOVE, O.WITHDRAW, O.HOLD, O.MOVE, O.MOVE]], dtype=torch.long)
+    xs = torch.tensor([[10.0, -20.0, 30.0, 40.0, 0.0, 260.0],
+                       [5.0, -50.0, 15.0, 0.0, -10.0, 20.0]], dtype=torch.float32)
+    zs = torch.tensor([[0.0, 10.0, -10.0, 20.0, -15.0, 0.0],
+                       [0.0, 5.0, 20.0, 0.0, 10.0, -30.0]], dtype=torch.float32)
+    ords_flat = O.Orders(kind, xs.clone(), zs.clone(), torch.full((B, N), -1, dtype=torch.long), torch.zeros((B, N), dtype=torch.bool))
+    raw_u = torch.zeros((B, N, max(V.I["x"], V.I["z"]) + 2), dtype=torch.float32)
+    raw_u[..., V.I["x"]] = xs - 5.0
+    raw_u[..., V.I["z"]] = zs + 5.0
+    live_u = torch.ones((B, N), dtype=torch.bool)
+    ar = {
+        "x": xs.clone(),
+        "z": zs.clone(),
+        "b": torch.zeros((B, N), dtype=torch.float32),
+        "front": torch.full((B, N), 40.0, dtype=torch.float32),
+        "depth": torch.full((B, N), 24.0, dtype=torch.float32),
+    }
+    res_flat = HR.snap_passable_orders(ords_flat, raw_u, live_u, ar, [flat_nv, flat_nv])
+    assert torch.equal(res_flat.x[:, :5], xs[:, :5])
+    assert res_flat.x[0, 5].item() == pytest.approx(240.0)
+
+    # Obstacle map with rock wall + corner wall + completely blocked island
+    grid = np.zeros((128, 128), dtype=np.uint8)
+    grid[58:70, 56:72] = 1   # central obstacle block around x=[-32..32], z=[-24..24] (step=4, x0=z0=-256)
+    grid[10:25, 10:25] = 1   # secondary obstacle
+    grid[0:5, 0:5] = 1
+    obs_nv = NavMap(blocked=(grid, -256.0, -256.0, 4.0), map_half=256.0)
+
+    xs_o = torch.tensor([[0.0, -20.0, 12.0, -200.0, 80.0, 0.0],
+                         [100.0, 2.5, 250.0, -180.0, 0.0, -35.0]], dtype=torch.float32)
+    zs_o = torch.tensor([[0.0, 0.0, 10.0, -190.0, 80.0, -10.0],
+                         [100.0, -3.5, 250.0, -185.0, 15.0, 10.0]], dtype=torch.float32)
+    raw_o = torch.zeros((B, N, max(V.I["x"], V.I["z"]) + 2), dtype=torch.float32)
+    raw_o[..., V.I["x"]] = torch.tensor([[-80.0, 50.0, 10.0, -120.0, 0.0, 0.0],
+                                         [50.0, 30.0, 0.0, -220.0, 60.0, -90.0]])
+    raw_o[..., V.I["z"]] = torch.tensor([[0.0, 40.0, -50.0, -150.0, 0.0, -60.0],
+                                         [50.0, 20.0, 0.0, -120.0, 30.0, -20.0]])
+    # Mix area_check active (dist <= 2.0) and inactive (dist > 2.0)
+    ar_o = {
+        "x": xs_o.clone() + torch.tensor([[0.0, 50.0, 0.5, 0.0, 0.0, 10.0],
+                                          [0.0, 0.2, 0.0, 30.0, 0.0, 0.0]]),
+        "z": zs_o.clone(),
+        "b": torch.tensor([[0.0, 30.0, 45.0, 15.0, 0.0, 0.0],
+                           [0.0, 90.0, 0.0, 0.0, 120.0, 0.0]]),
+        "front": torch.full((B, N), 56.0),
+        "depth": torch.full((B, N), 36.0),
+    }
+    ords_obs = O.Orders(kind, xs_o.clone(), zs_o.clone(), torch.full((B, N), -1, dtype=torch.long), torch.zeros((B, N), dtype=torch.bool))
+    mv_mask = live_u & ((kind == O.MOVE) | (kind == O.WITHDRAW))
+    xs_q = torch.round(xs_o.to(torch.float64) * 10.0) / 10.0
+    zs_q = torch.round(zs_o.to(torch.float64) * 10.0) / 10.0
+    blk = mv_mask & (
+        obs_nv.is_blocked_pt_torch(xs_o, zs_o, r_m=6.0, margin=16.0)
+        | obs_nv.is_blocked_pt_torch(xs_q, zs_q, r_m=6.0, margin=16.0)
+    )
+    assert bool(blk.any()), "Obstacle test must include blocked MOVE/WITHDRAW points"
+
+    gpu_x, gpu_z = HR._snap_passable_gpu(
+        obs_nv, xs_o, zs_o, raw_o[..., V.I["x"]], raw_o[..., V.I["z"]],
+        ar_o["x"], ar_o["z"], ar_o["b"], ar_o["front"], ar_o["depth"], blk,
+        r_m=6.0, margin=16.0, max_r=64.0, step_m=4.0,
+    )
+    # Compare against independent reference CPU NavMap.nearest_passable loop
+    import math as _math
+    ref_x, ref_z = xs_o.clone(), zs_o.clone()
+    for b in range(B):
+        for i in range(N):
+            if not bool(blk[b, i]):
+                continue
+            tx, tz = float(xs_o[b, i]), float(zs_o[b, i])
+            ux, uz = float(raw_o[b, i, V.I["x"]]), float(raw_o[b, i, V.I["z"]])
+            ax, az = float(ar_o["x"][b, i]), float(ar_o["z"][b, i])
+            angle, front, depth = float(ar_o["b"][b, i]), float(ar_o["front"][b, i]), float(ar_o["depth"][b, i])
+            area_fn = None
+            if _math.hypot(tx - ax, tz - az) <= 2.0:
+                ab = _math.radians(angle)
+                hf, hd = 0.5 * front, 0.5 * depth
+                ca, sa = _math.cos(ab), _math.sin(ab)
+
+                def _in_ar(px, pz, _ax=ax, _az=az, _ca=ca, _sa=sa, _hf=hf, _hd=hd):
+                    dx, dz = px - _ax, pz - _az
+                    return abs(dx * _ca - dz * _sa) <= _hf and abs(dx * _sa + dz * _ca) <= _hd
+
+                area_fn = _in_ar
+            pt = obs_nv.nearest_passable(
+                tx, tz, r_m=6.0, max_r=64.0, step_m=4.0, margin=16.0,
+                toward_xy=(ux, uz), area_check=area_fn, quantize_decimals=1,
+            )
+            if pt is not None:
+                ref_x[b, i] = float(pt[0])
+                ref_z[b, i] = float(pt[1])
+    assert torch.equal(gpu_x, ref_x), f"x mismatch:\n{gpu_x}\nvs\n{ref_x}"
+    assert torch.equal(gpu_z, ref_z), f"z mismatch:\n{gpu_z}\nvs\n{ref_z}"
+    # Every repaired MOVE/WITHDRAW point must be passable (when a point exists within max_r)
+    repaired_blk = blk & obs_nv.is_blocked_pt_torch(gpu_x, gpu_z, r_m=6.0, margin=16.0)
+    for b in range(B):
+        for i in range(N):
+            if bool(blk[b, i]) and obs_nv.nearest_passable(
+                float(xs_o[b, i]), float(zs_o[b, i]), r_m=6.0, max_r=64.0, step_m=4.0, margin=16.0,
+                toward_xy=(float(raw_o[b, i, V.I["x"]]), float(raw_o[b, i, V.I["z"]])), quantize_decimals=1,
+            ) is not None:
+                assert not bool(repaired_blk[b, i]), f"Repaired point ({b}, {i}) still blocked"
+
+    # Astra P1-3 & P1-4 counterexamples:
+    # (a) FP64 half-mm rounding boundary at goal=(0, 0.1875), toward=(28, -29)
+    ce_grid = np.zeros((32, 32), dtype=np.uint8)
+    ce_grid[15:17, 15:17] = 1
+    ce_nv = NavMap(blocked=(ce_grid, -64.0, -64.0, 4.0), map_half=64.0)
+    ce_x = torch.tensor([[0.0]], dtype=torch.float32)
+    ce_z = torch.tensor([[0.1875]], dtype=torch.float32)
+    ce_ux = torch.tensor([[28.0]], dtype=torch.float32)
+    ce_uz = torch.tensor([[-29.0]], dtype=torch.float32)
+    ce_ar_x = torch.tensor([[100.0]], dtype=torch.float32)
+    ce_ar_z = torch.tensor([[100.0]], dtype=torch.float32)
+    ce_zero = torch.zeros((1, 1), dtype=torch.float32)
+    ce_blk = torch.ones((1, 1), dtype=torch.bool)
+    ce_gx, ce_gz = HR._snap_passable_gpu(
+        ce_nv, ce_x, ce_z, ce_ux, ce_uz, ce_ar_x, ce_ar_z, ce_zero, ce_zero, ce_zero, ce_blk,
+        r_m=6.0, margin=16.0, max_r=64.0, step_m=4.0,
+    )
+    ce_ref = ce_nv.nearest_passable(0.0, 0.1875, r_m=6.0, max_r=64.0, step_m=4.0, margin=16.0,
+                                    toward_xy=(28.0, -29.0), quantize_decimals=1)
+    assert (float(ce_gx[0, 0]), float(ce_gz[0, 0])) == pytest.approx(ce_ref, abs=1e-6)
+
+    # (b) Large-map d_ref > 2097.151m overflow case: map_half=1020, goal=(940,940), unit=(-940,-940) (~2658m)
+    lg_grid = np.zeros((256, 256), dtype=np.uint8)
+    lg_grid[242:248, 242:248] = 1
+    lg_nv = NavMap(blocked=(lg_grid, -1020.0, -1020.0, 8.0), map_half=1020.0)
+    lg_x = torch.tensor([[940.0]], dtype=torch.float32)
+    lg_z = torch.tensor([[940.0]], dtype=torch.float32)
+    lg_ux = torch.tensor([[-940.0]], dtype=torch.float32)
+    lg_uz = torch.tensor([[-940.0]], dtype=torch.float32)
+    lg_ar_x = torch.tensor([[0.0]], dtype=torch.float32)
+    lg_ar_z = torch.tensor([[0.0]], dtype=torch.float32)
+    lg_gx, lg_gz = HR._snap_passable_gpu(
+        lg_nv, lg_x, lg_z, lg_ux, lg_uz, lg_ar_x, lg_ar_z, ce_zero, ce_zero, ce_zero, ce_blk,
+        r_m=6.0, margin=16.0, max_r=64.0, step_m=4.0,
+    )
+    lg_ref = lg_nv.nearest_passable(940.0, 940.0, r_m=6.0, max_r=64.0, step_m=4.0, margin=16.0,
+                                    toward_xy=(-940.0, -940.0), quantize_decimals=1)
+    assert lg_ref is not None
+    assert (float(lg_gx[0, 0]), float(lg_gz[0, 0])) == pytest.approx(lg_ref, abs=1e-6)
+
+
+def test_mixed_enemy_fn_bit_exact_multitick():
+    from net.common import branch_rollout as BR
+    from sim import orders as O
+
+    armies = [parity.skirmish(generals=True) for _ in range(4)]
+    step_fn = battle.stepper("cpu", compile=False)
+    for names in (
+        ["ai_train", "ai_train", "flank_hunter", "flank_hunter"],
+        ["ai_train", "flank_hunter", "ai_defend_hold", "human_train"],
+    ):
+        st_mix = scenario.build(armies, parity.P)
+        st_ref = st_mix.clone()
+        mixed_fn = BR.make_enemy_fn(names, sides=(2,))
+        singles = [BR.make_enemy_fn([nm], sides=(2,)) for nm in names]
+        for tick in range(5):
+            o_mix = mixed_fn(st_mix)
+            for b, fn in enumerate(singles):
+                st_b = BR._slice_state(st_ref, [b])
+                o_b = fn(st_b)
+                for fld in O.FIELDS:
+                    assert torch.equal(getattr(o_mix, fld)[b:b + 1], getattr(o_b, fld)), (
+                        f"Mismatch names={names} tick={tick} b={b} fld={fld}"
+                    )
+            step_fn(st_mix, o_mix, parity.P)
+            step_fn(st_ref, o_mix, parity.P)
+
+
+def test_strat_fifo_buffer_banks_replay_and_flags(monkeypatch):
+    import os
+    from collections import deque
+    from net.operative import train_operative_s3 as s3
+    from net.strategist import train_generic_strat as tgs
+
+    # Parser defaults and no conflict with Operative S3
+    args_s = tgs.parser().parse_args(["--op-ckpt", "op.pt", "--tac-ckpt", "tac.pt", "--out-dir", "out"])
+    assert args_s.buffer_banks == 1
+    assert args_s.cuda_graph is False
+
+    args_s3 = tgs.parser()
+    args_s3.set_defaults(buffer_banks=3)
+    parsed_s3 = args_s3.parse_args(["--op-ckpt", "op.pt", "--tac-ckpt", "tac.pt", "--out-dir", "out"])
+    assert parsed_s3.buffer_banks == 3
+    assert callable(s3.main)
+
+    # FX cache env default on CUDA compile path (avoid mutating immutable C type torch.device)
+    monkeypatch.delenv("TORCHINDUCTOR_FX_GRAPH_CACHE", raising=False)
+    monkeypatch.setattr(tgs.torch, "device", lambda _d: SimpleNamespace(type="cuda"))
+    monkeypatch.setattr(tgs.torch, "set_float32_matmul_precision", lambda _p: None)
+    tgs.configure_torch_runtime("cuda", no_compile=False)
+    assert os.environ.get("TORCHINDUCTOR_FX_GRAPH_CACHE") == "1"
+    monkeypatch.undo()
+
+    # Rolling 3-bank FIFO replay accepts steps cleanly and evicts on cap/drift
+    own, nav = roster(), NavMap()
+    visible = [DeployUnit(99, parity.SKV[1], (0., 0.))]
+    row = GN.observation(own, visible, ZONE, nav, GN.mission("destroy", 1, nav))
+    inputs = GN.batch_inputs([row, row], "cpu")
+    info = GN.roster_info(own, parity.P)
+    strat = GN.GenericStrategistNet()
+    anchor = GN.GenericStrategistNet()
+    anchor.load_state_dict(strat.state_dict())
+    anchor.eval().requires_grad_(False)
+    opt = torch.optim.AdamW(strat.parameters(), lr=1e-4)
+    rt = SimpleNamespace(
+        args=SimpleNamespace(device="cpu", bf16_nets=False, anchor_kl_coef=0.05, kl_cap=0.05, replay_epochs=2),
+        strat=strat,
+    )
+    banks = deque(maxlen=3)
+    total_accepted = 0
+    with torch.no_grad():
+        logits, means = strat(*inputs)
+    for it in range(4):
+        samples = [GN.draw_plan(means[0, 0], info, ZONE, sample=True)[1] for _ in range(4)]
+        stacked = GN.stack_traces(samples, "cpu")
+        parent = torch.tensor([0, 0, 1, 1], dtype=torch.long)
+        modes = torch.zeros(4, dtype=torch.long)
+        u = torch.tensor([[1.0, -1.0], [-0.5, 0.5]]) + 0.05 * it
+        destroy = torch.tensor([True, False])
+        banks.append(dict(inputs=inputs, parent=parent, modes=modes, samples=stacked, u=u, destroy=destroy))
+        assert len(banks) <= 3
+        total_accepted += tgs.replay_strat_banks(rt, opt, anchor, banks)
+    assert total_accepted > 0
+    assert 1 <= len(banks) <= 3
+    assert all(torch.isfinite(p).all() for p in strat.parameters())
+
+    # Explicitly verify FIFO retains all 3 banks when drift stays well below 2 * kl_cap
+    strat_small = GN.GenericStrategistNet()
+    anchor_small = GN.GenericStrategistNet()
+    anchor_small.load_state_dict(strat_small.state_dict())
+    anchor_small.eval().requires_grad_(False)
+    opt_small = torch.optim.AdamW(strat_small.parameters(), lr=1e-6)
+    rt_small = SimpleNamespace(
+        args=SimpleNamespace(device="cpu", bf16_nets=False, anchor_kl_coef=0.05, kl_cap=0.5, replay_epochs=1),
+        strat=strat_small,
+    )
+    banks_3 = deque(maxlen=3)
+    with torch.no_grad():
+        _, means_s = strat_small(*inputs)
+    for it in range(4):
+        samples = [GN.draw_plan(means_s[0, 0], info, ZONE, sample=True)[1] for _ in range(4)]
+        stacked = GN.stack_traces(samples, "cpu")
+        parent = torch.tensor([0, 0, 1, 1], dtype=torch.long)
+        modes = torch.zeros(4, dtype=torch.long)
+        u = torch.tensor([[1.0, -1.0], [-0.5, 0.5]]) + 0.05 * it
+        destroy = torch.tensor([True, False])
+        banks_3.append(dict(inputs=inputs, parent=parent, modes=modes, samples=stacked, u=u, destroy=destroy))
+        tgs.replay_strat_banks(rt_small, opt_small, anchor_small, banks_3)
+    assert len(banks_3) == 3
+
+    # Explicitly verify drift eviction drops stale banks when drift > 2 * kl_cap
+    rt_small.args.kl_cap = 1e-6
+    with torch.no_grad():
+        for p in strat_small.parameters():
+            p.add_(0.25)
+    assert tgs.replay_strat_banks(rt_small, opt_small, anchor_small, banks_3) == 0
+    assert len(banks_3) == 0

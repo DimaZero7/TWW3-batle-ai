@@ -598,3 +598,379 @@ def test_waveA_contact_fx_residual_dot_parity():
     assert hp0 - float(fast.u["hp"][0, 0]) > 0.0
     for name in ref.u:
         assert_bits(fast.u[name], ref.u[name])
+
+
+def _make_obstacle_map(blocked=None, slope=0.05):
+    grid = np.zeros((101, 101), np.float32)
+    ys, xs = np.mgrid[0:101, 0:101]
+    grid[:] = slope * (xs - 50.0) + (slope * 0.6) * (ys - 50.0)
+    mid = terrain.register(grid, -100.0, -100.0, 2.0)
+    from sim import ground
+    if blocked is not None:
+        ground.register_layers(mid, blocked=blocked)
+    return mid
+
+
+def test_waveB_has_passable_gating_parity(monkeypatch):
+    from sim import ground
+    p = load()
+    mid_none = _make_obstacle_map(blocked=None)
+    mid_zero = _make_obstacle_map(blocked=np.zeros((101, 101), np.int8))
+    wall = np.zeros((101, 101), np.int8)
+    wall[45:55, 35:65] = 1
+    mid_wall = _make_obstacle_map(blocked=wall)
+
+    def line(z, b):
+        return dict(units=[dict(key=SPEAR, x=x, z=z, b=b, general=i == 0)
+                           for i, x in enumerate((-15., 15.))])
+
+    for mid in (mid_none, mid_zero):
+        fast = scenario.build([dict(sides={1: line(-40., 0.), 2: line(40., 180.)})] * 2, p, per_side=2)
+        terrain.set_map(fast, mid)
+        ref = fast.clone()
+        battle.prepare(fast, p)
+        assert not fast.has_passable
+        for flag in battle._MECH_FLAGS:
+            setattr(ref, flag, True)
+        ref._trees_ver = ground._LAYERS_VERSION
+        ref._passable_ver = ground._LAYERS_VERSION
+        ord_ = orders.hold(fast.B, fast.N)
+        ord_.kind[:, 0] = orders.MOVE
+        ord_.x[:, 0] = 0.0
+        ord_.z[:, 0] = 30.0
+        ord_.run[:, 0] = True
+        for _ in range(4):
+            battle.step(ref, ord_, p)
+
+        def fail_steer(*args, **kwargs):
+            pytest.fail("detour.steer dispatched on obstacle-free map")
+
+        monkeypatch.setattr(detour, "steer", fail_steer)
+        for _ in range(4):
+            battle.step(fast, ord_, p)
+        monkeypatch.undo()
+        for name in ref.u:
+            assert_bits(fast.u[name], ref.u[name])
+
+    # Version tracking: set_map and register_layers refresh has_passable and bump _meta_version.
+    st = scenario.build([dict(sides={1: line(-40., 0.), 2: line(40., 180.)})] * 2, p, per_side=2)
+    terrain.set_map(st, mid_none)
+    battle.prepare(st, p)
+    assert not st.has_passable
+    mv0 = getattr(st, "_meta_version", 0)
+    terrain.set_map(st, mid_wall)
+    assert getattr(st, "_meta_version", 0) == mv0 + 1
+    battle.prepare(st, p)
+    assert st.has_passable
+    # Updating layer on mid_none from zero -> wall refreshes prepared State and bumps _meta_version.
+    st2 = scenario.build([dict(sides={1: line(-40., 0.), 2: line(40., 180.)})] * 2, p, per_side=2)
+    terrain.set_map(st2, mid_zero)
+    battle.prepare(st2, p)
+    assert not st2.has_passable
+    mv1 = getattr(st2, "_meta_version", 0)
+    ground.register_layers(mid_zero, blocked=wall)
+    battle.prepare(st2, p)
+    assert st2.has_passable and getattr(st2, "_meta_version", 0) == mv1 + 1
+
+
+def test_waveB_detour_obstacle_multistep_parity(monkeypatch):
+    p = load()
+    wall = np.zeros((101, 101), np.int8)
+    # Thick wall across x in [-40, 40], z in [-6, 6] forcing detour around it.
+    wall[47:54, 30:71] = 1
+    mid_wall = _make_obstacle_map(blocked=wall, slope=0.0)
+
+    def line(z, b):
+        return dict(units=[dict(key=SPEAR, x=0.0, z=z, b=b, general=True)])
+
+    fast = scenario.build([dict(sides={1: line(-40., 0.), 2: line(70., 180.)})] * 2, p, per_side=2)
+    terrain.set_map(fast, mid_wall)
+    ref = fast.clone()
+    battle.prepare(fast, p)
+    assert fast.has_passable
+
+    ord_ = orders.hold(fast.B, fast.N)
+    ord_.kind[:, 0] = orders.MOVE
+    ord_.x[:, 0] = 0.0
+    ord_.z[:, 0] = 40.0
+    ord_.run[:, 0] = True
+
+    orig_steer = detour.steer
+    orig_plan = detour.plan
+    orig_esc = detour._escape_on
+    orig_due = detour.due_flags
+    eager_calls = []
+    seen_due = []
+
+    def track_plan(*args, **kwargs):
+        eager_calls.append("plan")
+        return orig_plan(*args, **kwargs)
+
+    def track_esc(*args, **kwargs):
+        eager_calls.append("escape")
+        return orig_esc(*args, **kwargs)
+
+    def track_due(*args, **kwargs):
+        res = orig_due(*args, **kwargs)
+        seen_due.append(res)
+        return res
+
+    def ref_steer(u, params, gx, gz, follow, front, dt, clock=None, bounds=None, **kwargs):
+        return orig_steer(u, params, gx, gz, follow, front, dt, clock, bounds, plan_due=None, escape_due=None)
+
+    saw_substep_unbroken = False
+    saw_escape_due = False
+    for step_i in range(10):
+        # At step 4 (t = 2.0), place a refusal marker from t = 1.5 so step 4 exercises escape_due=True.
+        if step_i == 4:
+            fast.u["es_rt"][0, 0] = float(fast.t[0]) - p.dt
+            ref.u["es_rt"][0, 0] = float(ref.t[0]) - p.dt
+
+        # Run fast step with eager-call tracking.
+        eager_calls.clear()
+        seen_due.clear()
+        monkeypatch.setattr(detour, "plan", track_plan)
+        monkeypatch.setattr(detour, "_escape_on", track_esc)
+        monkeypatch.setattr(detour, "due_flags", track_due)
+        monkeypatch.setattr(detour, "steer", orig_steer)
+        battle.step(fast, ord_, p)
+        assert len(seen_due) == 1
+        assert not hasattr(fast, "_detour_plan_due") and not hasattr(fast, "_detour_escape_due")
+        p_due, e_due = seen_due[0]
+        if step_i % 2 == 1:
+            assert p_due is False
+            if not e_due:
+                assert eager_calls == [], f"Unexpected eager calls on 0.5s substep {step_i}: {eager_calls}"
+                saw_substep_unbroken = True
+        if step_i == 4:
+            assert e_due is True
+            assert "escape" in eager_calls
+            saw_escape_due = True
+
+        # Run ref step forcing legacy plan_due=None, escape_due=None.
+        monkeypatch.setattr(detour, "plan", orig_plan)
+        monkeypatch.setattr(detour, "_escape_on", orig_esc)
+        monkeypatch.setattr(detour, "due_flags", orig_due)
+        monkeypatch.setattr(detour, "steer", ref_steer)
+        battle.step(ref, ord_, p)
+
+        for name in ref.u:
+            assert_bits(fast.u[name], ref.u[name])
+
+    assert saw_substep_unbroken
+    assert saw_escape_due
+    assert (fast.u["pa_c"][:, 0] > 0).all()
+
+    # Active escape / path state on a zero-obstacle map keeps has_passable=True and advances/clears cleanly.
+    mid_zero = _make_obstacle_map(blocked=np.zeros((101, 101), np.int8), slope=0.0)
+    st_esc = scenario.build([dict(sides={1: line(-40., 0.), 2: line(70., 180.)})] * 2, p, per_side=2)
+    terrain.set_map(st_esc, mid_zero)
+    st_esc.u["es_on"][0, 0] = True
+    st_esc.u["es_x"][0, 0] = 5.0
+    st_esc.u["es_z"][0, 0] = -35.0
+    st_esc.u["es_t"][0, 0] = 0.0
+    battle.prepare(st_esc, p)
+    assert st_esc.has_passable
+    battle.step(st_esc, ord_, p)
+    assert float(st_esc.u["es_t"][0, 0]) > 0.0
+
+
+def test_waveB_melee_factor_vectorized_exact(monkeypatch):
+    from sim import geometry
+    p = load()
+    mid = _make_obstacle_map(blocked=None, slope=0.12)
+
+    def line(z, b):
+        return dict(units=[dict(key=SPEAR, x=x, z=z, b=b, general=i == 0)
+                           for i, x in enumerate((-8., 0., 8.))])
+
+    st = scenario.build([dict(sides={1: line(-2., 15.), 2: line(2., 190.)})] * 3, p, per_side=3)
+    terrain.set_map(st, mid, place=(torch.tensor([0.0, 5.5, -7.0]),
+                                    torch.tensor([0.0, -4.0, 6.25]),
+                                    torch.tensor([0.0, 29.0, -43.5])))
+    pw = geometry.pairwise(st.u, p.sim["formation"]["spacing_m"],
+                           rect=bool(p.sim["contact"].get("rect_gap")),
+                           melee_depth=geometry.melee_depth(p.sim))
+
+    def ref_melee_factor(u, pw_, params):
+        tc = params.sim["terrain"]
+        k = float(params.battle.get("melee_height_damage_modifier_max_coefficient", 0.3))
+        dmax = float(params.battle.get("melee_height_damage_modifier_max_difference", 1.0))
+        n = int(tc.get("pairs", 5))
+        gap = float(tc["pair_gap_m"])
+        b = u["b"] * np.pi / 180
+        sb, cb = torch.sin(b), torch.cos(b)
+        front_i, depth_i = pw_["front"][:, :, None], pw_["depth"][:, :, None]
+        s, c = torch.sin(pw_["rel_i"]), torch.cos(pw_["rel_i"])
+        tf = s.abs() * depth_i <= c.abs() * front_i
+        sgn_f = torch.where(c >= 0, 1.0, -1.0)
+        sgn_s = torch.where(s >= 0, 1.0, -1.0)
+        nx = torch.where(tf, sb[:, :, None] * sgn_f, cb[:, :, None] * sgn_s)
+        nz = torch.where(tf, cb[:, :, None] * sgn_f, -sb[:, :, None] * sgn_s)
+        lx, lz = -nz, nx
+        edge = torch.where(tf, depth_i, front_i) / 2
+        half = torch.where(tf, front_i, depth_i) / 2
+        rx = u["x"][:, None, :] - u["x"][:, :, None]
+        rz = u["z"][:, None, :] - u["z"][:, :, None]
+        off = rx * lx + rz * lz
+        bj = b[:, None, :]
+        ext = (pw_["front"][:, None, :] / 2 * (torch.cos(bj) * lx - torch.sin(bj) * lz).abs()
+               + pw_["depth"][:, None, :] / 2 * (torch.sin(bj) * lx + torch.cos(bj) * lz).abs())
+        lo = torch.maximum(-half, off - ext)
+        hi = torch.minimum(half, off + ext)
+        hi = torch.maximum(hi, lo)
+        xi, zi = u["x"][:, :, None], u["z"][:, :, None]
+        acc = torch.zeros_like(off)
+        for q in range(n):
+            a = lo + (hi - lo) * (q + 0.5) / n
+            px, pz = xi + lx * a + nx * edge, zi + lz * a + nz * edge
+            h_s = terrain.height(u, px - nx * gap / 2, pz - nz * gap / 2)
+            h_d = terrain.height(u, px + nx * gap / 2, pz + nz * gap / 2)
+            acc = acc + (1 - (k * (h_d - h_s) / dmax).clamp(-k, k))
+        return acc / n
+
+    expected = ref_melee_factor(st.u, pw, p)
+    orig_height = terrain.height
+    calls = [0]
+
+    def counted_height(*args, **kwargs):
+        calls[0] += 1
+        return orig_height(*args, **kwargs)
+
+    monkeypatch.setattr(terrain, "height", counted_height)
+    actual = terrain.melee_factor(st.u, pw, p)
+    assert calls[0] == 1
+    assert_bits(actual, expected)
+    # Non-trivial sloped differences actually exercised.
+    assert (actual != 1.0).any()
+
+    # Flat battle (no height map) returns exact ones without calling height().
+    calls[0] = 0
+    flat_u = {k: v for k, v in st.u.items() if k != "terr"}
+    flat_out = terrain.melee_factor(flat_u, pw, p)
+    assert calls[0] == 0
+    assert_bits(flat_out, torch.ones_like(pw["rel_i"]))
+
+
+def test_waveB_stepper_cuda_graph_fallback_and_safety(monkeypatch):
+    from sim import core_trace
+    p = load()
+    adv_cpu = battle.stepper("cpu", cuda_graph=True)
+    assert adv_cpu is battle.step
+    adv_eager = battle.stepper("cpu", compile=False, cuda_graph=True)
+    assert adv_eager is battle.step
+
+    st = state(p, 2)
+    ref = st.clone()
+    ord_ = orders.hold(st.B, st.N)
+    for _ in range(3):
+        adv_cpu(st, ord_, p)
+        battle.step(ref, ord_, p)
+    for name in ref.u:
+        assert_bits(st.u[name], ref.u[name])
+
+    # Unit-test graph-safe predicate with simulated CUDA device.
+    class FakeCuda:
+        type = "cuda"
+
+    def make_fake(**flags):
+        s = SimpleNamespace(
+            device=FakeCuda(),
+            u={"pa_n": torch.zeros(1)},
+            has_artillery=False,
+            has_magic=False,
+            has_abilities=False,
+            has_active_vortices=False,
+            has_passable=False,
+            _detour_plan_due=False,
+            _detour_escape_due=False,
+        )
+        for k, v in flags.items():
+            setattr(s, k, v)
+        return s
+
+    assert battle._is_cuda_graph_safe(make_fake(), p)
+    assert battle._is_cuda_graph_safe(make_fake(has_passable=True, _detour_plan_due=False, _detour_escape_due=False), p)
+    for bad in ("has_artillery", "has_magic", "has_abilities", "has_active_vortices"):
+        assert not battle._is_cuda_graph_safe(make_fake(**{bad: True}), p)
+    assert not battle._is_cuda_graph_safe(make_fake(has_passable=True, _detour_plan_due=True), p)
+    assert not battle._is_cuda_graph_safe(make_fake(has_passable=True, _detour_escape_due=True), p)
+    assert not battle._is_cuda_graph_safe(make_fake(has_passable=True, _detour_plan_due=None), p)
+    assert not battle._is_cuda_graph_safe(make_fake(device=torch.device("cpu")), p)
+    monkeypatch.setattr(core_trace, "HOOK", object())
+    assert not battle._is_cuda_graph_safe(make_fake(), p)
+    monkeypatch.setattr(core_trace, "HOOK", None)
+    monkeypatch.setattr(abilities, "RECEIVED", torch.zeros(1))
+    assert not battle._is_cuda_graph_safe(make_fake(), p)
+    monkeypatch.setattr(abilities, "RECEIVED", None)
+
+    # Key invalidation reacts to _meta_version, bounds, dt, flags, params mutation, stream id, and ext caches.
+    battle.prepare(st, p)
+    k0 = battle._cuda_graph_key(st, ord_, p, p.dt)
+    st._meta_version = getattr(st, "_meta_version", 0) + 1
+    assert battle._cuda_graph_key(st, ord_, p, p.dt) != k0
+    st._meta_version -= 1
+    assert battle._cuda_graph_key(st, ord_, p, p.dt) == k0
+    assert battle._cuda_graph_key(st, ord_, p, p.dt * 2) != k0
+    old_bounds = st.bounds
+    st.bounds = old_bounds + 10.0
+    assert battle._cuda_graph_key(st, ord_, p, p.dt) != k0
+    st.bounds = old_bounds
+    st.has_passable = not st.has_passable
+    assert battle._cuda_graph_key(st, ord_, p, p.dt) != k0
+    st.has_passable = not st.has_passable
+    # P1-5: mutating params.sim in-place invalidates key even with same id(params).
+    orig_fmax = p.sim["terrain"]["passable"]["detour"]["fmax_m"]
+    p.sim["terrain"]["passable"]["detour"]["fmax_m"] = orig_fmax + 1.0
+    assert battle._cuda_graph_key(st, ord_, p, p.dt) != k0
+    p.sim["terrain"]["passable"]["detour"]["fmax_m"] = orig_fmax
+    # P1-7: changing detour._STACK invalidates key.
+    monkeypatch.setitem(detour._STACK, ("__probe__",), object())
+    assert battle._cuda_graph_key(st, ord_, p, p.dt) != k0
+    monkeypatch.undo()
+    # P1-6: stream id is included in key on CUDA devices.
+    fake_st = make_fake()
+    fake_st.B = st.B
+    fake_st.N = st.N
+    fake_st.t = st.t
+    fake_st.attacker = st.attacker
+    fake_st.done = st.done
+    fake_st.winner = st.winner
+    fake_st.lord_dead_s = st.lord_dead_s
+    fake_st.bounds = st.bounds
+    fake_st.keys = st.keys
+    fake_st.cfg = st.cfg
+    stream_val = [11]
+    monkeypatch.setattr(torch.cuda, "current_stream", lambda dev=None: SimpleNamespace(cuda_stream=stream_val[0]))
+    ks1 = battle._cuda_graph_key(fake_st, ord_, p, p.dt)
+    stream_val[0] = 22
+    ks2 = battle._cuda_graph_key(fake_st, ord_, p, p.dt)
+    assert ks1 != ks2
+    # P1-8: step() consumes precomputed _detour_*_due without re-calling due_flags() and clears them.
+    st_pre = scenario.build([dict(sides={1: dict(units=[dict(key=SPEAR, x=0., z=-40., b=0., general=True)]),
+                                         2: dict(units=[dict(key=SPEAR, x=0., z=70., b=180., general=True)])})] * 2,
+                            p, per_side=2)
+    wall = np.zeros((101, 101), np.int8)
+    wall[47:54, 30:71] = 1
+    terrain.set_map(st_pre, _make_obstacle_map(blocked=wall, slope=0.0))
+    battle.prepare(st_pre, p)
+    st_pre._detour_plan_due = False
+    st_pre._detour_escape_due = False
+    monkeypatch.setattr(detour, "due_flags", lambda *a, **kw: pytest.fail("due_flags re-called with precomputed flags"))
+    battle.step(st_pre, orders.hold(st_pre.B, st_pre.N), p)
+    assert not hasattr(st_pre, "_detour_plan_due") and not hasattr(st_pre, "_detour_escape_due")
+    # P1-8: RuntimeError during CUDA Graph capture marks key bad and falls back to compiled inner.
+    battle._CUDA_GRAPHS.clear()
+    battle._CUDA_GRAPH_BAD.clear()
+    stream_val[0] = 33
+    monkeypatch.setattr(torch.cuda, "Stream", lambda device=None: (_ for _ in ()).throw(RuntimeError("capture failed")))
+    fallback_calls = []
+    def fake_inner(s, o, pr, dt_):
+        fallback_calls.append(1)
+        return s
+    battle._run_cuda_graph(fake_inner, fake_st, ord_, p, p.dt)
+    assert len(fallback_calls) == 1
+    bad_key = battle._cuda_graph_key(fake_st, ord_, p, p.dt)
+    assert bad_key in battle._CUDA_GRAPH_BAD
+    battle._run_cuda_graph(fake_inner, fake_st, ord_, p, p.dt)
+    assert len(fallback_calls) == 2

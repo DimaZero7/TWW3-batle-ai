@@ -6,6 +6,8 @@ morale (wavering, rout, rally) -> fatigue -> movement -> the observed flags -> i
 A side loses when none of its units stands (all dead, routing, shattered or gone); at the time
 limit the defender wins (the side that is not the attacker).
 """
+import hashlib
+import json
 import math
 
 import torch
@@ -51,7 +53,7 @@ def threat_flags(u, pw, params, *, alive=None, standing=None):
 
 
 _MECH_FLAGS = ("has_abilities", "has_active_vortices", "has_artillery", "has_magic", "has_trees", "has_direct",
-                "has_contact_fx")
+                "has_contact_fx", "has_passable")
 _EYE_CACHE = {}
 _ARANGE_CACHE = {}
 _CONST_CACHE = {}
@@ -91,8 +93,10 @@ def prepare(st, params):
         core.ensure(u)
     if "pa_n" in u and detour.escape_of(detour.cfg_of(params)) is not None:
         detour.add_escape_state(u)
-    trees_stale = getattr(st, "_trees_ver", None) != ground._LAYERS_VERSION
-    if not trees_stale and all(hasattr(st, name) for name in _MECH_FLAGS):
+    layers_ver = ground._LAYERS_VERSION
+    trees_stale = getattr(st, "_trees_ver", None) != layers_ver
+    passable_stale = getattr(st, "_passable_ver", None) != layers_ver
+    if not trees_stale and not passable_stale and all(hasattr(st, name) for name in _MECH_FLAGS):
         return
     active = getattr(st, "_active_slots", None)
     if active is None:
@@ -110,12 +114,16 @@ def _classify_mechanics(st, active, params=None):
     dev = st.device
     # When both legacy flags are absent (fresh State, clone(), or invalidate_mechanic_flags()),
     # reclassify all mechanic flags together in a single host sync.
-    trees_ver = ground._LAYERS_VERSION
-    trees_stale = getattr(st, "_trees_ver", None) != trees_ver
+    layers_ver = ground._LAYERS_VERSION
+    trees_stale = getattr(st, "_trees_ver", None) != layers_ver
+    passable_stale = getattr(st, "_passable_ver", None) != layers_ver
     if not hasattr(st, "has_abilities") and not hasattr(st, "has_active_vortices"):
         need = list(_MECH_FLAGS)
     else:
-        need = [name for name in _MECH_FLAGS if not hasattr(st, name) or (name == "has_trees" and trees_stale)]
+        need = [name for name in _MECH_FLAGS
+                if not hasattr(st, name)
+                or (name == "has_trees" and trees_stale)
+                or (name == "has_passable" and passable_stale)]
     if not need:
         return
     present = u["side"] > 0
@@ -204,14 +212,37 @@ def _classify_mechanics(st, active, params=None):
                 if f"cdd{j}_by" in u:
                     has_cfx = has_cfx | (u[f"cdd{j}_by"] >= 0).any()
         tensors.append(("has_contact_fx", has_cfx))
+    if "has_passable" in need:
+        has_ps = torch.zeros((), dtype=torch.bool, device=dev)
+        if "terr" in u and ground.on(u) and ground.has_passable():
+            p_tab = detour.passable_table(dev)
+            mid = u["terr"][:, 0]
+            has_ps = (p_tab[mid.clamp(min=0)] & (mid >= 0)).any()
+        if "es_on" in u:
+            has_ps = has_ps | u["es_on"].any()
+        if "es_hold" in u:
+            has_ps = has_ps | u["es_hold"].any()
+        if "es_rt" in u:
+            has_ps = has_ps | (u["es_rt"] > -1e8).any()
+        if "pa_c" in u:
+            has_ps = has_ps | (u["pa_c"] > 0).any()
+        tensors.append(("has_passable", has_ps))
     vals = torch.stack([t for _, t in tensors]).tolist()
     for (name, _), v in zip(tensors, vals):
         setattr(st, name, bool(v))
+    stale_bump = False
     if "has_trees" in need:
         had_ver = hasattr(st, "_trees_ver")
-        st._trees_ver = trees_ver
+        st._trees_ver = layers_ver
         if trees_stale and had_ver:
-            st._meta_version = getattr(st, "_meta_version", 0) + 1
+            stale_bump = True
+    if "has_passable" in need:
+        had_pver = hasattr(st, "_passable_ver")
+        st._passable_ver = layers_ver
+        if passable_stale and had_pver:
+            stale_bump = True
+    if stale_bump:
+        st._meta_version = getattr(st, "_meta_version", 0) + 1
 
 
 def step(st, orders, params=None, dt=None):
@@ -221,6 +252,10 @@ def step(st, orders, params=None, dt=None):
     if not torch.compiler.is_compiling():
         st.cfg = params.sim         # (the scripts read the config the battle runs with: scripts.game_line)
         prepare(st, params)
+        has_pre_due = (getattr(st, "_detour_plan_due", None) is not None
+                       or getattr(st, "_detour_escape_due", None) is not None)
+        if getattr(st, "has_passable", False) and not has_pre_due:
+            st._detour_plan_due, st._detour_escape_due = detour.due_flags(st.u, st.t, params, dt, ~st.done)
     u = st.u
     old = dict(u)
     live = ~st.done
@@ -283,7 +318,7 @@ def step(st, orders, params=None, dt=None):
         drop = held & ((k_in == O.MOVE) | (k_in == O.WITHDRAW) | ((k_in == O.ATTACK) & ~in_reach(u["order_target"])))
         u["order_kind"] = torch.where(drop, torch.full_like(k_in, O.HOLD), k_in)
         u["order_target"] = torch.where(drop, torch.full_like(u["order_target"], -1), u["order_target"])
-    passable = ground.passable_on(u, params)
+    passable = getattr(st, "has_passable", True) and ground.passable_on(u, params)
     if passable:
         # 'cannot stand' (ground.blocked, the map's passable.npz; sim/config/sim.json terrain.passable): the game refuses a
         # move / withdraw order whose point (the formation's centre) is on such a node whole - the unit does not move, its
@@ -1836,7 +1871,11 @@ def step(st, orders, params=None, dt=None):
     fgx, fgz, has_way = gx, gz, None
     if passable and "pa_n" in u and detour.cfg_of(params) is not None:
         follow = standing & (point | close_in) & ~routing & ~engaged & ~sk_run & ~closing & ~retarget & ~push
-        gx, gz, has_way, way_d = detour.steer(u, params, gx, gz, follow, pw["front"], dt, st.t, st.bounds)
+        gx, gz, has_way, way_d = detour.steer(
+            u, params, gx, gz, follow, pw["front"], dt, st.t, st.bounds,
+            plan_due=getattr(st, "_detour_plan_due", None),
+            escape_due=getattr(st, "_detour_escape_due", None),
+        )
     # Turning on the move (turn.move_turn; the database's battle_entities turn_rate, the turning probe
     # tmp/old-build/movelords): a unit heading for a point off its facing turns towards it at its men's turn rate (a formation's
     # men about-face where they stand: its front becomes the old back rank) and runs only the way it faces - its speed
@@ -2119,43 +2158,197 @@ def step(st, orders, params=None, dt=None):
     st.t = torch.where(live, t_new, st.t)
     st.winner = torch.where(finish, winner, st.winner)
     st.done = st.done | finish
+    if not torch.compiler.is_compiling():
+        vars(st).pop("_detour_plan_due", None)
+        vars(st).pop("_detour_escape_due", None)
     return st
 
 
 _COMPILED = {}
+_CUDA_GRAPHS = {}
+_CUDA_GRAPH_BAD = set()
+_CUDA_GRAPH_MAX = 16
 
 
-def stepper(device, compile=None):
+def _params_graph_sig(params):
+    """Digest of mutable params/sim fields for CUDA Graph key invalidation (handles nested dicts safely)."""
+    raw = json.dumps(params.sim, sort_keys=True, separators=(",", ":"), default=str).encode("utf-8")
+    return (float(params.dt), float(params.limit_s), float(getattr(params, "map_half", 0.0)),
+            hashlib.blake2b(raw, digest_size=16).digest())
+
+
+def _ext_cache_sig():
+    detour_dev = getattr(detour, "_DEV", {})
+    return (
+        tuple((k, id(v)) for k, v in sorted(detour._STACK.items(), key=lambda kv: repr(kv[0]))),
+        tuple((k, id(v)) for k, v in sorted(detour_dev.items(), key=lambda kv: repr(kv[0]))),
+        tuple((k, id(v)) for k, v in sorted(terrain._DEV.items(), key=lambda kv: repr(kv[0]))),
+        tuple((k, id(v)) for k, v in sorted(ground._DEV.items(), key=lambda kv: repr(kv[0]))),
+    )
+
+
+def _is_cuda_graph_safe(st, params):
+    """True when one compiled step(st, ...) executes zero @_eager/host-sync branches and is CUDA Graph capture-safe."""
+    if st.device.type != "cuda":
+        return False
+    if core_trace.HOOK is not None or abilities.RECEIVED is not None:
+        return False
+    if (getattr(st, "has_artillery", True) or getattr(st, "has_magic", True)
+            or getattr(st, "has_abilities", True) or getattr(st, "has_active_vortices", True)):
+        return False
+    if getattr(st, "has_passable", True) and "pa_n" in st.u:
+        cfg = detour.cfg_of(params)
+        if cfg is not None:
+            if getattr(st, "_detour_plan_due", True) is not False:
+                return False
+            if detour.escape_of(cfg) is not None and getattr(st, "_detour_escape_due", True) is not False:
+                return False
+    return True
+
+
+def _cuda_graph_key(st, ord_, params, dt):
+    u_sig = tuple((k, tuple(v.shape), v.dtype) for k, v in st.u.items())
+    o_sig = tuple((k, tuple(v.shape), v.dtype) for k in O.FIELDS for v in (getattr(ord_, k),))
+    map_ver = (len(terrain._MAPS), ground._LAYERS_VERSION, terrain._FRAMES_VERSION)
+    flags = tuple(bool(getattr(st, name, True)) for name in _MECH_FLAGS)
+    flags += (getattr(st, "_detour_plan_due", None), getattr(st, "_detour_escape_due", None))
+    stream_id = int(torch.cuda.current_stream(st.device).cuda_stream) if st.device.type == "cuda" else 0
+    return (st.device, stream_id, st.B, st.N, getattr(st, "_meta_version", 0), map_ver,
+            flags, float(st.bounds), float(dt), _params_graph_sig(params), _ext_cache_sig(), u_sig, o_sig)
+
+
+def _copy_state_meta(dst, src):
+    for name in _MECH_FLAGS:
+        if hasattr(src, name):
+            setattr(dst, name, getattr(src, name))
+    for name in ("_active_slots", "_trees_ver", "_passable_ver", "_meta_version",
+                 "_detour_plan_due", "_detour_escape_due"):
+        if hasattr(src, name):
+            setattr(dst, name, getattr(src, name))
+    dst.bounds = src.bounds
+    dst.cfg = src.cfg
+
+
+def _run_cuda_graph(inner, st, ord_, params, dt):
+    from sim.state import State
+    key = _cuda_graph_key(st, ord_, params, dt)
+    if key in _CUDA_GRAPH_BAD:
+        return inner(st, ord_, params, dt)
+    entry = _CUDA_GRAPHS.get(key)
+    meta_names = ("t", "attacker", "done", "winner", "lord_dead_s")
+    if entry is None:
+        if len(_CUDA_GRAPHS) >= _CUDA_GRAPH_MAX:
+            _CUDA_GRAPHS.clear()
+        in_u = {k: torch.empty_like(v) for k, v in st.u.items()}
+        in_meta = tuple(torch.empty_like(getattr(st, m)) for m in meta_names)
+        ord_buf = O.Orders(*(torch.empty_like(getattr(ord_, k)) for k in O.FIELDS))
+        st_buf = State(dict(in_u), *in_meta, st.bounds, st.keys, st.cfg)
+        _copy_state_meta(st_buf, st)
+
+        def load_inputs():
+            for k, v in st.u.items():
+                in_u[k].copy_(v)
+            for dst, m in zip(in_meta, meta_names):
+                dst.copy_(getattr(st, m))
+            for k in O.FIELDS:
+                getattr(ord_buf, k).copy_(getattr(ord_, k))
+            st_buf.u = dict(in_u)
+            st_buf.t, st_buf.attacker, st_buf.done, st_buf.winner, st_buf.lord_dead_s = in_meta
+            _copy_state_meta(st_buf, st)
+
+        try:
+            cur_stream = torch.cuda.current_stream(st.device)
+            side = torch.cuda.Stream(device=st.device)
+            side.wait_stream(cur_stream)
+            with torch.cuda.stream(side):
+                for _ in range(3):
+                    load_inputs()
+                    inner(st_buf, ord_buf, params, dt)
+                load_inputs()
+                graph = torch.cuda.CUDAGraph()
+                with torch.cuda.graph(graph, stream=side):
+                    inner(st_buf, ord_buf, params, dt)
+                    out_u = dict(st_buf.u)
+                    out_meta = (st_buf.t, st_buf.attacker, st_buf.done, st_buf.winner, st_buf.lord_dead_s)
+            cur_stream.wait_stream(side)
+        except RuntimeError:
+            if len(_CUDA_GRAPH_BAD) >= _CUDA_GRAPH_MAX * 4:
+                _CUDA_GRAPH_BAD.clear()
+            _CUDA_GRAPH_BAD.add(key)
+            return inner(st, ord_, params, dt)
+        dirty_keys = tuple(k for k in out_u if out_u[k] is not in_u.get(k))
+        # Retain explicit references to external map/clearance tensors captured by the graph.
+        ext_refs = (dict(detour._STACK), dict(getattr(detour, "_DEV", {})), dict(terrain._DEV), dict(ground._DEV))
+        entry = (graph, in_u, in_meta, ord_buf, out_u, out_meta, dirty_keys, ext_refs)
+        key_store = _cuda_graph_key(st, ord_, params, dt)
+        _CUDA_GRAPHS[key_store] = entry
+    graph, in_u, in_meta, ord_buf, out_u, out_meta, dirty_keys, _ext_refs = entry
+    for k, v in st.u.items():
+        in_u[k].copy_(v)
+    for dst, m in zip(in_meta, meta_names):
+        dst.copy_(getattr(st, m))
+    for k in O.FIELDS:
+        getattr(ord_buf, k).copy_(getattr(ord_, k))
+    graph.replay()
+    for k in dirty_keys:
+        st.u[k] = out_u[k].clone()
+    st.t, st.attacker, st.done, st.winner, st.lord_dead_s = (t.clone() for t in out_meta)
+    return st
+
+
+def _prepare_compiled_caches(st, params, dt_):
+    st.cfg = params.sim
+    prepare(st, params)
+    if getattr(st, "has_passable", False):
+        st._detour_plan_due, st._detour_escape_due = detour.due_flags(st.u, st.t, params, dt_, ~st.done)
+    _eye_bool(st.N, st.device)
+    _arange_long(st.N, st.device)
+    crowd = params.sim["morale"].get("rout_crowd")
+    if crowd:
+        _const_tensor(crowd["own"], st.u["x"].dtype, st.device)
+        _const_tensor(crowd["enemy"], st.u["x"].dtype, st.device)
+    if "terr" in st.u and terrain._MAPS:
+        terrain._device(st.device)
+        if ground.on(st.u):
+            ground._device(st.device)
+            if ground.has_passable():
+                detour.passable_table(st.device)
+        cfg = detour.cfg_of(params)
+        if cfg and "pa_n" in st.u and getattr(st, "has_passable", True):
+            detour._stack(cfg, st.device)
+
+
+def stepper(device, compile=None, cuda_graph=False):
     """The step function to use: compiled by torch.compile on CUDA (about 10x faster on the GPU;
     the container has no C++ compiler for the CPU; with the eager numbers, sim/compiled.py), plain elsewhere or
-    when compile is False."""
-    use = compile if compile is not None else torch.device(device).type == "cuda"
+    when compile is False.
+    cuda_graph=True (opt-in, CUDA + compile=True only): captures static-shape graph-safe steps with
+    torch.cuda.CUDAGraph and seamlessly falls back to the compiled step whenever unsafe flags are active."""
+    dev = torch.device(device)
+    use = compile if compile is not None else dev.type == "cuda"
     if not use:
         return step
-    if "step" not in _COMPILED:
+    use_cg = bool(cuda_graph and dev.type == "cuda")
+    cache_key = "step_cg" if use_cg else "step"
+    if cache_key not in _COMPILED:
         from sim.compiled import compiled
-        inner = compiled(step)
+        if "inner" not in _COMPILED:
+            _COMPILED["inner"] = compiled(step)
+        inner = _COMPILED["inner"]
 
         def advance(st, orders, params=None, dt=None):
             params = params or load()
-            st.cfg = params.sim
-            prepare(st, params)
-            _eye_bool(st.N, st.device)
-            _arange_long(st.N, st.device)
-            crowd = params.sim["morale"].get("rout_crowd")
-            if crowd:
-                _const_tensor(crowd["own"], st.u["x"].dtype, st.device)
-                _const_tensor(crowd["enemy"], st.u["x"].dtype, st.device)
-            if "terr" in st.u and terrain._MAPS:
-                terrain._device(st.device)
-                if ground.on(st.u):
-                    ground._device(st.device)
-                cfg = detour.cfg_of(params)
-                if cfg and "pa_n" in st.u:
-                    detour._stack(cfg, st.device)
-            return inner(st, orders, params, dt)
-        _COMPILED["step"] = advance
-    return _COMPILED["step"]
+            dt_ = dt or params.dt
+            _prepare_compiled_caches(st, params, dt_)
+            try:
+                if use_cg and _is_cuda_graph_safe(st, params):
+                    return _run_cuda_graph(inner, st, orders, params, dt_)
+                return inner(st, orders, params, dt)
+            finally:
+                vars(st).pop("_detour_plan_due", None)
+                vars(st).pop("_detour_escape_due", None)
+        _COMPILED[cache_key] = advance
+    return _COMPILED[cache_key]
 
 
 def run(st, policy, params=None, until_s=None, every_s=None, record=None, compile=None):

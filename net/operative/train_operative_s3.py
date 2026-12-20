@@ -490,7 +490,7 @@ def main(argv=None):
                    help="Optional auxiliary CE weight on atomic kind for unique terminal winners (default 0.0)")
     p.add_argument("--s3-lr-mult", type=float, default=10.)
     p.add_argument("--s3-kl-cap", type=float, default=.15)
-    p.add_argument("--buffer-banks", type=int, default=3)
+    p.set_defaults(buffer_banks=3)
     p.add_argument("--freeze-legacy-iters", type=int, default=0)
     adapter = p.add_mutually_exclusive_group()
     adapter.add_argument("--train-t4-adapter", action="store_true")

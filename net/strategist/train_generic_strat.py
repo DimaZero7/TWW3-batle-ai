@@ -3,11 +3,13 @@ from __future__ import annotations
 
 import argparse
 import copy
+import inspect
 import json
 import math
 import os
 import random
 import sys
+from collections import deque
 from pathlib import Path
 
 import torch
@@ -42,6 +44,8 @@ def parser():
     p.add_argument("--auto-mission", action="store_true",
                    help="Assign mission by role (attacker=destroy, defender=hold) without inverted pairs")
     p.add_argument("--no-compile", action="store_true")
+    p.add_argument("--cuda-graph", action="store_true",
+                   help="Opt-in CUDA graph capture in battle.stepper when supported (default off)")
     p.add_argument("--check-parcels-train", action="store_true",
                    help="Run parcel/audit checks during inner training rollouts (always enabled in validate())")
     p.add_argument("--bf16-nets", action="store_true",
@@ -58,6 +62,8 @@ def parser():
     p.add_argument("--kl-mode", choices=("max", "mean"), default="max",
                    help="Aggregate per-head KL within each budget using max (default) or mean")
     p.add_argument("--replay-epochs", "--inner-steps", type=int, default=4)
+    p.add_argument("--buffer-banks", type=int, default=1,
+                   help="Rolling FIFO window of collected banks for replay (default 1; 3 matches Operative S3)")
     p.add_argument("--val-every", type=int, default=2)
     p.add_argument("--val-drop-patience", type=int, default=0,
                    help="Stop after N consecutive validation drops from iteration 0 (0 disables)")
@@ -163,11 +169,25 @@ def configure_torch_runtime(device, no_compile=False):
         torch.set_float32_matmul_precision("high")
         if not no_compile:
             os.environ.setdefault("TORCHINDUCTOR_COMPILE_THREADS", "8")
+            os.environ.setdefault("TORCHINDUCTOR_FX_GRAPH_CACHE", "1")
             try:
                 import torch._inductor.config as inductor_cfg
                 inductor_cfg.max_fusion_size = 16
+                inductor_cfg.fx_graph_cache = True
             except (ImportError, AttributeError):
                 pass
+
+
+def _make_runtime_stepper(device, no_compile, compile_b, *, buckets=None, cuda_graph=False):
+    if "cuda_graph" in inspect.signature(v2.PR.stepper).parameters:
+        return v2.PR.stepper(device, no_compile, compile_b, buckets=buckets, cuda_graph=bool(cuda_graph))
+    if cuda_graph:
+        from sim import battle
+        use = torch.device(device).type == "cuda" and not no_compile
+        if use and "cuda_graph" in inspect.signature(battle.stepper).parameters:
+            raw = battle.stepper(device, compile=use, cuda_graph=True)
+            return v2.PR.fixed_stepper(raw, compile_b, buckets=buckets)
+    return v2.PR.stepper(device, no_compile, compile_b, buckets=buckets)
 
 
 def _should_compact(roll_b, live, step):
@@ -196,6 +216,8 @@ class Runtime:
             raise ValueError("Invalid --min-u-spread")
         if not math.isfinite(getattr(args, "anchor_kl_coef", 0.)) or getattr(args, "anchor_kl_coef", 0.) < 0:
             raise ValueError("Invalid --anchor-kl-coef")
+        if int(getattr(args, "buffer_banks", 1)) < 1:
+            raise ValueError("Invalid --buffer-banks")
         if args.smoke:
             args.out_dir = args.out_dir/"smoke"
         from sim import compiled
@@ -230,9 +252,10 @@ class Runtime:
         compile_b = args.batch_size * args.K
         val_sizes = {len(e) for e, _, _ in self.val}
         buckets = sorted({*v2.PR.default_buckets(compile_b), *val_sizes})
-        self.step = v2.PR.stepper(args.device, args.no_compile, compile_b, buckets=buckets)
+        cuda_graph = bool(getattr(args, "cuda_graph", False))
+        self.step = _make_runtime_stepper(args.device, args.no_compile, compile_b, buckets=buckets, cuda_graph=cuda_graph)
         if torch.device(args.device).type == "cuda" and not args.no_compile:
-            print(f"compile_buckets={buckets} bf16_nets={bool(getattr(args, 'bf16_nets', False))} "
+            print(f"compile_buckets={buckets} cuda_graph={cuda_graph} bf16_nets={bool(getattr(args, 'bf16_nets', False))} "
                   f"check_parcels_train={bool(getattr(args, 'check_parcels_train', False))}", flush=True)
         self.bid = v2._CRN_TRAIN_BID
         self.flank_counts = [0, 0, 0]
@@ -487,6 +510,53 @@ def train(runtime, update, save):
         v2.OR.DISABLE_ASSAULT_FILL = original
 
 
+def replay_strat_banks(rt, opt, anchor, banks):
+    """Replay a rolling FIFO window of Strategist preference banks with per-iteration KL gate
+    against iteration start and optional soft KL anchor to frozen iter-0 policy."""
+    args = rt.args
+    bf16 = bool(getattr(args, "bf16_nets", False))
+    anchor_kl_coef = float(getattr(args, "anchor_kl_coef", 0.0))
+    with torch.no_grad(), v2.HS.bf16_modules(bf16, args.device, rt.strat, anchor):
+        for i in reversed(range(len(banks))):
+            bank = banks[i]
+            bank["start"] = rt.strat(*bank["inputs"])
+            if "ref" not in bank:
+                bank["ref"] = anchor(*bank["inputs"]) if anchor is not None else None
+            if "collect_behavior" not in bank:
+                bank["collect_behavior"] = bank["start"]
+                bank["lp0"], _ = GN.action_stats(
+                    bank["collect_behavior"], bank["collect_behavior"],
+                    bank["parent"], bank["modes"], bank["samples"],
+                )
+            else:
+                _, drift = GN.action_stats(
+                    bank["start"], bank["collect_behavior"],
+                    bank["parent"], bank["modes"], bank["samples"],
+                )
+                if float(drift.mean()) > 2.0 * args.kl_cap:
+                    del banks[i]
+                    continue
+    if not banks:
+        return 0
+
+    def objective():
+        losses, aux_list, kls = [], [], []
+        for bank in banks:
+            with v2.HS.bf16_modules(bf16, args.device, rt.strat):
+                cur = rt.strat(*bank["inputs"])
+            lp, kl_step = GN.action_stats(cur, bank["start"], bank["parent"], bank["modes"], bank["samples"])
+            losses.append(preference((lp - bank["lp0"]).view_as(bank["u"]), bank["u"], bank["destroy"]))
+            if bank["ref"] is not None and anchor_kl_coef > 0.:
+                _, kl_anchor = GN.action_stats(cur, bank["ref"], bank["parent"], bank["modes"], bank["samples"])
+                aux_list.append(anchor_kl_coef * kl_anchor.mean())
+            kls.append(kl_step.mean())
+        aux = torch.stack(aux_list).mean() if aux_list else 0.
+        return torch.stack(losses).mean(), aux, torch.stack(kls).amax(0)
+
+    return sum(gated_step(opt, objective, args.kl_cap, kl_weight=.1)
+               for _ in range(args.replay_epochs))
+
+
 def main(argv=None):
     args = parser().parse_args(argv)
     rt = Runtime(args)
@@ -495,6 +565,7 @@ def main(argv=None):
     opt = torch.optim.AdamW(rt.strat.parameters(), lr=args.lr)
 
     anchor = copy.deepcopy(rt.strat).eval().requires_grad_(False) if args.init_strat_ckpt else None
+    banks = deque(maxlen=int(getattr(args, "buffer_banks", 1)))
 
     def update(iteration):
         roll, inputs, modes, samples = rt.start(next(rt.train), args.K)
@@ -506,26 +577,11 @@ def main(argv=None):
         del roll
         parent, modes, samples = informative_actions(mask, args.K, modes, samples)
         u = u[mask]
-        bf16 = bool(getattr(args, "bf16_nets", False))
-        with torch.no_grad(), v2.HS.bf16_modules(bf16, args.device, rt.strat, anchor):
-            behavior = rt.strat(*inputs)
-            ref = anchor(*inputs) if anchor is not None else None
-            lp0, _ = GN.action_stats(behavior, behavior, parent, modes, samples)
-        anchor_kl_coef = float(getattr(args, "anchor_kl_coef", 0.0))
-
-        def objective():
-            with v2.HS.bf16_modules(bf16, args.device, rt.strat):
-                cur = rt.strat(*inputs)
-            lp, kl_step = GN.action_stats(cur, behavior, parent, modes, samples)
-            loss = preference((lp-lp0).view_as(u), u, destroy)
-            aux = 0.
-            if ref is not None and anchor_kl_coef > 0.:
-                _, kl_anchor = GN.action_stats(cur, ref, parent, modes, samples)
-                aux = anchor_kl_coef * kl_anchor.mean()
-            return loss, aux, kl_step.mean()
-
-        return sum(gated_step(opt, objective, args.kl_cap, kl_weight=.1)
-                   for _ in range(args.replay_epochs))
+        banks.append(dict(inputs=inputs, parent=parent, modes=modes, samples=samples, u=u, destroy=destroy))
+        accepted = replay_strat_banks(rt, opt, anchor, banks)
+        if int(getattr(args, "buffer_banks", 1)) > 1:
+            print(f"strat_banks={len(banks)}", flush=True)
+        return accepted
 
     def save(name, meta):
         GN.save_generic_strategist(args.out_dir/(name+".pt"), rt.strat, meta)

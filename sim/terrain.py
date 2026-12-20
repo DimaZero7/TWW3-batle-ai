@@ -26,7 +26,9 @@ import torch
 
 _MAPS = []          # (grid float32 [R, C], x0, z0, step) on the host
 FRAMES = {}         # map id -> (min_x, max_x, min_z, max_z): the playable area (the field), map coordinates
+_FRAMES_VERSION = 0 # bumped whenever FRAMES changes
 _DEV = {}           # device -> (flat grids [M * Rmax * Cmax], R [M], C [M], x0 [M], z0 [M], step [M], Rmax, Cmax)
+_MELEE_QS = {}      # (device, dtype, n) -> [1, n, 1, 1] pair offset numerators
 
 
 _LOADED = {}
@@ -54,6 +56,7 @@ class LocalHeights:
 
 def register(grid, x0, z0, step):
     """Add a height grid (numpy or tensor [rows, columns], m) to the registry; returns its id."""
+    global _FRAMES_VERSION
     g = np.asarray(grid.cpu() if torch.is_tensor(grid) else grid, dtype=np.float32)
     assert g.ndim == 2 and g.shape[0] >= 2 and g.shape[1] >= 2, "a height grid is [rows >= 2, columns >= 2]"
     _MAPS.append((g, float(x0), float(z0), float(step)))
@@ -61,6 +64,7 @@ def register(grid, x0, z0, step):
     mid = len(_MAPS) - 1
     FRAMES[mid] = (float(x0), float(x0) + (g.shape[1] - 1) * float(step), float(z0),
                    float(z0) + (g.shape[0] - 1) * float(step))
+    _FRAMES_VERSION += 1
     return mid
 
 
@@ -68,7 +72,9 @@ def set_frame(map_id, min_x, max_x, min_z, max_z):
     """The map's field: the playable area, where move orders are allowed (the minimap's frame: the Assembly Kit's
     Playable Area sets the radar's extent - docs/ru/game/map/boundaries.md; Kislev's -512..512 x -512..512, the manual
     ride reached 3.7-20.7 m of each side). Without one: the height grid's extent (register)."""
+    global _FRAMES_VERSION
     FRAMES[int(map_id)] = (float(min_x), float(max_x), float(min_z), float(max_z))
+    _FRAMES_VERSION += 1
 
 
 def frame_local(terr, place=None):
@@ -176,6 +182,8 @@ def set_map(st, map_id, battles=None, place=None):
         u["_tsin"] = torch.sin(a)[:, None].expand_as(u["tpr"]).contiguous()
     vars(st).pop("has_trees", None)
     vars(st).pop("_trees_ver", None)
+    vars(st).pop("has_passable", None)
+    vars(st).pop("_passable_ver", None)
     st._meta_version = getattr(st, "_meta_version", 0) + 1
     if bool((sel & (st.t == 0)).any()):
         from sim import stealth
@@ -250,11 +258,11 @@ def _interpolate(G, fx, fz, Rb, Cb, base, Cm):
     i0 = torch.minimum(fx.floor().long(), Cb - 2)
     j0 = torch.minimum(fz.floor().long(), Rb - 2)
     ax, az = fx - i0.float(), fz - j0.float()
-
-    def at(j, i):
-        return G[(base + j * Cm + i).reshape(-1)].view(fx.shape)
-    h = (at(j0, i0) * (1 - ax) * (1 - az) + at(j0, i0 + 1) * ax * (1 - az) + at(j0 + 1, i0) * (1 - ax) * az
-         + at(j0 + 1, i0 + 1) * ax * az)
+    idx0 = (base + j0 * Cm + i0).reshape(-1)
+    h = (G[idx0].view(fx.shape) * (1 - ax) * (1 - az)
+         + G[idx0 + 1].view(fx.shape) * ax * (1 - az)
+         + G[idx0 + Cm].view(fx.shape) * (1 - ax) * az
+         + G[idx0 + Cm + 1].view(fx.shape) * ax * az)
     return h
 
 
@@ -280,6 +288,15 @@ def speed_factor(g, cap):
     return torch.where(g >= 0, 1 / (1 + g), (1 - g).clamp(max=float(cap)))
 
 
+def _pair_offsets(n, dtype, device):
+    key = (device, dtype, n)
+    t = _MELEE_QS.get(key)
+    if t is None:
+        t = torch.tensor([q + 0.5 for q in range(n)], dtype=dtype, device=device).view(1, n, 1, 1)
+        _MELEE_QS[key] = t
+    return t
+
+
 def melee_factor(u, pw, params):
     """[B, i, j] the multiplier of i's blows on j by the height between their fighting men (mechanic.md 1: the game's
     damage x (1 - clamp(k x dh / d_max, -k, k)) per pair of men, dh = the defender's feet less the striker's; the
@@ -288,6 +305,8 @@ def melee_factor(u, pw, params):
     overlap; geometry as melee.front_overlap), each the striker's man pair_gap_m / 2 inside the contact line and the
     defender's as far outside it (the probe terrain: the fighting pairs 1.53-1.59 m apart); the multiplier is the
     pairs' mean (a single man: his centre against the other's nearest side)."""
+    if "_los_grid" not in u and ("terr" not in u or not _MAPS):
+        return torch.ones_like(pw["rel_i"])
     tc = params.sim["terrain"]
     k = float(params.battle.get("melee_height_damage_modifier_max_coefficient", 0.3))
     dmax = float(params.battle.get("melee_height_damage_modifier_max_difference", 1.0))
@@ -309,20 +328,26 @@ def melee_factor(u, pw, params):
     rx = u["x"][:, None, :] - u["x"][:, :, None]
     rz = u["z"][:, None, :] - u["z"][:, :, None]
     off = rx * lx + rz * lz
-    bj = b[:, None, :]
-    ext = (pw["front"][:, None, :] / 2 * (torch.cos(bj) * lx - torch.sin(bj) * lz).abs()
-           + pw["depth"][:, None, :] / 2 * (torch.sin(bj) * lx + torch.cos(bj) * lz).abs())
+    cb_j, sb_j = cb[:, None, :], sb[:, None, :]
+    ext = (pw["front"][:, None, :] / 2 * (cb_j * lx - sb_j * lz).abs()
+           + pw["depth"][:, None, :] / 2 * (sb_j * lx + cb_j * lz).abs())
     lo = torch.maximum(-half, off - ext)
     hi = torch.minimum(half, off + ext)
     hi = torch.maximum(hi, lo)
     xi, zi = u["x"][:, :, None], u["z"][:, :, None]
+    qs = _pair_offsets(n, off.dtype, off.device)
+    a = lo[:, None] + (hi - lo)[:, None] * qs / n
+    px = xi[:, None] + lx[:, None] * a + (nx * edge)[:, None]
+    pz = zi[:, None] + lz[:, None] * a + (nz * edge)[:, None]
+    hgx, hgz = nx * gap / 2, nz * gap / 2
+    xs = torch.cat((px - hgx[:, None], px + hgx[:, None]), dim=1)
+    zs = torch.cat((pz - hgz[:, None], pz + hgz[:, None]), dim=1)
+    hs = height(u, xs, zs)
+    h_s, h_d = hs[:, :n], hs[:, n:]
+    terms = 1 - (k * (h_d - h_s) / dmax).clamp(-k, k)
     acc = torch.zeros_like(off)
     for q in range(n):
-        a = lo + (hi - lo) * (q + 0.5) / n
-        px, pz = xi + lx * a + nx * edge, zi + lz * a + nz * edge
-        h_s = height(u, px - nx * gap / 2, pz - nz * gap / 2)
-        h_d = height(u, px + nx * gap / 2, pz + nz * gap / 2)
-        acc = acc + (1 - (k * (h_d - h_s) / dmax).clamp(-k, k))
+        acc = acc + terms[:, q]
     return acc / n
 
 

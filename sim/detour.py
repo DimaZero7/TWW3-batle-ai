@@ -733,37 +733,114 @@ def plan(u, need, gx, gz, front, cfg, *, compiled=False):
     u["pa_nf"] = u["pa_nf"].index_put((b, n), nf.to(u["pa_nf"].dtype), accumulate=True)
 
 
-def steer(u, params, gx, gz, follow, front, dt, clock=None, bounds=None):
+_PASSABLE_TAB = {}      # (device, M, layers_ver) -> [M] bool: has passable layer with >=1 blocked node
+_FRAME_TAB = {}          # (device, dtype, bounds, M, frames_ver) -> [M, 4] frame bounds
+
+
+def passable_table(dev):
+    """Cached [M] bool tensor on dev: True for each registered map with a passable layer containing blocked nodes."""
+    from sim import ground, terrain
+    M = max(len(terrain._MAPS), 1)
+    key = (str(dev), M, ground._LAYERS_VERSION)
+    t = _PASSABLE_TAB.get(key)
+    if t is None:
+        vals = [bool(ground.has_passable(k) and (ground._LAYERS[k]["blk"] > 0).any()) for k in range(M)]
+        t = torch.tensor(vals, dtype=torch.bool, device=dev)
+        for old in list(_PASSABLE_TAB):
+            if old[0] == key[0]:
+                del _PASSABLE_TAB[old]
+        _PASSABLE_TAB[key] = t
+    return t
+
+
+def _frame_table(dev, dtype, bounds):
+    """Cached [M, 4] frame tensor (min_x, max_x, min_z, max_z) invalidated on terrain._FRAMES_VERSION / _MAPS changes."""
+    from sim import terrain
+    M = max(len(terrain._MAPS), 1)
+    key = (str(dev), dtype, float(bounds), M, terrain._FRAMES_VERSION)
+    tab = _FRAME_TAB.get(key)
+    if tab is None:
+        tab = torch.tensor([terrain.FRAMES.get(k, (-bounds, bounds, -bounds, bounds))
+                            for k in range(M)], dtype=dtype, device=dev)
+        for old in list(_FRAME_TAB):
+            if old[0] == key[0]:
+                del _FRAME_TAB[old]
+        _FRAME_TAB[key] = tab
+    return tab
+
+
+def due_flags(u, clock, params, dt, live=None):
+    """Outside a compiled frame: (plan_due, escape_due) Python bools for the batch at clock [B] and step dt.
+    Uses at most one host sync so 0.5s substeps and non-refusal steps run as a single unbroken Inductor graph."""
+    cfg = cfg_of(params)
+    if cfg is None or "pa_n" not in u:
+        return False, False
+    k = max(1, int(round(float(cfg["plan_every_s"]) / float(dt))))
+    ec = escape_of(cfg)
+    has_es = ec is not None and "es_rt" in u
+    if k == 1:
+        if has_es:
+            e_t = (u["es_rt"] - (clock[:, None] - float(dt))).abs() < 0.25 * float(dt)
+            if live is not None:
+                e_t = e_t & live[:, None]
+            return True, bool(e_t.any().item())
+        return True, False
+    p_t = (torch.round(clock / float(dt)).long() % k) == 0
+    if live is not None:
+        p_t = p_t & live
+    p_due = p_t.any()
+    if has_es:
+        e_t = (u["es_rt"] - (clock[:, None] - float(dt))).abs() < 0.25 * float(dt)
+        if live is not None:
+            e_t = e_t & live[:, None]
+        vals = torch.stack((p_due, e_t.any())).tolist()
+        return bool(vals[0]), bool(vals[1])
+    return bool(p_due.item()), False
+
+
+def steer(u, params, gx, gz, follow, front, dt, clock=None, bounds=None, *, plan_due=None, escape_due=None):
     """The goal of each unit this step: its next corner where it walks a way round closed ground, else gx, gz as they
     are. follow [B, N]: the units heading for a point (a move / withdraw order) or closing on an attack's target, out of
     melee; front [B, N] their formations' fronts (W); clock [B] the battles' clocks (None: a plan every step) - new ways are
     planned every plan_every_s of a battle's time (from its start), a unit given a new goal meanwhile walks straight to it
     or on its old way; bounds - the battle's exit square (st.bounds; the escape's routers; None: params.map_half).
+    plan_due / escape_due: optional precomputed host bools from due_flags() (None: always check inside steer).
     Returns (gx, gz, has [B, N] on a way, the way left to the goal [B, N]: movement.velocity brakes on it, not on the
     corner)."""
     cfg = cfg_of(params)
     B, N = gx.shape
+    on_pass = None
+    if "terr" in u:
+        from sim import ground
+        if ground.has_passable():
+            p_tab = passable_table(gx.device)
+            mid = u["terr"][:, 0]
+            on_pass = (p_tab[mid.clamp(min=0)] & (mid >= 0))[:, None]
+            if "es_on" in u:
+                on_pass = on_pass | u["es_on"].any(dim=1, keepdim=True)
+            if "es_hold" in u:
+                on_pass = on_pass | u["es_hold"].any(dim=1, keepdim=True)
+            if "es_rt" in u:
+                on_pass = on_pass | (u["es_rt"] > -1e8).any(dim=1, keepdim=True)
+            if "pa_c" in u:
+                on_pass = on_pass | (u["pa_c"] > 0).any(dim=1, keepdim=True)
+            follow = follow & on_pass
+        else:
+            on_pass = torch.zeros((B, 1), dtype=torch.bool, device=gx.device)
+            follow = torch.zeros_like(follow)
     ec = escape_of(cfg)
     if ec is not None:
         # (the escape, below: a unit walking to its escape point neither plans nor walks a way meanwhile)
         add_escape_state(u)
-        # Capture before entering compiler-disabled helpers.
-        esc, hold = _escape_on(u, ec, params, gx, gz, follow, dt, clock, bounds,
-                               compiled=torch.compiler.is_compiling())
+        if escape_due is False:
+            esc, hold = _escape_step_pure(u, ec, params, gx, gz, follow, dt, clock, bounds, on_pass=on_pass)
+        else:
+            # Capture before entering compiler-disabled helpers.
+            esc, hold = _escape_on(u, ec, params, gx, gz, follow, dt, clock, bounds,
+                                   compiled=torch.compiler.is_compiling(), on_pass=on_pass)
         follow = follow & ~esc & ~hold
     ok = u["pa_ok"] & follow
     dx, dz = gx - u["x"], gz - u["z"]
-    tol = torch.clamp(float(cfg["replan_share"]) * torch.sqrt(dx * dx + dz * dz), min=float(cfg["goal_m"]))
-    dg2 = (gx - u["pa_gx"]) ** 2 + (gz - u["pa_gz"]) ** 2
-    # a straight line found clear with a margin stays clear while the new line lies within it of the old one: the goal
-    # moved less and the unit is off the old line by less (the new line is within the larger of the two of the old;
-    # the clearance is 1-Lipschitz) - no new check needed (a moving attack target, a re-given order)
-    ax, az = u["pa_sx"], u["pa_sz"]
-    ex, ez = u["pa_gx"] - ax, u["pa_gz"] - az
-    t = (((u["x"] - ax) * ex + (u["z"] - az) * ez) / (ex * ex + ez * ez).clamp(min=1e-9)).clamp(0, 1)
-    off2 = (u["x"] - ax - t * ex) ** 2 + (u["z"] - az - t * ez) ** 2
-    m2 = u["pa_m"].clamp(min=0) ** 2
-    moved = torch.where(u["pa_m"] >= 0, (dg2 > m2) | (off2 > m2), dg2 > tol * tol)
     # a line surely clear (the clearance is 1-Lipschitz: every point of it has at least (F(start) + F(goal) - its
     # length) / 2): no check, no corner - the old step; such a unit's way (if any) is dropped
     L = torch.sqrt(dx * dx + dz * dz)
@@ -771,12 +848,24 @@ def steer(u, params, gx, gz, follow, front, dt, clock=None, bounds=None):
     sure = follow & ((clear_here(u, u["x"], u["z"], cfg) + clear_here(u, gx, gz, cfg) - L) / 2 > r)
     u["pa_n"] = torch.where(sure, torch.zeros_like(u["pa_n"]), u["pa_n"])
     ok = ok & ~sure
-    need = follow & ~sure & (~ok | moved)
-    if clock is not None:
-        k = max(1, int(round(float(cfg["plan_every_s"]) / float(dt))))
-        need = need & ((torch.round(clock / float(dt)).long() % k) == 0)[:, None]
     u["pa_ok"] = ok
-    plan(u, need, gx, gz, front, cfg, compiled=torch.compiler.is_compiling())
+    if plan_due is not False:
+        tol = torch.clamp(float(cfg["replan_share"]) * L, min=float(cfg["goal_m"]))
+        dg2 = (gx - u["pa_gx"]) ** 2 + (gz - u["pa_gz"]) ** 2
+        # a straight line found clear with a margin stays clear while the new line lies within it of the old one: the goal
+        # moved less and the unit is off the old line by less (the new line is within the larger of the two of the old;
+        # the clearance is 1-Lipschitz) - no new check needed (a moving attack target, a re-given order)
+        ax, az = u["pa_sx"], u["pa_sz"]
+        ex, ez = u["pa_gx"] - ax, u["pa_gz"] - az
+        t = (((u["x"] - ax) * ex + (u["z"] - az) * ez) / (ex * ex + ez * ez).clamp(min=1e-9)).clamp(0, 1)
+        off2 = (u["x"] - ax - t * ex) ** 2 + (u["z"] - az - t * ez) ** 2
+        m2 = u["pa_m"].clamp(min=0) ** 2
+        moved = torch.where(u["pa_m"] >= 0, (dg2 > m2) | (off2 > m2), dg2 > tol * tol)
+        need = follow & ~sure & (~ok | moved)
+        if clock is not None:
+            k = max(1, int(round(float(cfg["plan_every_s"]) / float(dt))))
+            need = need & ((torch.round(clock / float(dt)).long() % k) == 0)[:, None]
+        plan(u, need, gx, gz, front, cfg, compiled=torch.compiler.is_compiling())
     base = (torch.arange(N, device=gx.device) * P)[None, :]
     spd = torch.sqrt(u["vx"] ** 2 + u["vz"] ** 2)
     reach = torch.clamp(spd * dt, min=float(cfg["reach_m"]))
@@ -849,8 +938,7 @@ def _in_field(u, x, z, margin, routers, bounds):
     mx, mz = terrain.to_map(u, x, z)
     mid = u["terr"][:, 0] if "terr" in u else torch.full((x.shape[0],), -1, dtype=torch.int64, device=x.device)
     sh = (-1,) + (1,) * (x.dim() - 1)
-    tab = torch.tensor([terrain.FRAMES.get(k, (-bounds, bounds, -bounds, bounds))
-                        for k in range(max(len(terrain._MAPS), 1))], dtype=x.dtype, device=x.device)
+    tab = _frame_table(x.device, x.dtype, bounds)
     f = tab[mid.clamp(min=0)]
     lo_x, hi_x, lo_z, hi_z = (f[:, i].view(sh) for i in range(4))
     field = (mx >= lo_x + margin) & (mx <= hi_x - margin) & (mz >= lo_z + margin) & (mz <= hi_z - margin)
@@ -860,8 +948,52 @@ def _in_field(u, x, z, margin, routers, bounds):
     return torch.where(on_map & ~routers, field, square)
 
 
+def _escape_prelude(u, ec, params, gx, gz, follow, dt, clock=None, bounds=None, on_pass=None):
+    """Pure tensor escape state tracking shared by compiled and eager escape paths."""
+    cfg = cfg_of(params)
+    x, z = u["x"], u["z"]
+    bounds = float(params.map_half) if bounds is None else float(bounds)
+    routers = u["r"] & (u["men"] > 0)
+    if on_pass is not None:
+        routers = routers & on_pass
+    elig = follow | routers if ec["routers"] else follow
+    # the goal counted: a new one (moved over the replan tolerance) starts the count anew
+    d_now = torch.sqrt((gx - x) ** 2 + (gz - z) ** 2)
+    tol = torch.clamp(float(cfg["replan_share"]) * d_now, min=float(cfg["goal_m"]))
+    reset = follow & (((gx - u["es_gx"]) ** 2 + (gz - u["es_gz"]) ** 2) > tol * tol)
+    u["es_gx"], u["es_gz"] = torch.where(reset, gx, u["es_gx"]), torch.where(reset, gz, u["es_gz"])
+    u["es_best"] = torch.where(reset, d_now, torch.where(follow, torch.minimum(u["es_best"], d_now), u["es_best"]))
+    u["es_ref"] = torch.where(reset, d_now, u["es_ref"])
+    u["es_n"] = torch.where(reset, torch.zeros_like(u["es_n"]), u["es_n"])
+    u["es_hold"] = u["es_hold"] & ~reset
+    hold = u["es_hold"] & follow
+    # the slide's heading expires before it is scored
+    live_h = elig & (u["es_ht"] < float(ec["forget_s"]))
+    u["es_dx"] = torch.where(live_h, u["es_dx"], torch.zeros_like(u["es_dx"]))
+    u["es_dz"] = torch.where(live_h, u["es_dz"], torch.zeros_like(u["es_dz"]))
+    had_h = (u["es_dx"] != 0) | (u["es_dz"] != 0)
+    on = u["es_on"] & elig & ~hold & (u["es_t"] < float(ec["hold_s"]))
+    on = on & (((u["es_x"] - x) ** 2 + (u["es_z"] - z) ** 2) > float(ec["reach_m"]) ** 2)
+    return elig, routers, bounds, had_h, on, hold
+
+
+def _escape_finish(u, elig, on, hold, dt):
+    on = on & ~hold
+    u["es_on"] = on
+    u["es_t"] = torch.where(elig, u["es_t"] + float(dt), u["es_t"])
+    u["es_ht"] = torch.where(elig, u["es_ht"] + float(dt), u["es_ht"])
+    return on, hold
+
+
+def _escape_step_pure(u, ec, params, gx, gz, follow, dt, clock=None, bounds=None, on_pass=None):
+    """Compilable escape update when no refusal occurred on the previous step (zero graph breaks)."""
+    elig, _routers, _bounds, _had_h, on, hold = _escape_prelude(
+        u, ec, params, gx, gz, follow, dt, clock, bounds, on_pass=on_pass)
+    return _escape_finish(u, elig, on, hold, dt)
+
+
 @_eager
-def _escape_on(u, ec, params, gx, gz, follow, dt, clock=None, bounds=None, *, compiled=False):
+def _escape_on(u, ec, params, gx, gz, follow, dt, clock=None, bounds=None, *, compiled=False, on_pass=None):
     """(on, hold) [B, N]: the units walking to an escape point this step, the followers that hold (sim/config/sim.json
     terrain.passable.detour.escape_why; sim/evidence/detour_escape/rows.md). Eligible: a follower, or a router when
     `routers`. A unit whose LAST STEP WAS REFUSED by the 'cannot stand' stop (es_rt = that step's clock, set by spoil -
@@ -879,32 +1011,15 @@ def _escape_on(u, ec, params, gx, gz, follow, dt, clock=None, bounds=None, *, co
     from sim import ground
     cfg = cfg_of(params)
     x, z = u["x"], u["z"]
-    bounds = float(params.map_half) if bounds is None else float(bounds)
-    routers = u["r"] & (u["men"] > 0)
-    elig = follow | routers if ec["routers"] else follow
-    # the goal counted: a new one (moved over the replan tolerance) starts the count anew
-    d_now = torch.sqrt((gx - x) ** 2 + (gz - z) ** 2)
-    tol = torch.clamp(float(cfg["replan_share"]) * d_now, min=float(cfg["goal_m"]))
-    reset = follow & (((gx - u["es_gx"]) ** 2 + (gz - u["es_gz"]) ** 2) > tol * tol)
-    u["es_gx"], u["es_gz"] = torch.where(reset, gx, u["es_gx"]), torch.where(reset, gz, u["es_gz"])
-    u["es_best"] = torch.where(reset, d_now, torch.where(follow, torch.minimum(u["es_best"], d_now), u["es_best"]))
-    u["es_ref"] = torch.where(reset, d_now, u["es_ref"])
-    u["es_n"] = torch.where(reset, torch.zeros_like(u["es_n"]), u["es_n"])
-    u["es_hold"] = u["es_hold"] & ~reset
-    hold = u["es_hold"] & follow
+    elig, routers, bounds, had_h, on, hold = _escape_prelude(
+        u, ec, params, gx, gz, follow, dt, clock, bounds, on_pass=on_pass)
     # the refusal of the step just before this one (a stale one - the detour off meanwhile - is not taken)
     if clock is not None:
         ref = (u["es_rt"] - (clock[:, None] - float(dt))).abs() < 0.25 * float(dt)
     else:
         ref = u["es_rt"] > -1e8
         u["es_rt"] = torch.full_like(u["es_rt"], -1e9)
-    # the slide's heading expires before it is scored
-    live_h = elig & (u["es_ht"] < float(ec["forget_s"]))
-    u["es_dx"] = torch.where(live_h, u["es_dx"], torch.zeros_like(u["es_dx"]))
-    u["es_dz"] = torch.where(live_h, u["es_dz"], torch.zeros_like(u["es_dz"]))
-    had_h = (u["es_dx"] != 0) | (u["es_dz"] != 0)
-    on = u["es_on"] & elig & ~hold & ~ref & (u["es_t"] < float(ec["hold_s"]))
-    on = on & (((u["es_x"] - x) ** 2 + (u["es_z"] - z) ** 2) > float(ec["reach_m"]) ** 2)
+    on = on & ~ref
     new = ref & elig & ~hold
     if bool(new.any()):
         # the bound: a follower's escape asked without a meaningful improvement since the last one counts
@@ -946,11 +1061,7 @@ def _escape_on(u, ec, params, gx, gz, follow, dt, clock=None, bounds=None, *, co
     elif compiled:
         # Keep the snapshot alias contract of the new-escape branch.
         u["es_x"], u["es_z"] = u["es_x"].clone(), u["es_z"].clone()
-    on = on & ~hold
-    u["es_on"] = on
-    u["es_t"] = torch.where(elig, u["es_t"] + float(dt), u["es_t"])
-    u["es_ht"] = torch.where(elig, u["es_ht"] + float(dt), u["es_ht"])
-    return on, hold
+    return _escape_finish(u, elig, on, hold, dt)
 
 
 def spoil(u, stopped, clock=None):
