@@ -263,7 +263,7 @@ HEADS = ("keep", "comp", "form", "target", "turn", "cell", "verb", "pace")
 def choose(enc, inp, ctx, heads, act=None, greedy=False, labels=None,
            verbs_open=None, max_changes=None, g_order=None, collect_kl=False,
            force_keep=None, collect_group_steps=False, strict_given=False, return_aux=True, fast_infer=False,
-           atomic_rows=None):
+           atomic_rows=None, init_used_ch=None):
     """The walk (module doc). Returns {act: {keep [B, G], comp [B, K], form, target, turn, cell, verb, pace [B, G]},
     lp [B], ent {head: [B]}, n_choices [B], new: the groups after (groups.Groups), task [B, G] (a new parcel),
     moved [B, G] (the same members: the tactician's tiles may stay), reformed [B, G] (the members changed by the
@@ -354,6 +354,7 @@ def choose(enc, inp, ctx, heads, act=None, greedy=False, labels=None,
         # Membership was decoded jointly. Only KEEP/MOVE remain for the zone walk.
         lk = lk.clone()
         lk[..., GR.REFORM] = NEG
+    used_ch = None
     if max_changes is None:
         k = _pick(lk, A["keep"], greedy, strict=strict_given)
         k = torch.where(on, k, torch.full_like(k, GR.REFORM))
@@ -363,7 +364,11 @@ def choose(enc, inp, ctx, heads, act=None, greedy=False, labels=None,
         # Per-battle human attention cap on t > 0 (~first_b), visiting active groups in cyclic `g_order` to eliminate slot bias.
         # MOVE costs 1, REFORM costs 2; once exhausted, MOVE/REFORM are masked to NEG and forced KEEP contributes 0.0 to lp!
         first_b = (~on.any(dim=1)) | (~(on & (old.age > 0.5)).any(dim=1))  # [B] true on t=0 even after strategist_to_groups!
-        used_ch = torch.zeros(B, dtype=torch.long, device=dev)
+        if init_used_ch is None:
+            used_ch = torch.zeros(B, dtype=torch.long, device=dev)
+        else:
+            used_ch = init_used_ch.to(device=dev, dtype=torch.long).clone()
+            first_b = first_b & (used_ch == 0)
         k = torch.full((B, G), GR.REFORM, dtype=torch.long, device=dev)
         is_2d_order = (
             torch.is_tensor(g_order) and g_order.ndim == 2
@@ -371,7 +376,7 @@ def choose(enc, inp, ctx, heads, act=None, greedy=False, labels=None,
             isinstance(g_order, (list, tuple)) and len(g_order) > 0 and isinstance(g_order[0], (list, tuple))
         )
         if (actions_only and B == 1 and dev.type == "cpu" and not is_2d_order
-                and force_keep is None and not collect_kl):
+                and force_keep is None and init_used_ch is None and not collect_kl):
             # Compute all three budget masks together. Spending still follows g_order.
             restricted = lk.clone()
             restricted[..., GR.REFORM] = NEG
@@ -746,6 +751,8 @@ def choose(enc, inp, ctx, heads, act=None, greedy=False, labels=None,
         ret["group_steps"] = group_steps
     if cell_steps is not None:
         ret["cell_steps"] = cell_steps
+    if used_ch is not None:
+        ret["used_ch"] = used_ch
     return ret
 
 

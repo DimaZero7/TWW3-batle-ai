@@ -392,6 +392,50 @@ def test_four_epoch_terminal_reform_unlock(winner):
     torch.testing.assert_close(ref.stage3.kind(summary), expected)
 
 
+@torch.no_grad()
+def test_rotate_flank_train_preserves_physics_and_crn():
+    import random
+    from net.common import sparring
+    from net.strategist import train_generic_strat as shared
+    from sim.state import BATTLE_ID
+
+    flank = dict(army=parity.skirmish(generals=True), map="ksl_plains_01",
+                 plan={"task": "destroy"}, enemy_script="flank_hunter")
+
+    def build(enabled):
+        rt = shared.Runtime.__new__(shared.Runtime)
+        rt.args = SimpleNamespace(device="cpu", rotate_flank_train=enabled)
+        rt.P, rt.rng, rt.bid, rt.flank_counts = parity.P, random.Random(1), shared.v2._CRN_TRAIN_BID, [0]*3
+        first = rt._batch_spec([flank])
+        val = rt._batch_spec([flank], val_bid=rt.bid-6)
+        assert sparring.TRAIN_FLANK_ID not in val["st"].u
+        assert sparring.flank_mode(first["st"].u).tolist() == [1]
+        batch = rt._batch_spec([flank, dict(flank, enemy_script=None), flank, flank])
+        return rt, batch
+
+    legacy, old = build(False)
+    rt, spec = build(True)
+    again, repeat = build(True)
+    assert old["enemy_scripts"] == spec["enemy_scripts"] == repeat["enemy_scripts"]
+    assert spec["enemy_scripts"][1] == "human_train"
+    assert legacy.rng.getstate() == rt.rng.getstate() == again.rng.getstate()
+    u = spec["st"].u
+    assert sparring.TRAIN_FLANK_ID not in old["st"].u
+    assert torch.equal(u[BATTLE_ID], old["st"].u[BATTLE_ID])
+    assert u[BATTLE_ID][:, 0].tolist() == [950003, 950006, 950009, 950012]
+    assert torch.equal(u[sparring.TRAIN_FLANK_ID], repeat["st"].u[sparring.TRAIN_FLANK_ID])
+    assert sparring.flank_mode(u).tolist() == [2, 1, 0, 1]
+    assert rt.flank_counts == [1, 2, 1]
+    spec["plans"] = [intents()]*4
+    roll = HybridRollout(spec, net_v2.OperativeNet2().eval(), TacticNet4().eval(), parity.P, "cpu",
+                         stage3_intent=True, rel_backbone=RelEntityBackboneV2().eval())
+    roll.ensure_initial_deployment(roll.seer.peek(roll.st), roll.last_done_eff)
+    idx = [2, 2, 0, 0, 1, 1]
+    fork = roll.gather(idx)
+    assert torch.equal(fork.st.u[BATTLE_ID], u[BATTLE_ID][idx])
+    assert sparring.flank_mode(fork.st.u).tolist() == [0, 0, 2, 2, 1, 1]
+
+
 def test_dual_kl_gate_and_validation_schedule():
     from net.strategist import train_generic_strat as shared
 
@@ -406,6 +450,8 @@ def test_dual_kl_gate_and_validation_schedule():
     args = shared.parser().parse_args(["--device", "cpu", "--op-ckpt", "op", "--tac-ckpt", "tac",
                                        "--out-dir", "unused", "--iters", "5"])
     assert (args.n_train, args.batch_size*args.K, args.replay_epochs, args.val_every) == (96, 48, 4, 2)
+    assert not args.rotate_flank_train
+    assert not args.auto_mission and args.kl_mode == "max" and args.val_maps == 1
     steps, checks = [], []
 
     def update(i):
@@ -416,6 +462,303 @@ def test_dual_kl_gate_and_validation_schedule():
                          validate=lambda: checks.append(len(steps)) or 1.)
     shared.train(rt, update, lambda *args: None)
     assert checks == [0, 2, 4, 5]
+    args.rotate_flank_train = True
+    rt.flank_counts = [1, 2, 1]
+    saved = {}
+    shared.train(rt, update, lambda name, row: saved.update({name: row}))
+    assert all(row["rotate_flank_train"] and row["flank_train_counts"] == [1, 2, 1]
+               for row in (saved["best"], saved["last"]))
+
+
+def test_coord_initialization_and_inherited_order_counts():
+    from net.operative import train_operative_s3 as trainer
+
+    rt = SimpleNamespace(op=net_v2.OperativeNet2(), legacy_op_source=False)
+    coord = rt.op.stage3.coord
+    trainer.init_coord_inherit(rt, 0.)
+    with pytest.raises(ValueError, match="legacy Stage 2"):
+        trainer.init_coord_inherit(rt, .5)
+    rt.legacy_op_source = True
+    trainer.init_coord_inherit(rt, .5)
+    assert coord.bias.requires_grad and not coord.weight.count_nonzero()
+    for part in coord.bias.split((5, trainer.v2.GR.GMAX+2, 14, 3)):
+        assert part[0] == .5 and not part[1:].count_nonzero()
+    with pytest.raises(ValueError, match="overwrite"):
+        trainer.init_coord_inherit(rt, .5)
+
+    # The first explicit order inherits the same WALK, no sync, and 60 s lead.
+    # The second changes all four fields. The third battle has already ended.
+    parent = SimpleNamespace(pace="WALK", sync_to=-1, t_effect=60.)
+    roll = SimpleNamespace(last_done_eff=torch.tensor([False, False, True]),
+                           destroy=torch.tensor([False, True, True]),
+                           engine=SimpleNamespace(intents=[{0: parent}]*3))
+    def first_group(value):
+        return torch.tensor([[v, 0] for v in value])
+
+    zeros = first_group([0, 0, 0])
+    on = torch.ones_like(zeros, dtype=torch.bool)
+    out = dict(task=first_group([1, 1, 1]).bool(), act=dict(verb=zeros, pace=zeros),
+               new=SimpleNamespace(on=on, verb=first_group([0, 1, 0]), pace=first_group([1, 2, 0])),
+               stage3=dict(effect=first_group([0, 1, 0]), sync=first_group([1, 3, 0]),
+                           lead=first_group([5, 6, 0]), speed=first_group([1, 2, 0])))
+    hold, destroy = trainer.coord_counts(roll, out, on[:, 0])
+    # Last two counters: resolved IntentState speed, raw T4 pace one-hot.
+    assert hold == [1, 1, 0, 0, 0, 0, 0, 0, 0, 1]  # any -> slow, WALK -> WALK
+    assert destroy == [1, 0, 0, 0, 0, 1, 1, 1, 1, 1]  # any -> fast, WALK -> RUN
+
+
+def test_val_drop_streak_counts_checks_and_saves_last_before_stop():
+    from net.strategist import train_generic_strat as shared
+
+    args = shared.parser().parse_args(["--device", "cpu", "--op-ckpt", "op", "--tac-ckpt", "tac",
+                                       "--out-dir", "unused", "--iters", "14", "--val-drop-patience", "3"])
+    scores = iter((0., -.1, -.2, -.09, -.12, -.11, -.1))
+    rt = SimpleNamespace(args=args, flags=dict(disable_assault_fill=False), validate=lambda: next(scores))
+    saved = []
+    with pytest.raises(RuntimeError, match="EARLY_STOP: val_macro"):
+        shared.train(rt, lambda _: 1, lambda name, row: saved.append((name, row["iteration"])))
+    assert saved == [("best", 0)] + [("last", i) for i in range(1, 13)]
+
+
+def test_trend_to_summary_zero_init_compat_and_grad(tmp_path):
+    op = net_v2.OperativeNet2().eval()
+    assert not op.stage3.trend_to_summary.weight.count_nonzero()
+    assert not op.stage3.trend_to_summary.bias.count_nonzero()
+    st = scenario.build([parity.skirmish(generals=True)], parity.P)
+    roll = rollout(op, TacticNet4().eval(), st, intents())
+    raw = roll.seer.peek(st)
+    roll.ensure_initial_deployment(raw, roll.last_done_eff)
+    roll.groups.age[roll.groups.on] = 15
+    with torch.no_grad():
+        inp = roll._build_op_input(raw, 15)
+    ctx = net.ctx_of(inp, raw, roll.axes, roll.groups)
+    kwargs = dict(greedy=True, max_changes=4, collect_kl=True, stage3_intent=True)
+
+    # Older Stage 3 checkpoint missing trend_to_summary loads with exact 0-init parity.
+    old_sd = {k: v for k, v in op.state_dict().items() if not k.startswith("stage3.trend_to_summary.")}
+    path = tmp_path / "old_stage3.pt"
+    torch.save(dict(net=old_sd, kind=ckpt.KIND_V2, stage="stage3"), path)
+    restored, _, ck = ckpt.restore(path)
+    restored.eval()
+    assert ck["padded"] and len(ck["padded_keys"]) == 2
+    with torch.no_grad():
+        base, _ = op(inp, ctx, **kwargs)
+        after, _ = restored(inp, ctx, **kwargs)
+    assert len(base["kl_steps"]) == len(after["kl_steps"]) > 0
+    for (n1, l1, _), (n2, l2, _) in zip(base["kl_steps"], after["kl_steps"]):
+        assert n1 == n2 and torch.equal(l1, l2)
+
+    # Policy gradient reaches trend_to_summary without leaking into trend (stop-grad).
+    # Fresh OperativeNet2 initializes keep.weight and stage3.kind.weight to 0; seed them
+    # like a trained Stage 2/3 checkpoint to verify gradient flow through both head paths.
+    with torch.no_grad():
+        op.stage3.trend[-1].bias[2:4] = torch.tensor([0.5, -0.25])
+        torch.nn.init.normal_(op.heads.keep.weight, std=0.05)
+        torch.nn.init.normal_(op.stage3.kind.weight, std=0.05)
+        before_shifted, _ = op(inp, ctx, **kwargs)
+    op.zero_grad(set_to_none=True)
+    out, _ = op(inp, ctx, **kwargs)
+    (-out["lp"].mean()).backward()
+    assert op.stage3.trend_to_summary.weight.grad.norm() > 0
+    assert op.stage3.trend_to_summary.bias.grad.norm() > 0
+    assert op.stage3.trend[-1].weight.grad is None and op.stage3.trend[-1].bias.grad is None
+
+    # Non-zero trend_to_summary shifts decision-head logits on both ONN and Stage3 heads.
+    with torch.no_grad():
+        op.stage3.trend_to_summary.weight.fill_(0.05)
+        shifted, _ = op(inp, ctx, **kwargs)
+    changed_heads = {a[0] for a, b in zip(before_shifted["kl_steps"], shifted["kl_steps"])
+                     if not torch.equal(a[1], b[1])}
+    assert "keep" in changed_heads and "atomic" in changed_heads
+
+
+@torch.no_grad()
+def test_reform_unfreezes_untouched_groups_move_and_replay():
+    army = parity.skirmish(generals=True)
+    # 3 groups: G0 (lord+infantry, can split), G1 (untouched), G2 (untouched).
+    plan = (
+        IntentState(0, (0, 3), (0., -60., 0., 160., 80.), "PRESSURE", -1, 0., "WALK"),
+        IntentState(1, (1, 2), (25., -60., 5., 160., 80.), "CONTROL", -1, 0., "WALK"),
+        IntentState(2, (4,), (-25., -60., 0., 160., 80.), "SUPPORT", -1, 0., "WALK"),
+    )
+    op = net_v2.OperativeNet2().eval()
+    st = scenario.build([army], parity.P)
+    roll = rollout(op, TacticNet4().eval(), st, plan)
+    raw = roll.seer.peek(st)
+    roll.ensure_initial_deployment(raw, roll.last_done_eff)
+    roll.groups.age[roll.groups.on] = 15
+    inp = roll._build_op_input(raw, 15)
+    ctx = net.ctx_of(inp, raw, roll.axes, roll.groups)
+    # Force SPLIT from G0 -> empty G3 while requesting MOVE on untouched G1 and G2.
+    act = dict.fromkeys(net.HEADS)
+    keep = torch.zeros_like(roll.groups.on, dtype=torch.long)
+    keep[0, 1] = net.GR.MOVE
+    keep[0, 2] = net.GR.MOVE
+    act["keep"] = keep
+    s3_act = dict(atomic=torch.tensor([1]), src=torch.tensor([0]), dst=torch.tensor([3]))
+    out, _ = op(inp, ctx, act=act, stage3_action=s3_act, stage3_intent=True,
+                greedy=True, max_changes=4, collect_kl=True)
+    assert out["stage3"]["atomic"].item() == 1
+    assert out["task"][0, 0].item() and out["task"][0, 3].item()
+    assert out["task"][0, 1].item() and out["task"][0, 2].item()
+    assert not out["reformed"][0, 1].item() and not out["reformed"][0, 2].item()
+    assert out["used_ch"].item() == 3  # 1 (SPLIT) + 2 (MOVE on G1, G2)
+    # Strict replay must reproduce exact log-prob and budget count with zero masked_given flags.
+    replay, _ = op(inp, ctx, act=out["act"], stage3_action=out["stage3"], stage3_intent=True,
+                   greedy=True, strict_given=True, max_changes=4, collect_kl=True)
+    assert not replay["masked_given"].any()
+    assert torch.equal(out["used_ch"], replay["used_ch"])
+    torch.testing.assert_close(out["lp"], replay["lp"])
+    # Tight budget (max_changes=2): SPLIT charges 1 so at most 1 untouched group may MOVE.
+    capped, _ = op(inp, ctx, act=act, stage3_action=s3_act, stage3_intent=True,
+                   greedy=True, max_changes=2, collect_kl=True)
+    assert (capped["used_ch"] <= 2).all() and capped["used_ch"].item() == 2
+    assert int(capped["task"][0, 1].item()) + int(capped["task"][0, 2].item()) == 1
+    capped_rep, _ = op(inp, ctx, act=capped["act"], stage3_action=capped["stage3"], stage3_intent=True,
+                       greedy=True, strict_given=True, max_changes=2, collect_kl=True)
+    assert not capped_rep["masked_given"].any()
+    assert torch.equal(capped["used_ch"], capped_rep["used_ch"])
+    torch.testing.assert_close(capped["lp"], capped_rep["lp"])
+    roll.apply_op(out["new"], out["task"], out["moved"], raw, stage3_action=out["stage3"])
+    assert roll.parcel_errors == roll.contract_errors == 0
+
+
+def test_stage3_explicit_empty_target_on_hold_preserved():
+    from net.tactic import decide as DC
+
+    st = scenario.build([parity.skirmish(generals=True)], parity.P)
+    op = net_v2.OperativeNet2().eval()
+    tac = TacticNet4().eval()
+    plan = (
+        IntentState(0, (0, 3), (0., -60., 0., 160., 80.), "CONTROL", -1, 0., "WALK"),
+        IntentState(1, (1, 2, 4), (25., -60., 5., 160., 160.), "CONTROL", -1, 0., "WALK"),
+    )
+    roll = rollout(op, tac, st, plan)
+    raw = roll.seer.peek(st)
+    roll.ensure_initial_deployment(raw, roll.last_done_eff)
+    # Explicit target=none (seed=-1, empty target) on hold for lord/shooter group G0.
+    empty_g = roll.groups.clone()
+    empty_g.verb[0, 0] = DC.VERBS.index("hold")
+    empty_g.seed[0, 0] = -1
+    empty_g.target[0, 0].zero_()
+    task = torch.zeros_like(empty_g.on)
+    task[0, 0] = True
+    roll.engine.apply_operative(
+        empty_g, task, torch.zeros_like(task), raw, card=roll.card, prev_groups=roll.groups,
+    )
+    row0 = (roll.engine.tac.active & (roll.engine.tac.gi == 0)).nonzero(as_tuple=False).view(-1)
+    assert row0.numel() == 1
+    assert not bool(roll.engine.tac.target[row0].any())
+
+
+def test_auto_mission_and_kl_mode_mean():
+    from net.operative import train_operative_s3 as trainer
+    from net.strategist import train_generic_strat as shared
+
+    args = shared.parser().parse_args(["--device", "cpu", "--op-ckpt", "op", "--tac-ckpt", "tac",
+                                       "--out-dir", "unused", "--auto-mission", "--kl-mode", "mean",
+                                       "--n-val", "32", "--val-maps", "2"])
+    assert args.auto_mission and args.kl_mode == "mean" and args.n_val == 32 and args.val_maps == 2
+    assert len(shared.spr.SPR_TRAIN_MAPS[-args.val_maps:]) == 2
+
+    # Check active-head mean KL vs max KL (inactive head with used=False must be excluded from mean).
+    p_ref = torch.tensor([[2., 0.]])
+    p_sharp = torch.tensor([[0., 2.]])
+    p_small = torch.tensor([[1.8, 0.2]])
+    cur = [("keep", p_sharp, torch.tensor([True])),
+           ("verb", p_small, torch.tensor([True])),
+           ("atomic", p_sharp, torch.tensor([True])),
+           ("second", p_sharp, torch.tensor([False]))]
+    ref = [("keep", p_ref, torch.tensor([True])),
+           ("verb", p_ref, torch.tensor([True])),
+           ("atomic", p_ref, torch.tensor([True])),
+           ("second", p_ref, torch.tensor([False]))]
+    mask = torch.tensor([True])
+    kl_max = trainer.head_kl(cur, ref, ref, mask, kl_mode="max")
+    kl_mean = trainer.head_kl(cur, ref, ref, mask, kl_mode="mean")
+    # For legacy heads (keep sharp, verb small): mean < max.
+    assert 0. < kl_mean[0].item() < kl_max[0].item()
+    # For stage3 heads (atomic active, second inactive): mean excludes inactive zero head so mean == max.
+    torch.testing.assert_close(kl_mean[1], kl_max[1])
+
+
+def test_stage3_grounded_verbs_targets_and_daf_restore():
+    import copy
+    from net.operative import train_operative_s3 as trainer
+    from net.tactic import decide as DC, orders as OR
+
+    st = scenario.build([parity.skirmish(generals=True)], parity.P)
+    op = net_v2.OperativeNet2().eval()
+    tac = TacticNet4().eval()
+    plan = (
+        IntentState(0, (0, 3), (0., -60., 0., 160., 80.), "PRESSURE", -1, 0., "RUN"),
+        IntentState(1, (1, 2, 4), (25., -60., 5., 160., 160.), "SUPPORT", -1, 0., "WALK"),
+    )
+    roll = rollout(op, tac, st, plan)
+    roll.disable_assault_fill = True
+    raw = roll.seer.peek(st)
+    roll.ensure_initial_deployment(raw, roll.last_done_eff)
+    # Both PRESSURE and SUPPORT on destroy=True map to grounded verbs and pace="any".
+    assert roll.groups.verb[0, 0].item() == DC.VERBS.index("destroy")
+    assert roll.groups.verb[0, 1].item() == DC.VERBS.index("destroy")
+    assert (roll.groups.pace[0, :2] == DC.PACES.index("any")).all()
+    assert (roll.groups.seed[0, :2] >= 0).all()
+    assert roll.groups.target[0, :2].any(dim=1).all()
+    # SUPPORT on destroy=False maps to "hold" (never untrained "tie").
+    hold_g = roll.engine.seed_intents(raw, [plan], card=roll.card, destroy=torch.tensor([False]))
+    assert hold_g.verb[0, 1].item() == DC.VERBS.index("hold")
+    assert (hold_g.pace[0, :2] == DC.PACES.index("any")).all()
+    # Global OR.DISABLE_ASSAULT_FILL must be restored after HybridRollout.step_second.
+    prev_daf = bool(OR.DISABLE_ASSAULT_FILL)
+    OR.DISABLE_ASSAULT_FILL = False
+    try:
+        roll.step_second(battle.stepper("cpu", compile=False))
+        assert bool(OR.DISABLE_ASSAULT_FILL) is False
+    finally:
+        OR.DISABLE_ASSAULT_FILL = prev_daf
+
+    # _Decision.coordinate masks out "tie", "avoid", "slow", "fast" even with huge logits.
+    with torch.no_grad():
+        op.stage3.coord.bias.zero_()
+        # effect[3:] = tie/avoid; speed[1:] = slow/fast
+        op.stage3.coord.bias[3:5] = 10.
+        op.stage3.coord.bias[-2:] = 10.
+        roll.groups.age[roll.groups.on] = 15
+        inp = roll._build_op_input(roll.seer.peek(roll.st), 15)
+        ctx = net.ctx_of(inp, roll.seer.peek(roll.st), roll.axes, roll.groups)
+        act = dict.fromkeys(net.HEADS)
+        keep = torch.zeros_like(roll.groups.on, dtype=torch.long)
+        keep[0, 0] = net.GR.MOVE
+        act["keep"] = keep
+        out, _ = op(inp, ctx, act=act, greedy=True, stage3_intent=True, max_changes=4)
+        assert out["stage3"]["effect"][0, 0].item() in (0, 1, 2)
+        assert out["stage3"]["speed"][0, 0].item() == 0
+        assert out["new"].verb[0, 0].item() in (DC.VERBS.index("hold"), DC.VERBS.index("destroy"))
+        assert out["new"].pace[0, 0].item() == DC.PACES.index("any")
+
+    # Per-iteration trust-region KL must not deadlock when frozen iter-0 legacy drift > kl_cap.
+    with torch.no_grad():
+        op_live = net_v2.OperativeNet2().eval()
+        op_legacy = copy.deepcopy(op_live).eval()
+        # Shift legacy keep bias far past kl_cap=0.015 so old iter-0 hard gate would deadlock.
+        op_legacy.heads.keep.bias[net.GR.MOVE] += 2.0
+        fork = roll.gather([0] * 6)
+        raw_f = fork.seer.peek(fork.st)
+        inp_f = fork._build_op_input(raw_f, 15)
+        ctx_f = net.ctx_of(inp_f, raw_f, fork.axes, fork.groups)
+        order = HR.cyclic_g_order(0, fork.G, fork.groups.on)
+        prop = trainer.proposals(fork, inp_f, ctx_f, order, 6, 0)
+        assert (prop["stage3"]["speed"] == 0).all()
+        u = torch.tensor([[0., 1., 0., 0., 0., 0.]])
+        bank = dict(inputs=inp_f, ctx=ctx_f, order=order, act=prop["act"], stage3=prop["stage3"],
+                    behavior_lp=prop["lp"], utility=u, mask=torch.tensor([True]),
+                    destroy=torch.tensor([True]), trend=torch.zeros(1, 6), records=[])
+    args = SimpleNamespace(K=6, train_t4_adapter=False, lr=3e-5, s3_lr_mult=10.,
+                           kl_cap=.015, s3_kl_cap=.15, replay_epochs=1,
+                           kl_mode="max", atomic_ce_weight=0., anchor_kl_coef=.05)
+    opt = trainer.optimizer(op_live, None, args)
+    rt = SimpleNamespace(op=op_live, tac=None, args=args)
+    assert trainer.replay_epochs(rt, opt, op_legacy, [bank]) == 1
 
 
 def test_parent_filter_and_policy_gate():

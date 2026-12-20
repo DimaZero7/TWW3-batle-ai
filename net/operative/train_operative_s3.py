@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import copy
+import math
 import os
 import sys
 from collections import deque
@@ -15,7 +16,7 @@ if __package__ in (None, ""):
     sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 
 from net.operative import train_operative_v2 as v2
-from net.tactic import cfg as tactic_cfg
+from net.tactic import cfg as tactic_cfg, decide as DC
 from net.unit import scripts as SC
 from net.strategist import train_generic_strat as shared
 
@@ -23,7 +24,7 @@ FORKS = (15, 30, 60, 90, 150)
 
 
 @torch.no_grad()
-def proposals(roll, inputs, ctx, order, k, iteration=0):
+def proposals(roll, inputs, ctx, order, k, iteration=0, *, sample_inherit_speed=False):
     """KEEP, two sampled MOVEs, synchronized MOVE, then rotating transaction pairs.
     The same masked autoregressive decoder produces geometry and strict replay labels.
     """
@@ -34,10 +35,7 @@ def proposals(roll, inputs, ctx, order, k, iteration=0):
     other = on & (torch.arange(g, device=on.device) != first[:, None])
     partner = torch.rand(b, g, device=on.device).masked_fill(~other, -1.).argmax(1)
     coordinated = (branch == 3) & other.any(1)
-    keep = torch.zeros_like(on, dtype=torch.long)
     idx = torch.arange(b, device=on.device)
-    keep[idx, first] = (branch != 0).long()
-    keep[idx[coordinated], partner[coordinated]] = v2.GR.MOVE
     # Infeasible transactions use an ordinary sampled move. They never reassign
     # a free unit or remove the last member of a source.
     # (SPLIT, SWAP), (TRANSFER, SPLIT), (TRANSFER, SWAP).
@@ -51,9 +49,13 @@ def proposals(roll, inputs, ctx, order, k, iteration=0):
     transferable = (src & (space.sum(1, keepdim=True) > space.long())).any(1)
     legal = torch.stack((on.any(1), src.any(1) & (~on).any(1), transferable, other.any(1)), 1)
     kind = torch.where(legal[idx, kind], kind, 0)
+    keep = torch.zeros_like(on, dtype=torch.long)
+    keep[idx, first] = ((branch != 0) & (kind == 0)).long()
+    keep[idx[coordinated], partner[coordinated]] = v2.GR.MOVE
     sync = torch.zeros_like(keep)
     sync[idx[coordinated], first[coordinated]] = partner[coordinated]+2
-    speed = torch.randint(1, 3, keep.shape, device=on.device)
+    # Lower/T4 execute pace="any" only; keep speed=0 (inherit) instead of dead WALK/RUN.
+    speed = torch.zeros_like(keep)
     action = dict(atomic=kind, sync=sync, speed=speed)
     act = dict.fromkeys(v2.ONN.HEADS)
     act["keep"] = keep
@@ -62,6 +64,11 @@ def proposals(roll, inputs, ctx, order, k, iteration=0):
                          g_order=order)
     if bool(out["task"][::k].any()) or not torch.equal(out["stage3"]["atomic"], kind):
         raise RuntimeError("Branch bank violated KEEP or atomic legality")
+    if iteration == 0:
+        # Count legal classes per parent and sampled classes after fallback to MOVE.
+        print(f"first_fork atomic=[NONE,SPLIT,TRANSFER,SWAP] parents={b//k} "
+              f"legal_parents={legal[::k].sum(0).tolist()} "
+              f"proposed={[(kind == i).sum().item() for i in range(4)]}", flush=True)
     return out
 
 
@@ -219,7 +226,8 @@ def collect(rt, sec, iteration=0):
     inputs = roll._build_op_input(raw, sec)
     ctx = v2.ONN.ctx_of(inputs, raw, roll.axes, roll.groups)
     order = v2.HR.cyclic_g_order(roll.op_step_idx, roll.G, roll.groups.on)
-    out = proposals(roll, inputs, ctx, order, args.K, iteration)
+    out = proposals(roll, inputs, ctx, order, args.K, iteration,
+                    sample_inherit_speed=getattr(args, "sample_inherit_speed", False))
     roll.apply_op(out["new"], out["task"], out["moved"], raw, stage3_action=out["stage3"])
     # Compare committed orders, ignoring sampled fields masked by KEEP.
     states = roll.engine.intents
@@ -240,6 +248,12 @@ def collect(rt, sec, iteration=0):
     u = rt.advance(roll, trk, end, observe=trends).view(-1, args.K)
     print(f"fork={sec} parents={len(live)} spread={float((u.amax(1)-u.amin(1)).mean()):.4f}", flush=True)
     mask = shared.informative(u, distinct, args, sec)
+    if iteration == 0:
+        # The atomic auxiliary loss uses only informative parents with a unique best branch.
+        winners, unique = atomic_winners(out["stage3"]["atomic"].view_as(u)[mask], u[mask])
+        print(f"first_fork={sec} informative={int(mask.sum())} "
+              f"tied={int((~unique).sum())} "
+              f"unique_winners={[(winners[unique] == i).sum().item() for i in range(4)]}", flush=True)
     if not bool(mask.any()):
         return None
     return dict(mask=mask, inputs=inputs, ctx=ctx, order=order, act=out["act"], stage3=out["stage3"],
@@ -257,6 +271,52 @@ def replay(model, bank):
     return out
 
 
+COORD_FIELDS = ("effect", "sync", "lead", "speed")
+
+
+@torch.no_grad()
+def init_coord_inherit(rt, prior):
+    if not prior:
+        return
+    if not rt.legacy_op_source:
+        raise ValueError("--coord-init-inherit requires a legacy Stage 2 O2 checkpoint")
+    coord = rt.op.stage3.coord
+    if coord.weight.count_nonzero() or coord.bias.count_nonzero():
+        raise ValueError("Refusing to overwrite an initialized coordination head")
+    for bias in coord.bias.split((5, v2.GR.GMAX+2, 14, 3)):
+        bias[0].fill_(prior)
+
+
+def coord_counts(roll, out, own_live):
+    """Count live group orders, zeros, and deviations from executing all residuals as zero."""
+    use = out["task"] & (~roll.last_done_eff & own_live)[:, None]
+    act, new, action = out["act"], out["new"], out["stage3"]
+    fields = [action[key] for key in COORD_FIELDS]
+    # Read the active orders in one batch. Resolve inherited partner/time/pace like apply_atomic_reform.
+    rows = torch.stack([use, new.on, *fields, act["verb"], new.verb, act["pace"], new.pace], -1).tolist()
+    counts = [[0]*10 for _ in range(2)]
+    for task, old, batch in zip(roll.destroy.tolist(), roll.engine.intents, rows, strict=True):
+        bucket = counts[int(task)]
+        for gid, (used, _, effect, sync, lead, speed, vb, verb, pc, pace) in enumerate(batch):
+            if not used:
+                continue
+            parent = old.get(gid)
+            partner = parent.sync_to if parent else -1
+            if partner >= 0 and not batch[partner][1]:
+                partner = -1
+            time = parent.t_effect if parent else 0.
+            paces = {"any": parent.pace if parent else "WALK", "slow": "WALK", "fast": "RUN"}
+            changed = (vb != verb, sync != 0 and sync-2 != partner,
+                       lead != 0 and (lead-1)*15 != time, paces[DC.PACES[pc]] != paces[DC.PACES[pace]])
+            bucket[0] += 1
+            # The T4 command one-hot can change even when both paces resolve to WALK.
+            bucket[9] += int(pc != pace)
+            for i, value in enumerate((effect, sync, lead, speed)):
+                bucket[1+i] += int(value == 0)
+                bucket[5+i] += int(changed[i])
+    return counts
+
+
 class OperativeRuntime(shared.Runtime):
     val_counts = None
 
@@ -264,29 +324,41 @@ class OperativeRuntime(shared.Runtime):
         if self.val_counts is None:
             return super().advance(roll, tracker, end, **kwargs)
 
-        def on_compact(part):
-            nonlocal tracker
-            tracker = part
+        def on_compact(part, compacted):
+            nonlocal tracker, roll
+            tracker, roll = part, compacted
 
         def count_tick(module, inputs, output):
             live = ~tracker.frozen & inputs[1].own.any(1)
             atomic = output[0]["stage3"]["atomic"]
             self.val_counts.add_((F.one_hot(atomic, 4) * live[:, None]).sum(0))
+            counts = coord_counts(roll, output[0], inputs[1].own.any(1))
+            for total, tick in zip(self.val_coord, counts, strict=True):
+                for i, count in enumerate(tick):
+                    total[i] += count
 
         with roll.op_net.register_forward_hook(count_tick):
             return super().advance(roll, tracker, end, on_compact=on_compact, **kwargs)
 
     def validate(self):
         self.val_counts = torch.zeros(4, dtype=torch.long, device=self.args.device)
+        self.val_coord = [[0]*10 for _ in range(2)]
         try:
             macro = super().validate()
             counts = self.val_counts.tolist()
             reforms = dict(zip(("SPLIT", "TRANSFER", "SWAP"), counts[1:]))
             rate = sum(reforms.values()) / max(1, sum(counts))
             print(f"val_reform_rate={rate:.2%} val_reforms={reforms}", flush=True)
+            for task, row in zip(("hold", "destroy"), self.val_coord, strict=True):
+                n = row[0]
+                rates = [round(x/n, 6) if n else None for x in row[1:]]
+                print(f"val_coord task={task} orders={n} fields={COORD_FIELDS} "
+                      f"zero_frac={rates[:4]} changed_frac={dict(zip(COORD_FIELDS[:3], rates[4:7]))} "
+                      f"raw_t4_pace_changed_frac={rates[8]} resolved_intent_speed_changed_frac={rates[7]}",
+                      flush=True)
             return macro
         finally:
-            self.val_counts = None
+            self.val_counts = self.val_coord = None
 
 
 def optimizer(op, tac, args):
@@ -297,31 +369,32 @@ def optimizer(op, tac, args):
                               dict(params=extra, lr=args.lr*args.s3_lr_mult)])
 
 
-def bank_policy(out, bank):
-    """Listwise terminal preferences with a clipped, length-normalized drift surrogate.
+def atomic_winners(kinds, u):
+    winner = kinds.gather(1, u.argmax(1, keepdim=True)).squeeze(1)
+    unique = (u == u.amax(1, keepdim=True)).sum(1) == 1
+    return winner, unique
 
-    Proposals force some branches, so this ratio measures policy drift on the
-    replayed actions, not the density of the proposal generator.
-    """
+
+def bank_policy(out, bank, atomic_ce_weight: float = 0.0):
+    """Listwise terminal preferences on matched CRN branch utilities (no double-counted PPO clip)."""
     u, mask = bank["utility"], bank["mask"]
     delta = ((out["lp"]-bank["behavior_lp"])/out["n_choices"].clamp_min(1)).view_as(u)[mask]
     u = u[mask]
-    advantage = u-u.mean(1, keepdim=True)
-    ratio = delta.clamp(-10, 10).exp()
-    clipped = torch.minimum(ratio*advantage, ratio.clamp(.80, 1.28)*advantage)
-    loss = shared.preference(delta, u, bank["destroy"][mask]) - clipped.mean()
-    # Do not let a single transaction vote disappear among dozens of coordinate choices.
-    # Give a direct kind label only to a unique terminal winner.
+    loss = shared.preference(delta, u, bank["destroy"][mask])
+    if not atomic_ce_weight:
+        return loss
+    # Optional direct kind label for unique terminal winners.
     atomic = next(x for name, x, _ in out["kl_steps"] if name == "atomic")
     kinds = bank["stage3"]["atomic"].view_as(bank["utility"])[mask]
-    winner = kinds.gather(1, u.argmax(1, keepdim=True)).squeeze(1)
-    unique = (u == u.amax(1, keepdim=True)).sum(1) == 1
+    winner, unique = atomic_winners(kinds, u)
     ce = F.cross_entropy(atomic[::u.shape[1]][mask], winner, reduction="none")
-    return loss + (ce*unique).sum()/unique.sum().clamp_min(1)
+    return loss + atomic_ce_weight * (ce*unique).sum()/unique.sum().clamp_min(1)
 
 
-def head_kl(current, legacy, start, mask):
-    """Max per-head KL for each budget, evaluated on the same teacher-forced prefixes."""
+def head_kl(current, legacy, start, mask, kl_mode: str = "max"):
+    """Per-head KL aggregated for each budget, evaluated on the same teacher-forced prefixes."""
+    if kl_mode not in ("max", "mean"):
+        raise ValueError(f"Unsupported kl_mode={kl_mode!r}")
     totals = {}
     for (name, x, used), old, initial in zip(current, legacy, start, strict=True):
         tag, y, valid = old if name in v2.ONN.HEADS else initial
@@ -333,14 +406,19 @@ def head_kl(current, legacy, start, mask):
         pair = torch.stack(((div*keep).sum(), keep.sum()))
         totals[name] = totals.get(name, 0.) + pair
     zero = current[0][1].new_zeros(())
-    budgets = [[zero], [zero]]
+    budgets = [[], []]
     for name, (total, count) in totals.items():
+        if kl_mode == "mean" and not bool(count > 0):
+            continue
         budgets[int(name not in v2.ONN.HEADS)].append(total/count.clamp_min(1))
-    return torch.stack([torch.stack(xs).amax() for xs in budgets])
+    agg = (lambda xs: torch.stack(xs).mean()) if kl_mode == "mean" else (lambda xs: torch.stack(xs).amax())
+    return torch.stack([agg(xs) if xs else zero for xs in budgets])
 
 
 def replay_epochs(rt, opt, ref, banks):
     args = rt.args
+    kl_mode = getattr(args, "kl_mode", "max")
+    atomic_ce_weight = float(getattr(args, "atomic_ce_weight", 0.0))
     with torch.no_grad():
         for i in reversed(range(len(banks))):
             bank = banks[i]
@@ -348,7 +426,7 @@ def replay_epochs(rt, opt, ref, banks):
                 bank["legacy"] = replay(ref, bank)["kl_steps"]
             bank["start"] = replay(rt.op, bank)["kl_steps"]
             if "collect_o2" in bank:
-                drift = head_kl(bank["start"], bank["collect_o2"], bank["collect_o2"], bank["mask"])
+                drift = head_kl(bank["start"], bank["collect_o2"], bank["collect_o2"], bank["mask"], kl_mode=kl_mode)
                 if bank["records"]:
                     for record, logits in zip(bank["records"], bank["collect_t4"], strict=True):
                         record["old_logits"] = logits
@@ -367,12 +445,16 @@ def replay_epochs(rt, opt, ref, banks):
         return 0
 
     def objective():
-        policies, auxiliary, budgets = [], [], []
+        anchor_kl_coef = float(getattr(args, "anchor_kl_coef", 0.05))
+        policies, auxiliary, anchors, budgets = [], [], [], []
         for bank in banks:
             out = replay(rt.op, bank)
             mask = bank["mask"]
-            policies.append(bank_policy(out, bank))
-            kl = head_kl(out["kl_steps"], bank["legacy"], bank["start"], mask)
+            policies.append(bank_policy(out, bank, atomic_ce_weight=atomic_ce_weight))
+            # Hard trust-region KL gate is strictly per-iteration (vs bank["start"]), never deadlocking on iter-0.
+            kl = head_kl(out["kl_steps"], bank["start"], bank["start"], mask, kl_mode=kl_mode)
+            if anchor_kl_coef > 0.:
+                anchors.append(head_kl(out["kl_steps"], bank["legacy"], bank["start"], mask, kl_mode=kl_mode)[0])
             y, pred = bank["trend"][mask], out["trend"][::args.K][mask]
             aux = F.mse_loss(pred[:, :4], y[:, :4])+F.binary_cross_entropy_with_logits(pred[:, 4:], y[:, 4:])
             if bank["records"]:
@@ -381,7 +463,10 @@ def replay_epochs(rt, opt, ref, banks):
                 kl = torch.stack((kl[0], kl[1]+div))
             auxiliary.append(aux)
             budgets.append(kl)
-        return torch.stack(policies).mean(), .1*torch.stack(auxiliary).mean(), torch.stack(budgets).amax(0)
+        total_aux = .1*torch.stack(auxiliary).mean()
+        if anchors:
+            total_aux = total_aux + anchor_kl_coef * torch.stack(anchors).mean()
+        return torch.stack(policies).mean(), total_aux, torch.stack(budgets).amax(0)
 
     caps = (args.kl_cap, args.s3_kl_cap)
     return sum(shared.gated_step(opt, objective, caps, kl_weight=.1) for _ in range(args.replay_epochs))
@@ -391,6 +476,11 @@ def main(argv=None):
     p = shared.parser()
     p.add_argument("--strat-ckpt", required=True)
     p.add_argument("--branch-max-sec", type=int)
+    p.add_argument("--coord-init-inherit", type=float, default=0.,
+                   help="Trainable initial inherit bias for a legacy O2 checkpoint only")
+    p.add_argument("--sample-inherit-speed", action="store_true")
+    p.add_argument("--atomic-ce-weight", type=float, default=0.0,
+                   help="Optional auxiliary CE weight on atomic kind for unique terminal winners (default 0.0)")
     p.add_argument("--s3-lr-mult", type=float, default=10.)
     p.add_argument("--s3-kl-cap", type=float, default=.15)
     p.add_argument("--buffer-banks", type=int, default=3)
@@ -399,6 +489,10 @@ def main(argv=None):
     adapter.add_argument("--train-t4-adapter", action="store_true")
     adapter.add_argument("--freeze-t4-adapter", action="store_true")
     args = p.parse_args(argv)
+    if not math.isfinite(args.coord_init_inherit) or args.coord_init_inherit < 0:
+        p.error("--coord-init-inherit must be finite and nonnegative")
+    if not math.isfinite(args.atomic_ce_weight) or args.atomic_ce_weight < 0:
+        p.error("--atomic-ce-weight must be finite and nonnegative")
     if min(args.s3_lr_mult, args.s3_kl_cap, args.buffer_banks) <= 0 or args.freeze_legacy_iters < 0:
         p.error("Invalid stage 3 replay or optimizer configuration")
     forks = [s for s in FORKS if s < args.max_sec]
@@ -407,6 +501,10 @@ def main(argv=None):
     if not forks or args.K < 6 or (args.branch_max_sec is not None and args.branch_max_sec < 1):
         p.error("Need --max-sec > 15, --K >= 6 and a positive branch budget")
     rt = OperativeRuntime(args)
+    init_coord_inherit(rt, args.coord_init_inherit)
+    print(f"coord_init_inherit={args.coord_init_inherit} sample_inherit_speed={args.sample_inherit_speed} "
+          f"atomic_ce_weight={args.atomic_ce_weight} kl_mode={args.kl_mode}",
+          flush=True)
     rt.strat = shared.GN.load_generic_strategist(args.strat_ckpt, args.device)
     ref = copy.deepcopy(rt.op).requires_grad_(False)
 

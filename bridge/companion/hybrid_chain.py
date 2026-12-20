@@ -184,7 +184,10 @@ class HybridChain:
             reload_s=self.reload_s,
         )
         if self.stage3_intent:
-            self.groups = self.engine.seed_intents(r, [plan_b], names=self.names, field=self.axes.field)
+            self.groups = self.engine.seed_intents(
+                r, [plan_b], names=self.names, field=self.axes.field,
+                card=self.card, destroy=self.destroy,
+            )
         else:
             self.groups = HR.strategist_to_groups(
                 r, self.card, self.G, self.own, self.destroy, plan_dicts=[plan_b],

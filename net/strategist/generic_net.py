@@ -59,7 +59,7 @@ def mission(task, attacker, nav, limit=600.0):
 
 
 def observation(own, visible, zone, nav: NavMap, context: MissionContext):
-    """Filter hidden enemies before even looking up their passports."""
+    """Encode the prefiltered roster from features.visible_enemies."""
     units = list(own) + list(visible)
     card = build_passport_ext([u.key for u in units])["card75"]
     geom = torch.tensor([[u.start[0]/512, u.start[1]/512, (u.width or 0.)/100, float(i < len(own))]

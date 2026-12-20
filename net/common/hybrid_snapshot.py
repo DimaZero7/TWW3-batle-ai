@@ -33,6 +33,7 @@ from net.operative import inputs as OIN
 from net.operative import lower as LW
 from net.operative import net as ONN
 from net.operative import train_hybrid_ppo as OP_T
+from net.tactic import orders as OR
 from net.tactic import parcel as PC
 from net.tactic import pin as PN
 from net.tactic import raw as TR
@@ -296,6 +297,7 @@ class HybridRollout:
         rel_mix: float = 0.0,
         wave1_retreat_safe: Optional[bool] = None,
         tactic_rel_backbone: Optional[Any] = None,
+        disable_assault_fill: Optional[bool] = None,
     ):
         self.disable_stall_termination = bool(disable_stall_termination)
         self.P = P
@@ -304,6 +306,12 @@ class HybridRollout:
         self.tac_net = tac_net
         self._is_op_v2 = getattr(op_net, "kind", "") == "operative_v2"
         self._is_tac_v4 = getattr(tac_net, "kind", "") == "tactic_v4"
+        tac_daf = getattr(tac_net, "disable_assault_fill", None)
+        self.disable_assault_fill = (
+            (self._is_tac_v4 if tac_daf is None else bool(tac_daf))
+            if disable_assault_fill is None
+            else bool(disable_assault_fill)
+        )
         self.rel_backbone = rel_backbone
         self.tactic_rel_backbone = tactic_rel_backbone
         self.rel_mix = float(rel_mix)
@@ -450,6 +458,7 @@ class HybridRollout:
         dst.tac_net = self.tac_net if tac_net is None else tac_net
         dst._is_op_v2 = getattr(dst.op_net, "kind", "") == "operative_v2"
         dst._is_tac_v4 = getattr(dst.tac_net, "kind", "") == "tactic_v4"
+        dst.disable_assault_fill = bool(getattr(self, "disable_assault_fill", dst._is_tac_v4))
         dst.rel_backbone = self.rel_backbone
         dst.tactic_rel_backbone = getattr(self, "tactic_rel_backbone", None)
         dst.rel_mix = float(self.rel_mix)
@@ -585,8 +594,10 @@ class HybridRollout:
         if self.axes is None:
             self.axes = FR.Axes.of(raw, self.side_t, self.st.bounds)
             if self.engine.stage3_intent:
-                self.groups = self.engine.seed_intents(raw, self.plans, uid_to_slot=self.uid_to_slot,
-                                                      field=self.axes.field)
+                self.groups = self.engine.seed_intents(
+                    raw, self.plans, uid_to_slot=self.uid_to_slot,
+                    field=self.axes.field, card=self.card, destroy=self.destroy,
+                )
             else:
                 self.groups = HR.strategist_to_groups(
                     raw, self.card, self.G, 1, self.destroy, plan_dicts=self.plans,
@@ -707,10 +718,15 @@ class HybridRollout:
 
         if sec % self.tac_every == 0:
             ox_c, oz_c = (destinations or self._current_ox_oz()) if (need_v2_feats or self._is_tac_v4) else (None, None)
-            self.engine.tick_tactic(
-                raw_t, self.card, self.st.bounds, now=float(sec), sim=self.st,
-                axes=self.axes, ox=ox_c, oz=oz_c, hist5=hist5_cur,
-            )
+            old_daf = bool(OR.DISABLE_ASSAULT_FILL)
+            OR.DISABLE_ASSAULT_FILL = bool(self.disable_assault_fill)
+            try:
+                self.engine.tick_tactic(
+                    raw_t, self.card, self.st.bounds, now=float(sec), sim=self.st,
+                    axes=self.axes, ox=ox_c, oz=oz_c, hist5=hist5_cur,
+                )
+            finally:
+                OR.DISABLE_ASSAULT_FILL = old_daf
             if post_tactic_hook is not None:
                 post_tactic_hook(self, raw_t)
             self.units.write(self.engine.tac)

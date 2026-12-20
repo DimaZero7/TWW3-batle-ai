@@ -317,16 +317,15 @@ class GenericStrategist:
     @torch.no_grad()
     def decide(self, doc):
         from net.operative.nav import NavMap, load_nav_map
+        from net.strategist.features import DeployUnit, visible_enemies
         from net.strategist.generic_net import mission
-        from net.strategist.realizer import DeployUnit
         started = time.perf_counter()
         own = [u for u in doc["units"] if int(u["side"]) == 1]
         ids = {u["n"]: int(u.get("uid", i)) for i, u in enumerate(own)}
         if len(ids) != len(own) or len(set(ids.values())) != len(own):
             raise ValueError("Duplicate deploy unit name or UID")
         roster = [DeployUnit(ids[u["n"]], u["key"], (u["x"], u["z"]), u.get("ow")) for u in own]
-        visible = [DeployUnit(i, u["key"], (0., 0.)) for i, u in enumerate(doc["units"])
-                   if int(u["side"]) == 2 and u.get("vis", u.get("v", False))]
+        visible = visible_enemies(u for u in doc["units"] if int(u["side"]) == 2)
         nav = load_nav_map(doc.get("map"))
         if nav is None:
             if doc.get("map") not in (None, "", "flat"):

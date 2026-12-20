@@ -14,10 +14,11 @@ import torch
 if __package__ in (None, ""):
     sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 
-from net.common import train_spr_v2 as spr
+from net.common import sparring, train_spr_v2 as spr
 from net.operative import train_operative_v2 as v2
 from net.strategist import generic_net as GN
-from net.strategist.realizer import DeployUnit
+from net.strategist.features import scenario_rosters
+from sim import state as S
 
 
 def parser():
@@ -35,14 +36,27 @@ def parser():
     p.add_argument("--tac-ckpt", required=True)
     p.add_argument("--out-dir", type=Path, required=True)
     p.add_argument("--seed", type=int, default=20261218)
+    p.add_argument("--rotate-flank-train", action="store_true",
+                   help="Cycle flank_hunter modes over training parents without changing physics IDs")
+    p.add_argument("--auto-mission", action="store_true",
+                   help="Assign mission by role (attacker=destroy, defender=hold) without inverted pairs")
     p.add_argument("--no-compile", action="store_true")
     p.add_argument("--ood-pool", type=Path)
     p.add_argument("--n-train", type=int, default=96)
     p.add_argument("--n-val", type=int, default=8)
+    p.add_argument("--val-maps", type=int, choices=(1, 2), default=1,
+                   help="Number of trailing SPR_TRAIN_MAPS reserved for validation (default 1)")
     p.add_argument("--lr", type=float, default=3e-5)
     p.add_argument("--kl-cap", type=float, default=.015)
+    p.add_argument("--anchor-kl-coef", type=float, default=.05,
+                   help="Soft KL regularization toward frozen iter-0 policy (never deadlocks trust region)")
+    p.add_argument("--kl-mode", choices=("max", "mean"), default="max",
+                   help="Aggregate per-head KL within each budget using max (default) or mean")
     p.add_argument("--replay-epochs", "--inner-steps", type=int, default=4)
     p.add_argument("--val-every", type=int, default=2)
+    p.add_argument("--val-drop-patience", type=int, default=0,
+                   help="Stop after N consecutive validation drops from iteration 0 (0 disables)")
+    p.add_argument("--val-drop-margin", type=float, default=.1)
     p.add_argument("--init-strat-ckpt", type=Path, default=None)
     return p
 
@@ -67,8 +81,9 @@ def pools(args):
     if set(spr.SPR_TRAIN_MAPS) & ood_maps:
         raise ValueError("Blind map in SPR")
     gen = spr.SGEN.ScenarioGenerator(train_maps=spr.SPR_TRAIN_MAPS, load_terrain=True)
-    # Reserve one complete map in addition to the SPR family hash split.
-    train_maps, val_maps = spr.SPR_TRAIN_MAPS[:-1], spr.SPR_TRAIN_MAPS[-1:]
+    # Reserve trailing complete map(s) in addition to the SPR family hash split.
+    n_val_maps = int(getattr(args, "val_maps", 1))
+    train_maps, val_maps = spr.SPR_TRAIN_MAPS[:-n_val_maps], spr.SPR_TRAIN_MAPS[-n_val_maps:]
     train, val = [], []
     cursor = args.seed
     for target, maps, count, split in ((train, train_maps, args.n_train, "train"),
@@ -91,8 +106,11 @@ def pools(args):
                 continue
             used.add(fid)
             # Mission is exogenous. Never feed an assessed template or its opponent-dependent task.
-            inverted = pair % 5 == 1
-            entry["plan"] = {"task": "destroy" if (attacker == 1) != inverted else "hold"}
+            if getattr(args, "auto_mission", False):
+                entry["plan"] = {"task": "destroy" if attacker == 1 else "hold"}
+            else:
+                inverted = pair % 5 == 1
+                entry["plan"] = {"task": "destroy" if (attacker == 1) != inverted else "hold"}
             target.append(entry)
         if len(target) != count:
             raise RuntimeError(f"Could not fill {split} split")
@@ -101,6 +119,11 @@ def pools(args):
         if a & b or a & c or b & c:
             raise AssertionError(f"train/val/OOD overlap on {key}")
     print(f"train={len(train)} val={len(val)} blind={len(blind)} manifest={path} overlap=0", flush=True)
+    for split, rows in (("train", train), ("val", val)):
+        for role in (1, 2):
+            counts = {task: sum(e["attacker"] == role and e["plan"]["task"] == task for e in rows)
+                      for task in ("destroy", "hold")}
+            print(f"sim=0 split={split} attacker={role} missions={counts}", flush=True)
     return train, val
 
 
@@ -124,11 +147,7 @@ def observable_scene(entry, nav, limit=600):
     if nav is None:
         raise ValueError("Missing training terrain")
     zone = spr.SGEN.load_map_zones(entry["map"])[int(entry["swap_z"])]
-    sides = entry["army"]["sides"]
-    units = sorted(sides[1]["units"], key=lambda u: not u.get("general"))
-    own = [DeployUnit(i, u["key"], (u["x"], u["z"]), u.get("width")) for i, u in enumerate(units)]
-    enemy = [DeployUnit(i, u["key"], (0., 0.)) for i, u in enumerate(sides[2]["units"])
-             if u.get("vis", u.get("v", False))]
+    own, enemy = scenario_rosters(entry["army"]["sides"])
     ctx = GN.mission(entry["plan"]["task"], entry["attacker"], nav, limit)
     return own, enemy, zone, nav, ctx
 
@@ -142,8 +161,12 @@ class Runtime:
             raise ValueError("Use even split and batch sizes for paired destroy/hold training")
         if not args.smoke and args.max_sec < 600:
             raise ValueError("Production missions require --max-sec >= 600")
+        if args.val_drop_patience < 0 or not math.isfinite(args.val_drop_margin) or args.val_drop_margin <= 0:
+            raise ValueError("Need nonnegative validation patience and a finite positive drop margin")
         if not math.isfinite(args.min_u_spread) or args.min_u_spread < 0:
             raise ValueError("Invalid --min-u-spread")
+        if not math.isfinite(getattr(args, "anchor_kl_coef", 0.)) or getattr(args, "anchor_kl_coef", 0.) < 0:
+            raise ValueError("Invalid --anchor-kl-coef")
         if args.smoke:
             args.out_dir = args.out_dir/"smoke"
         from sim import compiled
@@ -156,6 +179,12 @@ class Runtime:
         self.P = v2.load_params()
         bundle = v2.OC.restore_bundle(args.op_ckpt, args.device)
         self.op, self.bb = bundle["net"].eval(), bundle["rel_backbone"]
+        # The strict O2 restore synthesizes missing S3 parameters on the live model.
+        # Inspect the source state dict, which still distinguishes legacy checkpoints.
+        ck = bundle["ck"]
+        self.legacy_op_source = (ck["kind"] == "operative_v2" and ck.get("stage") != "stage3"
+                                 and "s3_pair_id" not in ck
+                                 and not any(k.startswith("stage3.") for k in ck["net"]))
         self.tac = v2.load_frozen_tactic4(args.tac_ckpt, args.device)
         if self.op.kind != "operative_v2" or self.tac.kind != "tactic_v4":
             raise ValueError("Expected O2 + T4")
@@ -171,14 +200,33 @@ class Runtime:
             v2.DU.map_id(name)
         self.step = v2.PR.stepper(args.device, args.no_compile, args.batch_size*args.K)
         self.bid = v2._CRN_TRAIN_BID
+        self.flank_counts = [0, 0, 0]
+
+    def _batch_spec(self, entries, val_bid=None):
+        spec = v2.TV4_TR._build_batch_spec_from_entries(
+            entries, self.P, self.args.device, rng=self.rng, bid_base=self.bid if val_bid is None else val_bid)
+        if val_bid is not None:
+            return spec
+        self.bid += 3*len(entries)
+        if getattr(self.args, "rotate_flank_train", False):
+            # One offset per new flank_hunter parent, before either CRN expansion.
+            rows = [i for i, name in enumerate(spec["enemy_scripts"]) if name == "flank_hunter"]
+            offsets = [0]*len(entries)
+            for n, i in enumerate(rows, start=sum(self.flank_counts)):
+                offsets[i] = n % 3
+            u = spec["st"].u
+            bids = u[S.BATTLE_ID]
+            u[sparring.TRAIN_FLANK_ID] = bids + bids.new_tensor(offsets)[:, None]
+            modes = sparring.flank_mode(u)[rows].tolist()
+            for mode in modes:
+                self.flank_counts[mode] += 1
+            print(f"train_flank_modes={modes} cumulative_left_right_both={self.flank_counts}", flush=True)
+        return spec
 
     @torch.no_grad()
     def start(self, entries, k=1, val_bid=None):
         args = self.args
-        spec = v2.TV4_TR._build_batch_spec_from_entries(
-            entries, self.P, args.device, rng=self.rng, bid_base=self.bid if val_bid is None else val_bid)
-        if val_bid is None:
-            self.bid += 3*len(entries)
+        spec = self._batch_spec(entries, val_bid)
         rows, scenes = [], []
         for entry, nav in zip(entries, spec["nav_list"], strict=True):
             own, enemy, zone, nav, ctx = observable_scene(entry, nav, args.max_sec)
@@ -229,7 +277,8 @@ class Runtime:
         spec.update(plans=[p if p.places else p.groups for p in plans], uid_to_slot=slots)
         roll = v2.HS.HybridRollout(spec, self.op, self.tac, self.P, args.device, stage3_intent=True,
                                    rel_backbone=self.bb, rel_mix=1., check_parcels=True,
-                                   wave1_retreat_safe=self.flags["wave1_retreat_safe"])
+                                   wave1_retreat_safe=self.flags["wave1_retreat_safe"],
+                                   disable_assault_fill=self.flags["disable_assault_fill"])
         roll.distinct_plans = torch.tensor(distinct, device=args.device)
         return roll, inputs, torch.tensor(modes, device=args.device), GN.stack_traces(samples, args.device)
 
@@ -256,7 +305,7 @@ class Runtime:
                     roll, tracker, rows = v2.HS.compact_live(roll, tracker)
                     active_rows = rows if active_rows is None else active_rows[rows]
                     if on_compact is not None:
-                        on_compact(tracker)
+                        on_compact(tracker, roll)
             if roll.sec % 60 == 0:
                 total = full.frozen.numel()
                 done = total - roll.B + int(tracker.frozen.sum())
@@ -328,6 +377,8 @@ def gated_step(opt, objective, cap, kl_weight: float = 1.5):
         previous = dict(zip(params, saved))
         for trial in range(5):
             _, _, post = objective()
+            if trial == 0:
+                first_post = post
             accepted = bool((post <= limits).all())
             if accepted or trial == 4:
                 break
@@ -340,35 +391,51 @@ def gated_step(opt, objective, cap, kl_weight: float = 1.5):
             for param, old in zip(params, saved):
                 param.copy_(old)
             opt.load_state_dict(state)
-    print(f"loss={float(loss.detach()):.5f} kl={post.tolist()} accepted={accepted}", flush=True)
+    print(f"loss={float(loss.detach()):.5f} kl={post.tolist()} accepted={accepted} "
+          f"kl_pre={kl.detach().tolist()} kl_full_step={first_post.tolist()} "
+          f"trial={trial+1} rollback={not accepted}", flush=True)
     return accepted
 
 
 def train(runtime, update, save):
     args = runtime.args
+
+    def metadata(iteration, updates, **metrics):
+        if getattr(args, "rotate_flank_train", False):
+            metrics.update(rotate_flank_train=True, flank_train_counts=list(runtime.flank_counts))
+        return dict(iteration=iteration, updates=updates, **metrics)
+
     best, empty, updates = -float("inf"), 0, 0
     original = v2.OR.DISABLE_ASSAULT_FILL
     try:
         v2.OR.DISABLE_ASSAULT_FILL = runtime.flags["disable_assault_fill"]
-        best = runtime.validate()
+        baseline = best = runtime.validate()
+        drops = 0
         print(f"iteration=0 updates=0 val_macro={best:.6f}", flush=True)
-        save("best", dict(iteration=0, updates=0, val_macro=best))
+        save("best", metadata(0, 0, val_macro=best))
         for iteration in range(1, args.iters+1):
             accepted = update(iteration)
             print(f"iteration={iteration} accepted_steps={accepted}", flush=True)
             updates += int(accepted)
             empty = 0 if accepted else empty+1
-            row = dict(iteration=iteration, updates=updates)
+            row = metadata(iteration, updates)
             if iteration % args.val_every == 0 or iteration == args.iters:
                 macro = runtime.validate()
                 print(f"iteration={iteration} updates={updates} val_macro={macro:.6f}", flush=True)
                 row["val_macro"] = macro
+                if args.val_drop_patience:
+                    drops = drops+1 if macro <= baseline-args.val_drop_margin else 0
+                    print(f"val_drop_streak={drops}/{args.val_drop_patience} "
+                          f"threshold={baseline-args.val_drop_margin:.6f}", flush=True)
                 if macro > best:
                     best = macro
                     save("best", row)
             save("last", row)
             if torch.device(args.device).type == "cuda":
                 torch.cuda.empty_cache()
+            if args.val_drop_patience and drops >= args.val_drop_patience:
+                raise RuntimeError(f"EARLY_STOP: val_macro at least {args.val_drop_margin} below "
+                                   f"iteration 0 for {drops} consecutive validations")
             if empty >= 3:
                 raise RuntimeError("EARLY_STOP: three consecutive zero-update iterations")
         if not updates:
@@ -398,13 +465,19 @@ def main(argv=None):
         u = u[mask]
         with torch.no_grad():
             behavior = rt.strat(*inputs)
-            ref = anchor(*inputs) if anchor is not None else behavior
-            lp0, _ = GN.action_stats(behavior, ref, parent, modes, samples)
+            ref = anchor(*inputs) if anchor is not None else None
+            lp0, _ = GN.action_stats(behavior, behavior, parent, modes, samples)
+        anchor_kl_coef = float(getattr(args, "anchor_kl_coef", 0.0))
 
         def objective():
-            lp, kl = GN.action_stats(rt.strat(*inputs), ref, parent, modes, samples)
+            cur = rt.strat(*inputs)
+            lp, kl_step = GN.action_stats(cur, behavior, parent, modes, samples)
             loss = preference((lp-lp0).view_as(u), u, destroy)
-            return loss, 0., kl.mean()
+            aux = 0.
+            if ref is not None and anchor_kl_coef > 0.:
+                _, kl_anchor = GN.action_stats(cur, ref, parent, modes, samples)
+                aux = anchor_kl_coef * kl_anchor.mean()
+            return loss, aux, kl_step.mean()
 
         return sum(gated_step(opt, objective, args.kl_cap, kl_weight=.1)
                    for _ in range(args.replay_epochs))

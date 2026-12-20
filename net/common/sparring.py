@@ -17,6 +17,13 @@ from sim import scripts as opponents
 from sim import state as S
 
 BIG = 1e9
+TRAIN_FLANK_ID = "train_flank_id"
+
+
+def flank_mode(u):
+    """Only Stage 3 training can supply a logical ID. Physics always uses BATTLE_ID."""
+    bid = u.get(TRAIN_FLANK_ID, u[S.BATTLE_ID])[:, 0].long()
+    return torch.remainder(bid * 2654435761 + 17, 3)  # 0: left, 1: right, 2: both
 
 
 def flank_hunter(st: S.State, sides: tuple[int, ...] = (1, 2)) -> O.Orders:
@@ -37,9 +44,9 @@ def flank_hunter(st: S.State, sides: tuple[int, ...] = (1, 2)) -> O.Orders:
 
     kind, tx, tz, target, run = base.kind, base.x, base.z, base.target, base.run
 
-    # Deterministic per-battle mode strictly from BATTLE_ID (survives batch permutation & CF cloning bit-exact!)
+    # Keep the lord's tie-break on the original ID even when rotating the flank.
     bid = u[S.BATTLE_ID][:, 0].long()
-    mode = torch.remainder(bid * 2654435761 + 17, 3)  # 0: left flank, 1: right flank, 2: both flanks
+    mode = flank_mode(u)
 
     # Map bounds clamping (`st.bounds` is half-width float, or box object)
     if isinstance(st.bounds, (int, float)):

@@ -11,6 +11,7 @@ from net.common.intent import IntentState, canonicalize
 from net.operative import cfg as ocfg
 from net.operative.nav import NavMap
 from net.strategist.deploy import round_bearing
+from net.strategist.features import DeployUnit as DeployUnit
 from net.tactic import cfg as tcfg
 from sim import geometry, missile, scenario, stealth, terrain
 from sim.params import load
@@ -18,15 +19,6 @@ from sim.params import load
 BOX_GAP_M = 2.0
 # Reserve a centimetre on each side for the bridge's two-decimal wire coordinates.
 WIRE_MARGIN = 0.02
-
-
-@dataclass(frozen=True)
-class DeployUnit:
-    uid: int
-    key: str
-    start: tuple[float, float]
-    width: float | None = None
-    role: str | None = None
 
 
 @dataclass(frozen=True)

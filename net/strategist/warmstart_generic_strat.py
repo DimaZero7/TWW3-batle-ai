@@ -48,7 +48,7 @@ def teacher(scene, params):
             u, v = .17, .80
         theta = (0., 8., 14. if gid == 2 else -4.)[mode]
         support = gid in (1, 3)
-        effect = "SUPPORT" if support else ("PRESSURE" if attack else "CONTROL")
+        effect = "PRESSURE" if attack else ("SUPPORT" if support else "CONTROL")
         specs.append(GroupSpec(gid, (u, v), zone["b"]+theta, w*1.04, d*1.10, effect, tuple(members),
                                normalized=True, sync_to=0 if gid and teams[0] else -1,
                                t_effect=60. if support else 30., pace="RUN" if attack and not support else "WALK"))

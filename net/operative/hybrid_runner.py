@@ -437,6 +437,15 @@ _EFFECT_VERB = {"CONTROL": "hold", "PRESSURE": "destroy", "SUPPORT": "tie", "DIS
 _VERB_EFFECT = {v: k for k, v in _EFFECT_VERB.items()}
 
 
+def _grounded_effect_verb(effect: str, is_destroy: bool) -> str:
+    """Map semantic IntentState effect to Stage 2 O2/T4's trained verb space (destroy/hold)."""
+    if effect == "PRESSURE":
+        return "destroy"
+    if effect == "SUPPORT":
+        return "destroy" if is_destroy else "hold"
+    return "hold"
+
+
 def apply_atomic_reform(groups, intents, action, *, uid_to_slot, previous, task):
     """Commit an O2 transaction after its zone walk. Validate in physical slot space,
     then rejoin live UIDs and update all seven intent fields without mutating the parent.
@@ -581,7 +590,8 @@ class HybridTacticEngine:
         self.keep_drift_episodes: int = 0
         self.audit_issues: List[Dict[str, Any]] = []
 
-    def seed_intents(self, raw, plans, *, uid_to_slot=None, names=None, field=None):
+    def seed_intents(self, raw, plans, *, uid_to_slot=None, names=None, field=None,
+                     card=None, destroy=None):
         """Install one Deployment or tuple of IntentState per battle. UIDs default to sim slots."""
         if not self.stage3_intent or plans is None or len(plans) != self.B:
             raise ValueError("Stage 3 requires a deployment for each battle")
@@ -591,8 +601,11 @@ class HybridTacticEngine:
             raise ValueError("Expected one uid_to_slot mapping per battle")
         # UID plans live on the host. Populate there and upload complete fields.
         groups = GR.Groups.empty(self.B, self.N, self.G, "cpu")
-        own_rows = ((raw[..., TR.I["side"]].round() == self.own_side_val)
-                    & (raw[..., TR.I["alive"]] > 0)).tolist()
+        raw_cpu = raw.detach().cpu()
+        card_cpu = None if card is None else card.detach().cpu()
+        destroy_cpu = None if destroy is None else destroy.detach().cpu()
+        own_rows = ((raw_cpu[..., TR.I["side"]].round() == self.own_side_val)
+                    & (raw_cpu[..., TR.I["alive"]] > 0)).tolist()
         self.invalidate_backbone()
         self.intents, self.uid_slots = [], []
         for b, plan in enumerate(plans):
@@ -619,6 +632,7 @@ class HybridTacticEngine:
             members = {uid for g in states for uid in g.members}
             if set(slots) != members or sorted(slots.values()) != own:
                 raise ValueError("Initial intents must partition live own units")
+            is_des = bool(destroy_cpu[b]) if destroy_cpu is not None else any(s.effect == "PRESSURE" for s in states)
             for g in states:
                 if g.gid >= self.G or len(g.members) > int(tcfg()["max_group"]):
                     raise ValueError("Intent exceeds group capacity")
@@ -629,8 +643,8 @@ class HybridTacticEngine:
                 groups.cx[row], groups.cz[row], groups.heading[row] = x, z, heading
                 groups.line[row] = width > depth
                 groups.n0[row] = len(g.members)
-                groups.verb[row] = DC.VERBS.index(_EFFECT_VERB[g.effect])
-                groups.pace[row] = DC.PACES.index("fast" if g.pace == "RUN" else "slow")
+                groups.verb[row] = DC.VERBS.index(_grounded_effect_verb(g.effect, is_des))
+                groups.pace[row] = DC.PACES.index("any")
             self.intents.append({g.gid: g for g in states})
             self.uid_slots.append(dict(slots))
         groups = GR.Groups(**{k: v.to(raw.device) for k, v in vars(groups).items()})
@@ -643,6 +657,53 @@ class HybridTacticEngine:
             x, z = step.inside(groups.cx, groups.cz, width, depth, groups.heading, frame)
             groups.cx = torch.where(groups.on, x, groups.cx)
             groups.cz = torch.where(groups.on, z, groups.cz)
+        # Seed initial t=0 targets identically to Stage 2 so KEEP groups are never blind.
+        cx_cpu, cz_cpu = groups.cx.detach().cpu(), groups.cz.detach().cpu()
+        hd_cpu, ln_cpu = groups.heading.detach().cpu(), groups.line.detach().cpu()
+        tile_m = float(tcfg()["tile_m"])
+        margin_m = float(tcfg()["margin_m"])
+        for b, states in enumerate(self.intents):
+            raw_b = raw_cpu[b]
+            side_b = raw_b[:, TR.I["side"]].round().long()
+            en_mask = (
+                (side_b != self.own_side_val) & (side_b > 0)
+                & (raw_b[:, TR.I["alive"]] > 0)
+                & ~(raw_b[:, TR.I["r"]] > 0)
+                & (raw_b[:, TR.I["vis"]] > 0)
+            )
+            en_sl = en_mask.nonzero(as_tuple=False).view(-1).tolist()
+            if not en_sl:
+                continue
+            xs_b = raw_b[:, TR.I["x"]]
+            zs_b = raw_b[:, TR.I["z"]]
+            en_lords = [e for e in en_sl if card_cpu is not None and float(card_cpu[b, e, TS.LORD_CARD]) > 0.5]
+            en_no_lord = [e for e in en_sl if e not in en_lords] or en_sl
+            slots = self.uid_slots[b]
+            cand_t = torch.zeros((1, self.N), dtype=torch.bool, device=raw.device)
+            cand_t[0, en_sl] = True
+            for gid, g in states.items():
+                mx = float(cx_cpu[b, gid])
+                mz = float(cz_cpu[b, gid])
+                mb = float(hd_cpu[b, gid])
+                is_lord_grp = card_cpu is not None and any(
+                    float(card_cpu[b, slots[u], TS.LORD_CARD]) > 0.5 for u in g.members
+                )
+                seed_e = en_lords[0] if (is_lord_grp and en_lords) else min(
+                    en_no_lord, key=lambda e: math.hypot(float(xs_b[e]) - mx, float(zs_b[e]) - mz)
+                )
+                groups.seed[b, gid] = seed_e
+                gr_rows, gr_cols = ZN.grid(len(g.members), bool(ln_cpu[b, gid]))
+                near_val = max(gr_rows, gr_cols) * tile_m + 2.0 * margin_m
+                groups.target[b, gid] = _compact_grow_target(
+                    raw,
+                    torch.tensor([b], dtype=torch.long, device=raw.device),
+                    torch.tensor([seed_e], dtype=torch.long, device=raw.device),
+                    cand_t,
+                    torch.tensor([mx], dtype=torch.float32, device=raw.device),
+                    torch.tensor([mz], dtype=torch.float32, device=raw.device),
+                    torch.tensor([near_val], dtype=torch.float32, device=raw.device),
+                    heading=torch.tensor([mb], dtype=torch.float32, device=raw.device),
+                )[0]
         self._encode_intents()
         return groups
 
@@ -793,7 +854,7 @@ class HybridTacticEngine:
                 self._encode_intents()
         parcels, idx = self.tac.apply(groups, task, moved, raw)
         self._last_pre_widen_parcels = parcels
-        if card is not None and not self.stage3_intent:
+        if card is not None:
             I = TR.I
             alive = raw[..., I["alive"]] > 0
             side_n = raw[..., I["side"]].round().long()
@@ -808,11 +869,17 @@ class HybridTacticEngine:
             lord_r = (mine_r & is_lord[self.tac.bi]).any(dim=1)
             widen = pure_sh_r | lord_r
             en_vis_r = en_vis[self.tac.bi]
-            if self.widen_shooter_lord_targets:
+            if self.widen_shooter_lord_targets and not self.stage3_intent:
                 self.tac.target[:] = torch.where(widen[:, None], en_vis_r, self.tac.target)
             else:
                 empty_or_dead = ~(self.tac.target & en_vis_r).any(dim=1)
-                fallback_r = widen & empty_or_dead & en_vis_r.any(dim=1)
+                had_target = (
+                    self.tac.target.any(dim=1)
+                    | (groups.seed[self.tac.bi, self.tac.gi.clamp(min=0)] >= 0)
+                )
+                fallback_r = widen & empty_or_dead & en_vis_r.any(dim=1) & (
+                    had_target if self.stage3_intent else True
+                )
                 if not self.is_v2:
                     self.tac.target[:] = torch.where(fallback_r[:, None], en_vis_r, self.tac.target)
                     return parcels, idx

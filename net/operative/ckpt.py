@@ -113,21 +113,26 @@ def _restore_v2(ck, path, device="cpu"):
     d_model = int(ck.get("d_model", 128))
     with_v_rem = bool(ck.get("with_v_rem", True))
     net = OperativeNet2(d_model=d_model, with_v_rem=with_v_rem).to(device)
-    own_n, sd_n = net.state_dict(), ck.get("net") or {}
+    own_n, sd_n = net.state_dict(), dict(ck.get("net") or {})
     legacy = not any(k.startswith("stage3.") for k in sd_n)
-    miss_n = sorted(k for k in own_n if k not in sd_n and not (legacy and k.startswith("stage3.")))
+    opt_s3 = {"stage3.trend_to_summary.weight", "stage3.trend_to_summary.bias"}
+    miss_n = sorted(
+        k for k in own_n
+        if k not in sd_n and not (legacy and k.startswith("stage3.")) and k not in opt_s3
+    )
     unexp_n = sorted(k for k in sd_n if k not in own_n)
     shape_n = [(k, tuple(sd_n[k].shape), tuple(own_n[k].shape)) for k in own_n if k in sd_n and sd_n[k].shape != own_n[k].shape]
     if miss_n or unexp_n or shape_n:
         raise RuntimeError(f"{path}: incompatible operative_v2 net (missing={miss_n}, unexpected={unexp_n}, shape={shape_n})")
+    padded_keys = [f"net.{k}:zero_init_missing" for k in sorted(opt_s3) if not legacy and k not in sd_n and k in own_n]
     net.load_state_dict(sd_n, strict=True)
 
     critic = None
     if isinstance(ck.get("critic"), dict) and ck["critic"]:
         critic = OperativeCriticV2(d_model=d_model).to(device)
         critic.load_state_dict(ck["critic"], strict=True)
-    ck["padded"] = False
-    ck["padded_keys"] = []
+    ck["padded"] = bool(padded_keys)
+    ck["padded_keys"] = padded_keys
     if isinstance(path, (str, os.PathLike)):
         ck["ckpt_sha256"] = _ckpt_sha256(path)
     return net, critic, ck
