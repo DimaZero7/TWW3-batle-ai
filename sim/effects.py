@@ -44,6 +44,10 @@ fx_on shows it.
 
 Only json in the table builders; the tensors need torch.
 """
+import copy
+import hashlib
+import weakref
+
 try:
     import torch
 except ImportError:          # the table's layout is importable without torch
@@ -96,6 +100,11 @@ HEAD = HEAD + DIRECT + VORTEX
 COLS = HEAD + tuple(f"{w}_{p}" for w in ("need", "off", "fire", "rcg") for p in PREDICATES) + tuple(
     f"rule_{r}" for r in RULES) + tuple(f"{g}_{s}" for g in GROUPS for s in E_STATS)
 COL = {c: i for i, c in enumerate(COLS)}
+_NP = len(PREDICATES)
+_NEED_S = COL[f"need_{PREDICATES[0]}"]
+_OFF_S = COL[f"off_{PREDICATES[0]}"]
+_FIRE_S = COL[f"fire_{PREDICATES[0]}"]
+_RCG_S = COL[f"rcg_{PREDICATES[0]}"]
 
 
 def order(params):
@@ -256,8 +265,72 @@ def row(params, key):
     return [out[c] for c in COLS]
 
 
+_TABLE_DEV = {}
+_TABLE_PARAMS_CACHE = {}
+_TABLE_CACHE_MAX = 16
+_TABLE_VERSIONS_MAX = 8
+
+
 def table(params, device):
-    """[E + 1, COLS]: every effect of the catalogue; the last row (index -1) is none."""
+    """[E + 1, COLS]: every effect of the catalogue; the last row (index -1) is none.
+    Cached per (device, content_hash) in _TABLE_DEV with snapshot-first strict guard (and O(1) frozen fast-path)."""
+    dev = torch.device(device)
+    dev_s = str(dev)
+    dtype_s = str(torch.get_default_dtype())
+    frozen = getattr(params, "_frozen_effects_tables", None)
+    if getattr(params, "_frozen_effects", False) and frozen is not None:
+        t = frozen.get((device, dtype_s))
+        if t is None:
+            t = frozen.get((dev_s, dtype_s))
+        if t is not None:
+            return t
+    from sim import abilities as _ab
+    ef = getattr(params, "effects", None)
+    sim = params.sim if isinstance(getattr(params, "sim", None), dict) else {}
+    has_sim_ef = "effects" in sim
+    sim_ef = sim["effects"] if has_sim_ef else None
+    ab = getattr(params, "abilities", None)
+    ab_keys = tuple(sorted(ab or ()))
+    ck = (id(params), dev_s, dtype_s)
+    rec = _TABLE_PARAMS_CACHE.get(ck)
+    if rec is not None:
+        p_ref, versions = rec
+        if p_ref() is params:
+            for i, (ef_snap, sim_ef_snap, ef_g, se_g, has_se_v, ab_k_v, key, t_ref) in enumerate(versions):
+                cached_t = t_ref()
+                if cached_t is None or _TABLE_DEV.get(key) is not cached_t:
+                    del versions[i]
+                    break
+                if (has_se_v == has_sim_ef
+                        and ab_k_v == ab_keys
+                        and _ab._matches_strict_guard(ef, ef_snap, ef_g)
+                        and _ab._matches_strict_guard(sim_ef, sim_ef_snap, se_g)):
+                    if i:
+                        versions.insert(0, versions.pop(i))
+                    return cached_t
+        else:
+            del _TABLE_PARAMS_CACHE[ck]
+            rec = None
+    # Snapshot first, then build rows/tensor strictly from the snapshot to avoid mutation races.
+    snap_ok = False
+    try:
+        p_ref = weakref.ref(params)
+        ef_snap = copy.deepcopy(ef)
+        sim_ef_snap = copy.deepcopy(sim_ef)
+        ef_g = _ab._build_strict_guard(ef_snap)
+        se_g = _ab._build_strict_guard(sim_ef_snap)
+        snap_ok = True
+    except Exception:
+        ef_snap, sim_ef_snap = ef, sim_ef
+    if snap_ok:
+        from types import SimpleNamespace
+        p_src = SimpleNamespace(
+            effects=ef_snap,
+            abilities={k: None for k in ab_keys},
+            sim={"effects": sim_ef_snap} if has_sim_ef else {},
+        )
+    else:
+        p_src = params
     empty = [0.0] * len(COLS)
     for g in GROUPS:
         for s in E_MULT:
@@ -265,8 +338,48 @@ def table(params, device):
     empty[COL["ability"]] = -1.0
     empty[COL["vx_ct"]] = -1.0
     # an effect in the order that no unit owns any more (the order is append-only) has an empty row
-    rows = [row(params, k) if k in params.effects["effects"] else empty for k in order(params)]
-    return torch.tensor(rows + [empty], device=device)
+    ef_map = (p_src.effects.get("effects") or {}) if isinstance(p_src.effects, dict) else {}
+    rows = [row(p_src, k) if k in ef_map else empty for k in order(p_src)]
+    data = rows + [empty]
+    sig = hashlib.blake2b(repr(data).encode("utf-8"), digest_size=16).digest()
+    key = (dev_s, dtype_s, sig)
+    t = _TABLE_DEV.get(key)
+    if t is None:
+        t = torch.tensor(data, device=dev)
+        if len(_TABLE_DEV) >= 16:
+            _TABLE_DEV.clear()
+            _TABLE_PARAMS_CACHE.clear()
+            rec = None
+        _TABLE_DEV[key] = t
+    if not snap_ok:
+        if frozen is not None:
+            frozen[(device, dtype_s)] = t
+            frozen[(dev_s, dtype_s)] = t
+        return t
+    try:
+        t_ref = weakref.ref(t)
+    except TypeError:
+        if frozen is not None:
+            frozen[(device, dtype_s)] = t
+            frozen[(dev_s, dtype_s)] = t
+        return t
+    if rec is None:
+        if len(_TABLE_PARAMS_CACHE) >= _TABLE_CACHE_MAX:
+            for k in list(_TABLE_PARAMS_CACHE):
+                if _TABLE_PARAMS_CACHE[k][0]() is None:
+                    del _TABLE_PARAMS_CACHE[k]
+            if len(_TABLE_PARAMS_CACHE) >= _TABLE_CACHE_MAX:
+                _TABLE_PARAMS_CACHE.clear()
+        _TABLE_PARAMS_CACHE[ck] = (p_ref, [(ef_snap, sim_ef_snap, ef_g, se_g, has_sim_ef, ab_keys, key, t_ref)])
+    else:
+        versions = rec[1]
+        versions.insert(0, (ef_snap, sim_ef_snap, ef_g, se_g, has_sim_ef, ab_keys, key, t_ref))
+        if len(versions) > _TABLE_VERSIONS_MAX:
+            del versions[_TABLE_VERSIONS_MAX:]
+    if frozen is not None:
+        frozen[(device, dtype_s)] = t
+        frozen[(dev_s, dtype_s)] = t
+    return t
 
 
 def hexes(params):
@@ -338,10 +451,10 @@ def apply(u, params, dt, standing, engaged, dist, same_side):
     alive = (u["side"] > 0) & (u["men"] > 0) & ~u["gone"]
     pred = predicates(u, engaged, params)
     P = torch.stack([pred[p] for p in PREDICATES], -1)                  # [B, N, Pn]
-    need = T[:E, [COL[f"need_{p}"] for p in PREDICATES]] > 0            # [E, Pn]
-    offc = T[:E, [COL[f"off_{p}"] for p in PREDICATES]] > 0
-    fire = T[:E, [COL[f"fire_{p}"] for p in PREDICATES]] > 0
-    rcg = T[:E, [COL[f"rcg_{p}"] for p in PREDICATES]] > 0
+    need = T[:E, _NEED_S : _NEED_S + _NP] > 0                                   # [E, Pn]
+    offc = T[:E, _OFF_S : _OFF_S + _NP] > 0
+    fire = T[:E, _FIRE_S : _FIRE_S + _NP] > 0
+    rcg = T[:E, _RCG_S : _RCG_S + _NP] > 0
     Pf = P.float()
     unmet = torch.einsum("bnp,ep->bne", (~P).float(), need.float()) > 0
     off = torch.einsum("bnp,ep->bne", Pf, offc.float()) > 0
@@ -554,8 +667,8 @@ def refresh_on(u, params):
     alive = (u["side"] > 0) & (u["men"] > 0) & ~u["gone"]
     pred = predicates(u, u["m"], params)
     P = torch.stack([pred[p] for p in PREDICATES], -1)
-    need = T[:E, [COL[f"need_{p}"] for p in PREDICATES]] > 0
-    offc = T[:E, [COL[f"off_{p}"] for p in PREDICATES]] > 0
+    need = T[:E, _NEED_S : _NEED_S + _NP] > 0
+    offc = T[:E, _OFF_S : _OFF_S + _NP] > 0
     unmet = torch.einsum("bnp,ep->bne", (~P).float(), need.float()) > 0
     off = torch.einsum("bnp,ep->bne", P.float(), offc.float()) > 0
     bit = torch.arange(E, device=u["fx"].device)

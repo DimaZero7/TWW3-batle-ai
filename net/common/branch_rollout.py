@@ -986,10 +986,33 @@ def _slice_state_readonly(
     )
 
 
+def _pad_state_rows(st: S.State, b_pad: int) -> S.State:
+    """Pad `st` along dim 0 to `b_pad` by repeating row 0 (strictly per-battle pure-functional scripts only)."""
+    B = int(st.B)
+    if b_pad <= B:
+        return st
+    pad_n = b_pad - B
+    idx = torch.cat([torch.arange(B, dtype=torch.long, device=st.device),
+                     torch.zeros(pad_n, dtype=torch.long, device=st.device)])
+    idx_l = list(range(B)) + [0] * pad_n
+    return _slice_state_readonly(st, idx, idx_l, sl=None)
+
+
+_ENEMY_BUCKETS = (16, 24, 32, 48, 96)
+_AI_FAMILY = frozenset(("ai_train", "ai_defend_hold", "flank_hunter"))
+
+
+def _enemy_bucket(b: int) -> int:
+    for bk in _ENEMY_BUCKETS:
+        if b <= bk:
+            return bk
+    return b
+
+
 def make_enemy_fn(names: Sequence[str], *, sides: Tuple[int, ...] = (2,)) -> Callable[[S.State], O.Orders]:
     """Mixed per-battle enemy script callable (supports sim.scripts + net.common.sparring.EXTRA_SCRIPTS).
-    Runs each unique script ONLY on its own battle indices (avoids Nx redundant compute on mixed batches!)
-    and passes `sides=(2,)` when supported so Side 1 is not computed in vain."""
+    Fuses `ai_train`, `ai_defend_hold`, and `flank_hunter` into a SINGLE `ai_like` pass (+ masked `flank_hunter_overlay`),
+    caches per-device index/parameter tensors, and uses fixed batch buckets on CUDA (0 recompile_limit)."""
     names_t = tuple(names)
     unique = list(dict.fromkeys(names_t))
     if len(unique) == 1:
@@ -1009,20 +1032,146 @@ def make_enemy_fn(names: Sequence[str], *, sides: Tuple[int, ...] = (2,)) -> Cal
     field_names = tuple(O.FIELDS)
     dev_cache: Dict[Any, Tuple[Tuple[Any, ...], ...]] = {}
 
+    ai_present = [nm for nm in unique if nm in _AI_FAMILY]
+    use_ai_fuse = len(ai_present) >= 2
+    has_fh = "flank_hunter" in unique
+    has_hu = "human_train" in unique
+    other_names = [nm for nm in unique if not (use_ai_fuse and nm in _AI_FAMILY) and not (use_ai_fuse and nm == "human_train")]
+    fuse_cache: Dict[Any, Any] = {}
+    other_groups = [g for g in groups if g[0] in other_names]
+
+    def _get_fuse_pack(dev: torch.device, B: int, b_pad: int):
+        from net.common.sparring import AI_DEFEND_HOLD
+        at = opponents.AI_TRAIN
+        dh = AI_DEFEND_HOLD
+        key = (dev, b_pad, at, dh)
+        pack = fuse_cache.get(key)
+        if pack is not None:
+            return pack
+        pad_n = b_pad - B
+        with torch.inference_mode(False):
+            cm_l = [dh.counter_m if nm == "ai_defend_hold" else at.counter_m for nm in names_t] + [at.counter_m] * pad_n
+            jm_l = [dh.join_m if nm == "ai_defend_hold" else at.join_m for nm in names_t] + [at.join_m] * pad_n
+            aac_l = [dh.advance_after_contact if nm == "ai_defend_hold" else at.advance_after_contact for nm in names_t] + [at.advance_after_contact] * pad_n
+            ai_l = [nm in _AI_FAMILY for nm in names_t] + [False] * pad_n
+            fh_l = [nm == "flank_hunter" for nm in names_t] + [False] * pad_n
+            hu_l = [nm == "human_train" for nm in names_t] + [False] * pad_n
+            cm_t = torch.tensor(cm_l, dtype=torch.float32, device=dev)[:, None]
+            jm_t = torch.tensor(jm_l, dtype=torch.float32, device=dev)[:, None]
+            aac_t = torch.tensor(aac_l, dtype=torch.bool, device=dev)[:, None]
+            ai_m = torch.tensor(ai_l, dtype=torch.bool, device=dev)
+            fh_m = torch.tensor(fh_l, dtype=torch.bool, device=dev)
+            hu_m = torch.tensor(hu_l, dtype=torch.bool, device=dev)
+            pad_idx = None
+            pad_idx_l = None
+            if pad_n > 0:
+                pad_idx = torch.cat([torch.arange(B, dtype=torch.long, device=dev),
+                                     torch.zeros(pad_n, dtype=torch.long, device=dev)])
+                pad_idx_l = list(range(B)) + [0] * pad_n
+            og = tuple(
+                (fn, has_sides, idx_l, sl, torch.tensor(idx_l, dtype=torch.long, device=dev))
+                for _nm, fn, has_sides, idx_l, sl in other_groups
+            )
+            fh_grp = next((g for g in groups if g[0] == "flank_hunter"), None)
+            fh_t = None
+            if fh_grp is not None:
+                fh_t = (fh_grp[3], fh_grp[4], torch.tensor(fh_grp[3], dtype=torch.long, device=dev))
+            hu_grp = next((g for g in groups if g[0] == "human_train"), None)
+            hu_t = None
+            if hu_grp is not None:
+                hu_t = (hu_grp[1], hu_grp[2], hu_grp[3], hu_grp[4],
+                        torch.tensor(hu_grp[3], dtype=torch.long, device=dev))
+        pack = (cm_t, jm_t, aac_t, ai_m, fh_m, hu_m, pad_idx, pad_idx_l, og, fh_t, hu_t)
+        fuse_cache[key] = pack
+        return pack
+
+    def _slice_orders(o: O.Orders, B: int) -> O.Orders:
+        if o.kind.shape[0] == B:
+            return o
+        return O.Orders(*(getattr(o, f)[:B] for f in field_names))
+
     def mixed(st: S.State) -> O.Orders:
-        if int(st.B) != len(names_t):
+        B = int(st.B)
+        if B != len(names_t):
             raise ValueError(f"make_enemy_fn batch size mismatch: st.B={st.B} != len(names)={len(names_t)}")
 
         dev = st.device
+        # Fast fused path when >= 2 of {ai_train, ai_defend_hold, flank_hunter} share the batch and BATTLE_ID exists
+        # (so row hashes are invariant to batch position).
+        if use_ai_fuse and S.BATTLE_ID in st.u:
+            from net.common.sparring import flank_hunter_overlay
+            is_cuda = (dev.type == "cuda")
+            b_pad = _enemy_bucket(B) if is_cuda else B
+            cm_t, jm_t, aac_t, ai_m, fh_m, hu_m, pad_idx, pad_idx_l, og, fh_t, hu_t = _get_fuse_pack(dev, B, b_pad)
+            st_run = _slice_state_readonly(st, pad_idx, pad_idx_l, sl=None) if pad_idx is not None else st
+            ai_out = opponents.ai_like(
+                st_run, opponents.AI_TRAIN, sides=sides,
+                counter_m=cm_t, join_m=jm_t, advance_after_contact=aac_t,
+            )
+            if has_fh:
+                if is_cuda:
+                    ai_out = flank_hunter_overlay(st_run, ai_out, sides=sides, mask=fh_m)
+                else:
+                    fh_idx_l, fh_sl, fh_idx_t = fh_t
+                    fh_st = _slice_state_readonly(st, fh_idx_t, fh_idx_l, sl=fh_sl)
+                    if fh_sl is not None:
+                        fh_base = O.Orders(*(getattr(ai_out, f)[fh_sl] for f in field_names))
+                        fh_o = flank_hunter_overlay(fh_st, fh_base, sides=sides)
+                        for fld in field_names:
+                            getattr(ai_out, fld)[fh_sl].copy_(getattr(fh_o, fld))
+                    else:
+                        fh_base = O.Orders(*(getattr(ai_out, f).index_select(0, fh_idx_t) for f in field_names))
+                        fh_o = flank_hunter_overlay(fh_st, fh_base, sides=sides)
+                        for fld in field_names:
+                            getattr(ai_out, fld).index_copy_(0, fh_idx_t, getattr(fh_o, fld))
+            out = _slice_orders(ai_out, B)
+
+            if has_hu:
+                if is_cuda:
+                    # On CUDA run full bucketed batch + torch.where (0 index_select, 0 index_copy_, 0 recompile_limit)
+                    hu_out = _slice_orders(opponents.human_train(st_run, sides=sides), B)
+                    out = O.merge(out, hu_out, hu_m[:B, None])
+                else:
+                    fn, has_sides, idx_l, sl, idx_t = hu_t
+                    sub_st = _slice_state_readonly(st, idx_t, idx_l, sl=sl)
+                    sub_o = fn(sub_st, sides=sides) if has_sides else fn(sub_st)
+                    if sl is not None:
+                        for fld in field_names:
+                            src = getattr(sub_o, fld)
+                            if src is not None:
+                                getattr(out, fld)[sl].copy_(src)
+                    else:
+                        for fld in field_names:
+                            src = getattr(sub_o, fld)
+                            if src is not None:
+                                getattr(out, fld).index_copy_(0, idx_t, src)
+
+            if og:
+                for fn, has_sides, idx_l, sl, idx_t in og:
+                    sub_st = _slice_state_readonly(st, idx_t, idx_l, sl=sl)
+                    sub_o = fn(sub_st, sides=sides) if has_sides else fn(sub_st)
+                    if sl is not None:
+                        for fld in field_names:
+                            src = getattr(sub_o, fld)
+                            if src is not None:
+                                getattr(out, fld)[sl].copy_(src)
+                    else:
+                        for fld in field_names:
+                            src = getattr(sub_o, fld)
+                            if src is not None:
+                                getattr(out, fld).index_copy_(0, idx_t, src)
+            return out
+
         compiled_groups = dev_cache.get(dev)
         if compiled_groups is None:
-            compiled_groups = tuple(
-                (fn, has_sides, idx_l, sl, torch.tensor(idx_l, dtype=torch.long, device=dev))
-                for _nm, fn, has_sides, idx_l, sl in groups
-            )
+            with torch.inference_mode(False):
+                compiled_groups = tuple(
+                    (fn, has_sides, idx_l, sl, torch.tensor(idx_l, dtype=torch.long, device=dev))
+                    for _nm, fn, has_sides, idx_l, sl in groups
+                )
             dev_cache[dev] = compiled_groups
 
-        out = O.hold(st.B, st.N, dev)
+        out = O.hold(B, st.N, dev)
         for fn, has_sides, idx_l, sl, idx_t in compiled_groups:
             sub_st = _slice_state_readonly(st, idx_t, idx_l, sl=sl)
             sub_o = fn(sub_st, sides=sides) if has_sides else fn(sub_st)

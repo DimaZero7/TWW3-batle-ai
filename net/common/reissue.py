@@ -26,6 +26,10 @@ FACE_DEG = 22.5
 WIDTH_M = 1.0
 
 
+_ALL_FIELDS = tuple(O.FIELDS)
+_MOTION_FIELDS = tuple(f for f in O.FIELDS if f not in ("ability", "cast_target"))
+
+
 def _angle(a, b):
     return (torch.remainder(a - b + 180.0, 360.0) - 180.0).abs()
 
@@ -48,6 +52,10 @@ def differs(new, old, move_m=MOVE_M, face_deg=FACE_DEG, width_m=WIDTH_M):
     turned = (k != O.ATTACK) & (f >= 0) & ((f0 < 0) | (_angle(f, f0) >= face_deg))
     w, w0 = new.width, old.width
     wide = (k != O.ATTACK) & (w >= 0) & ((w0 < 0) | ((w - w0).abs() >= width_m))
+    nf = new.hold_fire
+    of = old.hold_fire
+    if nf is None and of is None:
+        return (k != O.KEEP) & ((k0 == O.KEEP) | (k != k0) | target | moved | turned | wide)
     fire = _field(new, "hold_fire").bool() != _field(old, "hold_fire").bool()
     return (k != O.KEEP) & ((k0 == O.KEEP) | (k != k0) | target | moved | turned | wide | fire)
 
@@ -67,18 +75,62 @@ class Gate:
         new_mask: optional precomputed differs(intended, self.last, ...) bool mask [B, N]."""
         th = (self.move_m, self.face_deg, self.width_m)
         new = differs(intended, self.last, *th) if new_mask is None else new_mask
-        self.raw += (differs(intended, self.prev, *th) & live).float()
-        self.prev = intended.clone()
+        raw_chg = differs(intended, self.prev, *th) & live
+        self.raw.add_(raw_chg.float())
         keep = intended.kind == O.KEEP
-        out = O.Orders(*(torch.where(new | keep, _field(intended, f), _field(self.last, f)) for f in O.FIELDS))
-        # the gate caches motion only: a press (ability, cast_target) is the decision's own - an unchanged order does
-        # not swallow it, a stored one is never repeated (no network sets one yet: -1 everywhere, as before)
-        out.ability, out.cast_target = intended.ability.clone(), intended.cast_target.clone()
-        self.last = O.Orders(*(torch.where(new, _field(intended, f), _field(self.last, f)) for f in O.FIELDS))
-        self.last.ability.fill_(-1)
-        self.last.cast_target.fill_(-1)
-        self.sent += (new & live).float()
-        self.live_s += live.float() * seconds
+        new_or_keep = new | keep
+        # Skip torch.where on ability/cast_target: the gate caches motion only, presses always pass through.
+        vals = {f: torch.where(new_or_keep, _field(intended, f), _field(self.last, f)) for f in _MOTION_FIELDS}
+        out = O.Orders(
+            kind=vals["kind"], x=vals["x"], z=vals["z"], target=vals["target"], run=vals["run"],
+            ability=intended.ability.clone(), cast_target=intended.cast_target.clone(),
+            face=vals["face"], width=vals["width"], hold_fire=vals["hold_fire"],
+        )
+        # Update self.last and self.prev in-place on the common same-dtype, non-aliased fast path;
+        # fall back to out-of-place torch.where / clone when dtype differs or storage cross-aliases.
+        last = self.last
+        prev = self.prev
+        new_ptr = new.untyped_storage().data_ptr()
+        int_srcs = {f: _field(intended, f) for f in _ALL_FIELDS}
+        last_dsts = {f: _field(last, f) for f in _MOTION_FIELDS}
+        int_sptrs = {f: t.untyped_storage().data_ptr() for f, t in int_srcs.items()}
+        can_inplace_last = True
+        for f, dst in last_dsts.items():
+            src = int_srcs[f]
+            dp = dst.untyped_storage().data_ptr()
+            if (f == "hold_fire" and last.hold_fire is None) or src.dtype != dst.dtype or dp == new_ptr:
+                can_inplace_last = False
+                break
+            if any(dp == sp for g, sp in int_sptrs.items() if g != f):
+                can_inplace_last = False
+                break
+        if can_inplace_last:
+            for f in _MOTION_FIELDS:
+                torch.where(new, int_srcs[f], last_dsts[f], out=last_dsts[f])
+        else:
+            for f in _MOTION_FIELDS:
+                setattr(last, f, torch.where(new, int_srcs[f], last_dsts[f]))
+        last.ability.fill_(-1)
+        last.cast_target.fill_(-1)
+        can_inplace_prev = True
+        for f in _ALL_FIELDS:
+            dst = getattr(prev, f)
+            src = int_srcs[f]
+            if dst is None or src.dtype != dst.dtype:
+                can_inplace_prev = False
+                break
+            dp = dst.untyped_storage().data_ptr()
+            if any(dp == sp for g, sp in int_sptrs.items() if g != f):
+                can_inplace_prev = False
+                break
+        if can_inplace_prev:
+            for f in _ALL_FIELDS:
+                getattr(prev, f).copy_(int_srcs[f])
+        else:
+            for f in _ALL_FIELDS:
+                setattr(prev, f, int_srcs[f].clone())
+        self.sent.add_((new & live).float())
+        self.live_s.add_(live.float(), alpha=seconds)
         return out
 
     def per_minute(self, mask=None, raw=False):

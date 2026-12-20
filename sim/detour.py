@@ -864,19 +864,22 @@ def _plan_need_sup(u, params, cfg, active_b, orders):
     return (need_old | need_new).any()
 
 
-def due_flags(u, clock, params, dt, live=None, orders=None, has_magic=None):
-    """Outside a compiled frame: (plan_due, escape_due) Python bools for the batch at clock [B] and step dt.
-    Uses at most one host sync so 0.5s substeps and non-replan/non-refusal steps run as a single unbroken graph."""
+def _due_precheck(u, clock, params, dt, live=None, orders=None, has_magic=None):
+    """Return (p_flag, e_flag, plan_thunk) with zero host sync.
+    Each flag is either a Python bool or a 0-d bool tensor on device.
+    When k > 1 and orders narrow plan need, p_flag is the cheap tick guard `p_t.any()`
+    and plan_thunk computes `_plan_need_sup(...)` ONLY if p_flag resolves True."""
     cfg = cfg_of(params)
     if cfg is None or "pa_n" not in u:
-        return False, False
-    k = max(1, int(round(float(cfg["plan_every_s"]) / float(dt))))
+        return False, False, None
+    dt_f = float(dt)
+    k = max(1, int(round(float(cfg["plan_every_s"]) / dt_f)))
     ec = escape_of(cfg)
     has_es = ec is not None and "es_rt" in u
     if k == 1:
         p_t = torch.ones_like(clock, dtype=torch.bool) if live is None else live
     else:
-        p_t = (torch.round(clock / float(dt)).long() % k) == 0
+        p_t = (torch.round(clock / dt_f).long() % k) == 0
         if live is not None:
             p_t = p_t & live
     can_narrow = False
@@ -884,24 +887,46 @@ def due_flags(u, clock, params, dt, live=None, orders=None, has_magic=None):
         from sim import magic
         magic_risk = magic.on(params) and ("cast_k" in u) and (has_magic is not False)
         can_narrow = not magic_risk
-    if can_narrow:
-        p_due = _plan_need_sup(u, params, cfg, p_t, orders)
-    elif k == 1:
-        if has_es:
-            e_t = (u["es_rt"] - (clock[:, None] - float(dt))).abs() < 0.25 * float(dt)
-            if live is not None:
-                e_t = e_t & live[:, None]
-            return True, bool(e_t.any().item())
-        return True, False
-    else:
-        p_due = p_t.any()
+    e_flag = False
     if has_es:
-        e_t = (u["es_rt"] - (clock[:, None] - float(dt))).abs() < 0.25 * float(dt)
+        e_t = (u["es_rt"] - (clock[:, None] - dt_f)).abs() < 0.25 * dt_f
         if live is not None:
             e_t = e_t & live[:, None]
-        vals = torch.stack((p_due, e_t.any())).tolist()
-        return bool(vals[0]), bool(vals[1])
-    return bool(p_due.item()), False
+        e_flag = e_t.any()
+    if k == 1:
+        p_flag = _plan_need_sup(u, params, cfg, p_t, orders) if can_narrow else True
+        return p_flag, e_flag, None
+    p_flag = p_t.any()
+    plan_thunk = (lambda: _plan_need_sup(u, params, cfg, p_t, orders)) if can_narrow else None
+    return p_flag, e_flag, plan_thunk
+
+
+def due_tensors(u, clock, params, dt, live=None, orders=None, has_magic=None):
+    """Outside a compiled frame: (plan_due, escape_due) 0-d bool tensors or Python bools (zero host sync)."""
+    p_flag, e_flag, plan_thunk = _due_precheck(u, clock, params, dt, live=live, orders=orders, has_magic=has_magic)
+    if plan_thunk is not None:
+        p_flag = plan_thunk()
+    return p_flag, e_flag
+
+
+def due_flags(u, clock, params, dt, live=None, orders=None, has_magic=None):
+    """Outside a compiled frame: (plan_due, escape_due) Python bools for the batch at clock [B] and step dt.
+    On odd substeps (k > 1, p_t all False), skips _plan_need_sup() entirely."""
+    p_flag, e_flag, plan_thunk = _due_precheck(u, clock, params, dt, live=live, orders=orders, has_magic=has_magic)
+    p_is_t = isinstance(p_flag, torch.Tensor)
+    e_is_t = isinstance(e_flag, torch.Tensor)
+    if p_is_t and e_is_t:
+        vals = torch.stack((p_flag, e_flag)).tolist()
+        p_due, e_due = bool(vals[0]), bool(vals[1])
+    elif p_is_t:
+        p_due, e_due = bool(p_flag.item()), bool(e_flag)
+    elif e_is_t:
+        p_due, e_due = bool(p_flag), bool(e_flag.item())
+    else:
+        p_due, e_due = bool(p_flag), bool(e_flag)
+    if p_due and plan_thunk is not None:
+        p_due = bool(plan_thunk().item())
+    return p_due, e_due
 
 
 def steer(u, params, gx, gz, follow, front, dt, clock=None, bounds=None, *, plan_due=None, escape_due=None):

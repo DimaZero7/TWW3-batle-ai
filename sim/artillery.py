@@ -246,7 +246,7 @@ ZERO_STEP, ZERO_FLOOR = 0.1, 0.5       # the zeroing-in: the area -10 % a shot, 
 AIM_H = 0.75                           # the aim point: the target man's feet + 0.75 of his height (shooting_module 2.3)
 
 
-def launch(u, pw, params, shots, target, keep=None, lob=None):
+def launch(u, pw, params, shots, target, keep=None, lob=None, *, aim_holed_due=None):
     """In place: the shells of this step's volleys (shots [B, N] projectiles at target [B, N]; keep [B, N]: the share no
     trunk stopped, ground.trunk_keep) take flight - the slot sh_* of each shooter of shells that fired (land() has landed
     a volley still in flight first). The aim (sim/evidence/diag_arty/mechanic.md 1; STATIC central): every gun takes the
@@ -286,7 +286,7 @@ def launch(u, pw, params, shots, target, keep=None, lob=None):
     aa = torch.where(central, torch.zeros_like(d0), torch.minimum(span, across) / 2)
     x = u["x"].gather(1, t) + u["vx"].gather(1, t) * T + wx * (beyond - near)
     z = u["z"].gather(1, t) + u["vz"].gather(1, t) * T + wz * (beyond - near)
-    if aim_live_on(params) and "cellm" in u:
+    if aim_live_on(params) and "cellm" in u and aim_holed_due is not False:
         # (artillery.aim_live) the most central LIVING man: a holed target's centre may be empty - the aim moves to the
         # cell most likely to hold the man nearest the centre (live_aim); a formed target keeps its centre
         x, z = aim_holed(u, params, pw["front"], pw["depth"], t, central, x, z)
@@ -373,14 +373,13 @@ def bursts(u, front, depth, b_, i_, heights=None, rank_stop=1.0):
     A = across[:, :, None].expand_as(L)
     lat = ((A - o_a[:, None, None]).abs() <= span_a[:, None, None] / 2) & alive[:, None, None]
     rd_row = u["rd"][b_, i_]
-    if bool(rd_row.any()):
-        # (a shell without guns, its ring of 3 m: the box's real near edge on the shell's own line - a corner seen 3 deg off stands 0.8 m before the
-        # men of the front, the span's rectangle along the line 12 m at 30 deg; a gun's ring of 5-6 m keeps the span's)
-        lat_r, near_r, far_r = line_in_box(A - o_a[:, None, None], phi[:, None, None], F[:, None, None], D[:, None, None])
-        rm = rd_row[:, None, None]
-        lat = torch.where(rm, lat_r & alive[:, None, None], lat)
-        near = torch.where(rm, o_l[:, None, None] + near_r, near)
-        far = torch.where(rm, o_l[:, None, None] + far_r, far)
+    # (a shell without guns, its ring of 3 m: the box's real near edge on the shell's own line - a corner seen 3 deg off stands 0.8 m before the
+    # men of the front, the span's rectangle along the line 12 m at 30 deg; a gun's ring of 5-6 m keeps the span's)
+    lat_r, near_r, far_r = line_in_box(A - o_a[:, None, None], phi[:, None, None], F[:, None, None], D[:, None, None])
+    rm = rd_row[:, None, None]
+    lat = torch.where(rm, lat_r & alive[:, None, None], lat)
+    near = torch.where(rm, o_l[:, None, None] + near_r, near)
+    far = torch.where(rm, o_l[:, None, None] + far_r, far)
     stop = lat & (L >= near) & (L - shadow <= far)
     Ls = torch.where(stop, torch.maximum(near, L - shadow), L)
     if heights is not None:
@@ -399,8 +398,6 @@ def bursts(u, front, depth, b_, i_, heights=None, rank_stop=1.0):
         for j_ in range(u["men"].shape[1]):
             jj = torch.full_like(t, j_)
             on = (u["side"][b_, jj] > 0) & (u["men"][b_, jj] > 0) & ~u["gone"][b_, jj] & (jj != t) & (jj != i_)
-            if not bool(on.any()):
-                continue
             ox_j = u["x"][b_, jj] - u["sh_x"][b_, i_]
             oz_j = u["z"][b_, jj] - u["sh_z"][b_, i_]
             ol_j, oa_j = ox_j * wx + oz_j * wz, ox_j * wz - oz_j * wx
@@ -416,9 +413,8 @@ def bursts(u, front, depth, b_, i_, heights=None, rank_stop=1.0):
     L = Ls.reshape(M, -1)
     A = A.reshape(M, -1)
     exp = u["exp_m"][b_, i_]
-    if bool((exp > 0).any()):
-        # (artillery.rounds) the path's end: a shell flying past expiry_m bursts there (the launch at d m off its aim)
-        L = torch.where((exp > 0)[:, None], torch.minimum(L, (exp - d)[:, None]), L)
+    # (artillery.rounds) the path's end: a shell flying past expiry_m bursts there (the launch at d m off its aim)
+    L = torch.where((exp > 0)[:, None], torch.minimum(L, (exp - d)[:, None]), L)
     # the line of fire's frame: along (wx, wz), across (wz, -wx)
     X = u["sh_x"][b_, i_][:, None] + L * wx[:, None] + A * wz[:, None]
     Z = u["sh_z"][b_, i_][:, None] + L * wz[:, None] - A * wx[:, None]
@@ -695,6 +691,74 @@ def morale_points(u, params):
     zero = torch.zeros_like(u["art_s"])
     return torch.where(damaged, zero + float(R["ume_concerned_damaged_by_artillery"]),
                        torch.where(attacked, zero + float(R["ume_concerned_attacked_by_artillery"]), zero))
+
+
+def due_tensors(u, clock, params, dt, live=None):
+    """Return (holes_due, fire_due) 0-d bool tensors on u['men'].device (zero host sync).
+    - holes_due: True iff any (live) unit currently has hole_m > 0 (exact entry guard of aim_holed;
+      holes_reform/holes_ready still advance idle clocks).
+    - fire_due: strict conservative superset of land()'s `now.any()` on live battles.
+      When fire_due is False, land_idle() is 100% bit-identical to land() and CUDA-Graph-safe."""
+    dev = u["men"].device
+    false = torch.zeros((), dtype=torch.bool, device=dev)
+    if not on(params) or "sh_s" not in u:
+        return false, false
+    alive_b = live[:, None] if live is not None else torch.ones((u["men"].shape[0], 1), dtype=torch.bool, device=dev)
+    holes_due = ((u["hole_m"] > 0) & alive_b).any() if "hole_m" in u else false
+    if (params.sim.get("noise") or {}).get("blows"):
+        # Preserve exact torch.poisson() RNG stream inside land() (including on done battles) when noise.blows is on.
+        return holes_due, torch.ones((), dtype=torch.bool, device=dev)
+    dt_f = float(dt)
+    fly = (u["sh_s"] >= 0) & alive_b
+    landing = fly & ((u["sh_s"] - dt_f) <= 1e-6)
+    # A shell still in flight also lands early if its shooter fires again this step: (shots > 0) & shell(u).
+    # Bound reload from below using effects.RELOAD_MIN_S and max fatigue stat_reloading so mid-step buffs
+    # can never cause a false negative.
+    able = (fly & shell(u) & (u["side"] > 0) & (u["men"] > 0) & ~u["gone"] & ~u["r"]
+            & (u["a"] > 0) & can_fire(u))
+    ft_tab = (params.sim.get("fatigue") or {}).get("effects") or {}
+    max_ft_rel = max([1.0] + [float(v.get("stat_reloading", 1.0)) for v in ft_tab.values()])
+    rel_min = u["reload"]
+    if "reload_db" in u:
+        from sim import effects as _fx
+        floor_s = float(_fx.RELOAD_MIN_S)
+        extra = u["rl_add"] if "rl_add" in u else torch.zeros_like(rel_min)
+        rem = (rel_min - extra).clamp(min=0)
+        cut_lb = torch.where(u["reload_db"] > 0, floor_s / u["reload_db"].clamp(min=floor_s), torch.ones_like(rel_min))
+        rel_min = torch.minimum(rel_min, (rem * cut_lb + extra).clamp(min=0.0))
+    rel_min = (rel_min / max_ft_rel).clamp(min=1e-6)
+    load_min = float((params.sim.get("missile") or {}).get("volley_load", 0.0))
+    loaded_ub = 1.0 - (u["unready"] - dt_f / rel_min).clamp(min=0)
+    can_load = loaded_ub >= (load_min - 1e-3 - 1e-5)
+    if "bst_s" in u:
+        can_load = can_load | (u["bst_s"] > 0)
+    fire_due = (landing | (able & can_load)).any()
+    return holes_due, fire_due
+
+
+def land_idle(u, params, dt, front, depth, firing, info=None, *, holes_due=None):
+    """Pure, CUDA-Graph-safe path of land() equivalent when no shell lands this step (now.any() == False)."""
+    B, N = u["men"].shape
+    dev = u["men"].device
+    hp = torch.zeros((B, N, N), device=dev)
+    kills, hits, knocks = torch.zeros_like(hp), torch.zeros_like(hp), torch.zeros_like(hp)
+    hc = holes_cal(params) if "cellm" in u else {}
+    if hc:
+        if holes_due is False:
+            rd = ready_cal(hc)
+            if rd:
+                speed = torch.sqrt(u["vx"] ** 2 + u["vz"] ** 2)
+                holes_ready(u, hc, dict(rd, spacing=params.sim["formation"]["spacing_m"]), dt, speed)
+        else:
+            holes_reform(u, params, dt)
+    fly = u["sh_s"] >= 0
+    left = u["sh_s"] - dt
+    u["sh_s"] = torch.where(fly, left, u["sh_s"])
+    if info is not None:
+        info["near"] = torch.zeros((B, N), device=dev)
+        info["own"] = torch.zeros((B, N), device=dev)
+        info["touch"] = torch.zeros((B, N, N), device=dev)
+    return hp, kills, hits, knocks
 
 
 @_eager

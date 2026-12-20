@@ -894,8 +894,16 @@ def test_waveB_stepper_cuda_graph_fallback_and_safety(monkeypatch):
     assert battle._is_cuda_graph_safe(make_fake(has_passable=True, _detour_plan_due=False, _detour_escape_due=False), p)
     assert battle._is_cuda_graph_safe(
         make_fake(has_abilities=True, has_passable=True, _detour_plan_due=False, _detour_escape_due=False), p)
-    for bad in ("has_artillery", "has_magic", "has_active_vortices"):
-        assert not battle._is_cuda_graph_safe(make_fake(**{bad: True}), p)
+    # Wave D2-A: vortices are graph-safe when effects.RECEIVED is None; artillery is graph-safe only when both due flags are False.
+    assert battle._is_cuda_graph_safe(make_fake(has_active_vortices=True), p)
+    assert battle._is_cuda_graph_safe(
+        make_fake(has_artillery=True, _art_holes_due=False, _art_fire_due=False), p)
+    assert not battle._is_cuda_graph_safe(make_fake(has_artillery=True), p)
+    assert not battle._is_cuda_graph_safe(
+        make_fake(has_artillery=True, _art_holes_due=True, _art_fire_due=False), p)
+    assert not battle._is_cuda_graph_safe(
+        make_fake(has_artillery=True, _art_holes_due=False, _art_fire_due=True), p)
+    assert not battle._is_cuda_graph_safe(make_fake(has_magic=True), p)
     assert not battle._is_cuda_graph_safe(make_fake(has_passable=True, _detour_plan_due=True), p)
     assert not battle._is_cuda_graph_safe(make_fake(has_passable=True, _detour_escape_due=True), p)
     assert not battle._is_cuda_graph_safe(make_fake(has_passable=True, _detour_plan_due=None), p)
