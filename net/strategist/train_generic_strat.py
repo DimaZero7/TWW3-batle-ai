@@ -23,6 +23,14 @@ from net.strategist import generic_net as GN
 from net.strategist.features import scenario_rosters
 from sim import state as S
 
+_UNSET = object()
+
+
+class _DeferredCollectError:
+    """Defer a next-iteration collection exception until after current val/save/early-stop complete."""
+    def __init__(self, exc: BaseException):
+        self.exc = exc
+
 
 def parser():
     p = argparse.ArgumentParser(description=__doc__)
@@ -59,6 +67,10 @@ def parser():
                    help="Merge validation maps into a single mixed-map batch (default on)")
     p.add_argument("--no-val-mixed-maps", dest="val_mixed_maps", action="store_false",
                    help="Validate each map in its own separate batch")
+    p.add_argument("--joint-val-train", action="store_true", default=True,
+                   help="Fuse intermediate validation and next-iteration collect into one rollout (default on)")
+    p.add_argument("--no-joint-val-train", dest="joint_val_train", action="store_false",
+                   help="Run validation and next-iteration collect sequentially")
     p.add_argument("--lr", type=float, default=3e-5)
     p.add_argument("--kl-cap", type=float, default=.015)
     p.add_argument("--anchor-kl-coef", type=float, default=.05,
@@ -205,6 +217,73 @@ def _should_compact(roll_b, live, step):
     return bool(smaller) and live <= max(smaller)
 
 
+def _resolve_compile_buckets(compile_b, val_sizes, *, joint_val_train, n_val_chunks, mixed_val):
+    """Cap compiled battle.step graphs to <= 3 buckets to avoid OOM from redundant static graphs."""
+    if joint_val_train and n_val_chunks == 1 and mixed_val and val_sizes:
+        val_b = next(iter(val_sizes))
+        joint_b = compile_b + val_b
+        return sorted({val_b, compile_b, joint_b}), max(compile_b, joint_b)
+    if val_sizes and max(val_sizes) >= max(1, compile_b // 4):
+        return sorted({*val_sizes, compile_b}), compile_b
+    return sorted({*v2.PR.default_buckets(compile_b), *val_sizes}), compile_b
+
+
+def concat_specs(spec_a, spec_b):
+    """Concatenate two `_batch_spec` dicts along batch dimension 0 without mutating inputs."""
+    st_a, st_b = spec_a["st"], spec_b["st"]
+    if st_a.N != st_b.N:
+        raise ValueError(f"Cannot concat specs with mismatched N ({st_a.N} vs {st_b.N})")
+    if st_a.bounds != st_b.bounds:
+        raise ValueError(f"Cannot concat specs with mismatched bounds ({st_a.bounds} vs {st_b.bounds})")
+    if st_a.device != st_b.device:
+        raise ValueError(f"Cannot concat specs on different devices ({st_a.device} vs {st_b.device})")
+    u_a, u_b = dict(st_a.u), dict(st_b.u)
+    flank_key = sparring.TRAIN_FLANK_ID
+    if flank_key in u_a and flank_key not in u_b:
+        u_b[flank_key] = u_b[S.BATTLE_ID].clone()
+    elif flank_key in u_b and flank_key not in u_a:
+        u_a[flank_key] = u_a[S.BATTLE_ID].clone()
+    if set(u_a.keys()) != set(u_b.keys()):
+        raise ValueError(f"Mismatched State.u keys: {sorted(set(u_a) ^ set(u_b))}")
+    u_cat = {k: torch.cat((u_a[k], u_b[k]), dim=0) for k in u_a}
+    st_cat = S.State(
+        u=u_cat,
+        t=torch.cat((st_a.t, st_b.t), dim=0),
+        attacker=torch.cat((st_a.attacker, st_b.attacker), dim=0),
+        done=torch.cat((st_a.done, st_b.done), dim=0),
+        winner=torch.cat((st_a.winner, st_b.winner), dim=0),
+        lord_dead_s=torch.cat((st_a.lord_dead_s, st_b.lord_dead_s), dim=0),
+        bounds=st_a.bounds,
+        keys=[list(r) for r in st_a.keys] + [list(r) for r in st_b.keys],
+        cfg=copy.deepcopy(st_a.cfg),
+    )
+    from sim import battle as _sim_battle
+    if hasattr(st_a, "_active_slots"):
+        st_cat._active_slots = st_a._active_slots
+    elif hasattr(st_b, "_active_slots"):
+        st_cat._active_slots = st_b._active_slots
+    if all(hasattr(st_a, name) and hasattr(st_b, name) for name in _sim_battle._MECH_FLAGS):
+        for name in _sim_battle._MECH_FLAGS:
+            setattr(st_cat, name, bool(getattr(st_a, name) or getattr(st_b, name)))
+        for ver_name in ("_trees_ver", "_passable_ver"):
+            va = getattr(st_a, ver_name, None)
+            vb = getattr(st_b, ver_name, None)
+            if va is not None and va == vb:
+                setattr(st_cat, ver_name, va)
+    out = {
+        "st": st_cat,
+        "card": torch.cat((spec_a["card"], spec_b["card"]), dim=0),
+        "destroy": torch.cat((spec_a["destroy"], spec_b["destroy"]), dim=0),
+        "enemy_scripts": list(spec_a["enemy_scripts"]) + list(spec_b["enemy_scripts"]),
+        "map_name": spec_a["map_name"] if spec_a["map_name"] == spec_b["map_name"] else "mixed",
+        "nav_list": list(spec_a["nav_list"]) + list(spec_b["nav_list"]),
+        "plans": list(spec_a["plans"]) + list(spec_b["plans"]),
+    }
+    if "uid_to_slot" in spec_a and "uid_to_slot" in spec_b:
+        out["uid_to_slot"] = [dict(m) for m in spec_a["uid_to_slot"]] + [dict(m) for m in spec_b["uid_to_slot"]]
+    return out
+
+
 class Runtime:
     def __init__(self, args):
         if (min(args.n_train, args.n_val, args.batch_size, args.K) < 2
@@ -246,6 +325,7 @@ class Runtime:
         if self.op.kind != "operative_v2" or self.tac.kind != "tactic_v4":
             raise ValueError("Expected O2 + T4")
         v2._verify_bb2_allclose(self.bb, getattr(self.tac, "_bundled_rel_backbone", None), "O2 vs T4")
+        bb_compiled = v2.RB2.maybe_compile_forward_tensors(self.bb, device=args.device, no_compile=args.no_compile)
         daf, wave = v2._tactic4_flags(self.tac)
         self.flags = dict(disable_assault_fill=bundle["ck"].get("disable_assault_fill", daf),
                           wave1_retreat_safe=bundle["ck"].get("wave1_retreat_safe", wave))
@@ -258,17 +338,17 @@ class Runtime:
             v2.DU.map_id(name)
         compile_b = args.batch_size * args.K
         val_sizes = {len(e) for e, _, _ in self.val}
-        val_buckets = set(val_sizes)
-        if mixed_val:
-            for s in val_sizes:
-                if s >= 16:
-                    val_buckets.add(max(1, s // 2))
-        buckets = sorted({*v2.PR.default_buckets(compile_b), *val_buckets})
+        joint_val_train = bool(getattr(args, "joint_val_train", True))
+        buckets, stepper_b = _resolve_compile_buckets(
+            compile_b, val_sizes,
+            joint_val_train=joint_val_train, n_val_chunks=len(self.val), mixed_val=mixed_val,
+        )
         cuda_graph = bool(getattr(args, "cuda_graph", False))
-        self.step = _make_runtime_stepper(args.device, args.no_compile, compile_b, buckets=buckets, cuda_graph=cuda_graph)
+        self.step = _make_runtime_stepper(args.device, args.no_compile, stepper_b, buckets=buckets, cuda_graph=cuda_graph)
         if torch.device(args.device).type == "cuda" and not args.no_compile:
             print(f"compile_buckets={buckets} cuda_graph={cuda_graph} bf16_nets={bool(getattr(args, 'bf16_nets', False))} "
-                  f"check_parcels_train={bool(getattr(args, 'check_parcels_train', False))}", flush=True)
+                  f"check_parcels_train={bool(getattr(args, 'check_parcels_train', False))} "
+                  f"joint_val_train={joint_val_train} bb_compiled={bb_compiled}", flush=True)
         self.bid = v2._CRN_TRAIN_BID
         self.flank_counts = [0, 0, 0]
 
@@ -294,16 +374,14 @@ class Runtime:
         return spec
 
     @torch.no_grad()
-    def start(self, entries, k=1, val_bid=None):
+    def _plan_spec(self, entries, spec, k=1):
         args = self.args
-        spec = self._batch_spec(entries, val_bid)
         rows, scenes = [], []
         for entry, nav in zip(entries, spec["nav_list"], strict=True):
             own, enemy, zone, nav, ctx = observable_scene(entry, nav, args.max_sec)
             rows.append(GN.observation(own, enemy, zone, nav, ctx))
             scenes.append((own, zone, nav, self.P))
         inputs = GN.batch_inputs(rows, args.device)
-        bf16 = bool(getattr(args, "bf16_nets", False))
         # Always run strategist deployment head in FP32 for batch-size determinism and WH3 parity.
         logits, means = (t.float().cpu() for t in self.strat(*inputs))
         plans, modes, samples, indices, slots = [], [], [], [], []
@@ -347,6 +425,14 @@ class Runtime:
             for key in ("nav_list", "enemy_scripts"):
                 spec[key] = [spec[key][i] for i in indices]
         spec.update(plans=[p if p.places else p.groups for p in plans], uid_to_slot=slots)
+        return inputs, modes, samples, distinct
+
+    @torch.no_grad()
+    def start(self, entries, k=1, val_bid=None):
+        args = self.args
+        spec = self._batch_spec(entries, val_bid)
+        inputs, modes, samples, distinct = self._plan_spec(entries, spec, k=k)
+        bf16 = bool(getattr(args, "bf16_nets", False))
         check_parcels = (val_bid is not None) or bool(getattr(args, "check_parcels_train", False))
         roll = v2.HS.HybridRollout(spec, self.op, self.tac, self.P, args.device, stage3_intent=True,
                                    rel_backbone=self.bb, rel_mix=1., check_parcels=check_parcels,
@@ -366,6 +452,16 @@ class Runtime:
         full, active_rows = tracker, None
         start_sec = roll.sec
         poll_every = int(getattr(roll, "poll_every", 5)) if roll.disable_stall_termination else 1
+        compact_wants_rows = False
+        if on_compact is not None:
+            sig_params = list(inspect.signature(on_compact).parameters.values())
+            compact_wants_rows = (
+                any(p.kind == inspect.Parameter.VAR_POSITIONAL for p in sig_params)
+                or sum(
+                    p.kind in (inspect.Parameter.POSITIONAL_ONLY, inspect.Parameter.POSITIONAL_OR_KEYWORD)
+                    for p in sig_params
+                ) >= 3
+            )
         while roll.sec < end:
             if (poll_every <= 1 or roll.sec == start_sec or roll.sec % poll_every == 0) and bool(tracker.frozen.all()):
                 break
@@ -383,7 +479,10 @@ class Runtime:
                     roll, tracker, rows = v2.HS.compact_live(roll, tracker)
                     active_rows = rows if active_rows is None else active_rows[rows]
                     if on_compact is not None:
-                        on_compact(tracker, roll)
+                        if compact_wants_rows:
+                            on_compact(tracker, roll, rows)
+                        else:
+                            on_compact(tracker, roll)
             if roll.sec % 60 == 0:
                 total = full.frozen.numel()
                 done = total - roll.B + int(tracker.frozen.sum())
@@ -475,7 +574,7 @@ def gated_step(opt, objective, cap, kl_weight: float = 1.5):
     return accepted
 
 
-def train(runtime, update, save):
+def train(runtime, update, save, *, joint_val_and_next=None):
     args = runtime.args
 
     def metadata(iteration, updates, **metrics):
@@ -491,14 +590,32 @@ def train(runtime, update, save):
         drops = 0
         print(f"iteration=0 updates=0 val_macro={best:.6f}", flush=True)
         save("best", metadata(0, 0, val_macro=best))
+        prefetched = None
         for iteration in range(1, args.iters+1):
-            accepted = update(iteration)
+            if prefetched is not None:
+                bank_iter, bank_data = prefetched
+                prefetched = None
+                if bank_iter != iteration:
+                    raise RuntimeError(f"Misaligned prefetched bank: got {bank_iter}, expected {iteration}")
+                if isinstance(bank_data, _DeferredCollectError):
+                    raise bank_data.exc
+                accepted = update(iteration, prefetched_bank=bank_data)
+            else:
+                accepted = update(iteration)
             print(f"iteration={iteration} accepted_steps={accepted}", flush=True)
             updates += int(accepted)
             empty = 0 if accepted else empty+1
             row = metadata(iteration, updates)
             if iteration % args.val_every == 0 or iteration == args.iters:
-                macro = runtime.validate()
+                if joint_val_and_next is not None and iteration < args.iters and empty < 3:
+                    res = joint_val_and_next(iteration + 1)
+                    if res is not None:
+                        macro, next_bank = res
+                        prefetched = (iteration + 1, next_bank)
+                    else:
+                        macro = runtime.validate()
+                else:
+                    macro = runtime.validate()
                 print(f"iteration={iteration} updates={updates} val_macro={macro:.6f}", flush=True)
                 row["val_macro"] = macro
                 if args.val_drop_patience:

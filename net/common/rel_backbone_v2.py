@@ -133,6 +133,33 @@ class RelEntityBackboneV2(nn.Module):
         return {"h": h, "edge": inp["edge"], "mask": inp["mask"], "node": inp["node"]}
 
 
+def maybe_compile_forward_tensors(
+    bb: Optional[RelEntityBackboneV2],
+    *,
+    device: Any = None,
+    no_compile: bool = False,
+) -> bool:
+    """Compile frozen `bb.forward_tensors` with `dynamic=True` on CUDA without altering `state_dict` keys."""
+    if no_compile or bb is None:
+        return False
+    if getattr(bb, "_forward_tensors_compiled", False):
+        return True
+    if device is None:
+        first_p = next(bb.parameters(), None)
+        device = first_p.device if first_p is not None else torch.device("cpu")
+    if torch.device(device).type != "cuda":
+        return False
+    if any(p.requires_grad for p in bb.parameters()):
+        return False
+    from sim import compiled as _C
+    if _C.FORCE_EAGER:
+        return False
+    bb.eval()
+    bb.forward_tensors = _C.compiled(bb.forward_tensors, dynamic=True)
+    bb._forward_tensors_compiled = True
+    return True
+
+
 class SPRPhysicsHeadV2(nn.Module):
     """Step-3A self-supervised physics head (`+5s/+15s`, masked `* has_trees` trunk head, aux `V_rem`)."""
 
