@@ -651,8 +651,9 @@ class HybridRollout:
 
     def _build_op_input(self, raw_t: torch.Tensor, sec: int, hist5: Optional[torch.Tensor] = None,
                         *, groups: Optional[GR.Groups] = None, destinations=None) -> Dict[str, torch.Tensor]:
+        cur_groups = self.groups if groups is None else groups
         inp = OIN.build(
-            raw_t, self.card, self.side_t, self.axes, self.groups if groups is None else groups, self.cmd_t,
+            raw_t, self.card, self.side_t, self.axes, cur_groups, self.cmd_t,
             bounds=self.st.bounds, K=self.K, card_layers=not self._is_op_v2,
             v2_only=self._is_op_v2 and self.rel_backbone is not None,
         )
@@ -669,6 +670,10 @@ class HybridRollout:
                     bb_out = self.rel_backbone(raw_t, self.card, self.side_t, axes=self.axes, bounds=self.st.bounds)
                 inp["rel_h"] = _to_fp32(bb_out["h"])
             inp["rel_mix"] = float(1.0 if self._is_op_v2 else self.rel_mix)
+        if self.engine.stage3_intent:
+            op_int = self.engine.op_intent_features(cur_groups, self.axes, sec)
+            if op_int is not None:
+                inp["op_intent"] = op_int
         return inp
 
     def apply_op(self, new: GR.Groups, task: torch.Tensor, moved: torch.Tensor, raw: torch.Tensor, *, done_eff: Optional[torch.Tensor] = None, stage3_action=None):

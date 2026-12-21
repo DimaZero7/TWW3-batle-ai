@@ -644,7 +644,17 @@ def gated_step(opt, objective, cap, kl_weight: float = 1.5):
             accepted = bool((post <= limits).all())
             if accepted or trial == 4:
                 break
-            for group, over in zip(opt.param_groups, (post > limits).reshape(-1).tolist(), strict=True):
+            over_flags = (post > limits).reshape(-1).tolist()
+            for gi, group in enumerate(opt.param_groups):
+                b_idx = group.get("budget_idx")
+                if b_idx == "both":
+                    over = any(over_flags)
+                elif b_idx is not None:
+                    over = over_flags[int(b_idx)]
+                elif gi < len(over_flags):
+                    over = over_flags[gi]
+                else:
+                    raise ValueError(f"Missing budget_idx for param_group {gi} with {len(over_flags)} budgets")
                 if over:
                     for p in group["params"]:
                         if p.requires_grad:

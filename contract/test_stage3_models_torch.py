@@ -355,7 +355,8 @@ def test_four_epoch_terminal_reform_unlock(winner):
     args = SimpleNamespace(K=6, train_t4_adapter=False, lr=3e-5, s3_lr_mult=10., kl_cap=.015,
                            s3_kl_cap=.15, replay_epochs=4)
     opt = trainer.optimizer(op, None, args)
-    assert [g["lr"] for g in opt.param_groups] == pytest.approx([3e-5, 3e-4])
+    assert [g["lr"] for g in opt.param_groups] == pytest.approx([3e-5, 3e-4, 9e-5])
+    assert [g["budget_idx"] for g in opt.param_groups] == [0, 1, "both"]
     for p in legacy:
         p.requires_grad_(False)
     ref = copy.deepcopy(op).requires_grad_(False)

@@ -759,11 +759,15 @@ class OperativeRuntime(shared.Runtime):
 
 
 def optimizer(op, tac, args):
-    extra = list(op.stage3_parameters())
+    head_extra = list(op.stage3_head_parameters())
+    coupled = list(op.stage3_coupled_parameters())
     if args.train_t4_adapter:
-        extra.extend(tac.intent_adapter.requires_grad_(True).parameters())
-    return torch.optim.AdamW([dict(params=list(op.legacy_parameters()), lr=args.lr),
-                              dict(params=extra, lr=args.lr*args.s3_lr_mult)])
+        head_extra.extend(tac.intent_adapter.requires_grad_(True).parameters())
+    return torch.optim.AdamW([
+        dict(params=list(op.legacy_parameters()), lr=args.lr, budget_idx=0),
+        dict(params=head_extra, lr=args.lr * args.s3_lr_mult, budget_idx=1),
+        dict(params=coupled, lr=args.lr * min(args.s3_lr_mult, 3.0), budget_idx="both"),
+    ])
 
 
 def atomic_winners(kinds, u):

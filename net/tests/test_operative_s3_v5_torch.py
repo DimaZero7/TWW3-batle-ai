@@ -356,3 +356,413 @@ def test_bank_policy_bf16_autocast_zero_atomic_leak():
     assert op.stage3.kind.bias.grad is not None
     assert float(op.stage3.kind.bias.grad.abs().max()) <= 1e-6
     assert float(op.stage3.kind.weight.grad.abs().max()) <= 1e-6
+
+
+def test_op_intent_rotation_invariance_masking_and_validation():
+    from net.common.intent import D_OP_INTENT, EFFECTS, encode_op_intent_features
+    from net.operative import frame as FR
+
+    G = 6
+    groups = GR.Groups.empty(2, 6, G, "cpu")
+    groups.on[0, 0] = True
+    groups.on[0, 1] = True
+    groups.on[0, 2] = True  # active, no intent entry
+    groups.on[0, 3] = False # inactive, has intent entry -> must stay strictly 0
+    groups.cx[0, :4] = torch.tensor([10.0, 74.0, -20.0, 999.0])
+    groups.cz[0, :4] = torch.tensor([-50.0, -10.0, 15.0, -999.0])
+    groups.cx[0, 3] = float("nan")  # inactive NaN must stay strictly 0.0
+
+    groups.on[1, 0] = True
+    groups.on[1, 1] = False
+    groups.cx[1, 0], groups.cz[1, 0] = 0.0, 0.0
+
+    intents = [
+        {
+            0: IntentState(0, (0,), (10.0 + 128.0, -50.0 + 64.0, 0.0, 80.0, 40.0), "PRESSURE", 1, 90.0, "RUN"),
+            1: IntentState(1, (1,), (74.0, -10.0, 0.0, 80.0, 40.0), "CONTROL", 1, 0.0, "WALK"),  # self sync_to
+            3: IntentState(3, (3,), (1.0, 2.0, 0.0, 80.0, 40.0), "SUPPORT", 0, 10.0, "RUN"),     # inactive group
+        },
+        {
+            0: IntentState(0, (2,), (0.0, 25.0, 0.0, 80.0, 40.0), "DISENGAGE", 1, 300.0, "WALK"),  # inactive partner
+        },
+    ]
+    axes = FR.Axes(
+        torch.tensor([0.0, 0.0]),
+        torch.tensor([0.0, 0.0]),
+        torch.tensor([35.0, 120.0]),
+        {"on": torch.tensor([False, False])},
+    )
+    f0 = encode_op_intent_features(intents, groups, axes, sec=30.0)
+    assert f0.shape == (2, G, D_OP_INTENT)
+    assert f0.dtype == torch.float32
+    assert torch.isfinite(f0).all()
+
+    # Exact feature semantics check.
+    assert f0[0, 0, EFFECTS.index("PRESSURE")].item() == 1.0
+    assert f0[0, 0, 4].item() == 1.0  # RUN
+    assert f0[0, 0, 5].item() == pytest.approx((90.0 - 30.0) / 180.0)
+    assert f0[0, 0, 6].item() == 1.0  # valid active partner 1
+    assert f0[0, 0, 11].item() == 1.0
+
+    # Self sync_to, inactive partner, absent intent, and inactive group with NaN coords.
+    assert f0[0, 1, 6:9].abs().max().item() == 0.0
+    assert f0[0, 1, 11].item() == 1.0
+    assert f0[0, 2].abs().max().item() == 0.0
+    assert f0[0, 3].abs().max().item() == 0.0
+    assert f0[1, 0, 6:9].abs().max().item() == 0.0
+    assert f0[1, 0, 5].item() == pytest.approx(1.0)  # clamped +1.0
+    assert f0[1, 0, 11].item() == 1.0
+
+    # 180° rotation + origin shift invariance.
+    groups_r = GR.Groups.empty(2, 6, G, "cpu")
+    groups_r.on.copy_(groups.on)
+    groups_r.cx.copy_(-groups.cx + 123.0)
+    groups_r.cz.copy_(-groups.cz - 456.0)
+    intents_r = [
+        {
+            gid: IntentState(
+                g.gid, g.members,
+                (-g.goal[0] + 123.0, -g.goal[1] - 456.0, (g.goal[2] + 180.0) % 360.0, g.goal[3], g.goal[4]),
+                g.effect, g.sync_to, g.t_effect, g.pace,
+            )
+            for gid, g in st_b.items()
+        }
+        for st_b in intents
+    ]
+    axes_r = FR.Axes(
+        torch.tensor([123.0, 123.0]),
+        torch.tensor([-456.0, -456.0]),
+        (axes.heading + 180.0) % 360.0,
+        {"on": torch.tensor([False, False])},
+    )
+    f180 = encode_op_intent_features(intents_r, groups_r, axes_r, sec=30.0)
+    assert float((f0 - f180).abs().max()) < 1e-7
+
+    # Exact bit-equality (0.0) on cardinal axes (0 vs 180 and 90 vs 270).
+    axes_card = FR.Axes(
+        torch.tensor([0.0, 0.0]),
+        torch.tensor([0.0, 0.0]),
+        torch.tensor([0.0, 90.0]),
+        {"on": torch.tensor([False, False])},
+    )
+    axes_card_r = FR.Axes(
+        torch.tensor([123.0, 123.0]),
+        torch.tensor([-456.0, -456.0]),
+        torch.tensor([180.0, 270.0]),
+        {"on": torch.tensor([False, False])},
+    )
+    fc0 = encode_op_intent_features(intents, groups, axes_card, sec=30.0)
+    fc180 = encode_op_intent_features(intents_r, groups_r, axes_card_r, sec=30.0)
+    assert float((fc0 - fc180).abs().max()) == 0.0
+
+    with pytest.raises(ValueError, match="len\\(intents\\)"):
+        encode_op_intent_features(intents[:1], groups, axes, sec=30.0)
+
+
+def test_stage3_final_wiring_backward_compat_zero_diff(tmp_path):
+    from pathlib import Path
+    from net.operative import ckpt as OC
+
+    torch.manual_seed(31)
+    op_ref = net_v2.OperativeNet2().eval()
+    _, _, bank = _make_fork_bank(op_ref, coord_has_adapter=False, iteration=0)
+    assert "op_intent" in bank["inputs"]
+    inp_with = dict(bank["inputs"])
+    inp_without = {k: v for k, v in inp_with.items() if k != "op_intent"}
+
+    new_keys = (
+        "stage3.trend_risk_to_summary.weight",
+        "stage3.trend_risk_to_summary.bias",
+        "stage3.intent_to_tokens.weight",
+        "stage3.intent_to_tokens.bias",
+    )
+
+    def assert_zero_diff(model, label):
+        with torch.no_grad():
+            o_with, _ = model(
+                inp_with, bank["ctx"], greedy=True, collect_kl=True, stage3_intent=True, g_order=bank["order"],
+            )
+            o_without, _ = model(
+                inp_without, bank["ctx"], greedy=True, collect_kl=True, stage3_intent=True, g_order=bank["order"],
+            )
+        assert float((o_with["trend"] - o_without["trend"]).abs().max()) == 0.0, label
+        assert float((o_with["lp"] - o_without["lp"]).abs().max()) == 0.0, label
+        for (n1, s1, _), (n2, s2, _) in zip(o_with["kl_steps"], o_without["kl_steps"], strict=True):
+            assert n1 == n2
+            assert float((s1 - s2).abs().max()) == 0.0, f"{label}:{n1}"
+        for k in o_with["act"]:
+            assert torch.equal(o_with["act"][k], o_without["act"][k]), f"{label}:act.{k}"
+        for k in o_with["stage3"]:
+            assert torch.equal(o_with["stage3"][k], o_without["stage3"][k]), f"{label}:stage3.{k}"
+
+    # (1) Synthetic Stage 3 checkpoint missing the 4 new keys (via OC.restore).
+    sd_s3_old = {k: v for k, v in op_ref.state_dict().items() if k not in new_keys}
+    p_s3_old = tmp_path / "op_s3_old.pt"
+    torch.save({"kind": OC.KIND_V2, "groups": 40, "d_model": 128, "with_v_rem": True, "net": sd_s3_old}, p_s3_old)
+    op_s3_old, _, ck_s3_old = OC.restore(str(p_s3_old), "cpu")
+    op_s3_old.eval()
+    assert ck_s3_old["padded"] is True
+    assert len(ck_s3_old["padded_keys"]) == 4
+    assert_zero_diff(op_s3_old, "synthetic_s3_old")
+
+    # (2) Legacy Stage 2 checkpoint missing all stage3.* keys.
+    sd_s2 = {k: v for k, v in op_ref.state_dict().items() if not k.startswith("stage3.")}
+    p_s2 = tmp_path / "op_s2.pt"
+    torch.save({"kind": OC.KIND_V2, "groups": 40, "d_model": 128, "with_v_rem": True, "net": sd_s2}, p_s2)
+    op_s2, _, _ = OC.restore(str(p_s2), "cpu")
+    op_s2.eval()
+    assert_zero_diff(op_s2, "legacy_s2")
+
+    # (3) Real v8_op_best.pt if present in worktree.
+    v8_path = Path(__file__).resolve().parents[2] / "tmp" / "s3v8" / "ckpt" / "v8_op_best.pt"
+    if v8_path.is_file():
+        op_v8, _, ck_v8 = OC.restore(str(v8_path), "cpu")
+        op_v8.eval()
+        assert ck_v8["padded"] is True
+        for k in new_keys:
+            assert float(op_v8.state_dict()[k].abs().max()) == 0.0
+        assert_zero_diff(op_v8, "v8_op_best")
+
+
+def test_stage3_final_wiring_nonzero_effect_and_gradients_fp32_bf16():
+    torch.manual_seed(41)
+    op = net_v2.OperativeNet2().eval()
+    op._coord_has_adapter = False
+    _, _, bank = _make_fork_bank(op, coord_has_adapter=False, iteration=0)
+    bank["utility"] = torch.tensor([[0.0, 0.2, 0.9, 0.4, 1.0, 0.3]])
+
+    # Baseline with 0-init.
+    with torch.no_grad():
+        base_out = s3.replay(op, bank, coord_has_adapter=False)
+        op.stage3.intent_to_tokens.weight.normal_(0.0, 0.2)
+        op.stage3.intent_to_tokens.bias.normal_(0.0, 0.05)
+        op.stage3.trend_risk_to_summary.weight.normal_(0.0, 0.5)
+        op.stage3.trend_risk_to_summary.bias.normal_(0.0, 0.05)
+        op.stage3.trend[-1].bias[4] = 1.5
+        op.stage3.trend[-1].bias[1] = -0.8
+        mod_out = s3.replay(op, bank, coord_has_adapter=False)
+
+    def max_kl_step_diff(a, b):
+        return max(float((s1 - s2).abs().max()) for (_, s1, _), (_, s2, _) in zip(a["kl_steps"], b["kl_steps"], strict=True))
+
+    assert max_kl_step_diff(base_out, mod_out) > 1e-3
+
+    # Verify intent_to_tokens and trend_risk_to_summary each individually change outputs.
+    inp_no_int = {k: v for k, v in bank["inputs"].items() if k != "op_intent"}
+    with torch.no_grad():
+        no_int_out = s3.replay(op, dict(bank, inputs=inp_no_int), coord_has_adapter=False)
+    assert max_kl_step_diff(mod_out, no_int_out) > 1e-3
+
+    saved_risk = (op.stage3.trend_risk_to_summary.weight.detach().clone(), op.stage3.trend_risk_to_summary.bias.detach().clone())
+    with torch.no_grad():
+        op.stage3.trend_risk_to_summary.weight.zero_()
+        op.stage3.trend_risk_to_summary.bias.zero_()
+        no_risk_out = s3.replay(op, bank, coord_has_adapter=False)
+        op.stage3.trend_risk_to_summary.weight.copy_(saved_risk[0])
+        op.stage3.trend_risk_to_summary.bias.copy_(saved_risk[1])
+    assert max_kl_step_diff(mod_out, no_risk_out) > 1e-3
+
+    # Replay gradients in fp32 and CPU bf16 autocast.
+    for use_bf16 in (False, True):
+        op.zero_grad(set_to_none=True)
+        ctx_mgr = torch.autocast("cpu", dtype=torch.bfloat16) if use_bf16 else torch.enable_grad()
+        with ctx_mgr:
+            out = s3.replay(op, bank, coord_has_adapter=False)
+            loss = s3.bank_policy(out, bank)
+        loss.backward()
+        for name, param in (
+            ("intent_w", op.stage3.intent_to_tokens.weight),
+            ("intent_b", op.stage3.intent_to_tokens.bias),
+            ("risk_w", op.stage3.trend_risk_to_summary.weight),
+            ("risk_b", op.stage3.trend_risk_to_summary.bias),
+        ):
+            assert param.grad is not None, f"{name} bf16={use_bf16}"
+            assert torch.isfinite(param.grad).all(), f"{name} bf16={use_bf16}"
+            assert float(param.grad.abs().max()) > 0.0, f"{name} bf16={use_bf16}"
+
+
+def test_op_intent_sim_bridge_bit_parity():
+    from bridge.companion import hybrid_chain as HC
+
+    torch.manual_seed(53)
+    op = net_v2.OperativeNet2().eval()
+    tac = TacticNet4().eval()
+    bb = RelEntityBackboneV2().eval()
+    st = scenario.build([parity.skirmish(generals=True)], parity.P)
+    card = cards(st, "cpu").float()
+    doc = parity.doc_of_sim(st, 0, 0, own=1)
+    doc["t"] = 0
+    plan = (
+        IntentState(0, (0, 3), (0.0, -60.0, 0.0, 160.0, 80.0), "PRESSURE", 1, 45.0, "RUN"),
+        IntentState(1, (1, 2, 4), (25.0, -60.0, 5.0, 160.0, 160.0), "SUPPORT", 0, 72.0, "WALK"),
+    )
+    spec = dict(
+        st=st, card=card, destroy=torch.tensor([True]), enemy_scripts=["nearest"],
+        nav_list=[None], plans=[plan], uid_to_slot=None,
+    )
+    roll = HybridRollout(
+        spec, op, tac, parity.P, "cpu", rel_backbone=bb, stage3_intent=True, check_parcels=False,
+    )
+    raw = roll.seer.peek(roll.st)
+    roll.push_history_once(raw)
+    roll.ensure_initial_deployment(raw, torch.tensor([False]))
+    sim_inp = roll._build_op_input(raw, 0)
+    assert "op_intent" in sim_inp
+
+    captured = {}
+
+    def _capture_pre(_mod, args, _kwargs):
+        captured["op_intent"] = args[0]["op_intent"].detach().clone()
+
+    uid_by_name = {u["n"]: idx for idx, u in enumerate(doc["units"]) if u["side"] == 1}
+    hc = HC.HybridChain(
+        op, tac, op_greedy=True, tac_greedy=True, own=1, task="destroy", device="cpu",
+        rel_backbone=bb, tactic_rel_backbone=bb, stage3_intent=True, check=False,
+        plans={doc["batch"]: {
+            "task": "destroy",
+            "uid_by_name": uid_by_name,
+            "groups": [
+                dict(
+                    gid=g.gid, members=list(g.members), goal=list(g.goal),
+                    effect=g.effect, sync_to=g.sync_to, t_effect=g.t_effect, pace=g.pace,
+                )
+                for g in plan
+            ],
+        }},
+    )
+    hook = op.register_forward_pre_hook(_capture_pre, with_kwargs=True)
+    try:
+        hc.decide(doc)
+    finally:
+        hook.remove()
+    assert "op_intent" in captured
+    assert torch.equal(sim_inp["op_intent"], captured["op_intent"])
+
+
+def test_stage3_coupled_param_groups_backoff_stopgrad_and_has_intent_mask():
+    from pathlib import Path
+    from net.operative import ckpt as OC
+
+    torch.manual_seed(61)
+    v8_path = Path(__file__).resolve().parents[2] / "tmp" / "s3v8" / "ckpt" / "v8_op_best.pt"
+    if v8_path.is_file():
+        op, _, _ = OC.restore(str(v8_path), "cpu")
+        op.eval()
+    else:
+        op = net_v2.OperativeNet2().eval()
+    op._coord_has_adapter = False
+    ref = copy.deepcopy(op).eval().requires_grad_(False)
+    ref._coord_has_adapter = False
+
+    # Disjoint partition check across legacy / head_extra / coupled param groups.
+    all_ids = {id(p) for p in op.parameters()}
+    leg = list(op.legacy_parameters())
+    hed = list(op.stage3_head_parameters())
+    cpl = list(op.stage3_coupled_parameters())
+    assert len(leg) + len(hed) + len(cpl) == len(all_ids)
+    assert {id(p) for p in leg} | {id(p) for p in hed} | {id(p) for p in cpl} == all_ids
+    assert {id(p) for p in hed} | {id(p) for p in cpl} == {id(p) for p in op.stage3_parameters()}
+
+    # (1) First replay_epochs gated_step from 0-init succeeds and updates intent_to_tokens & trend_risk_to_summary.
+    _, _, bank = _make_fork_bank(ref, coord_has_adapter=False, iteration=0)
+    bank["utility"] = torch.tensor([[0.0, 0.2, 0.9, 0.4, 1.0, 0.3]])
+    bank["trend"] = torch.tensor([[0.2, -0.3, 0.1, -0.1, 1.0, 0.0]])
+    del bank["start"], bank["collect_o2"], bank["legacy"]
+    for p in op.legacy_parameters():
+        p.requires_grad_(False)
+    args = SimpleNamespace(
+        K=6, train_t4_adapter=False, coord_has_adapter=False,
+        lr=3e-5, s3_lr_mult=10., kl_cap=.015, s3_kl_cap=.15,
+        replay_epochs=1, kl_mode="mean", atomic_ce_weight=0.,
+        anchor_kl_coef=0.05, s3_anchor_kl_coef=0.02, min_u_spread=.05,
+        bf16_nets=False,
+    )
+    opt = s3.optimizer(op, None, args)
+    assert [g["budget_idx"] for g in opt.param_groups] == [0, 1, "both"]
+    assert opt.param_groups[2]["lr"] == pytest.approx(args.lr * 3.0)
+    before_int_w = op.stage3.intent_to_tokens.weight.detach().clone()
+    before_risk_w = op.stage3.trend_risk_to_summary.weight.detach().clone()
+    before_risk_b = op.stage3.trend_risk_to_summary.bias.detach().clone()
+    rt = SimpleNamespace(op=op, tac=None, args=args)
+    assert s3.replay_epochs(rt, opt, ref, [dict(bank)]) == 1
+    assert op.stage3.intent_to_tokens.weight.grad is not None
+    assert torch.isfinite(op.stage3.intent_to_tokens.weight.grad).all()
+    assert float(op.stage3.intent_to_tokens.weight.grad.abs().max()) > 0.0
+    assert op.stage3.trend_risk_to_summary.bias.grad is not None
+    assert torch.isfinite(op.stage3.trend_risk_to_summary.bias.grad).all()
+    assert float(op.stage3.trend_risk_to_summary.bias.grad.abs().max()) > 0.0
+    assert float((op.stage3.intent_to_tokens.weight.detach() - before_int_w).abs().max()) > 0.0
+    assert float((op.stage3.trend_risk_to_summary.bias.detach() - before_risk_b).abs().max()) > 0.0
+
+    # (2) Stop-grad check: policy loss through trend_risk_to_summary/trend_to_summary gives ZERO grad to trend.*.
+    op.zero_grad(set_to_none=True)
+    with torch.no_grad():
+        if float(op.stage3.trend_risk_to_summary.weight.abs().max()) == 0.0:
+            op.stage3.trend_risk_to_summary.weight.copy_(before_risk_w + 0.01)
+    out_sg = s3.replay(op, bank, coord_has_adapter=False)
+    s3.bank_policy(out_sg, bank).backward()
+    for name, param in op.stage3.trend.named_parameters():
+        assert param.grad is None or float(param.grad.abs().max()) == 0.0, f"trend leak: {name}"
+
+    # (3) Coupled backoff: when ONLY budgets[0] > caps[0] and legacy is frozen, coupled shrinks while head_extra does not.
+    op2 = net_v2.OperativeNet2().eval()
+    for p in op2.legacy_parameters():
+        p.requires_grad_(False)
+    opt2 = s3.optimizer(op2, None, args)
+    init_head = op2.stage3.kind.bias.detach().clone()
+    init_cpl = {n: p.detach().clone() for n, p in op2.stage3.named_parameters() if n.startswith(op2._STAGE3_COUPLED_PREFIXES)}
+    calls = {"n": 0}
+
+    def fake_obj():
+        calls["n"] += 1
+        pol = (
+            op2.stage3.kind.bias.sum()
+            + op2.stage3.trend_to_summary.bias.sum()
+            + op2.stage3.trend_risk_to_summary.bias.sum()
+            + op2.stage3.intent_to_tokens.bias.sum()
+        )
+        aux = pol.new_zeros(())
+        # call 1: pre-step; call 2: trial 0 (only legacy KL violated); call 3: trial 1 (accepted).
+        if calls["n"] == 2:
+            kl = torch.tensor([0.05, 0.01])
+        else:
+            kl = torch.tensor([0.01, 0.01])
+        return pol, aux, kl
+
+    assert s3.shared.gated_step(opt2, fake_obj, (0.015, 0.15), kl_weight=0.0) is True
+    # Full AdamW step magnitude for a constant unit gradient at step 1 is lr.
+    head_delta = float((op2.stage3.kind.bias.detach() - init_head).abs().max())
+    assert head_delta == pytest.approx(args.lr * args.s3_lr_mult, rel=0.05)
+    for n, p in op2.stage3.named_parameters():
+        if n in ("trend_to_summary.bias", "trend_risk_to_summary.bias", "intent_to_tokens.bias"):
+            cpl_delta = float((p.detach() - init_cpl[n]).abs().max())
+            assert cpl_delta == pytest.approx(0.5 * args.lr * min(args.s3_lr_mult, 3.0), rel=0.05), n
+
+    # (4) Active group with has_intent == 0 produces exact 0.0 tok_intent even with non-zero bias.
+    op3 = net_v2.OperativeNet2().eval()
+    with torch.no_grad():
+        op3.stage3.intent_to_tokens.weight.normal_(0.0, 0.5)
+        op3.stage3.intent_to_tokens.bias.fill_(3.0)
+    captured_tok = []
+    enc_tok = []
+
+    def _hook_s3(_mod, args_h, _kw):
+        captured_tok.append(args_h[0]["tokens"].detach().clone())
+
+    def _hook_enc(_mod, _args_e, out_e):
+        enc_tok.append(out_e["tokens"].detach().clone())
+
+    inp_zero = dict(bank["inputs"])
+    op_int_z = inp_zero["op_intent"].clone()
+    op_int_z[..., :11] = 1.5
+    op_int_z[..., 11] = 0.0
+    inp_zero["op_intent"] = op_int_z
+    h1 = op3.enc.register_forward_hook(_hook_enc)
+    h2 = op3.stage3.register_forward_pre_hook(_hook_s3, with_kwargs=True)
+    try:
+        with torch.no_grad():
+            op3(inp_zero, bank["ctx"], greedy=True, stage3_intent=True, g_order=bank["order"])
+    finally:
+        h1.remove()
+        h2.remove()
+    assert float((captured_tok[0] - enc_tok[0]).abs().max()) == 0.0

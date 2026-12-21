@@ -17,7 +17,9 @@ from typing import Any, Dict, List, Optional, Sequence, Tuple
 
 import torch
 
-from net.common.intent import D_INTENT, IntentState, canonicalize, encode_intent_features
+from net.common.intent import (
+    D_INTENT, IntentState, canonicalize, encode_intent_features, encode_op_intent_features,
+)
 from net.operative import army as AM
 from net.operative import cfg as ocfg
 from net.operative import env as OEN
@@ -713,6 +715,18 @@ class HybridTacticEngine:
             if states:
                 vec[b, sorted(states)] = encode_intent_features(states.values(), device="cpu")
         self.tac._intent_vec = vec.flatten(0, 1).to(self.device)
+
+    def op_intent_features(
+        self,
+        groups: GR.Groups,
+        axes: FR.Axes,
+        sec: float,
+        *,
+        device=None,
+    ) -> Optional[torch.Tensor]:
+        if not self.stage3_intent or not getattr(self, "intents", None):
+            return None
+        return encode_op_intent_features(self.intents, groups, axes, sec, device=device)
 
     def _update_intents(self, groups, task):
         # Transfer once per field set. KEEP reuses the immutable original.

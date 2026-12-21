@@ -336,6 +336,10 @@ class HybridChain:
                 else:
                     inp["rel_h"] = self.rel_backbone(r, self.card, self.side, axes=self.axes, bounds=self.bounds)["h"]
                 inp["rel_mix"] = float(self.rel_mix)
+            if self.stage3_intent and self._is_op_v2:
+                op_int = self.engine.op_intent_features(self.groups, self.axes, sec)
+                if op_int is not None:
+                    inp["op_intent"] = op_int
             ctx = ONN.ctx_of(inp, r, self.axes, self.groups)
             g_ord = HR.cyclic_g_order(
                 self.op_step_idx, self.G,

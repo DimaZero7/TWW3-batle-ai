@@ -19,6 +19,7 @@ import torch.nn as nn
 import torch.nn.functional as F
 
 from net.common import remaining_value as RV
+from net.common.intent import D_OP_INTENT
 from net.operative import cfg as ocfg
 from net.operative import groups as GR
 from net.operative import inputs as OIN
@@ -185,7 +186,14 @@ class Stage3Heads(nn.Module):
         self.trend = nn.Sequential(nn.Linear(width, 32), nn.SiLU(), nn.Linear(32, 6))
         # Risk-aware 0-init residual mapping stop-grad([d_trade_60, d_trade_180]) -> summary.
         self.trend_to_summary = nn.Linear(2, width)
-        for layer in (self.kind, self.groups, self.units, self.coord, self.trend[-1], self.trend_to_summary):
+        # Risk-aware 0-init residual mapping stop-grad([sigmoid(logit_stall), tanh(Q_rem_180)]) -> summary.
+        self.trend_risk_to_summary = nn.Linear(2, width)
+        # 0-init frame-invariant Strategist -> Operative intent residual -> group tokens.
+        self.intent_to_tokens = nn.Linear(D_OP_INTENT, width)
+        for layer in (
+            self.kind, self.groups, self.units, self.coord, self.trend[-1],
+            self.trend_to_summary, self.trend_risk_to_summary, self.intent_to_tokens,
+        ):
             nn.init.zeros_(layer.weight)
             nn.init.zeros_(layer.bias)
         nn.init.constant_(self.kind.bias[:1], .5)  # NONE prior, ~35.5% with all kinds legal
@@ -318,8 +326,26 @@ class OperativeNet2(nn.Module):
             self.stage3 = Stage3Heads(self.d_model)
         self._coord_has_adapter = True
 
+    _STAGE3_COUPLED_PREFIXES = (
+        "trend_to_summary.",
+        "trend_risk_to_summary.",
+        "intent_to_tokens.",
+    )
+
     def stage3_parameters(self):
         return self.stage3.parameters()
+
+    def stage3_coupled_parameters(self):
+        return (
+            p for name, p in self.stage3.named_parameters()
+            if name.startswith(self._STAGE3_COUPLED_PREFIXES)
+        )
+
+    def stage3_head_parameters(self):
+        return (
+            p for name, p in self.stage3.named_parameters()
+            if not name.startswith(self._STAGE3_COUPLED_PREFIXES)
+        )
 
     def legacy_parameters(self):
         return (p for name, p in self.named_parameters() if not name.startswith("stage3."))
@@ -332,8 +358,15 @@ class OperativeNet2(nn.Module):
                 state_dict[key+name] = value if name.startswith("trend.0.") else torch.zeros_like(value)
             state_dict[key+"kind.bias"][0] = .5
         else:
-            # 0-init backward compatibility for older Stage 3 checkpoints lacking trend_to_summary.
-            for name in ("trend_to_summary.weight", "trend_to_summary.bias"):
+            # 0-init backward compatibility for older Stage 3 checkpoints lacking optional residuals.
+            for name in (
+                "trend_to_summary.weight",
+                "trend_to_summary.bias",
+                "trend_risk_to_summary.weight",
+                "trend_risk_to_summary.bias",
+                "intent_to_tokens.weight",
+                "intent_to_tokens.bias",
+            ):
                 full = key + name
                 if full not in state_dict:
                     state_dict[full] = torch.zeros_like(self.stage3.state_dict()[name])
@@ -409,9 +442,25 @@ class OperativeNet2(nn.Module):
             if max_changes is None:
                 max_changes = ctx.groups.G
             trend = self.stage3.trend(enc["summary"])
-            summary_delta = self.stage3.trend_to_summary(trend[:, 2:4].detach())
-            enc_s3 = dict(enc, summary=enc["summary"] + summary_delta)
-            enc_choose = dict(enc_s3, tokens=enc["tokens"] + summary_delta[:, None])
+            trend_risk = torch.stack(
+                (torch.sigmoid(trend[:, 4]), torch.tanh(trend[:, 1])), dim=-1
+            ).detach().to(dtype=enc["summary"].dtype)
+            summary_delta = (
+                self.stage3.trend_to_summary(trend[:, 2:4].detach().to(dtype=enc["summary"].dtype))
+                + self.stage3.trend_risk_to_summary(trend_risk)
+            )
+            op_intent = inp_e.get("op_intent")
+            if op_intent is not None:
+                op_int_t = op_intent.to(dtype=enc["tokens"].dtype, device=enc["tokens"].device)
+                int_mask = (
+                    ctx.groups.on.to(device=enc["tokens"].device)
+                    & (op_int_t[..., 11] > 0.5)
+                ).to(dtype=enc["tokens"].dtype).unsqueeze(-1)
+                tok_intent = self.stage3.intent_to_tokens(op_int_t) * int_mask
+                enc_s3 = dict(enc, summary=enc["summary"] + summary_delta, tokens=enc["tokens"] + tok_intent)
+            else:
+                enc_s3 = dict(enc, summary=enc["summary"] + summary_delta)
+            enc_choose = dict(enc_s3, tokens=enc_s3["tokens"] + summary_delta[:, None])
             decision = _Decision(self.stage3(enc_s3, trend=trend), ctx, stage3_action, greedy, collect_kl, return_aux)
             rows, atomic = decision.reform(max_changes)
             # Charge 1 change for an atomic REFORM against max_changes.

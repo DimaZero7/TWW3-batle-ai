@@ -115,7 +115,14 @@ def _restore_v2(ck, path, device="cpu"):
     net = OperativeNet2(d_model=d_model, with_v_rem=with_v_rem).to(device)
     own_n, sd_n = net.state_dict(), dict(ck.get("net") or {})
     legacy = not any(k.startswith("stage3.") for k in sd_n)
-    opt_s3 = {"stage3.trend_to_summary.weight", "stage3.trend_to_summary.bias"}
+    opt_s3 = {
+        "stage3.trend_to_summary.weight",
+        "stage3.trend_to_summary.bias",
+        "stage3.trend_risk_to_summary.weight",
+        "stage3.trend_risk_to_summary.bias",
+        "stage3.intent_to_tokens.weight",
+        "stage3.intent_to_tokens.bias",
+    }
     miss_n = sorted(
         k for k in own_n
         if k not in sd_n and not (legacy and k.startswith("stage3.")) and k not in opt_s3

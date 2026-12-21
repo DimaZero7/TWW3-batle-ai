@@ -12,6 +12,8 @@ import torch
 EFFECTS = ("CONTROL", "PRESSURE", "SUPPORT", "DISENGAGE")
 PACES = ("WALK", "RUN")
 D_INTENT = 15
+D_OP_INTENT = 12
+_EFFECT_IDX = {effect: i for i, effect in enumerate(EFFECTS)}
 
 
 @dataclass(frozen=True)
@@ -78,3 +80,78 @@ def encode_intent_features(groups, *, device=None) -> torch.Tensor:
                      -1 if group.sync_to == -1 else group.sync_to/8, float(group.pace == "RUN"),
                      *(float(group.effect == effect) for effect in EFFECTS)])
     return torch.tensor(rows, dtype=torch.float32, device=device).reshape(-1, D_INTENT)
+
+
+def encode_op_intent_features(intents, groups, axes, sec, *, device=None) -> torch.Tensor:
+    """[B, G, 12] frame-invariant Strategist -> Operative intent tensor.
+
+    Strictly 0.0 for inactive groups or groups absent from `intents[b]`.
+    Uses FP64 rotation with exact cardinal trig snapping so 180-degree flips match exactly.
+    """
+    B, G = groups.on.shape
+    if len(intents) != B:
+        raise ValueError(f"Expected len(intents)=={B}, got {len(intents)}")
+    work_dev = groups.cx.device
+    target_dev = work_dev if device is None else device
+
+    on_rows = groups.on.detach().cpu().tolist()
+    # Single host tensor packed in float64 (slot 7 carries sync partner index while slots 9..10 hold world goal).
+    packed_cpu = torch.zeros((B, G, D_OP_INTENT), dtype=torch.float64)
+    sec_f = float(sec)
+    for b, states in enumerate(intents):
+        if not states:
+            continue
+        on_b = on_rows[b]
+        for gid, g in states.items():
+            if not (0 <= gid < G and on_b[gid]):
+                continue
+            packed_cpu[b, gid, _EFFECT_IDX[g.effect]] = 1.0
+            packed_cpu[b, gid, 4] = float(g.pace == "RUN")
+            cd = (float(g.t_effect) - sec_f) / 180.0
+            packed_cpu[b, gid, 5] = -1.0 if cd < -1.0 else (1.0 if cd > 1.0 else cd)
+            p = int(g.sync_to)
+            if 0 <= p < G and p != gid and on_b[p]:
+                packed_cpu[b, gid, 6] = 1.0
+                packed_cpu[b, gid, 7] = float(p)
+            packed_cpu[b, gid, 9] = float(g.goal[0])
+            packed_cpu[b, gid, 10] = float(g.goal[1])
+            packed_cpu[b, gid, 11] = 1.0
+
+    buf = packed_cpu.to(work_dev)
+    has_int = buf[..., 11] > 0.5
+    has_sync = buf[..., 6] > 0.5
+    sync_idx = buf[..., 7].long().clamp_min(0)
+
+    cx_d = groups.cx.double()
+    cz_d = groups.cz.double()
+    heading_mod = torch.remainder(axes.heading.double().to(work_dev), 360.0)
+    q = torch.round(heading_mod / 90.0)
+    is_card = (heading_mod - 90.0 * q).abs() <= 1e-9
+    q_mod = q.long() % 4
+    cos_lut = torch.tensor((1.0, 0.0, -1.0, 0.0), dtype=torch.float64, device=work_dev)
+    sin_lut = torch.tensor((0.0, 1.0, 0.0, -1.0), dtype=torch.float64, device=work_dev)
+    rad = heading_mod * (math.pi / 180.0)
+    cos_h = torch.where(is_card, cos_lut[q_mod], torch.cos(rad)).unsqueeze(-1)
+    sin_h = torch.where(is_card, sin_lut[q_mod], torch.sin(rad)).unsqueeze(-1)
+
+    ps_dx = cx_d.gather(1, sync_idx) - cx_d
+    ps_dz = cz_d.gather(1, sync_idx) - cz_d
+    sync_s = ps_dx * cos_h - ps_dz * sin_h
+    sync_f = ps_dx * sin_h + ps_dz * cos_h
+
+    dg_x = buf[..., 9] - cx_d
+    dg_z = buf[..., 10] - cz_d
+    goal_s = dg_x * cos_h - dg_z * sin_h
+    goal_f = dg_x * sin_h + dg_z * cos_h
+
+    zero = torch.zeros((), dtype=torch.float32, device=work_dev)
+    out = buf.float()
+    out[..., 7] = torch.where(has_sync, (sync_s / 512.0).clamp(-2.0, 2.0).float(), zero)
+    out[..., 8] = torch.where(has_sync, (sync_f / 512.0).clamp(-2.0, 2.0).float(), zero)
+    out[..., 9] = torch.where(has_int, (goal_s / 512.0).clamp(-2.0, 2.0).float(), zero)
+    out[..., 10] = torch.where(has_int, (goal_f / 512.0).clamp(-2.0, 2.0).float(), zero)
+
+    out = torch.where(groups.on.to(device=work_dev).unsqueeze(-1), out, zero)
+    if out.device != torch.device(target_dev):
+        out = out.to(target_dev)
+    return out
