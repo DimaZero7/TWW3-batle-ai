@@ -6,7 +6,9 @@ import math
 import os
 import sys
 from collections import deque
+from dataclasses import fields
 from pathlib import Path
+from types import SimpleNamespace
 from unittest.mock import patch
 
 import torch
@@ -79,28 +81,38 @@ def proposals(roll, inputs, ctx, order, k, iteration=0, *, sample_inherit_speed=
 
 class Trends:
     """Track realized remaining utility at +60/+180 and trade relative to the fork."""
-    def __init__(self, roll):
+    def __init__(self, roll, n_rows=None):
         self.start = roll.sec
-        self.trade = roll.trade_score() if hasattr(roll, "trade_score") else v2.BR.trade_score(roll.st, roll.st_root)
+        self.n_rows = n_rows
+        trade = roll.trade_score() if hasattr(roll, "trade_score") else v2.BR.trade_score(roll.st, roll.st_root)
+        self.trade = trade[:n_rows].clone() if n_rows is not None else trade
         self.samples = {}
 
     def __call__(self, roll, tracker):
         dt = roll.sec-self.start
         if dt in (60, 180):
-            self.samples[dt] = (tracker.potential(roll.st), tracker.frozen.clone(),
-                                roll.finalize_outcome(timeout_on_horizon=False)["trade"])
+            pot = tracker.potential(roll.st)
+            done = tracker.frozen.clone()
+            trade = roll.finalize_outcome(timeout_on_horizon=False)["trade"]
+            if self.n_rows is not None:
+                pot, done, trade = pot[:self.n_rows].clone(), done[:self.n_rows].clone(), trade[:self.n_rows].clone()
+            self.samples[dt] = (pot, done, trade)
 
     def targets(self, roll, tracker):
+        n = self.n_rows
+        sl = slice(None) if n is None else slice(None, n)
+        u_term = tracker.u_term[sl]
+        frozen = tracker.frozen[sl]
         if (hasattr(tracker, "trade") and hasattr(tracker, "stall")
                 and hasattr(tracker, "timeout") and bool(tracker.frozen.all())):
-            end_trade, end_stall, end_timeout = tracker.trade, tracker.stall, tracker.timeout
+            end_trade, end_stall, end_timeout = tracker.trade[sl], tracker.stall[sl], tracker.timeout[sl]
         else:
             end = roll.finalize_outcome(timeout_on_horizon=True)
-            end_trade, end_stall, end_timeout = end["trade"], end["stall"], end["timeout"]
+            end_trade, end_stall, end_timeout = end["trade"][sl], end["stall"][sl], end["timeout"][sl]
         q, trade = [], []
         for dt in (60, 180):
-            phi, done, value = self.samples.get(dt, (tracker.u_term, tracker.frozen, end_trade))
-            q.append(v2.RV.remaining_target(tracker.u_term, phi, done))
+            phi, done, value = self.samples.get(dt, (u_term, frozen, end_trade))
+            q.append(v2.RV.remaining_target(u_term, phi, done))
             trade.append(value-self.trade)
         return torch.stack((*q, *trade, end_stall.float(), end_timeout.float()), 1)
 
@@ -211,15 +223,293 @@ def adapter_objective(model, records, utility, informative=None, min_u_spread=.0
     return torch.stack(losses).mean(), torch.stack(kls).mean()
 
 
-@torch.no_grad()
-def collect(rt, sec, iteration=0):
+def _slice_groups_view(g, sl, *, clone=False):
+    def _sel(t):
+        out = t[sl]
+        return out.clone() if clone else out
+    return v2.GR.Groups(*(_sel(getattr(g, f.name)) for f in fields(v2.GR.Groups)))
+
+
+def _slice_axes_view(axes, sl, *, clone=False):
+    def _sel(t):
+        out = t[sl]
+        return out.clone() if clone else out
+    return v2.FR.Axes(_sel(axes.cx), _sel(axes.cz), _sel(axes.heading), {k: _sel(v) for k, v in axes.field.items()})
+
+
+def _slice_ctx(ctx, sl, *, clone=False):
+    def _sel(t):
+        out = t[sl]
+        return out.clone() if clone else out
+    return v2.ONN.Ctx(
+        _sel(ctx.raw),
+        _slice_axes_view(ctx.axes, sl, clone=clone),
+        _slice_groups_view(ctx.groups, sl, clone=clone),
+        _sel(ctx.slot),
+        _sel(ctx.own),
+        _sel(ctx.enemy),
+        _sel(ctx.J),
+    )
+
+
+def _slice_dict_tensors(d, sl, batch_size, *, clone=False):
+    out = {}
+    for k, v in d.items():
+        if torch.is_tensor(v) and v.ndim >= 1 and v.shape[0] == batch_size:
+            t = v[sl]
+            out[k] = t.clone() if clone else t
+        else:
+            out[k] = v
+    return out
+
+
+def _slice_order(order, sl, *, clone=False):
+    if torch.is_tensor(order):
+        t = order[sl]
+        return t.clone() if clone else t
+    return order
+
+
+def _concat_groups(g_a, g_b):
+    return v2.GR.Groups(*(torch.cat((getattr(g_a, f.name), getattr(g_b, f.name)), dim=0) for f in fields(v2.GR.Groups)))
+
+
+def _build_rollout(rt, spec, *, check_parcels):
     args = rt.args
-    # Declare the matched mission clock before deployment, including for the
-    # strategist. Only a genuine terminal or this deadline can produce a label.
+    return v2.HS.HybridRollout(
+        spec, rt.op, rt.tac, rt.P, args.device, stage3_intent=True,
+        rel_backbone=rt.bb, rel_mix=1., check_parcels=check_parcels,
+        wave1_retreat_safe=rt.flags["wave1_retreat_safe"],
+        disable_assault_fill=rt.flags["disable_assault_fill"],
+        bf16_nets=bool(getattr(args, "bf16_nets", False)), poll_every=5,
+    )
+
+
+def can_joint_val_train(rt, next_iteration, forks=FORKS):
+    args = rt.args
+    if not bool(getattr(args, "joint_val_train", True)):
+        return False
+    if next_iteration > args.iters:
+        return False
+    if len(rt.val) != 1:
+        return False
+    if bool(getattr(args, "train_t4_adapter", False)):
+        return False
+    if (rt.P.sim.get("noise") or {}).get("blows"):
+        return False
+    if not bool(getattr(args, "val_mixed_maps", True)):
+        return False
+    sec = forks[(next_iteration - 1) % len(forks)]
+    if args.smoke and args.branch_max_sec is not None and (sec + args.branch_max_sec) < args.max_sec:
+        return False
+    return True
+
+
+def _finalize_bank(
+    out_tr, inputs_tr, ctx_tr, order_tr, u, distinct, destroy_tr, trend_tr, args, sec, iteration,
+    *, clone=False, clone_inputs=None,
+):
+    print(f"fork={sec} parents={len(u)} spread={float((u.amax(1)-u.amin(1)).mean()):.4f}", flush=True)
+    mask = shared.informative(u, distinct, args, sec)
+    if iteration == 0:
+        winners, unique = atomic_winners(out_tr["stage3"]["atomic"].view_as(u)[mask], u[mask])
+        print(f"first_fork={sec} informative={int(mask.sum())} "
+              f"tied={int((~unique).sum())} "
+              f"unique_winners={[(winners[unique] == i).sum().item() for i in range(4)]}", flush=True)
+    if not bool(mask.any()):
+        return None
+    behavior_atomic_lp = _atomic_lp_table(out_tr)
+    n_tr_k = u.numel()
+    do_clone_inputs = clone if clone_inputs is None else clone_inputs
+    act = {k: (v.clone() if clone and torch.is_tensor(v) else v) for k, v in out_tr["act"].items()}
+    stage3 = {k: (v.clone() if clone and torch.is_tensor(v) else v) for k, v in out_tr["stage3"].items()}
+    return dict(
+        mask=mask,
+        inputs=_slice_dict_tensors(inputs_tr, slice(None), n_tr_k, clone=True) if do_clone_inputs else inputs_tr,
+        ctx=_slice_ctx(ctx_tr, slice(None), clone=True) if do_clone_inputs else ctx_tr,
+        order=_slice_order(order_tr, slice(None), clone=True) if do_clone_inputs else order_tr,
+        act=act,
+        stage3=stage3,
+        utility=u.clone() if clone else u,
+        destroy=destroy_tr.clone() if clone else destroy_tr,
+        trend=trend_tr.clone() if clone else trend_tr,
+        behavior_lp=out_tr["lp"].detach().clone() if clone else out_tr["lp"].detach(),
+        behavior_atomic_lp=(behavior_atomic_lp.detach().clone() if clone else behavior_atomic_lp.detach())
+        if behavior_atomic_lp is not None else None,
+        records=[],
+    )
+
+
+@torch.no_grad()
+def joint_validate_and_collect(rt, next_iteration, forks=FORKS):
+    """Execute validation for `next_iteration - 1` and collect for `next_iteration` in one joint rollout."""
+    if not can_joint_val_train(rt, next_iteration, forks=forks):
+        return None
+    args = rt.args
+    iteration = next_iteration - 1
+    sec = forks[iteration % len(forks)]
     end = args.max_sec
     if args.smoke and args.branch_max_sec is not None:
-        end = min(end, sec+args.branch_max_sec)
-    root = rt.start(next(rt.train))[0]
+        end = min(end, sec + args.branch_max_sec)
+    tr_entries = next(rt.train)
+    val_entries, val_bid, _ = rt.val[0]
+    spec_tr = rt._batch_spec(tr_entries, val_bid=None)
+    spec_val = rt._batch_spec(val_entries, val_bid=val_bid)
+    rt._plan_spec(tr_entries, spec_tr, k=1)
+    rt._plan_spec(val_entries, spec_val, k=1)
+    b_tr, b_val = int(spec_tr["st"].B), int(spec_val["st"].B)
+    rt.val_counts = torch.zeros(4, dtype=torch.long, device=args.device)
+    rt.val_coord = torch.zeros((2, 10), dtype=torch.long, device=args.device)
+    try:
+        # Defensive fallback if N or bounds differ (keeps already-built specs without re-advancing rt.bid).
+        if (spec_tr["st"].N != spec_val["st"].N
+                or spec_tr["st"].bounds != spec_val["st"].bounds
+                or spec_tr["st"].device != spec_val["st"].device):
+            roll_val = _build_rollout(rt, spec_val, check_parcels=True)
+            u_val = rt.advance(roll_val, shared.campaign_tracker(roll_val), args.max_sec)
+            val_macro = rt._finish_val_metrics(u_val, getattr(roll_val, "mission_destroy", roll_val.destroy))
+            rt.val_counts = rt.val_coord = None
+            root = _build_rollout(rt, spec_tr, check_parcels=bool(getattr(args, "check_parcels_train", False)))
+            try:
+                bank = _collect_from_root(rt, root, sec, iteration, end)
+            except RuntimeError as exc:
+                bank = shared._DeferredCollectError(exc)
+            return val_macro, bank
+
+        spec_joint = shared.concat_specs(spec_tr, spec_val)
+        roll_joint = _build_rollout(rt, spec_joint, check_parcels=True)
+        trk_joint = shared.campaign_tracker(roll_joint)
+        dev = roll_joint.device
+        # Phase A: sec = 0 .. fork on B_tr + B_val (masked validation hook records val rows only).
+        val_mask_a = torch.cat((
+            torch.zeros(b_tr, dtype=torch.bool, device=dev),
+            torch.ones(b_val, dtype=torch.bool, device=dev),
+        ))
+        rt.advance(roll_joint, trk_joint, sec, terminal=False, val_mask=val_mask_a)
+
+        # Phase B: fork split, proposals on train rows only, greedy op_net on val rows only.
+        live_tr = (~trk_joint.frozen[:b_tr]).nonzero(as_tuple=True)[0].tolist()
+        tasks = getattr(roll_joint, "mission_destroy", roll_joint.destroy)[live_tr]
+        if not live_tr or not (tasks.any() and (~tasks).any()):
+            deferred_err = None
+            if sec <= 60 and args.fail_on_dead_early_forks:
+                deferred_err = shared._DeferredCollectError(RuntimeError(f"No balanced live forks at {sec}"))
+            val_indices = list(range(b_tr, b_tr + b_val))
+            roll_val = roll_joint.gather(val_indices)
+            trk_val = trk_joint.gather(val_indices)
+            u_val = rt.advance(roll_val, trk_val, args.max_sec, terminal=True)
+            val_macro = rt._finish_val_metrics(u_val, getattr(roll_val, "mission_destroy", roll_val.destroy))
+            return val_macro, deferred_err
+
+        indices = [i for i in live_tr for _ in range(args.K)] + list(range(b_tr, b_tr + b_val))
+        n_tr_k = len(live_tr) * args.K
+        n_tot = n_tr_k + b_val
+        roll, trk = roll_joint.gather(indices), trk_joint.gather(indices)
+        del roll_joint, trk_joint
+
+        raw = roll.seer.peek(roll.st)
+        roll.push_history_once(raw)
+        if roll.op_step_idx == 0:
+            roll.groups.age[roll.groups.on] = roll.op_every
+        roll.groups.drop_dead(raw)
+        inputs = roll._build_op_input(raw, sec)
+        ctx = v2.ONN.ctx_of(inputs, raw, roll.axes, roll.groups)
+        order = v2.HR.cyclic_g_order(roll.op_step_idx, roll.G, roll.groups.on)
+
+        tr_sl = slice(None, n_tr_k)
+        val_sl = slice(n_tr_k, None)
+        inputs_tr = _slice_dict_tensors(inputs, tr_sl, n_tot)
+        ctx_tr = _slice_ctx(ctx, tr_sl)
+        order_tr = _slice_order(order, tr_sl)
+        tr_view = SimpleNamespace(
+            groups=_slice_groups_view(roll.groups, tr_sl),
+            op_net=roll.op_net,
+            bf16_nets=bool(getattr(roll, "bf16_nets", False)),
+            device=roll.device,
+        )
+        try:
+            out_tr = proposals(tr_view, inputs_tr, ctx_tr, order_tr, args.K, iteration,
+                               sample_inherit_speed=getattr(args, "sample_inherit_speed", False),
+                               coord_has_adapter=getattr(args, "coord_has_adapter", None))
+        except RuntimeError as exc:
+            val_indices = list(range(n_tr_k, n_tot))
+            roll_val = roll.gather(val_indices)
+            trk_val = trk.gather(val_indices)
+            del roll, trk, inputs, inputs_tr, ctx, ctx_tr, order, order_tr, tr_view
+            u_val = rt.advance(roll_val, trk_val, args.max_sec, terminal=True)
+            val_macro = rt._finish_val_metrics(u_val, getattr(roll_val, "mission_destroy", roll_val.destroy))
+            return val_macro, shared._DeferredCollectError(exc)
+
+        inputs_val = _slice_dict_tensors(inputs, val_sl, n_tot)
+        ctx_val = _slice_ctx(ctx, val_sl)
+        order_val = _slice_order(order, val_sl)
+        with v2.HS.bf16_modules(bool(getattr(roll, "bf16_nets", False)), roll.device, roll.op_net):
+            out_val, _ = roll.op_net(
+                inputs_val, ctx_val, greedy=True,
+                verbs_open=v2.HR.HYBRID_VERBS_OPEN, max_changes=v2.HR.HYBRID_MAX_CHANGES,
+                g_order=order_val, stage3_intent=True, return_aux=False,
+            )
+        out_val = v2.HS._to_fp32(out_val)
+
+        fin_now, _, _ = v2.OP_T._battle_done_and_winner(roll.st)
+        done_eff_val = (roll.term_paid[val_sl] | fin_now[val_sl] | roll.stalled[val_sl] | roll.st.done[val_sl])
+        own_live_val = ctx_val.own.any(1)
+        val_view = SimpleNamespace(
+            last_done_eff=done_eff_val,
+            destroy=roll.destroy[val_sl],
+            mission_destroy=getattr(roll, "mission_destroy", roll.destroy)[val_sl],
+            engine=SimpleNamespace(intents=roll.engine.intents[val_sl]),
+        )
+        rt._record_val_op(val_view, out_val, own_live_val, done_eff_val)
+        task_val = out_val["task"] & (~done_eff_val & own_live_val)[:, None]
+
+        new_joint = _concat_groups(out_tr["new"], out_val["new"])
+        task_joint = torch.cat((out_tr["task"], task_val), dim=0)
+        moved_joint = torch.cat((out_tr["moved"], out_val["moved"]), dim=0)
+        stage3_joint = {k: torch.cat((out_tr["stage3"][k], out_val["stage3"][k]), dim=0) for k in out_tr["stage3"]}
+        done_eff_joint = torch.cat((torch.zeros(n_tr_k, dtype=torch.bool, device=dev), done_eff_val), dim=0)
+        roll.apply_op(new_joint, task_joint, moved_joint, raw, done_eff=done_eff_joint, stage3_action=stage3_joint)
+
+        states = roll.engine.intents[:n_tr_k]
+        distinct = torch.tensor([any(s != states[i] for s in states[i+1:i+args.K])
+                                 for i in range(0, len(states), args.K)], device=dev)
+        roll.skip_op_once = True
+
+        # Clone train slices before Phase C drops the rollout so replay never pins full val storage.
+        bank_inputs = _slice_dict_tensors(inputs_tr, slice(None), n_tr_k, clone=True)
+        bank_ctx = _slice_ctx(ctx_tr, slice(None), clone=True)
+        bank_order = _slice_order(order_tr, slice(None), clone=True)
+        del inputs, inputs_tr, inputs_val, ctx, ctx_tr, ctx_val, order, order_tr, order_val
+
+        # Phase C: sec = fork .. trend_end (no compaction, Trends tracks [:n_tr_k]), then trend_end .. end (compactable).
+        val_mask_c = torch.cat((
+            torch.zeros(n_tr_k, dtype=torch.bool, device=dev),
+            torch.ones(b_val, dtype=torch.bool, device=dev),
+        ))
+        trends = Trends(roll, n_rows=n_tr_k)
+        trend_end = min(end, sec + 180)
+        if roll.sec < trend_end:
+            rt.advance(roll, trk, trend_end, terminal=trend_end >= end, observe=trends, val_mask=val_mask_c)
+        full_u = (rt.advance(roll, trk, end, terminal=True, observe=None, val_mask=val_mask_c)
+                  if roll.sec < end else trk.u_term)
+        val_macro = rt._finish_val_metrics(full_u[val_sl], getattr(roll, "mission_destroy", roll.destroy)[val_sl])
+        u_tr = full_u[:n_tr_k].view(-1, args.K)
+        try:
+            bank = _finalize_bank(
+                out_tr, bank_inputs, bank_ctx, bank_order, u_tr, distinct,
+                getattr(roll, "mission_destroy", roll.destroy)[:n_tr_k:args.K], trends.targets(roll, trk)[::args.K],
+                args, sec, iteration, clone=True, clone_inputs=False,
+            )
+        except Exception as exc:
+            bank = shared._DeferredCollectError(exc)
+        return val_macro, bank
+    finally:
+        rt.val_counts = rt.val_coord = None
+
+
+@torch.no_grad()
+def _collect_from_root(rt, root, sec, iteration, end):
+    args = rt.args
     tracker = shared.campaign_tracker(root)
     rt.advance(root, tracker, sec, terminal=False)
     live = (~tracker.frozen).nonzero(as_tuple=True)[0].tolist()
@@ -279,6 +569,18 @@ def collect(rt, sec, iteration=0):
                 behavior_lp=out["lp"].detach(),
                 behavior_atomic_lp=behavior_atomic_lp.detach() if behavior_atomic_lp is not None else None,
                 records=list(winning_records(records, u, mask)))
+
+
+@torch.no_grad()
+def collect(rt, sec, iteration=0):
+    args = rt.args
+    # Declare the matched mission clock before deployment, including for the
+    # strategist. Only a genuine terminal or this deadline can produce a label.
+    end = args.max_sec
+    if args.smoke and args.branch_max_sec is not None:
+        end = min(end, sec+args.branch_max_sec)
+    root = rt.start(next(rt.train))[0]
+    return _collect_from_root(rt, root, sec, iteration, end)
 
 
 def replay(model, bank, *, bf16_nets=False, coord_has_adapter=None):
@@ -375,20 +677,45 @@ def coord_counts(roll, out, own_live):
 
 class OperativeRuntime(shared.Runtime):
     val_counts = None
+    val_coord = None
 
-    def advance(self, roll, tracker, end, **kwargs):
+    def _record_val_op(self, roll, out, own_live, frozen, mask=None):
+        use_rows = (~frozen & own_live) if mask is None else (mask & ~frozen & own_live)
+        atomic = out["stage3"]["atomic"]
+        self.val_counts.add_((F.one_hot(atomic, 4) * use_rows[:, None]).sum(0))
+        coord_live = own_live if mask is None else (own_live & mask)
+        self.val_coord.add_(coord_counts_tensor(roll, out, coord_live))
+
+    def _finish_val_metrics(self, u, destroy):
+        macro = v2._val_macro(float(u.mean()), float(u[~destroy].mean()), float(u[destroy].mean()))
+        packed = torch.cat((self.val_counts, self.val_coord.reshape(-1))).tolist()
+        counts = packed[:4]
+        val_coord = (packed[4:14], packed[14:24])
+        reforms = dict(zip(("SPLIT", "TRANSFER", "SWAP"), counts[1:]))
+        rate = sum(reforms.values()) / max(1, sum(counts))
+        print(f"val_reform_rate={rate:.2%} val_reforms={reforms}", flush=True)
+        for task, row in zip(("hold", "destroy"), val_coord, strict=True):
+            n = row[0]
+            rates = [round(x/n, 6) if n else None for x in row[1:]]
+            print(f"val_coord task={task} orders={n} fields={COORD_FIELDS} "
+                  f"zero_frac={rates[:4]} changed_frac={dict(zip(COORD_FIELDS[:3], rates[4:7]))} "
+                  f"raw_t4_pace_changed_frac={rates[8]} resolved_intent_speed_changed_frac={rates[7]}",
+                  flush=True)
+        return macro
+
+    def advance(self, roll, tracker, end, *, val_mask=None, **kwargs):
         if self.val_counts is None:
             return super().advance(roll, tracker, end, **kwargs)
+        mask = val_mask
 
-        def on_compact(part, compacted):
-            nonlocal tracker, roll
+        def on_compact(part, compacted, rows):
+            nonlocal tracker, roll, mask
             tracker, roll = part, compacted
+            if mask is not None:
+                mask = mask[rows]
 
         def count_tick(module, inputs, output):
-            live = ~tracker.frozen & inputs[1].own.any(1)
-            atomic = output[0]["stage3"]["atomic"]
-            self.val_counts.add_((F.one_hot(atomic, 4) * live[:, None]).sum(0))
-            self.val_coord.add_(coord_counts_tensor(roll, output[0], inputs[1].own.any(1)))
+            self._record_val_op(roll, output[0], inputs[1].own.any(1), tracker.frozen, mask=mask)
 
         with roll.op_net.register_forward_hook(count_tick):
             return super().advance(roll, tracker, end, on_compact=on_compact, **kwargs)
@@ -397,21 +724,12 @@ class OperativeRuntime(shared.Runtime):
         self.val_counts = torch.zeros(4, dtype=torch.long, device=self.args.device)
         self.val_coord = torch.zeros((2, 10), dtype=torch.long, device=self.args.device)
         try:
-            macro = super().validate()
-            packed = torch.cat((self.val_counts, self.val_coord.reshape(-1))).tolist()
-            counts = packed[:4]
-            val_coord = (packed[4:14], packed[14:24])
-            reforms = dict(zip(("SPLIT", "TRANSFER", "SWAP"), counts[1:]))
-            rate = sum(reforms.values()) / max(1, sum(counts))
-            print(f"val_reform_rate={rate:.2%} val_reforms={reforms}", flush=True)
-            for task, row in zip(("hold", "destroy"), val_coord, strict=True):
-                n = row[0]
-                rates = [round(x/n, 6) if n else None for x in row[1:]]
-                print(f"val_coord task={task} orders={n} fields={COORD_FIELDS} "
-                      f"zero_frac={rates[:4]} changed_frac={dict(zip(COORD_FIELDS[:3], rates[4:7]))} "
-                      f"raw_t4_pace_changed_frac={rates[8]} resolved_intent_speed_changed_frac={rates[7]}",
-                      flush=True)
-            return macro
+            scores, tasks = [], []
+            for entries, bid, _ in self.val:
+                roll = self.start(entries, val_bid=bid)[0]
+                scores.append(self.advance(roll, shared.campaign_tracker(roll), self.args.max_sec))
+                tasks.append(getattr(roll, "mission_destroy", roll.destroy))
+            return self._finish_val_metrics(torch.cat(scores), torch.cat(tasks))
         finally:
             self.val_counts = self.val_coord = None
 
@@ -645,10 +963,13 @@ def main(argv=None):
     opt = optimizer(rt.op, rt.tac, args)
     banks = deque(maxlen=args.buffer_banks)
 
-    def update(iteration):
+    def update(iteration, prefetched_bank=shared._UNSET):
         for param in rt.op.legacy_parameters():
             param.requires_grad_(iteration > args.freeze_legacy_iters)
-        bank = collect(rt, forks[(iteration-1) % len(forks)], iteration-1)
+        if prefetched_bank is shared._UNSET:
+            bank = collect(rt, forks[(iteration-1) % len(forks)], iteration-1)
+        else:
+            bank = prefetched_bank
         if bank is None:
             return 0
         banks.append(bank)
@@ -673,7 +994,10 @@ def main(argv=None):
             os.replace(tmp, final)
             os.replace(sidecar, Path(str(final)+".sha256"))
 
-    shared.train(rt, update, save)
+    shared.train(
+        rt, update, save,
+        joint_val_and_next=(lambda next_it: joint_validate_and_collect(rt, next_it, forks=forks)),
+    )
 
 
 if __name__ == "__main__":
