@@ -125,15 +125,49 @@ def inside(zone, p):
             and abs(f)+hf <= zone["depth"]/2 - WIRE_MARGIN)
 
 
+def _placed_meta(p):
+    a = math.radians(p.heading)
+    c, s = math.cos(a), math.sin(a)
+    ac, abs_s = abs(c), abs(s)
+    hx = (p.front * ac + p.depth * abs_s) * 0.5
+    hz = (p.front * abs_s + p.depth * ac) * 0.5
+    return (p, p.x, p.z, hx, hz, c, s, math.hypot(p.front, p.depth) * 0.5)
+
+
+def _separated_meta(p, pm, qm):
+    """Exact separating-axis test with fast bounding-circle and world-AABB prefilters."""
+    q, qx, qz, qhx, qhz, qc, qs, qr = qm
+    px, pz, phx, phz, pc, ps, pr = pm
+    gap = BOX_GAP_M + WIRE_MARGIN
+    dx = px - qx
+    dz = pz - qz
+    if abs(dx) >= phx + qhx + gap or abs(dz) >= phz + qhz + gap:
+        return True
+    rad = pr + qr + gap
+    if dx * dx + dz * dz >= rad * rad:
+        return True
+    # Project onto p's axes (dx, dz rotated by -p.heading).
+    p_rx = dx * pc - dz * ps
+    p_rz = dx * ps + dz * pc
+    q_to_p_c = abs(pc * qc + ps * qs)
+    q_to_p_s = abs(ps * qc - pc * qs)
+    qa = (q.front * q_to_p_c + q.depth * q_to_p_s) * 0.5
+    qb = (q.front * q_to_p_s + q.depth * q_to_p_c) * 0.5
+    if max(abs(p_rx) - p.front * 0.5 - qa, abs(p_rz) - p.depth * 0.5 - qb) >= gap:
+        return True
+    # Project onto q's axes.
+    q_rx = dx * qc - dz * qs
+    q_rz = dx * qs + dz * qc
+    pa = (p.front * q_to_p_c + p.depth * q_to_p_s) * 0.5
+    pb = (p.front * q_to_p_s + p.depth * q_to_p_c) * 0.5
+    return max(abs(q_rx) - pa - q.front * 0.5, abs(q_rz) - pb - q.depth * 0.5) >= gap
+
+
 def _separated(p, q):
     # A separating axis with >= gap is a lower bound on the Euclidean box gap.
-    for bearing in (p.heading, q.heading):
-        dx, dz = _rotate(p.x-q.x, p.z-q.z, -bearing)
-        a, b = _half(p, bearing)
-        c, d = _half(q, bearing)
-        if max(abs(dx)-a-c, abs(dz)-b-d) >= BOX_GAP_M + WIRE_MARGIN:
-            return True
-    return False
+    pm = _placed_meta(p)[1:]
+    qm = _placed_meta(q)
+    return _separated_meta(p, pm, qm)
 
 
 def _offsets(radius, step):
@@ -144,33 +178,77 @@ def _offsets(radius, step):
                 yield x*step, z*step
 
 
-def _candidate_offsets(batch, radius, zone, placed):
+def _candidate_offsets(batch, radius, zone, placed, placed_meta=None):
     """Prune impossible translations in vectorized rings. Keep the original search
     order and a full wire margin of slack for rounding. valid() is authoritative.
     """
     yield 0., 0.
     limit = math.ceil(radius/BOX_GAP_M)
+    zb = zone["b"]
+    zx, zz, zf2, zd2 = zone["x"], zone["z"], zone["front"] / 2, zone["depth"] / 2
+    za = math.radians(-zb)
+    zc, zs = math.cos(za), math.sin(za)
+    if placed_meta is None:
+        p_metas = [_placed_meta(q) for q in placed.values()]
+    else:
+        p_metas = list(placed_meta.values())
+    b_info = []
+    for p in batch:
+        hs, hf = _half(p, zb)
+        pa = math.radians(p.heading)
+        pc, ps = math.cos(pa), math.sin(pa)
+        ac, abs_s = abs(pc), abs(ps)
+        phx = (p.front * ac + p.depth * abs_s) * 0.5
+        phz = (p.front * abs_s + p.depth * ac) * 0.5
+        pr = math.hypot(p.front, p.depth) * 0.5
+        b_info.append((p, hs, hf, pc, ps, phx, phz, pr))
     for start in range(1, limit+1, 16):
-        rings = np.arange(start, min(start+16, limit+1))
+        ring_hi = min(start + 15, limit)
+        max_shift = ring_hi * BOX_GAP_M
+        rings = np.arange(start, ring_hi + 1)
         r = np.repeat(rings, 2*rings)
         j = np.arange(len(r)) - (r*(r-1)-start*(start-1)) - r
         dx = np.stack((r, -j, -r, j), axis=1).ravel()*BOX_GAP_M
         dz = np.stack((j, r, -j, -r), axis=1).ravel()*BOX_GAP_M
-        for p in batch:
-            s, f = _rotate(p.x+dx-zone["x"], p.z+dz-zone["z"], -zone["b"])
-            hs, hf = _half(p, zone["b"])
-            keep = (abs(s)+hs <= zone["front"]/2) & (abs(f)+hf <= zone["depth"]/2)
+        for p, hs, hf, pc, ps, phx, phz, pr in b_info:
+            rel_x = p.x + dx - zx
+            rel_z = p.z + dz - zz
+            s = rel_x * zc + rel_z * zs
+            f = rel_z * zc - rel_x * zs
+            keep = (np.abs(s) + hs <= zf2) & (np.abs(f) + hf <= zd2)
             dx, dz = dx[keep], dz[keep]
-            for q in placed.values():
+            if not dx.size:
+                break
+            pf2, pd2 = p.front * 0.5, p.depth * 0.5
+            for q, qx, qz, qhx, qhz, qc, qs, qr in p_metas:
+                # Skip placed units whose world AABB cannot touch any shift in this ring chunk.
+                if (abs(p.x - qx) > max_shift + phx + qhx + BOX_GAP_M
+                        or abs(p.z - qz) > max_shift + phz + qhz + BOX_GAP_M):
+                    continue
+                rx = p.x + dx - qx
+                rz = p.z + dz - qz
+                # Fast world-AABB and bounding-circle prefilters matching _separated_meta.
+                rad = pr + qr + BOX_GAP_M
+                clear = ((np.abs(rx) >= phx + qhx + BOX_GAP_M)
+                         | (np.abs(rz) >= phz + qhz + BOX_GAP_M)
+                         | (rx * rx + rz * rz >= rad * rad))
+                if clear.all():
+                    continue
+                q_to_p_c = abs(pc * qc + ps * qs)
+                q_to_p_s = abs(ps * qc - pc * qs)
+                qa = (q.front * q_to_p_c + q.depth * q_to_p_s) * 0.5
+                qb = (q.front * q_to_p_s + q.depth * q_to_p_c) * 0.5
+                pa = (p.front * q_to_p_c + p.depth * q_to_p_s) * 0.5
+                pb = (p.front * q_to_p_s + p.depth * q_to_p_c) * 0.5
+                p_rx = rx * pc - rz * ps
+                p_rz = rx * ps + rz * pc
+                clear |= (np.abs(p_rx) >= pf2 + qa + BOX_GAP_M) | (np.abs(p_rz) >= pd2 + qb + BOX_GAP_M)
+                q_rx = rx * qc - rz * qs
+                q_rz = rx * qs + rz * qc
+                clear |= (np.abs(q_rx) >= pa + q.front * 0.5 + BOX_GAP_M) | (np.abs(q_rz) >= pb + q.depth * 0.5 + BOX_GAP_M)
+                dx, dz = dx[clear], dz[clear]
                 if not dx.size:
                     break
-                clear = np.zeros(dx.size, dtype=bool)
-                for angle in (p.heading, q.heading):
-                    x, z = _rotate(p.x+dx-q.x, p.z+dz-q.z, -angle)
-                    a, b = _half(p, angle)
-                    c, d = _half(q, angle)
-                    clear |= (abs(x) >= a+c+BOX_GAP_M) | (abs(z) >= b+d+BOX_GAP_M)
-                dx, dz = dx[clear], dz[clear]
             if not dx.size:
                 break
         yield from zip(dx.tolist(), dz.tolist())
@@ -228,7 +306,8 @@ def _los_map_id(grid, x0, z0, step):
 
 
 @torch.no_grad()
-def realize_plan(plan: ParametricPlan, units, zone, nav: NavMap | None = None, *, params=None) -> Deployment:
+def realize_plan(plan: ParametricPlan, units, zone, nav: NavMap | None = None, *, params=None,
+                 strict_groups: bool = False) -> Deployment:
     """Own roster only. Reject infeasible plans atomically instead of dropping or duplicating units."""
     params = params or load()
     nav = nav if nav is not None else NavMap(map_half=params.map_half)
@@ -248,6 +327,8 @@ def realize_plan(plan: ParametricPlan, units, zone, nav: NavMap | None = None, *
     reserved = {g.gid for g in specs}
     if len(reserved) != len(specs) or any(not 0 <= gid < limit for gid in reserved):
         raise ValueError("Duplicate or out-of-range group ID")
+    if any(g.sync_to == g.gid for g in specs):
+        raise ValueError("Group cannot synchronize with itself")
     if any(g.sync_to != -1 and g.sync_to not in reserved for g in specs):
         raise ValueError("Unknown synchronization group")
     free = iter(sorted(set(range(limit)) - reserved))
@@ -261,6 +342,8 @@ def realize_plan(plan: ParametricPlan, units, zone, nav: NavMap | None = None, *
         members = spec.members or tuple(u.uid for u in roster if u.role == spec.role_filter)
         if not members:
             raise ValueError("Empty deployment group")
+        if strict_groups and len(members) > capacity:
+            raise ValueError(f"Group {spec.gid} exceeds max_group capacity {capacity}")
         for start in range(0, len(members), capacity):
             gid = spec.gid if start == 0 else next(free, None)
             if gid is None:
@@ -282,22 +365,45 @@ def realize_plan(plan: ParametricPlan, units, zone, nav: NavMap | None = None, *
     shapes = [Placement(u.uid, -1, 0., 0., 0., float(st.u["width"][0, i]),
                         float(front[0, i]), float(depth[0, i]), int(st.u["men0"][0, i]))
               for i, u in enumerate(roster)]
+    shape_by_uid = {p.uid: p for p in shapes}
     placed = {}
+    placed_meta = {}
 
     def valid(p):
-        return (inside(zone, p) and all(_separated(p, q) for q in placed.values() if q.uid != p.uid)
-                and not nav.formation_blocked(p.x, p.z, p.heading, p.front, p.depth))
+        if not inside(zone, p):
+            return False
+        pm = _placed_meta(p)[1:]
+        for uid, qm in placed_meta.items():
+            if uid != p.uid and not _separated_meta(p, pm, qm):
+                return False
+        return not nav.formation_blocked(p.x, p.z, p.heading, p.front, p.depth)
 
     def try_place(batch, radius):
-        for dx, dz in _candidate_offsets(batch, radius, zone, placed):
+        for dx, dz in _candidate_offsets(batch, radius, zone, placed, placed_meta):
             moved = [_wire_position(p, dx, dz) for p in batch]
             if all(map(valid, moved)):
-                placed.update((p.uid, p) for p in moved)
+                for p in moved:
+                    placed[p.uid] = p
+                    placed_meta[p.uid] = _placed_meta(p)
                 return True
         return False
 
-    for spec in normalized:
-        team = [p for p in shapes if p.uid in assigned[spec.gid].members]
+    # Pack largest groups first only when strict_groups=True (v6) to keep legacy v3/v5 bit-exact.
+    # Always lay out members in spec.members order (never UID-sorted IntentState.members).
+    if strict_groups:
+        pack_order = sorted(
+            normalized,
+            key=lambda spec: (-sum(shape_by_uid[uid].front * shape_by_uid[uid].depth
+                                   for uid in spec.members), spec.gid),
+        )
+    else:
+        pack_order = normalized
+    for spec in pack_order:
+        if strict_groups:
+            team = [shape_by_uid[uid] for uid in spec.members]
+        else:
+            members = assigned[spec.gid].members
+            team = [p for p in shapes if p.uid in members]
         layout = list(_layout(spec, team, zone))
         # Translate the intact formation first. If it cannot fit, use individual offsets.
         if len(layout) > 1 and try_place(layout, max(spec.width, spec.depth)):
@@ -321,17 +427,20 @@ def realize_plan(plan: ParametricPlan, units, zone, nav: NavMap | None = None, *
             # Recheck the whole formation after each move so a repair cannot mask another gun.
             for i in sorted(pending):
                 p = placed[roster[i].uid]
+                pm_old = placed_meta[p.uid]
                 for dx, dz in _offsets(2*max(p.front, p.depth), BOX_GAP_M):
                     q = _wire_position(p, dx, dz)
                     if not valid(q):
                         continue
                     placed[p.uid] = q
+                    placed_meta[p.uid] = _placed_meta(q)
                     remaining = blocked()
                     if i not in remaining and remaining < pending:
                         pending = remaining
                         repaired.append(p.uid)
                         break
                     placed[p.uid] = p
+                    placed_meta[p.uid] = pm_old
                 else:
                     continue
                 break

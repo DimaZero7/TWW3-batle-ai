@@ -179,6 +179,7 @@ def _build_batch_spec_from_entries(
     rng: random.Random,
     bid_base: int = 810_000,
     deterministic: bool = False,
+    per_side: int = 20,
 ) -> Dict[str, Any]:
     """Build a batch spec from `entries`, supporting both single-map and mixed-map batches."""
     import zlib
@@ -207,7 +208,7 @@ def _build_batch_spec_from_entries(
         else:
             en_l.append(str(ent.get("enemy_script") or rng.choice(opps)))
             bids.append(bid_base + i * 3)
-    st = scenario.build(armies, P, device=device, per_side=20)
+    st = scenario.build(armies, P, device=device, per_side=int(per_side))
     B = int(st.B)
     from sim import state as _SS
     st.u[_SS.BATTLE_ID] = torch.tensor(bids, dtype=torch.int64, device=device)[:, None].expand(B, st.N).clone()

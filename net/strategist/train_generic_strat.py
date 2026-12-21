@@ -85,6 +85,7 @@ def parser():
                    help="Stop after N consecutive validation drops from iteration 0 (0 disables)")
     p.add_argument("--val-drop-margin", type=float, default=.1)
     p.add_argument("--init-strat-ckpt", type=Path, default=None)
+    p.add_argument("--arch", choices=("v6", "v3"), default="v6")
     return p
 
 
@@ -353,8 +354,16 @@ class Runtime:
         self.flank_counts = [0, 0, 0]
 
     def _batch_spec(self, entries, val_bid=None):
+        per_side = max(
+            20,
+            max(
+                max(len(s.get("units", ())) for s in entry["army"]["sides"].values())
+                for entry in entries
+            ),
+        )
         spec = v2.TV4_TR._build_batch_spec_from_entries(
-            entries, self.P, self.args.device, rng=self.rng, bid_base=self.bid if val_bid is None else val_bid)
+            entries, self.P, self.args.device, rng=self.rng,
+            bid_base=self.bid if val_bid is None else val_bid, per_side=per_side)
         if val_bid is not None:
             return spec
         self.bid += 3*len(entries)
@@ -382,40 +391,67 @@ class Runtime:
             rows.append(GN.observation(own, enemy, zone, nav, ctx))
             scenes.append((own, zone, nav, self.P))
         inputs = GN.batch_inputs(rows, args.device)
-        # Always run strategist deployment head in FP32 for batch-size determinism and WH3 parity.
-        logits, means = (t.float().cpu() for t in self.strat(*inputs))
-        plans, modes, samples, indices, slots = [], [], [], [], []
-        distinct, rejected, fallback = [], 0, 0
-        for i, scene in enumerate(scenes):
-            info = GN.roster_info(scene[0], self.P)
-            greedy, best = GN.realize_modes(logits[i], means[i], *scene, info=info)
-            fallback += int(best < 0)
-            seen = set()
-            for j in range(k):
-                if not j and (best >= 0 or k == 1):
-                    plan, mode = greedy, best
-                    sample = GN.draw_plan(means[i, max(best, 0)], info, scene[1])[1]
-                else:
-                    for _ in range(20):
-                        mode = int(torch.distributions.Categorical(logits=logits[i]).sample())
-                        proposal, sample = GN.draw_plan(means[i, mode], info, scene[1], sample=True)
-                        try:
-                            plan = GN.realize_plan(proposal, *scene[:3], params=self.P)
-                        except ValueError:
-                            rejected += 1
-                            continue
-                        if (plan.places, plan.groups) not in seen:
-                            break
+        if getattr(self.strat, "arch_version", "v3") == "v6":
+            # Always run strategist deployment head in FP32 for batch-size determinism and WH3 parity.
+            fp32_inputs = tuple(t.float() if t.is_floating_point() else t for t in inputs)
+            out = self.strat.plan_batch(fp32_inputs, scenes, k=k)
+            plans = out["plans"]
+            modes = out["modes"]
+            samples = out["traces"]
+            indices = out["parent_ids"]
+            slots = out["slots"]
+            distinct = out["distinct"]
+            rejected = out["rejected"]
+            fallback = out["fallback"]
+            group_counts = out["group_counts"]
+        else:
+            # Always run strategist deployment head in FP32 for batch-size determinism and WH3 parity.
+            logits, means = (t.float().cpu() for t in self.strat(*inputs))
+            plans, modes, samples, indices, slots = [], [], [], [], []
+            distinct, group_counts, rejected, fallback = [], [], 0, 0
+            for i, scene in enumerate(scenes):
+                info = GN.roster_info(scene[0], self.P)
+                greedy, best = GN.realize_modes(logits[i], means[i], *scene, info=info)
+                fallback += int(best < 0)
+                seen = set()
+                row_groups = []
+                for j in range(k):
+                    if not j and (best >= 0 or k == 1):
+                        plan, mode = greedy, best
+                        sample = GN.draw_plan(means[i, max(best, 0)], info, scene[1])[1]
                     else:
-                        # Keep a rectangular simulator batch, drop this parent from policy updates.
-                        plan, mode = greedy, -1
-                seen.add((plan.places, plan.groups))
-                plans.append(plan)
-                slots.append({u.uid: u.uid for u in scene[0]})
-                modes.append(mode)
-                samples.append(sample)
-                indices.append(i)
-            distinct.append(min(modes[-k:]) >= 0 and len(seen) == k)
+                        for _ in range(20):
+                            mode = int(torch.distributions.Categorical(logits=logits[i]).sample())
+                            proposal, sample = GN.draw_plan(means[i, mode], info, scene[1], sample=True)
+                            try:
+                                plan = GN.realize_plan(proposal, *scene[:3], params=self.P)
+                            except ValueError:
+                                rejected += 1
+                                continue
+                            if (plan.places, plan.groups) not in seen:
+                                break
+                        else:
+                            # Keep a rectangular simulator batch, drop this parent from policy updates.
+                            plan, mode = greedy, -1
+                    seen.add((plan.places, plan.groups))
+                    plans.append(plan)
+                    slots.append({u.uid: u.uid for u in scene[0]})
+                    modes.append(mode)
+                    samples.append(sample)
+                    indices.append(i)
+                    row_groups.append(len(plan.groups))
+                distinct.append(min(modes[-k:]) >= 0 and len(seen) == k)
+                group_counts.append(row_groups)
+        all_g = [g for row in group_counts for g in row]
+        if all_g:
+            g_mean = sum(all_g) / len(all_g)
+            g_min = min(all_g)
+            g_max = max(all_g)
+            g_div = sum(len(set(row)) > 1 for row in group_counts) / len(group_counts)
+            self.last_group_stats = dict(groups_mean=g_mean, groups_min=g_min, groups_max=g_max,
+                                         group_diversity=g_div)
+            print(f"groups_mean={g_mean:.2f} groups_min={g_min} groups_max={g_max} "
+                  f"group_diversity={g_div:.3f}", flush=True)
         if rejected or fallback:
             print(f"infeasible_proposals={rejected} fallback_layouts={fallback}", flush=True)
         if k > 1:
@@ -644,13 +680,20 @@ def replay_strat_banks(rt, opt, anchor, banks):
     against iteration start and optional soft KL anchor to frozen iter-0 policy."""
     args = rt.args
     anchor_kl_coef = float(getattr(args, "anchor_kl_coef", 0.0))
-    # Keep GenericStrategistNet and anchor in FP32 to match Runtime.start() (Op/Tac still use bf16_nets).
+
+    def _eval(model, bank):
+        return model.evaluate_traces(bank["inputs"], bank["parent"], bank["modes"], bank["samples"])
+
+    # Keep GenericStrategistNet/V6 and anchor in FP32 to match Runtime.start() (Op/Tac still use bf16_nets).
     with torch.no_grad():
         for i in reversed(range(len(banks))):
             bank = banks[i]
-            bank["start"] = rt.strat(*bank["inputs"])
+            if bool((bank["modes"] < 0).any()):
+                del banks[i]
+                continue
+            bank["start"] = _eval(rt.strat, bank)
             if "ref" not in bank:
-                bank["ref"] = anchor(*bank["inputs"]) if anchor is not None else None
+                bank["ref"] = _eval(anchor, bank) if anchor is not None else None
             if "collect_behavior" not in bank:
                 bank["collect_behavior"] = bank["start"]
                 bank["lp0"], _ = GN.action_stats(
@@ -671,7 +714,7 @@ def replay_strat_banks(rt, opt, anchor, banks):
     def objective():
         losses, aux_list, kls = [], [], []
         for bank in banks:
-            cur = rt.strat(*bank["inputs"])
+            cur = _eval(rt.strat, bank)
             lp, kl_step = GN.action_stats(cur, bank["start"], bank["parent"], bank["modes"], bank["samples"])
             losses.append(preference((lp - bank["lp0"]).view_as(bank["u"]), bank["u"], bank["destroy"]))
             if bank["ref"] is not None and anchor_kl_coef > 0.:
@@ -688,8 +731,12 @@ def replay_strat_banks(rt, opt, anchor, banks):
 def main(argv=None):
     args = parser().parse_args(argv)
     rt = Runtime(args)
-    rt.strat = (GN.load_generic_strategist(args.init_strat_ckpt, args.device).train()
-                if args.init_strat_ckpt else GN.GenericStrategistNet().to(args.device))
+    if args.init_strat_ckpt:
+        rt.strat = GN.load_generic_strategist(args.init_strat_ckpt, args.device).train()
+    elif args.arch == "v6":
+        rt.strat = GN.GenericStrategistNetV6().to(args.device)
+    else:
+        rt.strat = GN.GenericStrategistNet().to(args.device)
     opt = torch.optim.AdamW(rt.strat.parameters(), lr=args.lr)
 
     anchor = copy.deepcopy(rt.strat).eval().requires_grad_(False) if args.init_strat_ckpt else None

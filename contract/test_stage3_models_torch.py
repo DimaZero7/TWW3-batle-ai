@@ -1769,3 +1769,450 @@ def test_stage3_sim_and_bridge_t0_first_b_and_attacker_escalation(attacker):
     doc_late["attacker"] = attacker
     late_chain.decide(doc_late)
     assert late_chain.op_step_idx == 1 and late_chain.next_op == 15.0
+
+
+def _make_v6_roster(n_own: int, zone: dict) -> list[DeployUnit]:
+    """Build a varied observable roster of size n_own inside zone."""
+    keys = (
+        parity.EMP[0],                 # lord: wh_main_emp_cha_general_0
+        parity.EMP[1],                 # melee anti: wh_main_emp_inf_spearmen_0
+        parity.EMP[2],                 # melee line: wh_dlc04_emp_inf_flagellants_0
+        "wh_main_emp_inf_crossbowmen", # arching shooter
+        parity.EMP[3],                 # direct shooter: wh3_dlc25_emp_inf_nuln_ironsides
+        parity.EMP[4],                 # fast cavalry: wh_main_emp_cav_demigryph_knights_0
+    )
+    out = []
+    cols = max(1, min(10, int(np.ceil(np.sqrt(n_own * 2.0)))))
+    rows = max(1, int(np.ceil(n_own / cols)))
+    a = np.radians(float(zone["b"]))
+    ca, sa = float(np.cos(a)), float(np.sin(a))
+    for i in range(n_own):
+        key = keys[0] if i == 0 else keys[1 + (i % (len(keys) - 1))]
+        r, c = divmod(i, cols)
+        u = 0.1 + 0.8 * ((c + 0.5) / cols)
+        v = 0.2 + 0.6 * ((r + 0.5) / rows)
+        lat = (u - 0.5) * float(zone["front"])
+        fwd = (v - 0.5) * float(zone["depth"])
+        x = float(zone["x"]) + lat * ca + fwd * sa
+        z = float(zone["z"]) - lat * sa + fwd * ca
+        out.append(DeployUnit(i, key, (x, z), 24.0))
+    return out
+
+
+def test_v6_max_groups_and_masks():
+    expected = {1: 1, 2: 1, 4: 2, 12: 6, 20: 10, 40: 20, 80: 40}
+    for n, want in expected.items():
+        got = GN.max_groups_for(n)
+        assert got == want, f"n={n}: expected {want}, got {got}"
+        assert got * 10 >= n
+        assert 1 <= got <= min(40, n)
+    assert GN.max_groups_for(0) == 0
+
+    model = GN.GenericStrategistNetV6().eval()
+    nav = NavMap(map_half=512.0)
+    zone = dict(x=0., z=-320., b=0., front=960., depth=360.)
+    for n in (1, 2, 12, 20, 40, 80):
+        own = _make_v6_roster(n, zone)
+        inputs = GN.batch_inputs([GN.observation(own, [], zone, nav, GN.mission("destroy", 1, nav))], "cpu")
+        with torch.no_grad():
+            dec = model(*inputs, greedy=True)
+        assert dec["forced"][0, 0].item() is True
+        assert int(dec["assign"][0, 0].item()) == 0
+        g_act = int(dec["active"][0].sum().item())
+        assert 1 <= g_act <= GN.max_groups_for(n)
+        # Check group size cap <= 10 and no self-links.
+        counts = torch.bincount(dec["assign"][0, :n], minlength=g_act)
+        assert int(counts.max().item()) <= 10
+        assert (dec["links"][0, :, 0]).all()
+        for g in range(g_act):
+            assert dec["links"][0, g, g + 1].item() is False
+
+    # Verify NEW is strictly forbidden when g_cur == max_groups (can_new == False).
+    own_12 = _make_v6_roster(12, zone)
+    inputs_12 = GN.batch_inputs([GN.observation(own_12, [], zone, nav, GN.mission("destroy", 1, nav))], "cpu")
+    with torch.no_grad():
+        with torch.random.fork_rng(devices=[]):
+            # Force new_group_head bias huge so it opens groups until hard max_groups=6.
+            model.new_group_head[-1].bias.fill_(100.0)
+            dec_12 = model(*inputs_12, greedy=True)
+            model.new_group_head[-1].bias.zero_()
+    assert int(dec_12["active"][0].sum().item()) == GN.max_groups_for(12)
+    assert not bool(dec_12["can_new"][0, -1].item())
+
+
+def test_v6_canonical_permutation_zero_enemy_and_flip_sides():
+    from net.strategist.features import canonical_roster_order
+
+    model = GN.GenericStrategistNetV6().eval()
+    nav = NavMap(map_half=512.0)
+    zone = dict(x=0., z=-220., b=0., front=540., depth=216.)
+    own = _make_v6_roster(12, zone)
+    # Canonical order invariant to arbitrary roster permutation.
+    canon_a = canonical_roster_order(own, zone, parity.P)
+    canon_b = canonical_roster_order(list(reversed(own)), zone, parity.P)
+    assert [u.uid for u in canon_a] == [u.uid for u in canon_b]
+
+    # flip_sides: rotate zone & unit positions by 180 deg around origin -> identical canonical order.
+    zone_flip = dict(x=-zone["x"], z=-zone["z"], b=zone["b"] + 180.0, front=zone["front"], depth=zone["depth"])
+    own_flip = [DeployUnit(u.uid, u.key, (-u.start[0], -u.start[1]), u.width) for u in own]
+    canon_flip = canonical_roster_order(own_flip, zone_flip, parity.P)
+    assert [u.uid for u in canon_flip] == [u.uid for u in canon_a]
+
+    # Astra P0.1 counterexample 1: front=400, x=0.18, b=0° vs 180°.
+    z1 = dict(x=0., z=0., b=0., front=400., depth=200.)
+    z1_flip = dict(x=0., z=0., b=180., front=400., depth=200.)
+    o1 = [DeployUnit(0, parity.EMP[1], (0.18, 0.), 24.), DeployUnit(1, parity.EMP[1], (0.20, 0.), 24.)]
+    o1_flip = [DeployUnit(0, parity.EMP[1], (-0.18, 0.), 24.), DeployUnit(1, parity.EMP[1], (-0.20, 0.), 24.)]
+    obs1 = GN.observation(o1, [], z1, nav, GN.mission("destroy", 1, nav))
+    obs1_f = GN.observation(o1_flip, [], z1_flip, nav, GN.mission("destroy", 1, nav))
+    c1 = [u.uid for u in canonical_roster_order(o1, z1, parity.P)]
+    c1_f = [u.uid for u in canonical_roster_order(o1_flip, z1_flip, parity.P)]
+    e1 = [o1[i].uid for i in GN.canonical_own_order_from_obs(obs1[0], obs1[1], obs1[3], obs1[4])[0][0].tolist()]
+    e1_f = [o1_flip[i].uid for i in GN.canonical_own_order_from_obs(obs1_f[0], obs1_f[1], obs1_f[3], obs1_f[4])[0][0].tolist()]
+    assert c1 == c1_f == e1 == e1_f
+
+    # Astra P0.1 counterexample 2: rotated zone b=30°, FP32 grid inversion near round4 boundary.
+    z2 = dict(x=0., z=-220., b=30., front=416., depth=216.)
+    z2_flip = dict(x=0., z=220., b=210., front=416., depth=216.)
+    o2 = [DeployUnit(0, parity.EMP[1], (-149.9, -163.1), 24.), DeployUnit(1, parity.EMP[1], (-134.2, -135.9), 24.)]
+    o2_flip = [DeployUnit(0, parity.EMP[1], (149.9, 163.1), 24.), DeployUnit(1, parity.EMP[1], (134.2, 135.9), 24.)]
+    obs2 = GN.observation(o2, [], z2, nav, GN.mission("destroy", 1, nav))
+    obs2_f = GN.observation(o2_flip, [], z2_flip, nav, GN.mission("destroy", 1, nav))
+    c2 = [u.uid for u in canonical_roster_order(o2, z2, parity.P)]
+    c2_f = [u.uid for u in canonical_roster_order(o2_flip, z2_flip, parity.P)]
+    e2 = [o2[i].uid for i in GN.canonical_own_order_from_obs(obs2[0], obs2[1], obs2[3], obs2[4])[0][0].tolist()]
+    e2_f = [o2_flip[i].uid for i in GN.canonical_own_order_from_obs(obs2_f[0], obs2_f[1], obs2_f[3], obs2_f[4])[0][0].tolist()]
+    assert c2 == c2_f == e2 == e2_f
+
+    # Astra Round-2 P1 counterexample: non-axial flip_sides b=30° vs 210° with FP64 zone_uv + explicit own_order.
+    from net.strategist.features import zone_uv
+    z3 = dict(x=0., z=-220., b=30., front=416., depth=216.)
+    z3_flip = dict(x=0., z=220., b=210., front=416., depth=216.)
+    o3 = [DeployUnit(0, parity.EMP[1], (-165.3, -147.3), 24.), DeployUnit(1, parity.EMP[1], (-149.6, -120.1), 24.)]
+    o3_flip = [DeployUnit(0, parity.EMP[1], (165.3, 147.3), 24.), DeployUnit(1, parity.EMP[1], (149.6, 120.1), 24.)]
+    for u, uf in zip(o3, o3_flip):
+        assert zone_uv(*u.start, z3) == zone_uv(*uf.start, z3_flip)
+    c3 = [u.uid for u in canonical_roster_order(o3, z3, parity.P)]
+    c3_f = [u.uid for u in canonical_roster_order(o3_flip, z3_flip, parity.P)]
+    assert c3 == c3_f
+    inp3 = GN.batch_inputs([GN.observation(o3, [], z3, nav, GN.mission("destroy", 1, nav))], "cpu")
+    inp3_f = GN.batch_inputs([GN.observation(o3_flip, [], z3_flip, nav, GN.mission("destroy", 1, nav))], "cpu")
+    ord3 = torch.tensor([[o3.index(u) for u in canonical_roster_order(o3, z3, parity.P)]], dtype=torch.long)
+    ord3_f = torch.tensor([[o3_flip.index(u) for u in canonical_roster_order(o3_flip, z3_flip, parity.P)]], dtype=torch.long)
+    with torch.no_grad():
+        enc3 = model.encode(*inp3, own_order=ord3)
+        enc3_f = model.encode(*inp3_f, own_order=ord3_f)
+    assert [o3[i].uid for i in enc3["own_src_idx"][0].tolist()] == [o3_flip[i].uid for i in enc3_f["own_src_idx"][0].tolist()] == c3
+
+    # Verify encoder recovers exact same canonical order as canonical_roster_order under flip_sides.
+    inp_a = GN.batch_inputs([GN.observation(own, [], zone, nav, GN.mission("destroy", 1, nav))], "cpu")
+    inp_f = GN.batch_inputs([GN.observation(own_flip, [], zone_flip, nav, GN.mission("destroy", 1, nav))], "cpu")
+    with torch.no_grad():
+        enc_a = model.encode(*inp_a)
+        enc_f = model.encode(*inp_f)
+    uids_enc_a = [own[i].uid for i in enc_a["own_src_idx"][0].tolist()]
+    uids_enc_f = [own_flip[i].uid for i in enc_f["own_src_idx"][0].tolist()]
+    assert uids_enc_a == [u.uid for u in canon_a]
+    assert uids_enc_f == [u.uid for u in canon_a]
+
+    # N_en == 0 produces finite output with zero NaNs.
+    with torch.no_grad():
+        dec_zero = model(*inp_a, greedy=True)
+    for k in ("mode_logits", "geom", "effect", "pace", "sync"):
+        assert torch.isfinite(dec_zero[k]).all(), f"Non-finite {k} with N_en=0"
+
+    # Bitwise permutation invariance across padded unit tensor (with NaNs in padding).
+    units, mine, enemy, grid, meta = GN.batch_inputs(
+        [GN.observation(own, [DeployUnit(99, parity.SKV[1], (0., 0.))], zone, nav, GN.mission("destroy", 1, nav))],
+        "cpu",
+    )
+    units_pad = torch.cat((units, torch.full((1, 3, 79), float("nan"))), dim=1)
+    mine_pad = torch.nn.functional.pad(mine, (0, 3))
+    enemy_pad = torch.nn.functional.pad(enemy, (0, 3))
+    with torch.no_grad():
+        out_ref = model(units_pad, mine_pad, enemy_pad, grid, meta, greedy=True)
+        perm = torch.randperm(units_pad.shape[1])
+        out_perm = model(units_pad[:, perm], mine_pad[:, perm], enemy_pad[:, perm], grid, meta, greedy=True)
+    assert torch.equal(out_ref["mode_logits"], out_perm["mode_logits"])
+    assert torch.equal(out_ref["assign"], out_perm["assign"])
+    assert torch.equal(out_ref["geom"], out_perm["geom"])
+    assert torch.equal(out_ref["effect"], out_perm["effect"])
+    assert torch.equal(out_ref["pace"], out_perm["pace"])
+    assert torch.equal(out_ref["sync"], out_perm["sync"])
+
+
+def test_v6_collect_replay_parity_mixed_batch_and_grads():
+    model = GN.GenericStrategistNetV6()
+    nav = NavMap(map_half=960.0)
+    zone = dict(x=0., z=-320., b=0., front=1400., depth=420.)
+
+    # Real end-to-end plan_batch(k=6) parity with mixed (U_b, G_b) and real sampling.
+    sizes = (4, 12, 20)
+    rows, scenes = [], []
+    for n_own in sizes:
+        own = _make_v6_roster(n_own, zone)
+        obs = GN.observation(own, [DeployUnit(999, parity.SKV[1], (0., 0.))], zone, nav, GN.mission("destroy", 1, nav))
+        rows.append(obs)
+        scenes.append((own, zone, nav, parity.P))
+
+    inputs = GN.batch_inputs(rows, "cpu")
+    # Encourage diverse group counts across sampled k=6 branches.
+    with torch.no_grad():
+        model.new_group_head[-1].bias.zero_()
+    out = model.plan_batch(inputs, scenes, k=6)
+    valid_idx = [i for i, m in enumerate(out["modes"]) if m >= 0]
+    assert len(valid_idx) >= 12
+    parent = torch.tensor([out["parent_ids"][i] for i in valid_idx], dtype=torch.long)
+    modes = torch.tensor([out["modes"][i] for i in valid_idx], dtype=torch.long)
+    stacked = GN.stack_traces([out["traces"][i] for i in valid_idx], "cpu")
+    collect_lps = torch.tensor([out["collect_lps"][i] for i in valid_idx], dtype=torch.float32)
+
+    cur_eval = model.evaluate_traces(inputs, parent, modes, stacked)
+    ref_eval = {k: v.detach() for k, v in cur_eval.items()}
+    lp_replay, kl = GN.action_stats(cur_eval, ref_eval, modes, stacked)
+    torch.testing.assert_close(lp_replay, collect_lps, atol=1e-4, rtol=1e-4)
+    torch.testing.assert_close(kl, torch.zeros_like(kl), atol=1e-6, rtol=0.)
+
+    # Gradients flow finitely and non-zero into z_new, k_assign, sync_to, geom.
+    loss = -lp_replay.mean()
+    loss.backward()
+    for name, p in (
+        ("new_group_head", model.new_group_head[-1].weight),
+        ("k_assign", model.k_assign.weight),
+        ("q_sync", model.q_sync.weight),
+        ("k_sync", model.k_sync.weight),
+        ("head_geom", model.head_geom.weight),
+    ):
+        assert p.grad is not None and torch.isfinite(p.grad).all() and p.grad.norm() > 0, f"Bad grad for {name}"
+
+    # P1.6: non-trivial UIDs [105, 119, 101] map to slot indices [0, 1, 2], NOT {uid: uid}.
+    nt_own = [
+        DeployUnit(105, parity.EMP[0], (-40., -220.), 16.),
+        DeployUnit(119, parity.EMP[1], (0., -220.), 24.),
+        DeployUnit(101, parity.EMP[3], (40., -220.), 24.),
+    ]
+    nt_zone = dict(x=0., z=-220., b=0., front=540., depth=216.)
+    nt_inp = GN.batch_inputs([GN.observation(nt_own, [], nt_zone, nav, GN.mission("destroy", 1, nav))], "cpu")
+    nt_out = model.eval().plan_batch(nt_inp, [(nt_own, nt_zone, nav, parity.P)], k=1)
+    assert nt_out["slots"][0] == {105: 0, 119: 1, 101: 2}
+
+
+def test_v6_review_fixes_realizer_stage2_and_teacher():
+    from net.strategist import warmstart_generic_strat as bc
+
+    nav = NavMap(map_half=512.0)
+    zone = dict(x=0., z=-220., b=0., front=540., depth=216.)
+
+    # P0.2: physical layout order follows spec.members, NOT UID-sorted IntentState.members.
+    u_a = DeployUnit(10, parity.EMP[1], (-20., -220.), 10.)
+    u_b = DeployUnit(20, parity.EMP[1], (20., -220.), 16.)
+    plan_1 = realizer.ParametricPlan((realizer.GroupSpec(0, (0.5, 0.5), 0., 40., 20., "CONTROL", (10, 20), normalized=True),))
+    dep_1 = realizer.realize_plan(plan_1, [u_a, u_b], zone, nav, params=parity.P, strict_groups=True)
+    # Swap UIDs so 10 <-> 20 while keeping identical physical spec order (first=10m, second=16m).
+    u_a2 = DeployUnit(99, parity.EMP[1], (-20., -220.), 10.)
+    u_b2 = DeployUnit(5, parity.EMP[1], (20., -220.), 16.)
+    plan_2 = realizer.ParametricPlan((realizer.GroupSpec(0, (0.5, 0.5), 0., 40., 20., "CONTROL", (99, 5), normalized=True),))
+    dep_2 = realizer.realize_plan(plan_2, [u_a2, u_b2], zone, nav, params=parity.P, strict_groups=True)
+    p1 = {p.uid: (p.x, p.z, p.heading, p.width) for p in dep_1.places}
+    p2 = {p.uid: (p.x, p.z, p.heading, p.width) for p in dep_2.places}
+    assert p1[10] == p2[99] and p1[20] == p2[5]
+
+    # P1.1: Astra bounding-circle counterexample in _candidate_offsets.
+    small_zone = dict(x=1.75, z=1.75, b=0., front=5.7, depth=5.7)
+    q = realizer.Placement(0, 0, 0., 0., 2.8125, 2., 2., 2., 1)
+    p = realizer.Placement(1, 0, 1.5, 1.5, 2.8125, 2., 2., 2., 1)
+    cand = realizer._wire_position(p, 2., 2.)
+    assert realizer.inside(small_zone, cand)
+    assert realizer._separated(cand, q)
+    offsets = list(realizer._candidate_offsets([p], 4., small_zone, {0: q}))
+    assert (2.0, 2.0) in offsets
+
+    # P1.2: Stage 2 direct z_mode_d conditioning changes outputs on 1-unit groups.
+    model = GN.GenericStrategistNetV6().eval()
+    own_1 = [DeployUnit(0, parity.EMP[0], (0., -220.), 16.)]
+    inp_att = GN.batch_inputs([GN.observation(own_1, [], zone, nav, GN.mission("destroy", 1, nav))], "cpu")
+    inp_def = GN.batch_inputs([GN.observation(own_1, [], zone, nav, GN.mission("hold", 2, nav))], "cpu")
+    with torch.no_grad():
+        enc_att = model.encode(*inp_att)
+        enc_def = model.encode(*inp_def)
+        assign_1 = torch.zeros((1, 1), dtype=torch.long)
+        act_1 = torch.ones((1, 1), dtype=torch.bool)
+        d_m0 = model._run_decoder(enc_att, torch.tensor([0]), teacher_assign=assign_1, teacher_active=act_1)
+        d_m1 = model._run_decoder(enc_att, torch.tensor([1]), teacher_assign=assign_1, teacher_active=act_1)
+        d_def = model._run_decoder(enc_def, torch.tensor([0]), teacher_assign=assign_1, teacher_active=act_1)
+    for k in ("geom", "effect", "pace"):
+        assert not torch.allclose(d_m0[k], d_m1[k]), f"Stage 2 {k} ignored mode on 1-unit group"
+        assert not torch.allclose(d_m0[k], d_def[k]), f"Stage 2 {k} ignored attacker/defender on 1-unit group"
+
+    # P1.3: Astra's 3 attacker compositions have PRESSURE combat group and pure shooters.
+    compositions = [
+        [parity.EMP[0], parity.EMP[1], parity.EMP[1], parity.EMP[1], parity.EMP[3]],
+        [parity.EMP[0], parity.EMP[1], parity.EMP[3], parity.EMP[3], parity.EMP[3]],
+        [parity.EMP[0], parity.EMP[1], parity.EMP[4], parity.EMP[3], "wh_main_emp_inf_crossbowmen"],
+    ]
+    shooter_keys = {parity.EMP[3], "wh_main_emp_inf_crossbowmen"}
+    for keys in compositions:
+        own_c = [DeployUnit(i, k, (-60. + i * 30., -220.), 24.) for i, k in enumerate(keys)]
+        scene_c = (own_c, [DeployUnit(99, parity.SKV[1], (0., 0.))], zone, nav, GN.mission("destroy", 1, nav))
+        _mode_c, tr_c = bc.teacher_v6(scene_c, parity.P)
+        g_effects = [GN.EFFECTS[int(e)] for e in tr_c["effect"].tolist()]
+        assert "PRESSURE" in g_effects, f"Missing PRESSURE combat group for {keys}: {g_effects}"
+        # Every shooter group must remain pure (no melee/lord/cav mixed in).
+        g_members: dict[int, list[str]] = {}
+        for t_idx in range(len(own_c)):
+            src = int(tr_c["order"][t_idx].item())
+            gid = int(tr_c["assign"][t_idx].item())
+            g_members.setdefault(gid, []).append(own_c[src].key)
+        for gid, m_keys in g_members.items():
+            if any(k in shooter_keys for k in m_keys):
+                assert all(k in shooter_keys for k in m_keys), f"Shooters mixed with non-shooters: {m_keys}"
+
+
+def test_v6_save_load_and_v3_legacy_compat(tmp_path):
+    nav = load_nav_map("ksl_plains_01")
+    zone = dict(x=0., z=-220., b=0., front=540., depth=216.)
+    own = _make_v6_roster(8, zone)
+    visible = [DeployUnit(99, parity.SKV[1], (0., 0.))]
+    rows = [dict(n=str(u.uid), uid=u.uid, key=u.key, side=1, x=u.start[0], z=u.start[1], ow=u.width) for u in own]
+    rows += [dict(key=visible[0].key, side=2, v=True)]
+    doc = dict(units=rows, zones={"own": zone}, batch="compat", map="ksl_plains_01", attacker=1)
+
+    # V6 roundtrip through save/load & deploy.GenericStrategist.
+    v6 = GN.GenericStrategistNetV6().eval()
+    p_v6 = tmp_path / "strat_v6.pt"
+    GN.save_generic_strategist(p_v6, v6, {"step": 5})
+    seat_v6 = deploy.GenericStrategist(p_v6)
+    assert seat_v6.net.arch_version == "v6" and seat_v6.net.meta["arch_version"] == "v6"
+    wire_v6, rec_v6 = seat_v6.decide(doc)
+    assert wire_v6.count("place ") == len(own) and rec_v6["errors"] == 0
+
+    # V3 legacy roundtrip compatibility.
+    v3 = GN.GenericStrategistNet().eval()
+    p_v3 = tmp_path / "strat_v3.pt"
+    GN.save_generic_strategist(p_v3, v3, {"step": 2})
+    seat_v3 = deploy.GenericStrategist(p_v3)
+    assert seat_v3.net.arch_version == "v3" and seat_v3.net.meta["arch_version"] == "v3"
+    wire_v3, rec_v3 = seat_v3.decide(doc)
+    assert wire_v3.count("place ") == len(own) and rec_v3["errors"] == 0
+
+    # Unknown arch_version must raise ValueError.
+    p_bad = tmp_path / "strat_bad.pt"
+    torch.save(dict(kind="generic_strategist", arch_version="v99", net={}, meta={}), p_bad)
+    with pytest.raises(ValueError, match="Unknown generic strategist arch_version"):
+        GN.load_generic_strategist(p_bad)
+
+    # realizer forbids self-link and strict_groups forbids oversized group.
+    with pytest.raises(ValueError, match="synchronize with itself"):
+        realizer.realize_plan(
+            realizer.ParametricPlan((realizer.GroupSpec(0, (0.5, 0.5), 0., 80., 40., "CONTROL", (0,), normalized=True, sync_to=0),)),
+            own[:1], zone, nav, params=parity.P,
+        )
+    own_11 = _make_v6_roster(11, zone)
+    with pytest.raises(ValueError, match="max_group capacity"):
+        realizer.realize_plan(
+            realizer.ParametricPlan((realizer.GroupSpec(0, (0.5, 0.5), 0., 280., 80., "CONTROL", tuple(range(11)), normalized=True),)),
+            own_11, dict(zone, front=1200., depth=400.), nav, params=parity.P, strict_groups=True,
+        )
+
+
+def test_v6_scalability_stress_20_40_80():
+    from net.operative.hybrid_runner import HybridTacticEngine
+
+    model = GN.GenericStrategistNetV6().eval()
+    nav = NavMap(map_half=1020.0)
+    # Force model to emit many groups (up to hard_cap=40 on N=80).
+    with torch.no_grad():
+        model.new_group_head[-1].bias.fill_(8.0)
+
+    for n_own, front, depth in ((20, 960., 360.), (40, 1400., 500.), (80, 1900., 760.)):
+        zone = dict(x=0., z=-500., b=0., front=front, depth=depth)
+        own = _make_v6_roster(n_own, zone)
+        enemy = _make_v6_roster(n_own, dict(x=0., z=500., b=180., front=front, depth=depth))
+        t0 = perf_counter()
+        result, mode = model.deploy(own, enemy, zone, nav, GN.mission("destroy", 1, nav), parity.P)
+        dt_ms = (perf_counter() - t0) * 1000.0
+        assert len(result.places) == n_own
+        assert 1 <= len(result.groups) <= GN.max_groups_for(n_own)
+        for p in result.places:
+            assert inside(zone, p)
+        # Verify 0 pairwise overlaps.
+        places = result.places
+        for i in range(len(places)):
+            for j in range(i + 1, len(places)):
+                assert realizer._separated(places[i], places[j]), f"Overlap in N={n_own}: {i} vs {j}"
+        print(f"v6_stress n_own={n_own} groups={len(result.groups)} mode={mode} cpu_ms={dt_ms:.1f}", flush=True)
+
+        if n_own == 80:
+            # Verify HybridTacticEngine.seed_intents supports 80v80 with up to G=40 groups!
+            place_by_uid = {p.uid: p for p in places}
+            army = dict(
+                attacker=1,
+                sides={
+                    1: {"units": [dict(key=u.key, x=place_by_uid[u.uid].x, z=place_by_uid[u.uid].z,
+                                       b=place_by_uid[u.uid].heading, width=place_by_uid[u.uid].width)
+                                  for u in own]},
+                    2: {"units": [dict(key=u.key, x=u.start[0], z=u.start[1], b=180., width=24.)
+                                  for u in enemy]},
+                },
+            )
+            st = scenario.build([army], parity.P, per_side=80)
+            tac = TacticNet4().eval()
+            eng = HybridTacticEngine(1, st.N, 40, "cpu", tac, stage3_intent=True)
+            from net.tactic import raw as TR
+            raw = TR.Seer(parity.P).peek(st)
+            seeded = eng.seed_intents(raw, [result.groups], uid_to_slot=[{u.uid: u.uid for u in own}])
+            assert int(seeded.on.sum().item()) == len(result.groups)
+            assert int((seeded.member >= 0).sum().item()) == 80
+
+
+def test_v6_bc_smoke_and_mixed_replay_banks():
+    from net.strategist import train_generic_strat as shared, warmstart_generic_strat as bc
+
+    nav = NavMap(map_half=960.0)
+    zone = dict(x=0., z=-320., b=0., front=1400., depth=420.)
+    scenes = [
+        (_make_v6_roster(n, zone), [DeployUnit(999, parity.SKV[1], (0., 0.))], zone, nav, GN.mission(task, att, nav))
+        for n, task, att in ((4, "hold", 2), (12, "destroy", 1), (20, "hold", 2), (40, "destroy", 1))
+    ]
+    inputs = GN.batch_inputs([GN.observation(*s) for s in scenes], "cpu")
+    labels = bc.targets_v6([bc.teacher_v6(s, parity.P) for s in scenes], "cpu")
+    modes, target = labels
+
+    model = GN.GenericStrategistNetV6()
+    opt = torch.optim.AdamW(model.parameters(), lr=3e-3)
+    loss0 = float(bc.bc_loss_v6(model, inputs, modes, target).detach())
+    for _ in range(10):
+        loss = bc.bc_loss_v6(model, inputs, modes, target)
+        opt.zero_grad(set_to_none=True)
+        loss.backward()
+        torch.nn.utils.clip_grad_norm_(model.parameters(), 1.)
+        opt.step()
+    loss10 = float(bc.bc_loss_v6(model, inputs, modes, target).detach())
+    assert loss10 < loss0, f"BC loss did not drop: {loss0:.4f} -> {loss10:.4f}"
+    metrics = bc.evaluate(model.eval(), scenes, parity.P)
+    assert metrics["valid_rate"] == 1.0
+
+    # Smoke-test replay_strat_banks across mixed banks with different (U_max, G_max).
+    import copy
+    model.train()
+    anchor = copy.deepcopy(model).eval().requires_grad_(False)
+    rt = SimpleNamespace(
+        strat=model,
+        args=SimpleNamespace(kl_cap=0.5, anchor_kl_coef=0.1, replay_epochs=1),
+    )
+    opt_rl = torch.optim.AdamW(model.parameters(), lr=1e-4)
+    banks = []
+    for sub in ((0, 1), (2, 3)):
+        sub_scenes = [scenes[i] for i in sub]
+        sub_inp = GN.batch_inputs([GN.observation(*s) for s in sub_scenes], "cpu")
+        sub_out = model.plan_batch(sub_inp, [(s[0], s[2], s[3], parity.P) for s in sub_scenes], k=2)
+        banks.append(dict(
+            inputs=sub_inp,
+            parent=torch.tensor(sub_out["parent_ids"], dtype=torch.long),
+            modes=torch.tensor(sub_out["modes"], dtype=torch.long),
+            samples=GN.stack_traces(sub_out["traces"], "cpu"),
+            u=torch.tensor([[0.2, 0.8], [0.7, 0.3]]),
+            destroy=torch.tensor([False, True]),
+        ))
+    accepted = shared.replay_strat_banks(rt, opt_rl, anchor, banks)
+    assert accepted >= 1

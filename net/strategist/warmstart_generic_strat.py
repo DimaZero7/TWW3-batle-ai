@@ -14,8 +14,10 @@ import torch.nn.functional as F
 if __package__ in (None, ""):
     sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 
+from net.operative.army import roles as infer_roles
 from net.operative.nav import load_nav_map
 from net.strategist import generic_net as GN, train_generic_strat as shared
+from net.strategist.features import canonical_roster_order, zone_uv
 from net.strategist.realizer import GroupSpec, ParametricPlan, inside, realize_plan
 
 
@@ -168,8 +170,289 @@ def evaluate(model, scenes, params):
                 mean_front_gap_m=sum(gaps)/max(1, len(gaps)))
 
 
+def _split_chunk(units: list, chunk_size: int) -> list[list]:
+    if not units:
+        return []
+    n_groups = max(1, math.ceil(len(units) / chunk_size))
+    out, idx = [], 0
+    for g in range(n_groups):
+        rem_u = len(units) - idx
+        rem_g = n_groups - g
+        take = (rem_u + rem_g - 1) // rem_g
+        out.append(units[idx:idx + take])
+        idx += take
+    return out
+
+
+def _group_role(units: list, unit_role: dict[int, str]) -> str:
+    """Recompute a group's effective tactical role from its actual members after any merge."""
+    counts: dict[str, int] = {}
+    for u in units:
+        r = unit_role[u.uid]
+        counts[r] = counts.get(r, 0) + 1
+    melee_n = counts.get("melee", 0)
+    fast_n = counts.get("fast", 0)
+    if melee_n > 0 or fast_n > 0:
+        return "melee" if melee_n >= fast_n else "fast"
+    direct_n = counts.get("direct", 0)
+    arch_n = counts.get("arch", 0)
+    if direct_n > 0 and arch_n > 0:
+        return "ranged"
+    if direct_n > 0:
+        return "direct"
+    if arch_n > 0:
+        return "arch"
+    return "lord"
+
+
+def teacher_v6(scene, params):
+    """Variable-group tactical teacher for GenericStrategistNetV6 (no fixed GROUPS=6, no soft_cap, no G!)."""
+    own, _, zone, nav, ctx = scene
+    roster = canonical_roster_order(own, zone, params)
+    _, _, boxes = GN.roster_info(own, params)
+    cards = GN.build_passport_ext([u.key for u in roster])["card75"].numpy()
+    role_names = infer_roles(cards)
+    attack = ctx.side_role == "attacker"
+    capacity = int(GN.tactic_cfg()["max_group"])
+    max_g = GN.max_groups_for(len(roster), hard_cap=GN.V6_HARD_CAP, capacity=capacity)
+
+    # Role buckets (no hardcoded unit names — purely passport roles).
+    lords, melee, arch_sh, direct_sh, fast = [], [], [], [], []
+    unit_role: dict[int, str] = {}
+    role_id_map = {"line": 0, "anti": 0, "shooter": 1, "art": 1, "sniper": 1, "fast": 2, "lord": 3}
+    for u, rn, c in zip(roster, role_names, cards):
+        if rn == "lord":
+            lords.append(u)
+            unit_role[u.uid] = "lord"
+        elif rn in ("line", "anti"):
+            melee.append(u)
+            unit_role[u.uid] = "melee"
+        elif rn == "fast":
+            fast.append(u)
+            unit_role[u.uid] = "fast"
+        elif role_id_map[rn] == 1 and c[66] > 0.5:
+            direct_sh.append(u)
+            unit_role[u.uid] = "direct"
+        else:
+            arch_sh.append(u)
+            unit_role[u.uid] = "arch"
+
+    mode = 0 if not attack else (2 if fast else 1)
+
+    # Target tactical group sizes scale naturally with army size (2..5 per wing/squad, never > capacity=10).
+    wing_cap = 3 if len(roster) <= 12 else (4 if len(roster) <= 40 else 3)
+    wing_cap = max(2, min(capacity, wing_cap))
+    groups_raw: list[tuple[str, list]] = []
+    for chunk in _split_chunk(melee, wing_cap):
+        groups_raw.append(("melee", chunk))
+    for chunk in _split_chunk(fast, max(2, min(capacity, 3))):
+        groups_raw.append(("fast", chunk))
+    for chunk in _split_chunk(arch_sh, max(2, min(capacity, 4))):
+        groups_raw.append(("arch", chunk))
+    for chunk in _split_chunk(direct_sh, max(2, min(capacity, 4))):
+        groups_raw.append(("direct", chunk))
+    for chunk in _split_chunk(lords, 1):
+        groups_raw.append(("lord", chunk))
+
+    def _try_merge(allowed_pair_fn) -> bool:
+        best_pair = None
+        best_size = capacity + 1
+        for i in range(len(groups_raw)):
+            for j in range(i + 1, len(groups_raw)):
+                ri, rj = groups_raw[i][0], groups_raw[j][0]
+                if not allowed_pair_fn(ri, rj):
+                    continue
+                sz = len(groups_raw[i][1]) + len(groups_raw[j][1])
+                if sz <= capacity and sz < best_size:
+                    best_size = sz
+                    best_pair = (i, j)
+        if best_pair is None:
+            return False
+        i, j = best_pair
+        merged_units = groups_raw[i][1] + groups_raw[j][1]
+        groups_raw[i] = (_group_role(merged_units, unit_role), merged_units)
+        groups_raw.pop(j)
+        return True
+
+    ranged_roles = {"direct", "arch", "ranged"}
+    combat_roles = {"melee", "fast"}
+    non_shooter_roles = {"lord", "melee", "fast"}
+
+    # Merge priority preserves pure shooter groups whenever possible and ALWAYS recomputes role after merge:
+    # 1) Same-role groups; 2) Non-shooter groups (lord+melee/fast, fast+melee); 3) Pure shooter groups (direct+arch);
+    # 4) Last resort: any pair fitting in capacity (preferring smallest resulting group).
+    while len(groups_raw) > max_g:
+        if _try_merge(lambda a, b: a == b):
+            continue
+        if _try_merge(lambda a, b: a in non_shooter_roles and b in non_shooter_roles):
+            continue
+        if _try_merge(lambda a, b: a in ranged_roles and b in ranged_roles):
+            continue
+        if _try_merge(lambda a, b: (a in combat_roles and b == "lord") or (b in combat_roles and a == "lord")):
+            continue
+        if not _try_merge(lambda _a, _b: True):
+            break
+
+    # Canonically renumber groups 0, 1, ... in order of first appearance in canonical_own_order_from_obs!
+    uid_pos = {u.uid: idx for idx, u in enumerate(roster)}
+    groups_raw.sort(key=lambda item: min(uid_pos[u.uid] for u in item[1]))
+    ordered_groups = [(_group_role(us, unit_role), sorted(us, key=lambda u: uid_pos[u.uid])) for _, us in groups_raw]
+
+    # Assign spread anchors by role band so even G=20..40 plans realize cleanly without pileups.
+    by_role: dict[str, list[int]] = {}
+    for gid, (r, _) in enumerate(ordered_groups):
+        by_role.setdefault(r, []).append(gid)
+
+    role_v = {"melee": 0.72, "fast": 0.68, "direct": 0.42, "ranged": 0.36, "arch": 0.30, "lord": 0.22}
+    anchor_map: dict[int, tuple[float, float]] = {}
+    for r, gids in by_role.items():
+        cnt = len(gids)
+        v_base = role_v[r]
+        if cnt <= 6:
+            for k, gid in enumerate(gids):
+                u = 0.50 if cnt == 1 else 0.14 + 0.72 * (k / (cnt - 1))
+                v = v_base
+                if mode == 2 and r in ("melee", "fast") and k == 0:
+                    v = min(0.84, v + 0.08)
+                elif mode == 1 and r in ("melee", "fast") and k == cnt - 1:
+                    v = min(0.84, v + 0.08)
+                anchor_map[gid] = (u, v)
+        else:
+            # Two sub-rows for very large armies (e.g. 80x80 with 20-40 groups).
+            cols = math.ceil(cnt / 2)
+            for k, gid in enumerate(gids):
+                row_i, col_i = divmod(k, cols)
+                row_len = min(cols, cnt - row_i * cols)
+                u = 0.50 if row_len == 1 else 0.08 + 0.84 * (col_i / (row_len - 1))
+                v = max(0.08, min(0.92, v_base + (0.06 if row_i == 0 else -0.06)))
+                anchor_map[gid] = (u, v)
+
+    # Lead/anchor group is always a combat group (melee first, then fast) when any exists.
+    if "melee" in by_role:
+        anchor_gid = by_role["melee"][0]
+    elif "fast" in by_role:
+        anchor_gid = by_role["fast"][0]
+    else:
+        anchor_gid = 0
+    specs = []
+    for gid, (r, us) in enumerate(ordered_groups):
+        members = tuple(u.uid for u in us)
+        w, d = GN.footprint(members, boxes)
+        u_a, v_a = anchor_map[gid]
+        theta = (0., 6., 10. if r == "fast" else -4.)[mode]
+        support = r in ("arch", "direct", "ranged", "lord")
+        effect = "SUPPORT" if support else ("PRESSURE" if attack else "CONTROL")
+        sync_to = anchor_gid if gid != anchor_gid and r != "lord" else -1
+        specs.append(GroupSpec(
+            gid, (u_a, v_a), zone["b"] + theta, w * 1.04, d * 1.10, effect, members,
+            normalized=True, sync_to=sync_to, t_effect=60. if support else 30.,
+            pace="RUN" if attack and not support else "WALK",
+        ))
+
+    result = realize_plan(ParametricPlan(tuple(specs)), own, zone, nav, params=params, strict_groups=True)
+
+    # Canonical trace aligned to observation() slot indices (own occupies 0 .. len(own)-1).
+    own_slot = {u.uid: i for i, u in enumerate(own)}
+    order_slots = torch.tensor([own_slot[u.uid] for u in roster], dtype=torch.long)
+    uid_to_gid = {uid: g.gid for g in result.groups for uid in g.members}
+    assign_t = torch.tensor([uid_to_gid[u.uid] for u in roster], dtype=torch.long)
+    n_own = len(roster)
+    n_g = len(result.groups)
+    target = dict(
+        order=order_slots,
+        unit_mask=torch.ones(n_own, dtype=torch.bool),
+        assign=assign_t,
+        active=torch.ones(n_g, dtype=torch.bool),
+        geom=torch.zeros(n_g, GN.GEOM),
+        effect=torch.zeros(n_g, dtype=torch.long),
+        pace=torch.zeros(n_g, dtype=torch.long),
+        sync=torch.zeros(n_g, dtype=torch.long),
+        direct_los_unresolved=torch.tensor(len(result.direct_los_unresolved), dtype=torch.long),
+    )
+    for g in result.groups:
+        x, z, theta, w, d = g.goal
+        u_loc, v_loc = zone_uv(x, z, zone)
+        angle = (theta - zone["b"] + 180) % 360 - 180
+        fw, fd = GN.footprint(g.members, boxes)
+        target["geom"][g.gid] = torch.tensor([u_loc, v_loc, angle / 45, w / fw, d / fd, g.t_effect / 180])
+        target["effect"][g.gid] = GN.EFFECTS.index(g.effect)
+        target["pace"][g.gid] = GN.PACES.index(g.pace)
+        target["sync"][g.gid] = g.sync_to + 1
+    return mode, target
+
+
+def targets_v6(labels, device):
+    modes, traces = zip(*labels)
+    return torch.tensor(modes, device=device), GN.stack_traces(traces, device)
+
+
+def bc_loss_v6(model, inputs, modes, target, *, label_smoothing: float = 0.05):
+    """O(N + G) teacher-forced BC loss for GenericStrategistNetV6 (zero G! permutations)."""
+    parent = torch.arange(len(modes), device=modes.device)
+    ev = model.evaluate_traces(inputs, parent, modes, target)
+    mode_loss = F.cross_entropy(ev["mode_logits"], modes)
+
+    # Factorized pointer assignment CE with label smoothing over valid actions at unforced steps.
+    unforced = ev["unforced"]
+    if unforced.shape[1] > 0 and bool(unforced.any()):
+        z_new = ev["z_new"]
+        s_exist = ev["s_exist"]
+        ex_mask = ev["exist_mask"]
+        can_new = ev["can_new"]
+        has_ex = ev["has_exist"]
+        chosen_new = ev["chosen_is_new"]
+        assign = ev["assign"]
+
+        safe_s = s_exist.masked_fill(~ex_mask, -1e9)
+        if not bool(has_ex.all()):
+            safe_s = safe_s.clone()
+            safe_s[~has_ex, 0] = 0.0
+        lp_ex_cond = safe_s.log_softmax(dim=-1)
+        lp_new = F.logsigmoid(z_new)
+        lp_old = F.logsigmoid(-z_new)
+
+        both = unforced & can_new
+        G_lim = s_exist.shape[-1]
+        gid_safe = assign.clamp(0, G_lim - 1)
+
+        # Full log-prob of every existing group at each step.
+        lp_ex_full = torch.where(both.unsqueeze(-1), lp_old.unsqueeze(-1) + lp_ex_cond, lp_ex_cond)
+        lp_ex_sum = (lp_ex_full * ex_mask).sum(dim=-1)
+        lp_sum_valid = torch.where(both, lp_ex_sum + lp_new, lp_ex_sum)
+        m_valid = ex_mask.sum(dim=-1).to(z_new.dtype) + both.to(z_new.dtype)
+
+        lp_ex_gold = lp_ex_full.gather(-1, gid_safe.unsqueeze(-1)).squeeze(-1)
+        lp_gold = torch.where(both & chosen_new, lp_new, lp_ex_gold)
+
+        eps = float(label_smoothing)
+        step_nll = -(1.0 - eps) * lp_gold - eps * (lp_sum_valid / m_valid.clamp_min(1.0))
+        assign_loss = (step_nll * unforced).sum() / unforced.sum().clamp_min(1)
+    else:
+        assign_loss = mode_loss.new_zeros(())
+
+    active = target["active"].to(ev["geom"].device).bool()
+    n_act = active.sum().clamp_min(1)
+    geom_diff = GN.geometry_values(ev["geom"]) - target["geom"].to(ev["geom"].device)
+    geom_loss = (geom_diff.square().sum(dim=-1) * active).sum() / n_act
+
+    def ce_masked(logits, label, mask=None):
+        if mask is not None:
+            logits = logits.masked_fill(~mask, -1e9)
+        lp = logits.log_softmax(dim=-1)
+        nll = -lp.gather(-1, label.to(logits.device)[..., None]).squeeze(-1)
+        return (nll * active).sum() / n_act
+
+    intent_loss = (
+        ce_masked(ev["effect"], target["effect"])
+        + ce_masked(ev["pace"], target["pace"])
+        + ce_masked(ev["sync"], target["sync"], ev["links"])
+    )
+    return mode_loss + assign_loss + 4.0 * geom_loss + intent_loss
+
+
 def main(argv=None):
     p = argparse.ArgumentParser(description=__doc__)
+    p.add_argument("--arch", choices=("v6", "v3"), default="v6")
     p.add_argument("--ood-pool", type=Path, required=True)
     p.add_argument("--out-dir", type=Path, required=True)
     p.add_argument("--seed", type=int, default=20261218)
@@ -187,6 +470,51 @@ def main(argv=None):
     torch.manual_seed(args.seed)
     params = shared.v2.load_params()
     train, val = shared.pools(args)
+
+    if args.arch == "v6":
+        def dataset_v6(pool):
+            scenes = [shared.observable_scene(e, load_nav_map(e["map"])) for e in pool]
+            inputs = GN.batch_inputs([GN.observation(*s) for s in scenes], args.device)
+            raw_labels = [teacher_v6(s, params) for s in scenes]
+            los_unres = sum(int(t["direct_los_unresolved"].item()) > 0 for _, t in raw_labels)
+            los_rate = los_unres / max(1, len(raw_labels))
+            labels = targets_v6(raw_labels, args.device)
+            return scenes, inputs, labels, los_rate
+
+        _, inputs, (modes, target), train_los_rate = dataset_v6(train)
+        scenes, held, (val_modes, val_target), val_los_rate = dataset_v6(val)
+        print(f"teacher_v6 direct_los_unresolved_rate train={train_los_rate:.3f} val={val_los_rate:.3f}", flush=True)
+        model = GN.GenericStrategistNetV6().to(args.device)
+        opt = torch.optim.AdamW(model.parameters(), lr=args.lr)
+        with torch.no_grad():
+            initial = float(bc_loss_v6(model, held, val_modes, val_target))
+        best = math.inf
+        args.out_dir.mkdir(exist_ok=True, parents=True)
+        path = args.out_dir/"bc_best.pt"
+        for step in range(1, args.steps+1):
+            ids = torch.randint(len(train), (args.batch_size,), device=args.device)
+            b_inputs = tuple(x[ids] for x in inputs)
+            b_target = {k: v[ids] for k, v in target.items()}
+            loss = bc_loss_v6(model, b_inputs, modes[ids], b_target)
+            opt.zero_grad(set_to_none=True)
+            loss.backward()
+            torch.nn.utils.clip_grad_norm_(model.parameters(), 1., error_if_nonfinite=True)
+            opt.step()
+            if step % 30 == 0 or step == args.steps:
+                with torch.no_grad():
+                    score = float(bc_loss_v6(model, held, val_modes, val_target))
+                print(f"step={step} train_loss={float(loss.detach()):.4f} val_loss={score:.4f}", flush=True)
+                if score < best:
+                    best = score
+                    GN.save_generic_strategist(path, model, dict(step=step, val_loss=score, seed=args.seed))
+        if not math.isfinite(best):
+            raise RuntimeError("No finite validation loss")
+        metrics = evaluate(GN.load_generic_strategist(path, args.device), scenes, params)
+        metrics.update(initial_val_loss=initial, best_val_loss=best, arch="v6",
+                       teacher_los_unresolved_rate_train=train_los_rate,
+                       teacher_los_unresolved_rate_val=val_los_rate)
+        print(f"bc_best={path} seconds={time.perf_counter()-start:.1f} {metrics}", flush=True)
+        return metrics
 
     def dataset(pool):
         scenes = [shared.observable_scene(e, load_nav_map(e["map"])) for e in pool]
@@ -220,7 +548,7 @@ def main(argv=None):
     if not math.isfinite(best):
         raise RuntimeError("No finite validation loss")
     metrics = evaluate(GN.load_generic_strategist(path, args.device), scenes, params)
-    metrics.update(initial_val_loss=initial, best_val_loss=best)
+    metrics.update(initial_val_loss=initial, best_val_loss=best, arch="v3")
     print(f"bc_best={path} seconds={time.perf_counter()-start:.1f} {metrics}", flush=True)
     return metrics
 
