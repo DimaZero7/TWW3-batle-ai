@@ -223,7 +223,7 @@ def collect(rt, sec, iteration=0):
     tracker = shared.campaign_tracker(root)
     rt.advance(root, tracker, sec, terminal=False)
     live = (~tracker.frozen).nonzero(as_tuple=True)[0].tolist()
-    tasks = root.destroy[live]
+    tasks = getattr(root, "mission_destroy", root.destroy)[live]
     if not live or not (tasks.any() and (~tasks).any()):
         if sec <= 60 and args.fail_on_dead_early_forks:
             raise RuntimeError(f"No balanced live forks at {sec}")
@@ -275,7 +275,7 @@ def collect(rt, sec, iteration=0):
         return None
     behavior_atomic_lp = _atomic_lp_table(out)
     return dict(mask=mask, inputs=inputs, ctx=ctx, order=order, act=out["act"], stage3=out["stage3"],
-                utility=u, destroy=roll.destroy[::args.K], trend=trends.targets(roll, trk)[::args.K],
+                utility=u, destroy=getattr(roll, "mission_destroy", roll.destroy)[::args.K], trend=trends.targets(roll, trk)[::args.K],
                 behavior_lp=out["lp"].detach(),
                 behavior_atomic_lp=behavior_atomic_lp.detach() if behavior_atomic_lp is not None else None,
                 records=list(winning_records(records, u, mask)))
@@ -362,7 +362,7 @@ def coord_counts_tensor(roll, out, own_live):
         use & changed_pace,
         use & (pc != pace),
     ), dim=-1).long().sum(dim=1)
-    d_mask = roll.destroy.bool()[:, None].long()
+    d_mask = getattr(roll, "mission_destroy", roll.destroy).bool()[:, None].long()
     hold_c = (per_bg * (1 - d_mask)).sum(dim=0)
     dest_c = (per_bg * d_mask).sum(dim=0)
     return torch.stack((hold_c, dest_c), dim=0)

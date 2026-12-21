@@ -216,7 +216,7 @@ class HybridChain:
         self.units.gate = reissue.Gate(1, N, dev)
         _frame0(self.units, self.units.setup.own)
 
-        self.next_op: Optional[float] = float(self.every) if self.stage3_intent else None
+        self.next_op: Optional[float] = 0. if self.stage3_intent else None
         self.next_tac: Optional[float] = 0. if self.stage3_intent else None
         self.audit_errors: int = int(self.engine.audit_errors)
         self.audit_issues: List[Dict[str, Any]] = list(self.engine.audit_issues)
@@ -305,7 +305,7 @@ class HybridChain:
             t0 = time.perf_counter()
             # Live autonomy: if we are the battle attacker and started in `hold` (e.g. ranged poke),
             # automatically switch to `destroy` if enemy refuses to advance and stays undamaged past 45s!
-            if not self.stage3_intent and self.verb == "hold" and getattr(self, "attacker", 2) == 1 and sec >= 45:
+            if self.verb == "hold" and getattr(self, "attacker", 2) == 1 and sec >= 45:
                 I = TR.I
                 s_n = r[0, :, I["side"]].round().long()
                 st_n = (r[0, :, I["alive"]] > 0) & ~(r[0, :, I["r"]] > 0)
@@ -313,7 +313,7 @@ class HybridChain:
                 en_st = st_n & (s_n != self.own) & (s_n > 0) & (r[0, :, I["vis"]] > 0)
                 in_melee = bool((own_st & (r[0, :, I["m"]] > 0)).any().item())
                 if (not in_melee) and bool(own_st.any()) and bool(en_st.any()):
-                    en_hp = float(r[0, en_st, I["hp"]].mean().item())
+                    en_hp = float(r[0, en_st, I["hp"]].clamp(0.0, 1.0).mean().item())
                     dx = r[0, own_st, I["x"]][:, None] - r[0, en_st, I["x"]][None, :]
                     dz = r[0, own_st, I["z"]][:, None] - r[0, en_st, I["z"]][None, :]
                     min_gap = float(torch.sqrt(dx * dx + dz * dz).min().item())
@@ -321,8 +321,6 @@ class HybridChain:
                         self.verb = "destroy"
                         self.destroy = torch.tensor([True], dtype=torch.bool, device=self.device)
                         self.order = HR.command_vec(self.destroy, self.device)
-            if self.stage3_intent and self.op_step_idx == 0:
-                self.groups.age[self.groups.on] = float(self.every)
             self.groups.drop_dead(r)
             inp = OIN.build(
                 r, self.card, self.side, self.axes, self.groups, self.order,

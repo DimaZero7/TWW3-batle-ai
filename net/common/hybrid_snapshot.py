@@ -430,6 +430,7 @@ class HybridRollout:
         self._root_trade_cache: torch.Tensor = BR.trade_score(self.st_root)
         self.card: torch.Tensor = batch_spec["card"]
         self.destroy: torch.Tensor = batch_spec["destroy"].clone()
+        self.mission_destroy: torch.Tensor = self.destroy.clone()
         self.en_scripts: List[str] = list(batch_spec["enemy_scripts"])
         self.nav_list: List[Any] = list(batch_spec["nav_list"])
 
@@ -572,6 +573,7 @@ class HybridRollout:
         dst._history_sec = self._history_sec
         dst.last_done_eff = self.last_done_eff[idx].clone()
         dst.destroy = self.destroy[idx].clone()
+        dst.mission_destroy = self.mission_destroy[idx].clone()
         dst.en_scripts = [self.en_scripts[i] for i in idx_list]
         dst.nav_list = [self.nav_list[i] for i in idx_list]
         dst.uid_to_slot = None if self.uid_to_slot is None else [dict(self.uid_to_slot[i]) for i in idx_list]
@@ -796,16 +798,13 @@ class HybridRollout:
         if (sec % self.tac_every == 0 or sec % self.op_every == 0) and (need_v2_feats or self._is_tac_v4 or self._is_op_v2):
             hist5_cur = self.history.features(self.reload_s, self.has_miss)
 
-        if sec % self.op_every == 0 and not (self.engine.stage3_intent and sec == 0):
+        if sec % self.op_every == 0:
+            self.destroy, esc_now = HR.maybe_escalate_attacker(self.st.attacker, raw_t, self.destroy, sec, own_side=1)
+            if esc_now:
+                self.cmd_t = HR.command_vec(self.destroy, self.device)
             if getattr(self, "skip_op_once", False):
                 self.skip_op_once = False
             else:
-                if not self.engine.stage3_intent:
-                    self.destroy, esc_now = HR.maybe_escalate_attacker(self.st.attacker, raw_t, self.destroy, sec, own_side=1)
-                    if esc_now:
-                        self.cmd_t = HR.command_vec(self.destroy, self.device)
-                if self.engine.stage3_intent and self.op_step_idx == 0:
-                    self.groups.age[self.groups.on] = float(self.op_every)
                 self.groups.drop_dead(raw_t)
                 handled = False if op_override is None else bool(op_override(self, raw_t, done_eff))
                 if not handled:

@@ -81,7 +81,7 @@ def test_generic_debut(tmp_path):
     units = torch.cat((units, torch.randn(1, 2, 79)), 1)
     mine, enemy = [torch.nn.functional.pad(x, (0, 2)) for x in (mine, enemy)]
     logits, params = model(units, mine, enemy, grid, meta)
-    assert logits.shape == (1, 3) and params.shape[2] == 4
+    assert logits.shape == (1, 3) and params.shape[2] == GN.GROUPS
     perm = torch.randperm(units.shape[1])
     hidden = units.clone()
     hidden[:, -2:] = float("nan")
@@ -121,12 +121,15 @@ def test_structured_geometry_and_masked_replay():
     own = roster()
     zone = dict(ZONE, front=960.)
     info = GN.roster_info(own, parity.P)
-    assert GN.GEOM*GN.GROUPS == 24
+    assert GN.GEOM*GN.GROUPS == 36
     values = torch.zeros(GN.GROUPS, sum(GN.SIZES))
     spec, trace = GN.draw_plan(values, info, zone)
-    assert len(spec.groups) == 1
-    group = spec.groups[0]
-    assert group.width < 300 and group.sync_to == -1
+    assert len(spec.groups) == 2
+    assert [len(g.members) for g in spec.groups] == [5, 3]
+    assert all(g.width < 300 and g.sync_to == -1 for g in spec.groups)
+    # Legacy 4-group shape keeps old cap behavior (all 8 units fit in 1 group).
+    legacy_spec, _ = GN.draw_plan(torch.zeros(4, sum(GN.sizes_for(4))), info, zone)
+    assert len(legacy_spec.groups) == 1 and len(legacy_spec.groups[0].members) == 8
     assert GN.decode_plan(values, own[::-1], zone, parity.P) == spec
     for scale in (-100., 100.):
         values[:, :GN.GEOM] = scale
@@ -183,7 +186,7 @@ def test_bc_group_matching_and_loss_drop():
     opt = torch.optim.AdamW(model.parameters(), lr=1e-4)
     logits, heads = model(*inputs)
     before = bc.bc_loss((logits, heads), *labels)
-    perm = torch.tensor([2, 0, 3, 1])
+    perm = torch.tensor([2, 0, 5, 3, 1, 4])
     other = heads[:, :, perm].clone()
     other[..., -GN.GROUPS:] = other[..., -GN.GROUPS:][..., perm]
     torch.testing.assert_close(before, bc.bc_loss((logits, other), *labels))
@@ -851,18 +854,14 @@ def test_live_boundary():
     tac.intent_adapter.register_forward_pre_hook(lambda module, args: consumed.append(args[0].clone()))
     for t in (0, 5000, 10000, 14501):
         chain.decide(parity.doc_of_sim(st, 0, t))
-    assert chain.stats["tactic_ticks"] == 3 and chain.op_step_idx == 0
-    assert chain.engine.intents[0] == {g.gid: g for g in intents()}
-    for expected in encode_intent_features(intents()):
-        assert any(torch.equal(row, expected) for tick in consumed for row in tick)
-    consumed.clear()
-    chain.decide(parity.doc_of_sim(st, 0, 15000))
-    assert chain.op_step_idx == 1 and chain.stats["tactic_ticks"] == 4
+    assert chain.stats["tactic_ticks"] == 3 and chain.op_step_idx == 1
     assert len(chain.last_trend) == 6
     fresh = chain.engine.intents[0]
     assert len(fresh) == 3
     split = encode_intent_features([fresh[2]])[0]
     assert any(torch.equal(row, split) for tick in consumed for row in tick)
+    chain.decide(parity.doc_of_sim(st, 0, 15000))
+    assert chain.op_step_idx == 2 and chain.stats["tactic_ticks"] == 4
 
 
 def test_30s_debut():
@@ -880,7 +879,7 @@ def test_30s_debut():
     step = battle.stepper("cpu", compile=False)
     for sec in range(30):
         roll.step_second(step)
-        assert roll.op_step_idx == int(sec >= 15)
+        assert roll.op_step_idx == 1 + int(sec >= 15)
     states = roll.engine.intents[0]
     assert len(calls) >= 6 and roll.parcel_errors == roll.contract_errors == 0
     assert sorted(i for g in states.values() for i in g.members) == list(range(len(own)))
@@ -920,7 +919,7 @@ def test_stage3_realized_reform_to_physical_timeout():
 
     with op.register_forward_hook(record):
         rt.advance(roll, tracker, roll.op_every + 1, terminal=False)
-    assert len(actions) == 1 and actions[0] in (1, 2, 3)
+    assert len(actions) == 2 and all(a in (1, 2, 3) for a in actions)
     assert not tracker.frozen.any()
 
     # Start the last physical second with the training horizon still open.
@@ -1570,3 +1569,203 @@ def test_strat_fifo_buffer_banks_replay_and_flags(monkeypatch):
             p.add_(0.25)
     assert tgs.replay_strat_banks(rt_small, opt_small, anchor_small, banks_3) == 0
     assert len(banks_3) == 0
+
+
+def test_warmstart_v5_six_group_teacher_and_side_role():
+    from net.common.vision_v2 import build_passport_ext
+    from net.strategist import warmstart_generic_strat as bc
+    from net.tactic import shootgrp as SG
+
+    # Mixed 16-unit army: 10 melee + 3 arching shooters + 2 direct shooters + 1 lord.
+    own = (
+        [DeployUnit(i, parity.EMP[1], (-180. + i * 35., -240.), 28.) for i in range(10)]
+        + [DeployUnit(10 + i, "wh_main_emp_inf_crossbowmen", (-60. + i * 45., -280.), 26.) for i in range(3)]
+        + [DeployUnit(13 + i, parity.EMP[3], (100. + i * 40., -260.), 25.) for i in range(2)]
+        + [DeployUnit(15, parity.EMP[0], (0., -260.), 10.)]
+    )
+    zone = dict(x=0., z=-220., b=0., front=900., depth=320.)
+    nav = NavMap()
+    # Explicitly pass mission_type="hold" with side_role="attacker" to catch the old bug.
+    ctx = GN.mission("hold", 1, nav)
+    mode, target = bc.teacher((own, [], zone, nav, ctx), parity.P)
+    assert mode != 0
+
+    roster_u, roles, _ = GN.roster_info(own, parity.P)
+    assert sorted(roles.tolist()) == [0]*10 + [1]*3 + [3] + [4]*2
+    teams = {g: [] for g in range(GN.GROUPS)}
+    for unit, role, gid in zip(roster_u, roles.tolist(), target["assign"].tolist()):
+        teams[gid].append((unit, role))
+
+    # Melee stays in (0, 1, 2) with <= 5 units per group (soft_cap=5, zero monoliths).
+    for gid in (0, 1, 2):
+        assert len(teams[gid]) <= 5
+        assert all(r in (0, 2) for _, r in teams[gid])
+    assert sum(len(teams[gid]) for gid in (0, 1, 2)) == 10
+
+    # Strict pure_ranged separation and isolated lord.
+    assert len(teams[3]) == 3 and all(r == 1 for _, r in teams[3])
+    assert len(teams[4]) == 2 and all(r == 4 for _, r in teams[4])
+    assert len(teams[5]) == 1 and teams[5][0][1] == 3
+    for gid in (3, 4):
+        c75 = build_passport_ext([u.key for u, _ in teams[gid]])["card75"][None]
+        assert bool(SG.is_missile_infantry(c75).all())
+
+    # Exact reachability: oracle preference logits cause greedy draw_plan to reproduce teacher assignment.
+    pref = {
+        0: (0, 1, 2, 5, 3, 4),
+        1: (3, 4, 0, 1, 2, 5),
+        2: (1, 2, 0, 5, 3, 4),
+        3: (5, 0, 1, 2, 3, 4),
+        4: (4, 3, 0, 1, 2, 5),
+    }
+    oracle = torch.zeros(GN.GROUPS, sum(GN.SIZES))
+    for r, order in pref.items():
+        for rank, gid in enumerate(order):
+            oracle[gid, GN.GEOM + r] = float(GN.GROUPS - rank)
+    _, oracle_trace = GN.draw_plan(oracle, GN.roster_info(own, parity.P), zone, sample=False)
+    assert torch.equal(oracle_trace["assign"], target["assign"])
+    assert torch.equal(oracle_trace["allowed"], target["allowed"])
+
+    # Full 20-unit WH3 army (15 melee + 2 arching + 2 direct + 1 lord) -> 5+5+5+2+2+1, zero melee spill.
+    own20 = (
+        [DeployUnit(i, parity.EMP[1], (-250. + i * 32., -240.), 28.) for i in range(15)]
+        + [DeployUnit(15 + i, "wh_main_emp_inf_crossbowmen", (-40. + i * 50., -280.), 26.) for i in range(2)]
+        + [DeployUnit(17 + i, parity.EMP[3], (110. + i * 40., -260.), 25.) for i in range(2)]
+        + [DeployUnit(19, parity.EMP[0], (0., -260.), 10.)]
+    )
+    _, tgt20 = bc.teacher((own20, [], zone, nav, ctx), parity.P)
+    counts20 = [(tgt20["assign"] == g).sum().item() for g in range(GN.GROUPS)]
+    assert counts20 == [5, 5, 5, 2, 2, 1]
+    _, oracle20 = GN.draw_plan(oracle, GN.roster_info(own20, parity.P), zone, sample=False)
+    assert torch.equal(oracle20["assign"], tgt20["assign"])
+
+    # Shooters and lord ALWAYS get SUPPORT + WALK even when attacking; active melee get PRESSURE + RUN.
+    support_idx = GN.EFFECTS.index("SUPPORT")
+    pressure_idx = GN.EFFECTS.index("PRESSURE")
+    walk_idx = GN.PACES.index("WALK")
+    run_idx = GN.PACES.index("RUN")
+    for gid in (0, 1, 2):
+        if teams[gid]:
+            assert int(target["effect"][gid]) == pressure_idx
+            assert int(target["pace"][gid]) == run_idx
+    for gid in (3, 4, 5):
+        assert int(target["effect"][gid]) == support_idx
+        assert int(target["pace"][gid]) == walk_idx
+
+    # Verify bc_loss permutation invariance on the 6-group target.
+    scene = (own, [], zone, nav, ctx)
+    inputs = GN.batch_inputs([GN.observation(*scene)], "cpu")
+    labels = bc.targets([(mode, target)], "cpu")
+    model = GN.GenericStrategistNet()
+    logits, heads = model(*inputs)
+    loss_a = bc.bc_loss((logits, heads), *labels)
+    perm = torch.tensor([4, 2, 5, 0, 3, 1])
+    other = heads[:, :, perm].clone()
+    other[..., -GN.GROUPS:] = other[..., -GN.GROUPS:][..., perm]
+    torch.testing.assert_close(loss_a, bc.bc_loss((logits, other), *labels))
+
+
+def test_generic_strategist_loads_v5_and_legacy_4group(tmp_path):
+    own, nav = roster(), NavMap()
+    visible = [DeployUnit(99, parity.SKV[1], (0., 0.))]
+    ctx = GN.mission("destroy", 1, nav)
+    inputs = GN.batch_inputs([GN.observation(own, visible, ZONE, nav, ctx)], "cpu")
+    info = GN.roster_info(own, parity.P)
+
+    # New 6-group checkpoint roundtrip.
+    m6 = GN.GenericStrategistNet()
+    assert m6.n_groups == 6
+    p6 = tmp_path / "strat_v5.pt"
+    GN.save_generic_strategist(p6, m6, {"step": 1})
+    l6 = GN.load_generic_strategist(p6)
+    assert l6.n_groups == 6 and l6.meta["n_groups"] == 6
+    out6 = l6(*inputs)
+    assert out6[1].shape[2] == 6
+    plan6, _ = l6.propose(own, visible, ZONE, nav, ctx, params=parity.P)
+    assert len(plan6.places) == len(own)
+    _, tr6 = GN.draw_plan(out6[1][0, 0], info, ZONE)
+    ids = torch.zeros(1, dtype=torch.long)
+    s6, kl6 = GN.action_stats(out6, tuple(x.detach() for x in out6), ids, ids, GN.stack_traces([tr6], "cpu"))
+    assert torch.isfinite(s6).all() and torch.allclose(kl6, torch.zeros_like(kl6))
+
+    # Legacy 4-group checkpoint without n_groups key in dict or meta.
+    m4 = GN.GenericStrategistNet(n_groups=4)
+    p4 = tmp_path / "strat_v4_legacy.pt"
+    torch.save(dict(kind="generic_strategist", arch_version="v3", net=m4.state_dict(),
+                    meta=dict(step=5, arch_version="v3")), p4)
+    l4 = GN.load_generic_strategist(p4)
+    assert l4.n_groups == 4 and l4.meta["n_groups"] == 4
+    out4 = l4(*inputs)
+    assert out4[1].shape[2] == 4
+    plan4, _ = l4.propose(own, visible, ZONE, nav, ctx, params=parity.P)
+    assert len(plan4.places) == len(own)
+    _, tr4 = GN.draw_plan(out4[1][0, 0], info, ZONE)
+    s4, kl4 = GN.action_stats(out4, tuple(x.detach() for x in out4), ids, ids, GN.stack_traces([tr4], "cpu"))
+    assert torch.isfinite(s4).all() and torch.allclose(kl4, torch.zeros_like(kl4))
+
+
+@torch.no_grad()
+@pytest.mark.parametrize("attacker", [1, 2])
+def test_stage3_sim_and_bridge_t0_first_b_and_attacker_escalation(attacker):
+    st = scenario.build([parity.skirmish(gap=440., generals=True)], parity.P)
+    st.attacker.fill_(attacker)
+    op_sim = net_v2.OperativeNet2().eval()
+    op_br = net_v2.OperativeNet2().eval()
+    op_br.load_state_dict(op_sim.state_dict())
+    tac_sim, tac_br = TacticNet4().eval(), TacticNet4().eval()
+    tac_br.load_state_dict(tac_sim.state_dict())
+    bb_sim, bb_br = RelEntityBackboneV2().eval(), RelEntityBackboneV2().eval()
+    bb_br.load_state_dict(bb_sim.state_dict())
+
+    seen_sim, seen_br = [], []
+
+    def spy(store):
+        def hook(_mod, _args, _kwargs):
+            ctx = _args[1]
+            on = ctx.groups.on
+            ages = ctx.groups.age[on].tolist()
+            first_b = (not bool(on.any())) or (not bool((on & (ctx.groups.age > 0.5)).any()))
+            store.append((ages, first_b))
+        return hook
+
+    # Start both in hold while gap > 170m and enemy hp == 1.0.
+    spec = dict(st=st, card=cards(st, "cpu").float(), destroy=torch.tensor([False]),
+                enemy_scripts=["nearest"], nav_list=[None], plans=[intents()])
+    roll = HybridRollout(spec, op_sim, tac_sim, parity.P, "cpu", rel_backbone=bb_sim,
+                         stage3_intent=True, check_parcels=True)
+    chain = HybridChain(op_br, tac_br, params=parity.P, op_greedy=True, rel_backbone=bb_br,
+                        plans={"parity": intents()}, task="hold", stage3_intent=True, check=False, dump_ticks=0)
+    op_sim.register_forward_pre_hook(spy(seen_sim), with_kwargs=True)
+    op_br.register_forward_pre_hook(spy(seen_br), with_kwargs=True)
+
+    # At t=0: both run O2 immediately with age==0 -> first_b=True!
+    step = battle.stepper("cpu", compile=False)
+    roll.step_second(step)
+    doc0 = parity.doc_of_sim(st, 0, 0)
+    doc0["attacker"] = attacker
+    chain.decide(doc0)
+    assert roll.op_step_idx == 1 and chain.op_step_idx == 1
+    assert seen_sim[0][1] is True and all(a == 0.0 for a in seen_sim[0][0])
+    assert seen_br[0][1] is True and all(a == 0.0 for a in seen_br[0][0])
+
+    # At t=45s with untouched enemy far away (>170m): attacker escalates, defender stays hold.
+    roll.sec = 45
+    roll.step_second(step)
+    doc45 = parity.doc_of_sim(st, 0, 45000)
+    doc45["attacker"] = attacker
+    chain.decide(doc45)
+    expected = (attacker == 1)
+    assert bool(roll.destroy.item()) is expected
+    assert bool(roll.mission_destroy.item()) is False
+    assert bool(roll.gather([0]).mission_destroy.item()) is False
+    assert bool(chain.destroy.item()) is expected
+    assert chain.verb == ("destroy" if expected else "hold")
+    assert chain.next_op == 60.0
+
+    # Late first doc (t=1000ms) still fires O2 immediately with next_op anchored to 0.
+    late_chain = HybridChain(op_br, tac_br, params=parity.P, op_greedy=True, rel_backbone=bb_br,
+                             plans={"parity": intents()}, task="hold", stage3_intent=True, check=False, dump_ticks=0)
+    doc_late = parity.doc_of_sim(st, 0, 1000)
+    doc_late["attacker"] = attacker
+    late_chain.decide(doc_late)
+    assert late_chain.op_step_idx == 1 and late_chain.next_op == 15.0

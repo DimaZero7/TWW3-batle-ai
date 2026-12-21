@@ -401,7 +401,7 @@ class Runtime:
         for entries, bid, _ in self.val:
             roll = self.start(entries, val_bid=bid)[0]
             scores.append(self.advance(roll, campaign_tracker(roll), self.args.max_sec))
-            tasks.append(roll.destroy)
+            tasks.append(getattr(roll, "mission_destroy", roll.destroy))
         u, destroy = torch.cat(scores), torch.cat(tasks)
         return v2._val_macro(float(u.mean()), float(u[~destroy].mean()), float(u[destroy].mean()))
 
@@ -584,7 +584,7 @@ def main(argv=None):
         mask = informative(u, roll.distinct_plans, args, 0)
         if not bool(mask.any()):
             return 0
-        destroy = roll.destroy[::args.K][mask]
+        destroy = getattr(roll, "mission_destroy", roll.destroy)[::args.K][mask]
         del roll
         parent, modes, samples = informative_actions(mask, args.K, modes, samples)
         u = u[mask]

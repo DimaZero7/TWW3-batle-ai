@@ -18,10 +18,16 @@ from net.operative.army import roles
 from sim import geometry, scenario
 from sim.params import load
 
-MODES, GROUPS, ROLES = 3, 4, 5
+MODES, GROUPS, ROLES = 3, 6, 5
 # Six Gaussian coordinates per group, all other decisions are categorical.
 GEOM = 6
-SIZES = (GEOM, ROLES, len(EFFECTS), len(PACES), GROUPS+1)
+
+
+def sizes_for(n_groups: int = GROUPS):
+    return (GEOM, ROLES, len(EFFECTS), len(PACES), int(n_groups) + 1)
+
+
+SIZES = sizes_for(GROUPS)
 SIGMA = .25
 
 
@@ -78,19 +84,21 @@ def batch_inputs(rows, device):
 
 
 class GenericStrategistNet(nn.Module):
-    def __init__(self):
+    def __init__(self, n_groups: int = GROUPS):
         super().__init__()
+        self.n_groups = int(n_groups)
+        self.sizes = sizes_for(self.n_groups)
         self.army = nn.Sequential(nn.Linear(79, 64), nn.SiLU(), nn.Linear(64, 64), nn.SiLU())
         self.cnn = nn.Sequential(nn.Conv2d(12, 24, 3, 2, 1), nn.SiLU(),
                                  nn.Conv2d(24, 32, 3, 2, 1), nn.SiLU(),
                                  nn.Conv2d(32, 32, 3, 2, 1), nn.SiLU(), nn.Flatten())
         self.shared = nn.Sequential(nn.Linear(384+288+10, 192), nn.LayerNorm(192), nn.SiLU())
         self.modes = nn.Linear(192, MODES)
-        self.heads = nn.ModuleDict({name: nn.Linear(192, MODES*GROUPS*n)
-                                    for name, n in zip(("geom", "assign", "effect", "pace", "sync"), SIZES)})
+        self.heads = nn.ModuleDict({name: nn.Linear(192, MODES*self.n_groups*n)
+                                    for name, n in zip(("geom", "assign", "effect", "pace", "sync"), self.sizes)})
         with torch.no_grad():
-            self.heads["effect"].bias.view(-1, 4)[:, -1] = -2.
-            self.heads["sync"].bias.view(-1, GROUPS+1)[:, 0] = 1.
+            self.heads["effect"].bias.view(-1, len(EFFECTS))[:, -1] = -2.
+            self.heads["sync"].bias.view(-1, self.n_groups+1)[:, 0] = 1.
 
     def forward(self, units, own, visible_enemy, grid, mission_features):
         h = self.army(units.masked_fill(~(own | visible_enemy).unsqueeze(-1), 0.))
@@ -104,8 +112,8 @@ class GenericStrategistNet(nn.Module):
                     maximum.masked_fill(~mask.any(1, keepdim=True), 0.), total)
 
         x = self.shared(torch.cat((*pool(own), *pool(visible_enemy), self.cnn(grid), mission_features), 1))
-        return self.modes(x), torch.cat([head(x).view(-1, MODES, GROUPS, n)
-                                         for head, n in zip(self.heads.values(), SIZES)], -1)
+        return self.modes(x), torch.cat([head(x).view(-1, MODES, self.n_groups, n)
+                                         for head, n in zip(self.heads.values(), self.sizes)], -1)
 
     @torch.no_grad()
     def propose(self, own, visible, zone, nav, context, params=None):
@@ -145,10 +153,19 @@ def geometry_values(raw):
                         time.sigmoid()), -1)
 
 
+def group_soft_cap(n_groups: int, capacity: int) -> int:
+    """Cap groups at 5 when n_groups >= 6 so greedy draw_plan splits melee into <=5-unit wings."""
+    return min(5, capacity) if int(n_groups) >= 6 else capacity
+
+
 def draw_plan(values, info, zone, sample=False):
     """Return a plan and its complete conditional action trace for replay on the GPU."""
     roster, role, boxes = info
-    geom, assign, effect, pace, sync = values.detach().cpu().split(SIZES, -1)
+    n_groups = int(values.shape[-2])
+    sizes = sizes_for(n_groups)
+    if values.shape[-1] != sum(sizes):
+        raise ValueError(f"Expected last dim {sum(sizes)} for n_groups={n_groups}, got {values.shape[-1]}")
+    geom, assign, effect, pace, sync = values.detach().cpu().split(sizes, -1)
 
     def choose(scores):
         if sample:
@@ -156,11 +173,14 @@ def draw_plan(values, info, zone, sample=False):
         return scores.argmax(-1)
 
     capacity = int(tactic_cfg()["max_group"])
-    counts = torch.zeros(GROUPS, dtype=torch.long)
-    teams = [[] for _ in range(GROUPS)]
+    soft_cap = group_soft_cap(n_groups, capacity)
+    counts = torch.zeros(n_groups, dtype=torch.long)
+    teams = [[] for _ in range(n_groups)]
     masks, choices = [], []
     for unit, scores in zip(roster, assign.T[role]):
-        allowed = counts < capacity
+        allowed = counts < soft_cap
+        if not allowed.any():
+            allowed = counts < capacity
         if not allowed.any():
             raise ValueError("Roster exceeds group capacity")
         gid = int(choose(scores.masked_fill(~allowed, -torch.inf)))
@@ -169,7 +189,7 @@ def draw_plan(values, info, zone, sample=False):
         masks.append(allowed)
         choices.append(gid)
     active = counts > 0
-    links = nn.functional.pad(active[None] & ~torch.eye(GROUPS, dtype=torch.bool), (1, 0), value=True)
+    links = nn.functional.pad(active[None] & ~torch.eye(n_groups, dtype=torch.bool), (1, 0), value=True)
     pointer = choose(sync.masked_fill(~links, -torch.inf))
     effects, paces = choose(effect), choose(pace)
     if sample:
@@ -209,7 +229,8 @@ def action_stats(output, reference, parent, modes, trace):
         return p.gather(-1, choice[..., None]).squeeze(-1), (p.exp()*(p-q)).sum(-1)
 
     score, kl = categorical(logits[parent], old_logits[parent], modes)
-    cur, old = [x[parent, modes].split(SIZES, -1) for x in (heads, old_heads)]
+    sizes = sizes_for(int(heads.shape[-2]))
+    cur, old = [x[parent, modes].split(sizes, -1) for x in (heads, old_heads)]
     active = trace["active"]
     score = score - .5*((cur[0]-trace["geom"])/SIGMA).square().sum(-1).mul(active).sum(-1)
     kl = kl + .5*((cur[0]-old[0])/SIGMA).square().sum(-1).mul(active).sum(-1)
@@ -251,15 +272,26 @@ def realize_modes(logits, means, own, zone, nav, params, info=None):
 
 
 def save_generic_strategist(path, model, meta):
-    torch.save(dict(kind="generic_strategist", arch_version="v3", net=model.state_dict(),
-                    meta=dict(meta, arch_version="v3")), path)
+    n_groups = int(model.n_groups)
+    torch.save(dict(kind="generic_strategist", arch_version="v3", n_groups=n_groups, net=model.state_dict(),
+                    meta=dict(meta, arch_version="v3", n_groups=n_groups)), path)
 
 
 def load_generic_strategist(path, device="cpu"):
     data = torch.load(path, map_location=device, weights_only=True)
     if data["kind"] != "generic_strategist" or data.get("arch_version") != "v3":
         raise ValueError("Expected generic strategist v3 checkpoint")
-    model = GenericStrategistNet().to(device)
+    meta = dict(data["meta"])
+    n_groups = data.get("n_groups", meta.get("n_groups"))
+    if n_groups is None:
+        geom_bias = data["net"]["heads.geom.bias"]
+        sync_bias = data["net"]["heads.sync.bias"]
+        n_groups = int(geom_bias.numel() // (MODES * GEOM))
+        if sync_bias.numel() != MODES * n_groups * (n_groups + 1):
+            raise ValueError(f"Inconsistent strategist head shapes: geom={geom_bias.numel()}, sync={sync_bias.numel()}")
+    n_groups = int(n_groups)
+    model = GenericStrategistNet(n_groups=n_groups).to(device)
     model.load_state_dict(data["net"])
-    model.meta = data["meta"]
+    meta.setdefault("n_groups", n_groups)
+    model.meta = meta
     return model.eval()

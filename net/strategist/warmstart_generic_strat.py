@@ -23,32 +23,52 @@ def teacher(scene, params):
     """Two lines, oblique attack or refused flank. Only the own roster and public map enter."""
     own, _, zone, nav, ctx = scene
     roster, roles, boxes = GN.roster_info(own, params)
-    attack = ctx.mission_type == "destroy"
+    attack = ctx.side_role == "attacker"
     mode = 0 if not attack else (2 if 2 in roles else 1)
-    # Keep direct fire on an open wing. Overflow chooses the nearest compatible line.
-    preference = ((0, 2, 3, 1), (1, 3, 2, 0), (2, 0, 3, 1), (3, 0, 2, 1), (3, 1, 2, 0))
+    # 6-group doctrine: strict preference order matching GN.draw_plan soft_cap (<=5 per group)
+    # so greedy draw_plan can reproduce the teacher assignment exactly.
     teams = [[] for _ in range(GN.GROUPS)]
     capacity = int(GN.tactic_cfg()["max_group"])
+    soft_cap = GN.group_soft_cap(GN.GROUPS, capacity)
+    preference = {
+        0: (0, 1, 2, 5, 3, 4),  # melee/anti: wings 0, 1, 2 (up to 5 each -> 15 melee max)
+        1: (3, 4, 0, 1, 2, 5),  # arching shooters: pure ranged 3, overflow 4
+        2: (1, 2, 0, 5, 3, 4),  # fast/flankers: wings 1, 2 first, then center 0
+        3: (5, 0, 1, 2, 3, 4),  # lord: isolated in 5
+        4: (4, 3, 0, 1, 2, 5),  # direct shooters: pure ranged 4, overflow 3 (NEVER mix with lord 5)
+    }
+
     assignments, allowed = [], []
     for unit, role in zip(roster, roles.tolist()):
-        legal = [len(team) < capacity for team in teams]
+        legal = [len(team) < soft_cap for team in teams]
+        if not any(legal):
+            legal = [len(team) < capacity for team in teams]
         g = next(i for i in preference[role] if legal[i])
         teams[g].append(unit.uid)
         assignments.append(g)
         allowed.append(legal)
 
-    anchors = ((.5, .72), (.5, .30), (.24, .61), (.76, .46))
+    anchors = (
+        (.50, .72),  # 0: melee center
+        (.24, .66),  # 1: melee left wing
+        (.76, .66),  # 2: melee right wing
+        (.50, .34),  # 3: arching shooters behind center
+        (.76, .42),  # 4: direct shooters on open wing
+        (.36, .42),  # 5: lord behind center-left in aura range
+    )
     specs = []
     for gid, members in enumerate(teams):
         if not members:
             continue
         w, d = GN.footprint(members, boxes)
         u, v = anchors[gid]
-        if mode == 2 and gid == 2:
-            u, v = .17, .80
-        theta = (0., 8., 14. if gid == 2 else -4.)[mode]
-        support = gid in (1, 3)
-        effect = "PRESSURE" if attack else ("SUPPORT" if support else "CONTROL")
+        if mode == 2 and gid == 1:
+            u, v = .18, .78
+        elif mode == 1 and gid == 2:
+            u, v = .82, .78
+        theta = (0., 8., 14. if gid == 1 else -4.)[mode]
+        support = gid in (3, 4, 5)
+        effect = "SUPPORT" if support else ("PRESSURE" if attack else "CONTROL")
         specs.append(GroupSpec(gid, (u, v), zone["b"]+theta, w*1.04, d*1.10, effect, tuple(members),
                                normalized=True, sync_to=0 if gid and teams[0] else -1,
                                t_effect=60. if support else 30., pace="RUN" if attack and not support else "WALK"))
@@ -79,10 +99,12 @@ def targets(labels, device):
 
 
 def bc_loss(output, modes, target, perms):
-    """Exact minimum over 4! bijections, including remapping both ends of each sync edge."""
+    """Exact minimum over G! bijections, including remapping both ends of each sync edge."""
     logits, heads = output
+    n_groups = int(heads.shape[-2])
+    sizes = GN.sizes_for(n_groups)
     row = torch.arange(len(modes), device=modes.device)
-    geom, assign, effect, pace, sync = heads[row, modes].split(GN.SIZES, -1)
+    geom, assign, effect, pace, sync = heads[row, modes].split(sizes, -1)
     # Each permutation maps a teacher group to the corresponding prediction.
     scores = assign.transpose(1, 2)[row[:, None], target["role"]]
     legal = target["allowed"]
@@ -98,7 +120,7 @@ def bc_loss(output, modes, target, perms):
     assignment = nll(scores, target["assign"], legal.any(-1))
     diff = GN.geometry_values(geom)[:, perms]-target["geom"][:, None]
     geometry = (diff.square().sum(-1)*active[:, None]).sum(-1)/count
-    links = active[:, None, :] & ~torch.eye(GN.GROUPS, dtype=torch.bool, device=logits.device)
+    links = active[:, None, :] & ~torch.eye(n_groups, dtype=torch.bool, device=logits.device)
     synced = sync[:, perms]
     partners = (perms+1)[None, :, None].expand_as(synced[..., 1:])
     synced = torch.cat((synced[..., :1], synced.gather(-1, partners)), -1)

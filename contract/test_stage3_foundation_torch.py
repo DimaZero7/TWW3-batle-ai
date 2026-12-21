@@ -195,9 +195,8 @@ def test_intent_handoff_and_keep():
     bb.register_forward_hook(lambda *_: calls.append(1))
     with torch.inference_mode():
         chain.decide(TP.doc_of_sim(st, 0, 0))
-        assert chain.op_step_idx == 0 and chain.next_op == 15
+        assert chain.op_step_idx == 1 and chain.next_op == 15
         engine = chain.engine
-        assert torch.equal(engine.tac._intent_vec[:2], expected)
         assert engine.tac.view["view"].intent_vec.shape[0] == 2
         assert not torch.is_inference(chain.card)
         cached_radius = engine._blast_r_card
@@ -212,21 +211,21 @@ def test_intent_handoff_and_keep():
         assert len(calls) == 1
         assert cached_radius is engine._blast_r_card
         chain.decide(TP.doc_of_sim(st, 0, 15000))
-        assert chain.op_step_idx == 1 and len(calls) == 2
+        assert chain.op_step_idx == 2 and len(calls) == 2
 
         early = HybridChain(op, tac, params=TP.P, op_greedy=True, rel_backbone=bb, check=False,
                             stage3_intent=True, plans={"parity": (a, b)}, dump_ticks=0)
         early.decide(TP.doc_of_sim(st, 0, 0))
         early.decide(TP.doc_of_sim(st, 0, 14501))
-        assert early.op_step_idx == 0
-        early.decide(TP.doc_of_sim(st, 0, 15000))
         assert early.op_step_idx == 1
+        early.decide(TP.doc_of_sim(st, 0, 15000))
+        assert early.op_step_idx == 2
 
     spec = dict(st=st, card=cards(st, "cpu").float(), destroy=torch.tensor([True]),
                 enemy_scripts=["nearest"], nav_list=[None], plans=[(a, b)])
     rollout = HybridRollout(spec, op, tac, TP.P, "cpu", rel_backbone=bb, stage3_intent=True)
     rollout.step_second(battle.stepper("cpu", compile=False))
-    assert rollout.op_step_idx == 0 and rollout.engine.intents[0] == {0: a, 1: b}
+    assert rollout.op_step_idx == 1 and sorted(rollout.engine.intents[0]) == [0, 1]
     fork = rollout.gather([0])
     assert torch.equal(fork.engine.tac._intent_vec, rollout.engine.tac._intent_vec)
     assert fork.engine.intents[0] is not rollout.engine.intents[0]
