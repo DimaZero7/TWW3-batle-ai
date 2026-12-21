@@ -905,7 +905,80 @@ class Tacticians:
         rep_until_g = torch.where(arrived_or_melee, torch.full_like(rep_until_g, now - 1e-3), rep_until_g)
         rep_until_g = torch.where(fx.able, rep_until_g, torch.full_like(rep_until_g, -1e9))
         in_transit_g = rep_on_g & (now < rep_until_g) & (dist_rep_g > 12.0) & ~fx.g_m & fx.able
+        # Decoupled ranged out-of-range predicates (gated on `dist_to_fr > 75.0m` so TacticNet4 keeps 100% of
+        # its normal single-step 45-50m pre-contact positioning inside/near the Operative group frame):
+        #   1) `oor_no_melee_threat`: shooter with ammo stranded >75m from its Operative group frame with NO visible
+        #      standing enemy within firing range AND NO visible standing enemy melee within 65m -> suppress
+        #      further retreat/flank re-triggers until it returns within <=75m or a threat enters range.
+        #   2) `stale_rep_release`: finished reposition anchor on such a shooter releases back to its normal
+        #      Operative group frame (`U.world(prev, tiles)`) when that frame is strictly closer (>10m) and safe
+        #      (no visible standing enemy melee within 55m).
+        oor_no_melee_threat = torch.zeros_like(rep_on_g)
+        stale_rep_release = torch.zeros_like(rep_on_g)
+        cand_oor_base = (
+            on_my & fx.able & ~fx.g_m & ~in_transit_g & prev["on"]
+            & (S[k, s0, TR.I["range"]].float() > 0.0)
+            & (S[k, s0, TR.I["ammo"]].float() > 0.0)
+        )
+        if has_prev and bool(cand_oor_base.any()):
+            fr_w = U.world(prev, tiles)
+            fr_x_g = fr_w["x"].float()
+            fr_z_g = fr_w["z"].float()
+            dist_to_fr = torch.sqrt((ux_g - fr_x_g) ** 2 + (uz_g - fr_z_g) ** 2)
+            cand_oor = cand_oor_base & (dist_to_fr > 75.0)
+            if bool(cand_oor.any()):
+                u_rng_g = S[k, s0, TR.I["range"]].float()
+                ex_n = S[..., TR.I["x"]].float()[:, None, :]
+                ez_n = S[..., TR.I["z"]].float()[:, None, :]
+                side_s = S[..., TR.I["side"]].round().long()
+                own_side_s = torch.where(self.mine[idx], side_s, torch.zeros_like(side_s)).amax(1, keepdim=True)
+                en_vis_stand = (
+                    (side_s != own_side_s) & (own_side_s > 0) & (side_s > 0)
+                    & (S[..., TR.I["alive"]] > 0) & (S[..., TR.I["vis"]] > 0)
+                    & ~(S[..., TR.I["r"]] > 0) & ~(S[..., TR.I["s"]] > 0)
+                )
+                if card is not None:
+                    c_rep = card[bi_idx]
+                    en_is_rng_s = (
+                        (c_rep[..., SG.CAST_MISSILE_COL].float() > 0.5)
+                        | (c_rep[..., 41].float() > 0.5)  # missile_cavalry
+                        | (c_rep[..., SG.WARMACHINE_COL].float() > 0.5)
+                        | ((c_rep[..., 28].float() > 0.5) & (S[..., TR.I["range"]].float() > 45.0))
+                    )
+                else:
+                    en_is_rng_s = S[..., TR.I["range"]].float() > 10.0
+                en_mel_vis = en_vis_stand & ~en_is_rng_s
+                inf_d = torch.full((r, ux_g.shape[1], S.shape[1]), 1e9, dtype=torch.float32, device=self.dev)
+                d_cur_en_all = torch.sqrt((ex_n - ux_g[:, :, None]) ** 2 + (ez_n - uz_g[:, :, None]) ** 2)
+                d_cur_en = torch.where(en_vis_stand[:, None, :], d_cur_en_all, inf_d).amin(dim=-1)
+                d_cur_mel = torch.where(en_mel_vis[:, None, :], d_cur_en_all, inf_d).amin(dim=-1)
+                has_vis_en_r = en_vis_stand.any(dim=1)[:, None]
+                oor_no_melee_threat = (
+                    cand_oor
+                    & has_vis_en_r
+                    & (d_cur_en > u_rng_g)
+                    & (d_cur_mel > 65.0)
+                )
+                if bool((rep_on_g & oor_no_melee_threat).any()):
+                    d_anc_en = torch.where(
+                        en_vis_stand[:, None, :],
+                        torch.sqrt((ex_n - rx_g[:, :, None]) ** 2 + (ez_n - rz_g[:, :, None]) ** 2),
+                        inf_d,
+                    ).amin(dim=-1)
+                    d_fr_en_all = torch.sqrt((ex_n - fr_x_g[:, :, None]) ** 2 + (ez_n - fr_z_g[:, :, None]) ** 2)
+                    d_fr_en = torch.where(en_vis_stand[:, None, :], d_fr_en_all, inf_d).amin(dim=-1)
+                    d_fr_mel = torch.where(en_mel_vis[:, None, :], d_fr_en_all, inf_d).amin(dim=-1)
+                    stale_rep_release = (
+                        rep_on_g
+                        & oor_no_melee_threat
+                        & (d_anc_en > u_rng_g)
+                        & ((d_fr_en + 10.0) < torch.minimum(d_cur_en, d_anc_en))
+                        & (d_fr_mel > 55.0)
+                    )
+                    rep_on_g = rep_on_g & ~stale_rep_release
+                    rep_until_g = torch.where(stale_rep_release, torch.full_like(rep_until_g, -1e9), rep_until_g)
         cd_active_g = on_my & (now < rep_cd_g)
+        cd_active_eff = cd_active_g | oor_no_melee_threat
         pos_open_f = bool(getattr(self, "_pos_reposition_open", False))
         fx.pos_reposition_open = pos_open_f
         fx.pos_feats = None
@@ -935,7 +1008,7 @@ class Tacticians:
                 pf_pos, pl_pos, pxy_pos = _HD.pos_reposition_feats(
                     S_pos, card[bi_idx], rr["rows"], fx.g_row, my, fx.able, fx.g_m, fx.striking,
                     self.heading[idx], bounds, self._cur_dhp[bi_idx],
-                    in_transit_g, cd_active_g, already_adv_b, has_open_tgt,
+                    in_transit_g, cd_active_eff, already_adv_b, has_open_tgt,
                     mask=rr["mask"], nav_list=nav_r,
                     unit_height=uh_pos[bi_idx] if uh_pos is not None else None,
                 )
@@ -987,7 +1060,7 @@ class Tacticians:
                     nav_r = [nav_all[int(b_i)] if int(b_i) < len(nav_all) else None for b_i in bi_idx.tolist()]
         view.nav_list = nav_r
         view.in_transit = in_transit_g
-        view.cd_active = cd_active_g
+        view.cd_active = cd_active_eff
         view.already_adv = already_adv_b
         out = self.player(view)
         skill, tgt, side, change, cnt, approach = OR.masks(view, out, getattr(self.player, "allow", (0, 2)),
@@ -1009,7 +1082,7 @@ class Tacticians:
             # Never override an active melee ATTACK order (e.g. Wave 2 Lord Rescue!) with G0 shield advance (act 4);
             # G2 shooters (actions 1..3) ARE allowed to interrupt shooting to retreat from a collapsing screen.
             melee_atk_guard = (pa == 4) & (skill == 2) & (tgt >= 0)
-            do_pos = (pa > 0) & pa_leg & (~melee_atk_guard) & on_my & fx.able & ~fx.g_m & ~in_transit_g
+            do_pos = (pa > 0) & pa_leg & (~melee_atk_guard) & on_my & fx.able & ~fx.g_m & ~in_transit_g & ~oor_no_melee_threat
             if bool(do_pos.any()):
                 sel_rb = (k.expand_as(s0)[on_my], s0[on_my])
                 rb_has = torch.zeros((self.R, self.N), dtype=torch.bool, device=self.dev)
@@ -1026,7 +1099,7 @@ class Tacticians:
                 pace_pre = torch.where(
                     in_transit_g,
                     torch.full_like(pace_prev, Nt.PACE_FAST),
-                    torch.where(rep_on_g & (pace_prev == Nt.PACE_FAST), torch.full_like(pace_prev, Nt.PACE_ANY), pace_prev),
+                    torch.where((rep_on_g | stale_rep_release) & (pace_prev == Nt.PACE_FAST), torch.full_like(pace_prev, Nt.PACE_ANY), pace_prev),
                 )
                 rb = {
                     "has": rb_has, "idx": idx, "k": k, "s0": s0, "on_my": on_my, "view_slot": view_slot,
@@ -1069,7 +1142,7 @@ class Tacticians:
         pace_new = torch.where(
             moving_pos,
             torch.full_like(pace_prev, Nt.PACE_FAST),
-            torch.where(rep_on_g & (pace_prev == Nt.PACE_FAST), torch.full_like(pace_prev, Nt.PACE_ANY), pace_prev),
+            torch.where((rep_on_g | stale_rep_release) & (pace_prev == Nt.PACE_FAST), torch.full_like(pace_prev, Nt.PACE_ANY), pace_prev),
         )
         self._fell_t = getattr(self, "_fell_t", 0.0) + out["fell"].detach().to(torch.float64).sum()
         self.ticks += r

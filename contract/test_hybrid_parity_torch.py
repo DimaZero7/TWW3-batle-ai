@@ -1196,3 +1196,428 @@ def test_q11_morale_clone_and_remaining_value():
     assert abs(float(last_s2[V.I["vx"]].item()) - 4.5) <= 1e-4
     assert abs(float(last_s2[V.I["vz"]].item()) + 2.0) <= 1e-4
     assert float(last_s2[V.I["f"]].item()) > 0.5
+
+
+def test_stale_shooter_reposition_anchor_release():
+    """Basket A: finished shooter `reposition_on` anchor releases back to its Operative group frame ONLY when
+    out of range of all visible standing enemies while the group frame is strictly closer (>10m) and safe (>55m
+    from visible standing enemy melee). Preserves active retreats, in-range anchors, melee-threatened frames,
+    hidden-enemy states, and melee shield advances; stays compatible with `rollback_pos` and `HybridTacticEngine`."""
+    from net.operative import groups as GR
+    from net.operative import lower as LW
+    from net.unit import net as Nt
+
+    def _build_engine(*, sh_xz=(-338.0, -23.0), anc_xz=(-338.0, -23.0), en_xz=(-110.0, -28.0),
+                      en_key="wh_main_emp_inf_swordsmen", en_vis=True,
+                      rep_until=25.0, pace_val=Nt.PACE_FAST, with_melee=False,
+                      fr_on=True, sh_ammo=None, en_extra=None):
+        s1_units = [
+            {"key": "wh_main_emp_inf_handgunners", "x": float(sh_xz[0]), "z": float(sh_xz[1]), "b": 90.0, "width": 28.0},
+        ]
+        if with_melee:
+            s1_units.append({"key": "wh_main_emp_inf_swordsmen", "x": -175.0, "z": 25.0, "b": 90.0, "width": 28.0})
+        s2_units = [
+            {"key": en_key, "x": float(en_xz[0]), "z": float(en_xz[1]), "b": 270.0, "width": 28.0},
+        ]
+        if en_extra:
+            s2_units.extend(en_extra)
+        spec = {
+            "attacker": 1,
+            "sides": {
+                1: {"faction": "wh_main_emp_empire", "units": s1_units},
+                2: {"faction": "wh_main_emp_empire", "units": s2_units},
+            },
+        }
+        st = scenario.build([spec], P, device="cpu", per_side=max(len(s1_units), len(s2_units)))
+        st.u["vis"][0, :] = bool(en_vis)
+        if sh_ammo is not None:
+            st.u["a"][0, 0] = float(sh_ammo)
+        raw = TR.Seer(P).raw(st)
+        card = UT.cards(st, "cpu").float()
+        _, tac_net, _ = _fresh_hybrid_nets(11)
+        G = 2
+        g = GR.Groups.empty(1, st.N, G, "cpu")
+        g.on[0, 0] = True
+        g.member[0, 0] = 0
+        g.cx[0, 0], g.cz[0, 0], g.heading[0, 0] = -173.0, -29.0, 90.0
+        g.line[0, 0] = True
+        g.n0[0, 0] = 1
+        g.verb[0, 0] = DC.VERBS.index("hold")
+        g.pace[0, 0] = DC.PACES.index("any")
+        en_mask = st.u["side"][0] == 2
+        g.target[0, 0] = en_mask
+        if with_melee:
+            g.on[0, 1] = True
+            g.member[0, 1] = 1
+            g.cx[0, 1], g.cz[0, 1], g.heading[0, 1] = -175.0, 25.0, 90.0
+            g.line[0, 1] = True
+            g.n0[0, 1] = 1
+            g.verb[0, 1] = DC.VERBS.index("hold")
+            g.pace[0, 1] = DC.PACES.index("any")
+            g.target[0, 1] = en_mask
+        eng = HR.HybridTacticEngine(1, st.N, G, "cpu", tac_net, greedy=True, own_side=1, widen_shooter_lord_targets=False)
+        eng.apply_operative(g, g.on.clone(), torch.zeros_like(g.on), raw, card=card)
+        # Force deterministic pos_action=0 (KEEP) so test isolates lower.py anchor lifecycle
+        orig_p = eng.player
+
+        def _keep_pos(v):
+            res = orig_p(v)
+            if "pos_action" in res and torch.is_tensor(res["pos_action"]):
+                res["pos_action"] = torch.zeros_like(res["pos_action"])
+            return res
+
+        _keep_pos.needs_input = True
+        _keep_pos.allow = orig_p.allow
+        eng.player = _keep_pos
+        eng.tac.player = _keep_pos
+        # First tick establishes valid Operative group frames (fr_on=True) at (-173, -29)
+        eng.tick_tactic(raw, card, st.bounds, now=10.0, sim=st)
+        if not fr_on:
+            eng.tac.fr_on[0, 0] = False
+        eng.tac.reposition_on[0, 0] = True
+        eng.tac.reposition_x[0, 0] = float(anc_xz[0])
+        eng.tac.reposition_z[0, 0] = float(anc_xz[1])
+        eng.tac.reposition_until[0, 0] = float(rep_until)
+        eng.tac.reposition_cd_until[0, 0] = 0.0
+        eng.tac.pace[0, 0] = pace_val
+        if with_melee:
+            eng.tac.reposition_on[1, 1] = True
+            eng.tac.reposition_x[1, 1] = -115.0
+            eng.tac.reposition_z[1, 1] = 25.0
+            eng.tac.reposition_until[1, 1] = float(rep_until)
+            eng.tac.pace[1, 1] = Nt.PACE_FAST
+        return eng, st, raw, card
+
+    # 1) Stale shooter anchor after transit expires -> released back to group frame, pace cleared to PACE_ANY
+    eng_rel, st_rel, raw_rel, card_rel = _build_engine(
+        sh_xz=(-338.0, -23.0), anc_xz=(-338.0, -23.0), en_xz=(-110.0, -28.0), rep_until=25.0,
+    )
+    a_before = eng_rel.tac.areas()
+    assert bool(eng_rel.tac.reposition_on[0, 0].item())
+    assert abs(float(a_before["x"][0, 0].item()) + 338.0) < 1e-2
+    eng_rel.tick_tactic(raw_rel, card_rel, st_rel.bounds, now=30.0, sim=st_rel)
+    assert not bool(eng_rel.tac.reposition_on[0, 0].item())
+    assert float(eng_rel.tac.reposition_until[0, 0].item()) < -1e8
+    assert int(eng_rel.tac.pace[0, 0].item()) == Nt.PACE_ANY
+    a_after = eng_rel.tac.areas()
+    assert abs(float(a_after["x"][0, 0].item()) + 173.0) < 25.0  # returned to normal Operative frame (~-173)
+
+    # 2) Active transit sprint (now < rep_until, dist_rep > 12m) -> PRESERVED
+    eng_tr, st_tr, raw_tr, card_tr = _build_engine(
+        sh_xz=(-300.0, -23.0), anc_xz=(-338.0, -23.0), en_xz=(-110.0, -28.0), rep_until=40.0,
+    )
+    eng_tr.tick_tactic(raw_tr, card_tr, st_tr.bounds, now=30.0, sim=st_tr)
+    assert bool(eng_tr.tac.reposition_on[0, 0].item())
+
+    # 3) Enemy within shooter range (handgunners range ~145m, d=100m) -> PRESERVED
+    eng_rng, st_rng, raw_rng, card_rng = _build_engine(
+        sh_xz=(-338.0, -23.0), anc_xz=(-338.0, -23.0), en_xz=(-238.0, -23.0), rep_until=25.0,
+    )
+    eng_rng.tick_tactic(raw_rng, card_rng, st_rng.bounds, now=30.0, sim=st_rng)
+    assert bool(eng_rng.tac.reposition_on[0, 0].item())
+
+    # 4) Enemy melee within 55m of group frame (-173, -29) -> PRESERVED (no retreat-walkback oscillation)
+    eng_thr, st_thr, raw_thr, card_thr = _build_engine(
+        sh_xz=(-338.0, -23.0), anc_xz=(-338.0, -23.0), en_xz=(-135.0, -29.0), rep_until=25.0,
+    )
+    eng_thr.tick_tactic(raw_thr, card_thr, st_thr.bounds, now=30.0, sim=st_thr)
+    assert bool(eng_thr.tac.reposition_on[0, 0].item())
+
+    # 5) Enemy RANGED unit <=55m from group frame (-173, -29) -> RELEASED;
+    #    EXACT SAME position with melee unit -> PRESERVED; missile_cavalry (col 41) -> RELEASED!
+    eng_er, st_er, raw_er, card_er = _build_engine(
+        sh_xz=(-370.0, -29.0), anc_xz=(-370.0, -29.0), en_xz=(-143.0, -29.0),
+        en_key="wh_main_emp_inf_handgunners", rep_until=25.0,
+    )
+    assert math.hypot(-143.0 - (-173.0), -29.0 - (-29.0)) <= 35.0
+    eng_er.tick_tactic(raw_er, card_er, st_er.bounds, now=30.0, sim=st_er)
+    assert not bool(eng_er.tac.reposition_on[0, 0].item())
+    # Verify actual frame center in world coords is within 55m of the enemy unit
+    a_er = eng_er.tac.areas()
+    assert math.hypot(float(a_er["x"][0, 0].item()) + 143.0, float(a_er["z"][0, 0].item()) + 29.0) <= 55.0
+
+    eng_em, st_em, raw_em, card_em = _build_engine(
+        sh_xz=(-370.0, -29.0), anc_xz=(-370.0, -29.0), en_xz=(-143.0, -29.0),
+        en_key="wh_main_emp_inf_swordsmen", rep_until=25.0,
+    )
+    eng_em.tick_tactic(raw_em, card_em, st_em.bounds, now=30.0, sim=st_em)
+    assert bool(eng_em.tac.reposition_on[0, 0].item())
+
+    # Synthetic missile_cavalry (col 41) at the exact same <=55m spot -> treated as ranged -> RELEASED
+    eng_mc, st_mc, raw_mc, card_mc = _build_engine(
+        sh_xz=(-370.0, -29.0), anc_xz=(-370.0, -29.0), en_xz=(-143.0, -29.0),
+        en_key="wh_main_emp_inf_swordsmen", rep_until=25.0,
+    )
+    card_mc_cav = card_mc.clone()
+    card_mc_cav[0, 1, 41] = 1.0
+    eng_mc.tick_tactic(raw_mc, card_mc_cav, st_mc.bounds, now=30.0, sim=st_mc)
+    assert not bool(eng_mc.tac.reposition_on[0, 0].item())
+
+    # 5b) Mutation-proof isolation of `d_cur_mel > 65.0`:
+    #     Enemy A (ranged) at (-133, -29) -> d_fr_en=40m, d_fr_mel ignores A (>55m), (d_fr_en+10)=50m < min(d_cur, d_anc).
+    #     Enemy B (melee) at 58m vs 70m from shooter (-338, -23) with u_rng_g=40m (so d_cur_en=d_anc_en > range in BOTH).
+    #     Only `d_cur_mel > 65.0` differentiates 58m (PRESERVED) from 70m (RELEASED)!
+    eng_cm, st_cm, raw_cm, card_cm = _build_engine(
+        sh_xz=(-338.0, -23.0), anc_xz=(-338.0, -23.0), en_xz=(-133.0, -29.0),
+        en_key="wh_main_emp_inf_handgunners", rep_until=25.0,
+        en_extra=[{"key": "wh_main_emp_inf_swordsmen", "x": -280.0, "z": -23.0, "b": 270.0, "width": 28.0}],
+    )
+    # Zero frame offset so frame center is exact (-173, -29) -> d_fr_en = 40.0m, (40 + 10) < 58m strictly!
+    eng_cm.tac.fr["s"][0, 0] = 0.0; eng_cm.tac.fr["f"][0, 0] = 0.0
+    raw_cm_58 = raw_cm.clone()
+    raw_cm_58[0, 0, TR.I["range"]] = 40.0
+    eng_cm.tick_tactic(raw_cm_58, card_cm, st_cm.bounds, now=30.0, sim=st_cm)
+    assert bool(eng_cm.tac.reposition_on[0, 0].item())
+
+    eng_cm70, st_cm70, raw_cm70, card_cm70 = _build_engine(
+        sh_xz=(-338.0, -23.0), anc_xz=(-338.0, -23.0), en_xz=(-133.0, -29.0),
+        en_key="wh_main_emp_inf_handgunners", rep_until=25.0,
+        en_extra=[{"key": "wh_main_emp_inf_swordsmen", "x": -268.0, "z": -23.0, "b": 270.0, "width": 28.0}],
+    )
+    eng_cm70.tac.fr["s"][0, 0] = 0.0; eng_cm70.tac.fr["f"][0, 0] = 0.0
+    raw_cm_70 = raw_cm70.clone()
+    raw_cm_70[0, 0, TR.I["range"]] = 40.0
+    eng_cm70.tick_tactic(raw_cm_70, card_cm70, st_cm70.bounds, now=30.0, sim=st_cm70)
+    assert not bool(eng_cm70.tac.reposition_on[0, 0].item())
+    a_cm70 = eng_cm70.tac.areas()
+    assert math.hypot(float(a_cm70["x"][0, 0].item()) + 133.0, float(a_cm70["z"][0, 0].item()) + 29.0) <= 41.0
+
+    # 6) No visible enemy -> PRESERVED
+    eng_hid, st_hid, raw_hid, card_hid = _build_engine(
+        sh_xz=(-338.0, -23.0), anc_xz=(-338.0, -23.0), en_xz=(-110.0, -28.0), en_vis=False, rep_until=25.0,
+    )
+    eng_hid.tick_tactic(raw_hid, card_hid, st_hid.bounds, now=30.0, sim=st_hid)
+    assert bool(eng_hid.tac.reposition_on[0, 0].item())
+
+    # 7) Melee shield-advance (range == 0) is unaffected even when far from enemy
+    eng_mel, st_mel, raw_mel, card_mel = _build_engine(
+        sh_xz=(-338.0, -23.0), anc_xz=(-338.0, -23.0), en_xz=(120.0, 25.0), rep_until=25.0, with_melee=True,
+    )
+    eng_mel.tick_tactic(raw_mel, card_mel, st_mel.bounds, now=30.0, sim=st_mel)
+    assert not bool(eng_mel.tac.reposition_on[0, 0].item())  # shooter released
+    assert bool(eng_mel.tac.reposition_on[1, 1].item())      # melee shield-advance untouched
+
+    # 8) Zero ammo shooter -> PRESERVED (rule targets shooters with ammo)
+    eng_noa, st_noa, raw_noa, card_noa = _build_engine(
+        sh_xz=(-338.0, -23.0), anc_xz=(-338.0, -23.0), en_xz=(-110.0, -28.0), rep_until=25.0, sh_ammo=0.0,
+    )
+    eng_noa.tick_tactic(raw_noa, card_noa, st_noa.bounds, now=30.0, sim=st_noa)
+    assert bool(eng_noa.tac.reposition_on[0, 0].item())
+
+    # 9) No normal Operative group frame (`fr_on=False`) -> PRESERVED (avoid stranding without frame)
+    eng_nf, st_nf, raw_nf, card_nf = _build_engine(
+        sh_xz=(-338.0, -23.0), anc_xz=(-338.0, -23.0), en_xz=(-110.0, -28.0), rep_until=25.0, fr_on=False,
+    )
+    eng_nf.tick_tactic(raw_nf, card_nf, st_nf.bounds, now=30.0, sim=st_nf)
+    assert bool(eng_nf.tac.reposition_on[0, 0].item())
+
+    # 10) Sim vs WH3 bridge parity: run TI.TacticSeer (bridge doc -> raw) through HybridTacticEngine on identical state
+    doc_br = {
+        "batch": "stale_rep_parity", "move": 1, "t": 30000, "attacker": 1, "bounds": float(st_rel.bounds),
+        "units": [
+            {
+                "n": "own_rng_01", "side": 1, "key": "wh_main_emp_inf_handgunners",
+                "x": -338.0, "z": -23.0, "b": 90.0, "ow": 28.0,
+                "hp": float(st_rel.u["hp"][0, 0].item()), "men": float(st_rel.u["men"][0, 0].item()),
+                "mp": 1.0, "ms": 0.0, "a": float(st_rel.u["a"][0, 0].item()),
+                "r": False, "s": False, "w": False, "m": False, "mv": False, "f": False, "fire": False,
+                "fat": "threshold_fresh", "v": True, "tr": False, "hid": False, "fx": [],
+            },
+            {
+                "n": "en_mel_01", "side": 2, "key": "wh_main_emp_inf_swordsmen",
+                "x": -110.0, "z": -28.0, "b": 270.0, "ow": 28.0,
+                "hp": float(st_rel.u["hp"][0, 1].item()), "men": float(st_rel.u["men"][0, 1].item()),
+                "mp": 1.0, "ms": 0.0, "a": 0.0,
+                "r": False, "s": False, "w": False, "m": False, "mv": False, "f": False, "fire": False,
+                "fat": "threshold_fresh", "v": True, "tr": False, "hid": False, "fx": [],
+            },
+        ],
+    }
+    raw_br = TI.TacticSeer(device="cpu", params=P, allow_flat=True).raw(doc_br)
+    eng_sim_p, st_sim_p, raw_sim_p, card_sim_p = _build_engine(
+        sh_xz=(-338.0, -23.0), anc_xz=(-338.0, -23.0), en_xz=(-110.0, -28.0), rep_until=25.0,
+    )
+    eng_br_p, _, _, card_br_p = _build_engine(
+        sh_xz=(-338.0, -23.0), anc_xz=(-338.0, -23.0), en_xz=(-110.0, -28.0), rep_until=25.0,
+    )
+    # Match exact sim/bridge positions & run both through identical HybridTacticEngine -> Tacticians._tick_player
+    eng_sim_p.tick_tactic(raw_sim_p, card_sim_p, st_sim_p.bounds, now=30.0, sim=st_sim_p)
+    eng_br_p.tick_tactic(raw_br, card_br_p, float(st_sim_p.bounds), now=30.0, sim=None)
+    assert bool(eng_br_p.tac.reposition_on[0, 0].item()) == bool(eng_sim_p.tac.reposition_on[0, 0].item()) is False
+    assert float(eng_br_p.tac.reposition_until[0, 0].item()) == float(eng_sim_p.tac.reposition_until[0, 0].item())
+    a_sp, a_bp = eng_sim_p.tac.areas(), eng_br_p.tac.areas()
+    torch.testing.assert_close(a_bp["x"][0, 0], a_sp["x"][0, 0], atol=1e-3, rtol=0.0)
+    torch.testing.assert_close(a_bp["z"][0, 0], a_sp["z"][0, 0], atol=1e-3, rtol=0.0)
+
+    # 11) Multi-tick dynamic oscillation regression with REAL TacticNet4 (t=15..80s, past 25s/50s/75s cooldowns):
+    #     (a) Stationary enemy at x=10 is out of firing range EVEN from the Operative group frame (d_fr_en=183m > 145m!).
+    #         Real TacticNet4 favors ACT_REPOSITION + POS_RETREAT_SAFE under standard pos_legal / view.cd_active masks.
+    #         Stale anchor releases at t=15s, shooter walks all the way to its group frame, and ZERO repeat retreats fire!
+    from net.common import rel_backbone_v2 as RB2
+    from net.common import vision_v2 as V2
+    from net.tactic import net_v4 as TV4
+
+    def _make_retreat_t4():
+        torch.manual_seed(23)
+        net4 = TV4.TacticNet4().eval()
+        with torch.no_grad():
+            net4.action_head[-1].weight.zero_()
+            net4.action_head[-1].bias.zero_()
+            net4.action_head[-1].bias[TV4.ACT_REPOSITION] = 30.0
+
+        def _prefer_retreat(cand_feats, h_i, g_ctx, pos_legal):
+            pref = torch.arange(pos_legal.shape[-1], device=pos_legal.device) == TV4.POS_RETREAT_SAFE
+            lg = pref.float().view(1, 1, -1).expand_as(pos_legal) * 50.0
+            return lg.masked_fill(~pos_legal, TV4.NEG)
+
+        net4.pos_head.forward = _prefer_retreat
+        return net4
+
+    spec_osc = {
+        "attacker": 1,
+        "sides": {
+            1: {"faction": "wh_main_emp_empire", "units": [
+                {"key": "wh_main_emp_inf_handgunners", "x": -338.0, "z": -23.0, "b": 90.0, "width": 28.0},
+            ]},
+            2: {"faction": "wh_main_emp_empire", "units": [
+                {"key": "wh_main_emp_inf_swordsmen", "x": 10.0, "z": -29.0, "b": 270.0, "width": 28.0},
+            ]},
+        },
+    }
+    st_osc = scenario.build([spec_osc], P, device="cpu", per_side=1)
+    st_osc.u["vis"][0, :] = True
+    raw_osc0 = TR.Seer(P).raw(st_osc)
+    card_osc = UT.cards(st_osc, "cpu").float()
+    pext_osc = V2.passport_75_from_state(st_osc, device="cpu")
+    bb2_osc = RB2.RelEntityBackboneV2().eval()
+    tac4_osc = _make_retreat_t4()
+    g_osc = GR.Groups.empty(1, st_osc.N, 1, "cpu")
+    g_osc.on[0, 0] = True; g_osc.member[0, 0] = 0
+    g_osc.cx[0, 0], g_osc.cz[0, 0], g_osc.heading[0, 0] = -173.0, -29.0, 90.0
+    g_osc.line[0, 0] = True; g_osc.n0[0, 0] = 1
+    g_osc.verb[0, 0] = DC.VERBS.index("hold"); g_osc.pace[0, 0] = DC.PACES.index("any")
+    g_osc.target[0, 0, 1] = True
+    eng_osc = HR.HybridTacticEngine(
+        1, st_osc.N, 1, "cpu", tac4_osc, greedy=True, own_side=1, widen_shooter_lord_targets=False,
+        rel_backbone=bb2_osc, card75=pext_osc["card75"], unit_height=pext_osc["unit_h"], veg_m=pext_osc["veg_m"],
+    )
+    eng_osc.apply_operative(g_osc, g_osc.on.clone(), torch.zeros_like(g_osc.on), raw_osc0, card=card_osc)
+    # Seed initial frame at t=0 & stale anchor expiring at t=15s
+    eng_osc.tac.fr_on[0, 0] = True
+    eng_osc.tac.fr["s"][0, 0] = 0.0; eng_osc.tac.fr["f"][0, 0] = 0.0
+    eng_osc.tac.fr["hw"][0, 0] = 24.0; eng_osc.tac.fr["hd"][0, 0] = 24.0
+    eng_osc.tac.reposition_on[0, 0] = True
+    eng_osc.tac.reposition_x[0, 0] = -338.0
+    eng_osc.tac.reposition_z[0, 0] = -23.0
+    eng_osc.tac.reposition_until[0, 0] = 15.0
+    eng_osc.tac.reposition_cd_until[0, 0] = 25.0
+    eng_osc.tac.pace[0, 0] = Nt.PACE_FAST
+    setup_osc = DU._SideSetup(st_osc, P, "cpu", 1, card_osc)
+    units_osc = LW.Units(setup_osc, SC.Unit(idle_face_infantry=True, no_shooter_stack=True, shooter_calm=True, wave1_retreat_safe=True),
+                         targets=True, still=True, aim=False, gate=True)
+    n_sub = round(1.0 / P.dt)
+    min_x_seen = float(st_osc.u["x"][0, 0].item())
+    min_d_fr_seen = float("inf")
+    for sec in range(15, 81):
+        if sec % 5 == 0:
+            d_fr_before = math.hypot(float(st_osc.u["x"][0, 0].item()) + 173.0, float(st_osc.u["z"][0, 0].item()) + 29.0)
+            min_d_fr_seen = min(min_d_fr_seen, d_fr_before)
+            was_in_transit = bool(eng_osc.tac.reposition_on[0, 0].item()) and (float(sec) < float(eng_osc.tac.reposition_until[0, 0].item()))
+            raw_cur = TR.Seer(P).raw(st_osc)
+            eng_osc.tick_tactic(raw_cur, card_osc, st_osc.bounds, now=float(sec), sim=st_osc)
+            # While stranded >75m from group frame (and not finishing a retreat launched inside <=75m),
+            # stale anchor releases immediately upon expiry and NO new retreat may fire!
+            if sec == 15:
+                assert not bool(eng_osc.tac.reposition_on[0, 0].item())
+            if d_fr_before > 75.0 and not was_in_transit:
+                assert not bool(eng_osc.tac.reposition_on[0, 0].item()), f"Re-retreat triggered at t={sec}s d_fr={d_fr_before:.1f}m"
+                assert not bool(eng_osc.tac.did_reposition[0, 0].item()), f"did_reposition at t={sec}s d_fr={d_fr_before:.1f}m"
+                assert bool((eng_osc.tac.view_ranged or eng_osc.tac.view)["view"].cd_active[0, 0].item())
+        units_osc.write(eng_osc.tac)
+        lands = units_osc.second(st_osc)
+        for j in range(n_sub):
+            SB.step(st_osc, units_osc.orders(st_osc, j, lands, lambda s: O.hold(s.B, s.N, s.device)), P)
+        units_osc.end_second()
+        min_x_seen = min(min_x_seen, float(st_osc.u["x"][0, 0].item()))
+    assert min_x_seen >= -340.0
+    assert min_d_fr_seen <= 75.0  # returned within <=75m of group frame (-173) without ever drifting further back!
+
+    # (b) Real TacticNet4: mid-return enemy melee at 58m <= 65m (with ranged A at 40m from frame & range=40m)
+    #     immediately unlocks RETREAT_SAFE (past cooldown) on real TacticNet4!
+    spec_rush = {
+        "attacker": 1,
+        "sides": {
+            1: {"faction": "wh_main_emp_empire", "units": [
+                {"key": "wh_main_emp_inf_handgunners", "x": -338.0, "z": -23.0, "b": 90.0, "width": 28.0},
+            ]},
+            2: {"faction": "wh_main_emp_empire", "units": [
+                {"key": "wh_main_emp_inf_handgunners", "x": -133.0, "z": -29.0, "b": 270.0, "width": 28.0},
+                {"key": "wh_main_emp_inf_swordsmen", "x": -280.0, "z": -23.0, "b": 270.0, "width": 28.0},
+            ]},
+        },
+    }
+    st_rush = scenario.build([spec_rush], P, device="cpu", per_side=2)
+    st_rush.u["vis"][0, :] = True
+    raw_rush = TR.Seer(P).raw(st_rush)
+    raw_rush[0, 0, TR.I["range"]] = 40.0
+    card_rush = UT.cards(st_rush, "cpu").float()
+    pext_rush = V2.passport_75_from_state(st_rush, device="cpu")
+    eng_rush = HR.HybridTacticEngine(
+        1, st_rush.N, 1, "cpu", _make_retreat_t4(), greedy=True, own_side=1, widen_shooter_lord_targets=False,
+        rel_backbone=RB2.RelEntityBackboneV2().eval(),
+        card75=pext_rush["card75"], unit_height=pext_rush["unit_h"], veg_m=pext_rush["veg_m"],
+    )
+    g_rush = GR.Groups.empty(1, st_rush.N, 1, "cpu")
+    g_rush.on[0, 0] = True; g_rush.member[0, 0] = 0
+    g_rush.cx[0, 0], g_rush.cz[0, 0], g_rush.heading[0, 0] = -173.0, -29.0, 90.0
+    g_rush.line[0, 0] = True; g_rush.n0[0, 0] = 1
+    g_rush.verb[0, 0] = DC.VERBS.index("hold"); g_rush.pace[0, 0] = DC.PACES.index("any")
+    g_rush.target[0, 0, 1:3] = True
+    eng_rush.apply_operative(g_rush, g_rush.on.clone(), torch.zeros_like(g_rush.on), raw_rush, card=card_rush)
+    eng_rush.tac.fr_on[0, 0] = True
+    eng_rush.tac.fr["s"][0, 0] = 0.0; eng_rush.tac.fr["f"][0, 0] = 0.0
+    eng_rush.tac.fr["hw"][0, 0] = 24.0; eng_rush.tac.fr["hd"][0, 0] = 24.0
+    eng_rush.tac.reposition_on[0, 0] = False
+    eng_rush.tac.reposition_cd_until[0, 0] = 25.0
+    eng_rush.tick_tactic(raw_rush, card_rush, st_rush.bounds, now=30.0, sim=st_rush)
+    assert not bool((eng_rush.tac.view_ranged or eng_rush.tac.view)["view"].cd_active[0, 0].item())
+    assert bool(eng_rush.tac.reposition_on[0, 0].item())
+
+    # (c) Real TacticNet4: shooter INSIDE its Operative group frame (`dist_to_fr = 0 <= 75m`) with stationary
+    #     out-of-range enemy at x=10 retains full single-step pre-contact T4 positioning freedom!
+    spec_in = {
+        "attacker": 1,
+        "sides": {
+            1: {"faction": "wh_main_emp_empire", "units": [
+                {"key": "wh_main_emp_inf_handgunners", "x": -173.0, "z": -29.0, "b": 90.0, "width": 28.0},
+            ]},
+            2: {"faction": "wh_main_emp_empire", "units": [
+                {"key": "wh_main_emp_inf_swordsmen", "x": 10.0, "z": -29.0, "b": 270.0, "width": 28.0},
+            ]},
+        },
+    }
+    st_in = scenario.build([spec_in], P, device="cpu", per_side=1)
+    st_in.u["vis"][0, :] = True
+    raw_in = TR.Seer(P).raw(st_in)
+    card_in = UT.cards(st_in, "cpu").float()
+    pext_in = V2.passport_75_from_state(st_in, device="cpu")
+    eng_in = HR.HybridTacticEngine(
+        1, st_in.N, 1, "cpu", _make_retreat_t4(), greedy=True, own_side=1, widen_shooter_lord_targets=False,
+        rel_backbone=RB2.RelEntityBackboneV2().eval(),
+        card75=pext_in["card75"], unit_height=pext_in["unit_h"], veg_m=pext_in["veg_m"],
+    )
+    g_in = GR.Groups.empty(1, st_in.N, 1, "cpu")
+    g_in.on[0, 0] = True; g_in.member[0, 0] = 0
+    g_in.cx[0, 0], g_in.cz[0, 0], g_in.heading[0, 0] = -173.0, -29.0, 90.0
+    g_in.line[0, 0] = True; g_in.n0[0, 0] = 1
+    g_in.verb[0, 0] = DC.VERBS.index("hold"); g_in.pace[0, 0] = DC.PACES.index("any")
+    g_in.target[0, 0, 1] = True
+    eng_in.apply_operative(g_in, g_in.on.clone(), torch.zeros_like(g_in.on), raw_in, card=card_in)
+    eng_in.tac.fr_on[0, 0] = True
+    eng_in.tac.fr["s"][0, 0] = 0.0; eng_in.tac.fr["f"][0, 0] = 0.0
+    eng_in.tac.fr["hw"][0, 0] = 24.0; eng_in.tac.fr["hd"][0, 0] = 24.0
+    eng_in.tac.reposition_on[0, 0] = False
+    eng_in.tac.reposition_cd_until[0, 0] = 0.0
+    eng_in.tick_tactic(raw_in, card_in, st_in.bounds, now=30.0, sim=st_in)
+    assert not bool((eng_in.tac.view_ranged or eng_in.tac.view)["view"].cd_active[0, 0].item())
+    assert bool(eng_in.tac.reposition_on[0, 0].item())
