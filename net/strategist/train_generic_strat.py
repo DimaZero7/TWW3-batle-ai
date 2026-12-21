@@ -36,6 +36,10 @@ def parser():
     p = argparse.ArgumentParser(description=__doc__)
     p.add_argument("--device", default="cuda")
     p.add_argument("--max-sec", type=int, default=600)
+    p.add_argument("--stall-s", type=int, default=0,
+                   help="Anti-AFK no-damage window in seconds (0 disables stall termination; e.g. 150 enables it)")
+    p.add_argument("--stall-min-dmg", type=float, default=0.005,
+                   help="Min fraction of combined starting army HP dealt per stall window to reset anti-AFK clock")
     p.add_argument("--smoke", action="store_true")
     p.add_argument("--min-u-spread", type=float, default=.05)
     p.add_argument("--fail-on-dead-early-forks", action="store_true", default=True)
@@ -167,8 +171,43 @@ def train_batches(pool, size, rng):
         yield from chunks
 
 
-def campaign_tracker(roll):
-    return v2.HS.CampaignTracker(roll, disable_stall_termination=True)
+def stall_kwargs(args):
+    stall_s = int(getattr(args, "stall_s", 0))
+    return dict(
+        disable_stall_termination=(stall_s <= 0),
+        stall_s=stall_s if stall_s > 0 else 105,
+        stall_min_dmg=float(getattr(args, "stall_min_dmg", 0.005)) if stall_s > 0 else 0.0,
+    )
+
+
+def campaign_tracker(roll, *, disable_stall_termination: bool = True):
+    return v2.HS.CampaignTracker(roll, disable_stall_termination=bool(disable_stall_termination))
+
+
+def _val_end_stats(tracker, sl=None):
+    st = tracker.stall.bool()
+    to = tracker.timeout.bool()
+    fin = tracker.frozen.bool() & ~st & ~to
+    sec = getattr(tracker, "term_sec", None)
+    sec_f = torch.zeros(fin.shape, dtype=torch.float32, device=fin.device) if sec is None else sec.float()
+    if sl is not None:
+        fin, st, to, sec_f = fin[sl], st[sl], to[sl], sec_f[sl]
+    return dict(fin=fin, stall=st, to=to, sec=sec_f)
+
+
+def _log_val_end(parts):
+    if not parts:
+        return
+    if isinstance(parts, dict):
+        parts = [parts]
+    fin = torch.cat([p["fin"] for p in parts])
+    st = torch.cat([p["stall"] for p in parts])
+    to = torch.cat([p["to"] for p in parts])
+    sec = torch.cat([p["sec"] for p in parts])
+    # Single CPU transfer at end of validation (zero host-sync in rollout loop).
+    packed = torch.stack((fin.sum().float(), st.sum().float(), to.sum().float(), sec.clamp_min(0).mean())).cpu().tolist()
+    print(f"val_end: fin={int(packed[0])} stall={int(packed[1])} to={int(packed[2])} mean_sec={packed[3]:.1f}",
+          flush=True)
 
 
 def observable_scene(entry, nav, limit=600):
@@ -302,6 +341,11 @@ class Runtime:
             raise ValueError("Invalid --anchor-kl-coef")
         if int(getattr(args, "buffer_banks", 1)) < 1:
             raise ValueError("Invalid --buffer-banks")
+        if int(getattr(args, "stall_s", 0)) < 0:
+            raise ValueError("--stall-s must be >= 0")
+        stall_min_dmg = float(getattr(args, "stall_min_dmg", 0.005))
+        if not math.isfinite(stall_min_dmg) or stall_min_dmg < 0.0:
+            raise ValueError("--stall-min-dmg must be finite and >= 0")
         if args.smoke:
             args.out_dir = args.out_dir/"smoke"
         from sim import compiled
@@ -474,7 +518,7 @@ class Runtime:
                                    rel_backbone=self.bb, rel_mix=1., check_parcels=check_parcels,
                                    wave1_retreat_safe=self.flags["wave1_retreat_safe"],
                                    disable_assault_fill=self.flags["disable_assault_fill"],
-                                   bf16_nets=bf16, poll_every=5)
+                                   bf16_nets=bf16, poll_every=5, **stall_kwargs(args))
         roll.distinct_plans = torch.tensor(distinct, device=args.device)
         return roll, inputs, torch.tensor(modes, device=args.device), GN.stack_traces(samples, args.device)
 
@@ -487,7 +531,8 @@ class Runtime:
                    and not (roll.P.sim.get("noise") or {}).get("blows"))
         full, active_rows = tracker, None
         start_sec = roll.sec
-        poll_every = int(getattr(roll, "poll_every", 5)) if roll.disable_stall_termination else 1
+        base_poll = max(1, int(getattr(roll, "poll_every", 5)))
+        poll_every = base_poll if roll.disable_stall_termination else min(base_poll, int(getattr(roll, "tac_every", 5)))
         compact_wants_rows = False
         if on_compact is not None:
             sig_params = list(inspect.signature(on_compact).parameters.values())
@@ -532,12 +577,16 @@ class Runtime:
 
     @torch.no_grad()
     def validate(self):
-        scores, tasks = [], []
+        scores, tasks, end_stats = [], [], []
+        dst_off = stall_kwargs(self.args)["disable_stall_termination"]
         for entries, bid, _ in self.val:
             roll = self.start(entries, val_bid=bid)[0]
-            scores.append(self.advance(roll, campaign_tracker(roll), self.args.max_sec))
+            trk = campaign_tracker(roll) if dst_off else campaign_tracker(roll, disable_stall_termination=False)
+            scores.append(self.advance(roll, trk, self.args.max_sec))
             tasks.append(getattr(roll, "mission_destroy", roll.destroy))
+            end_stats.append(_val_end_stats(trk))
         u, destroy = torch.cat(scores), torch.cat(tasks)
+        _log_val_end(end_stats)
         return v2._val_macro(float(u.mean()), float(u[~destroy].mean()), float(u[destroy].mean()))
 
 
@@ -744,7 +793,9 @@ def main(argv=None):
 
     def update(iteration):
         roll, inputs, modes, samples = rt.start(next(rt.train), args.K)
-        u = rt.advance(roll, campaign_tracker(roll), args.max_sec).view(-1, args.K)
+        dst_off = stall_kwargs(args)["disable_stall_termination"]
+        trk = campaign_tracker(roll) if dst_off else campaign_tracker(roll, disable_stall_termination=False)
+        u = rt.advance(roll, trk, args.max_sec).view(-1, args.K)
         mask = informative(u, roll.distinct_plans, args, 0)
         if not bool(mask.any()):
             return 0

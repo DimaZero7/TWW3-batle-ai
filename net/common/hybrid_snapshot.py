@@ -244,6 +244,7 @@ class CampaignTracker(RV.CampaignTracker):
         self.trade = torch.zeros(B, dtype=torch.float32, device=dev)
         self.stall = torch.zeros(B, dtype=torch.bool, device=dev)
         self.timeout = torch.zeros(B, dtype=torch.bool, device=dev)
+        self.term_sec = torch.full((B,), -1, dtype=torch.long, device=dev)
         if disable_stall_termination:
             rollout.disable_stall_termination = True
 
@@ -263,13 +264,20 @@ class CampaignTracker(RV.CampaignTracker):
         self.trade = torch.where(just_now, final_trade, self.trade)
         self.stall = torch.where(just_now, final_stall, self.stall)
         self.timeout = torch.where(just_now, is_to_e, self.timeout)
+        r_term_sec = getattr(rollout, "term_sec", None)
+        cur_sec = torch.full_like(self.term_sec, int(getattr(rollout, "sec", 0)))
+        final_sec = (
+            torch.where(rollout.term_paid & (r_term_sec >= 0), r_term_sec, cur_sec)
+            if r_term_sec is not None else cur_sec
+        )
+        self.term_sec = torch.where(just_now, final_sec, self.term_sec)
 
     def gather(self, idx_list):
         # The base gather constructs a base instance explicitly.
         dst = type(self).__new__(type(self))
         vars(dst).update(vars(super().gather(idx_list)))
         idx = torch.tensor(list(idx_list), dtype=torch.long, device=self.r0.device)
-        for key in ("trade", "stall", "timeout"):
+        for key in ("trade", "stall", "timeout", "term_sec"):
             if hasattr(self, key):
                 setattr(dst, key, getattr(self, key)[idx].clone())
         return dst
@@ -297,7 +305,7 @@ def compact_live(roll, tracker):
 def scatter_live(full, part, indices):
     """Restore terminal results in original battle order without touching dropped rows."""
     if full is not part and indices.numel():
-        for key in ("frozen", "outcome", "u_term", "trade", "stall", "timeout"):
+        for key in ("frozen", "outcome", "u_term", "trade", "stall", "timeout", "term_sec"):
             if hasattr(full, key) and hasattr(part, key):
                 getattr(full, key).index_copy_(0, indices, getattr(part, key))
     return full
@@ -369,6 +377,8 @@ class HybridRollout:
         check_parcels: bool = False,
         stage3_intent: bool = False,
         disable_stall_termination: bool = False,
+        stall_s: int = 105,
+        stall_min_dmg: float = 0.0,
         widen_shooter_lord_targets: Optional[bool] = None,
         rel_backbone: Optional[Any] = None,
         rel_mix: float = 0.0,
@@ -379,6 +389,8 @@ class HybridRollout:
         poll_every: int = 1,
     ):
         self.disable_stall_termination = bool(disable_stall_termination)
+        self.stall_s = int(stall_s)
+        self.stall_min_dmg = float(stall_min_dmg)
         self.bf16_nets = bool(bf16_nets)
         self.poll_every = max(1, int(poll_every))
         self.P = P
@@ -505,6 +517,7 @@ class HybridRollout:
 
         self.had_contact = torch.zeros(self.B, dtype=torch.bool, device=device)
         self.last_hp = OP_T._army_hp_sum(self.st)
+        self.hp0 = self.last_hp.clamp_min(1e-6)
         self.last_dmg_sec = torch.zeros(self.B, device=device)
         self.stalled = torch.zeros(self.B, dtype=torch.bool, device=device)
         self.lord_lost_paid = torch.zeros(self.B, dtype=torch.bool, device=device)
@@ -536,6 +549,8 @@ class HybridRollout:
         dst = HybridRollout.__new__(HybridRollout)
         dst.P = self.P
         dst.disable_stall_termination = self.disable_stall_termination
+        dst.stall_s = int(getattr(self, "stall_s", 105))
+        dst.stall_min_dmg = float(getattr(self, "stall_min_dmg", 0.0))
         dst.bf16_nets = bool(getattr(self, "bf16_nets", False))
         dst.poll_every = int(getattr(self, "poll_every", 1))
         dst.device = dev
@@ -606,7 +621,7 @@ class HybridRollout:
         dst.op_step_idx = int(self.op_step_idx)
 
         for name in (
-            "had_contact", "last_hp", "last_dmg_sec", "stalled", "lord_lost_paid",
+            "had_contact", "last_hp", "hp0", "last_dmg_sec", "stalled", "lord_lost_paid",
             "term_paid", "term_win", "term_loss", "term_stall", "term_trade", "term_lord_up", "term_lord_hp", "term_sec",
         ):
             setattr(dst, name, getattr(self, name)[idx].clone())
@@ -725,7 +740,8 @@ class HybridRollout:
         self,
         sim_step: Callable[..., Any],
         *,
-        stall_s: int = 105,
+        stall_s: Optional[int] = None,
+        stall_min_dmg: Optional[float] = None,
         op_override: Optional[Callable[["HybridRollout", torch.Tensor, torch.Tensor], bool]] = None,
         post_tactic_hook: Optional[Callable[["HybridRollout", torch.Tensor], None]] = None,
     ) -> torch.Tensor:
@@ -737,17 +753,24 @@ class HybridRollout:
           `units.write(engine.tac)` on a tactic tick (used for Tactic counterfactual interventions!).
         """
         sec = self.sec
+        eff_stall_s = int(getattr(self, "stall_s", 105)) if stall_s is None else int(stall_s)
+        eff_stall_min_dmg = float(getattr(self, "stall_min_dmg", 0.0)) if stall_min_dmg is None else float(stall_min_dmg)
         fin_now, win_now, loss_now = OP_T._battle_done_and_winner(self.st)
-        if not self.disable_stall_termination and stall_s > 0 and sec % self.tac_every == 0 and sec > 0:
+        if not self.disable_stall_termination and eff_stall_s > 0 and sec % self.tac_every == 0 and sec > 0:
             cur_hp = OP_T._army_hp_sum(self.st)
-            dmg_ok = (self.last_hp - cur_hp) >= 0.004
+            if eff_stall_min_dmg > 0.0:
+                hp0 = getattr(self, "hp0", cur_hp).clamp_min(1e-6)
+                dmg_thresh = torch.maximum(torch.full_like(hp0, 0.004), hp0 * eff_stall_min_dmg)
+            else:
+                dmg_thresh = 0.004
+            dmg_ok = (self.last_hp - cur_hp) >= dmg_thresh
             self.last_hp = torch.where(dmg_ok, cur_hp, self.last_hp)
             self.last_dmg_sec = torch.where(dmg_ok, torch.full_like(self.last_dmg_sec, float(sec)), self.last_dmg_sec)
-            if sec >= max(180, int(stall_s)):
+            if sec >= max(180, eff_stall_s):
                 st_lim = torch.where(
                     self.last_dmg_sec > 0.5,
-                    torch.full_like(self.last_dmg_sec, float(stall_s)),
-                    torch.full_like(self.last_dmg_sec, float(max(180, int(stall_s)))),
+                    torch.full_like(self.last_dmg_sec, float(eff_stall_s)),
+                    torch.full_like(self.last_dmg_sec, float(max(180, eff_stall_s))),
                 )
                 self.stalled = self.stalled | (~fin_now & ~self.st.done & ((float(sec) - self.last_dmg_sec) >= st_lim))
 
@@ -763,7 +786,7 @@ class HybridRollout:
         is_lord_j = (self.card[..., OP_T.TS.LORD_CARD] > 0.5) & self.own_mask
         lord_up_j = (is_lord_j & (u_j["men"] > 0) & ~u_j["gone"] & ~u_j["r"]).any(dim=1)
         lord_hp_j = (u_j["hp"].clamp(0.0, 1.0) * is_lord_j.float() * ((u_j["men"] > 0) & ~u_j["gone"]).float()).sum(dim=1)
-        self.term_win = torch.where(just_fin, win_now, self.term_win)
+        self.term_win = torch.where(just_fin, win_now | (is_st_j & ~is_att_b), self.term_win)
         self.term_loss = torch.where(just_fin, loss_now | (is_st_j & is_att_b), self.term_loss)
         self.term_stall = torch.where(just_fin, is_st_j, self.term_stall)
         self.term_trade = torch.where(just_fin, cur_trade, self.term_trade)
@@ -772,7 +795,8 @@ class HybridRollout:
         self.term_sec = torch.where(just_fin, torch.full_like(self.term_sec, int(sec)), self.term_sec)
         self.term_paid = self.term_paid | just_fin
 
-        poll_every = int(getattr(self, "poll_every", 1)) if self.disable_stall_termination else 1
+        base_poll = max(1, int(getattr(self, "poll_every", 1)))
+        poll_every = base_poll if self.disable_stall_termination else min(base_poll, int(self.tac_every))
         should_poll = (
             poll_every <= 1
             or sec % poll_every == 0
@@ -904,18 +928,19 @@ class HybridRollout:
             to_win = is_to_e & (~is_att_b)
             to_loss = is_to_e & is_att_b
 
-        final_win = torch.where(self.term_paid, self.term_win, win_end | to_win)
+        final_win = torch.where(self.term_paid, self.term_win, win_end | to_win | (is_st_e & ~is_att_b))
         final_loss = torch.where(self.term_paid, self.term_loss, loss_end | to_loss | (is_st_e & is_att_b))
         final_stall = torch.where(self.term_paid, self.term_stall, is_st_e)
         final_trade = torch.where(self.term_paid, self.term_trade, cur_trade)
 
         # Terminal bonus matching Total War rules (`OP_T._terminal_bonus`: attacker loses on stall, defender 0 on stall)
         if fair_timeout:
-            bon = OP_T._terminal_bonus(final_win, final_loss & ~(final_stall & is_att_b),
+            bon = OP_T._terminal_bonus(final_win & ~(final_stall & ~is_att_b), final_loss & ~(final_stall & is_att_b),
                                        final_stall, torch.zeros_like(is_to_e), is_att_b, float(win_bonus), float(stall_pen))
             bon = torch.where(is_to_e, torch.full_like(bon, -0.5), bon)
         else:
-            bon = OP_T._terminal_bonus(final_win & ~to_win, final_loss & ~to_loss & ~(final_stall & is_att_b),
+            bon = OP_T._terminal_bonus(final_win & ~to_win & ~(final_stall & ~is_att_b),
+                                       final_loss & ~to_loss & ~(final_stall & is_att_b),
                                        final_stall, is_to_e, is_att_b, float(win_bonus), float(stall_pen))
 
         # Frozen standing own lord status at first terminal (prevents batch neighbor contamination!)

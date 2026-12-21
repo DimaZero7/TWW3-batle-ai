@@ -274,6 +274,12 @@ def _concat_groups(g_a, g_b):
     return v2.GR.Groups(*(torch.cat((getattr(g_a, f.name), getattr(g_b, f.name)), dim=0) for f in fields(v2.GR.Groups)))
 
 
+def _make_campaign_tracker(roll, args):
+    if shared.stall_kwargs(args)["disable_stall_termination"]:
+        return shared.campaign_tracker(roll)
+    return shared.campaign_tracker(roll, disable_stall_termination=False)
+
+
 def _build_rollout(rt, spec, *, check_parcels):
     args = rt.args
     return v2.HS.HybridRollout(
@@ -282,6 +288,7 @@ def _build_rollout(rt, spec, *, check_parcels):
         wave1_retreat_safe=rt.flags["wave1_retreat_safe"],
         disable_assault_fill=rt.flags["disable_assault_fill"],
         bf16_nets=bool(getattr(args, "bf16_nets", False)), poll_every=5,
+        **shared.stall_kwargs(args),
     )
 
 
@@ -366,7 +373,9 @@ def joint_validate_and_collect(rt, next_iteration, forks=FORKS):
                 or spec_tr["st"].bounds != spec_val["st"].bounds
                 or spec_tr["st"].device != spec_val["st"].device):
             roll_val = _build_rollout(rt, spec_val, check_parcels=True)
-            u_val = rt.advance(roll_val, shared.campaign_tracker(roll_val), args.max_sec)
+            trk_val = _make_campaign_tracker(roll_val, args)
+            u_val = rt.advance(roll_val, trk_val, args.max_sec)
+            rt._pending_val_end = shared._val_end_stats(trk_val)
             val_macro = rt._finish_val_metrics(u_val, getattr(roll_val, "mission_destroy", roll_val.destroy))
             rt.val_counts = rt.val_coord = None
             root = _build_rollout(rt, spec_tr, check_parcels=bool(getattr(args, "check_parcels_train", False)))
@@ -378,7 +387,7 @@ def joint_validate_and_collect(rt, next_iteration, forks=FORKS):
 
         spec_joint = shared.concat_specs(spec_tr, spec_val)
         roll_joint = _build_rollout(rt, spec_joint, check_parcels=True)
-        trk_joint = shared.campaign_tracker(roll_joint)
+        trk_joint = _make_campaign_tracker(roll_joint, args)
         dev = roll_joint.device
         # Phase A: sec = 0 .. fork on B_tr + B_val (masked validation hook records val rows only).
         val_mask_a = torch.cat((
@@ -398,6 +407,7 @@ def joint_validate_and_collect(rt, next_iteration, forks=FORKS):
             roll_val = roll_joint.gather(val_indices)
             trk_val = trk_joint.gather(val_indices)
             u_val = rt.advance(roll_val, trk_val, args.max_sec, terminal=True)
+            rt._pending_val_end = shared._val_end_stats(trk_val)
             val_macro = rt._finish_val_metrics(u_val, getattr(roll_val, "mission_destroy", roll_val.destroy))
             return val_macro, deferred_err
 
@@ -437,6 +447,7 @@ def joint_validate_and_collect(rt, next_iteration, forks=FORKS):
             trk_val = trk.gather(val_indices)
             del roll, trk, inputs, inputs_tr, ctx, ctx_tr, order, order_tr, tr_view
             u_val = rt.advance(roll_val, trk_val, args.max_sec, terminal=True)
+            rt._pending_val_end = shared._val_end_stats(trk_val)
             val_macro = rt._finish_val_metrics(u_val, getattr(roll_val, "mission_destroy", roll_val.destroy))
             return val_macro, shared._DeferredCollectError(exc)
 
@@ -492,6 +503,7 @@ def joint_validate_and_collect(rt, next_iteration, forks=FORKS):
             rt.advance(roll, trk, trend_end, terminal=trend_end >= end, observe=trends, val_mask=val_mask_c)
         full_u = (rt.advance(roll, trk, end, terminal=True, observe=None, val_mask=val_mask_c)
                   if roll.sec < end else trk.u_term)
+        rt._pending_val_end = shared._val_end_stats(trk, sl=val_sl)
         val_macro = rt._finish_val_metrics(full_u[val_sl], getattr(roll, "mission_destroy", roll.destroy)[val_sl])
         u_tr = full_u[:n_tr_k].view(-1, args.K)
         try:
@@ -510,7 +522,7 @@ def joint_validate_and_collect(rt, next_iteration, forks=FORKS):
 @torch.no_grad()
 def _collect_from_root(rt, root, sec, iteration, end):
     args = rt.args
-    tracker = shared.campaign_tracker(root)
+    tracker = _make_campaign_tracker(root, args)
     rt.advance(root, tracker, sec, terminal=False)
     live = (~tracker.frozen).nonzero(as_tuple=True)[0].tolist()
     tasks = getattr(root, "mission_destroy", root.destroy)[live]
@@ -686,8 +698,14 @@ class OperativeRuntime(shared.Runtime):
         coord_live = own_live if mask is None else (own_live & mask)
         self.val_coord.add_(coord_counts_tensor(roll, out, coord_live))
 
+    _pending_val_end = None
+
     def _finish_val_metrics(self, u, destroy):
         macro = v2._val_macro(float(u.mean()), float(u[~destroy].mean()), float(u[destroy].mean()))
+        val_end = self._pending_val_end
+        self._pending_val_end = None
+        if val_end is not None:
+            shared._log_val_end(val_end)
         packed = torch.cat((self.val_counts, self.val_coord.reshape(-1))).tolist()
         counts = packed[:4]
         val_coord = (packed[4:14], packed[14:24])
@@ -715,7 +733,9 @@ class OperativeRuntime(shared.Runtime):
                 mask = mask[rows]
 
         def count_tick(module, inputs, output):
-            self._record_val_op(roll, output[0], inputs[1].own.any(1), tracker.frozen, mask=mask)
+            done_eff = getattr(roll, "last_done_eff", None)
+            frozen = tracker.frozen if done_eff is None else (tracker.frozen | done_eff)
+            self._record_val_op(roll, output[0], inputs[1].own.any(1), frozen, mask=mask)
 
         with roll.op_net.register_forward_hook(count_tick):
             return super().advance(roll, tracker, end, on_compact=on_compact, **kwargs)
@@ -724,13 +744,17 @@ class OperativeRuntime(shared.Runtime):
         self.val_counts = torch.zeros(4, dtype=torch.long, device=self.args.device)
         self.val_coord = torch.zeros((2, 10), dtype=torch.long, device=self.args.device)
         try:
-            scores, tasks = [], []
+            scores, tasks, end_stats = [], [], []
             for entries, bid, _ in self.val:
                 roll = self.start(entries, val_bid=bid)[0]
-                scores.append(self.advance(roll, shared.campaign_tracker(roll), self.args.max_sec))
+                trk = _make_campaign_tracker(roll, self.args)
+                scores.append(self.advance(roll, trk, self.args.max_sec))
                 tasks.append(getattr(roll, "mission_destroy", roll.destroy))
+                end_stats.append(shared._val_end_stats(trk))
+            self._pending_val_end = end_stats
             return self._finish_val_metrics(torch.cat(scores), torch.cat(tasks))
         finally:
+            self._pending_val_end = None
             self.val_counts = self.val_coord = None
 
 

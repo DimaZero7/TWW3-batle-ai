@@ -2216,3 +2216,156 @@ def test_v6_bc_smoke_and_mixed_replay_banks():
         ))
     accepted = shared.replay_strat_banks(rt, opt_rl, anchor, banks)
     assert accepted >= 1
+
+
+@torch.no_grad()
+def test_anti_afk_relative_threshold_and_compat():
+    from net.common import campaign_reward as CR, hybrid_snapshot as HS, remaining_value as RV
+    from net.strategist import train_generic_strat as shared
+
+    def _make_roll(attackers, *, stall_s=150, stall_min_dmg=0.005, disable_stall_termination=False, poll_every=5):
+        armies = []
+        for att in attackers:
+            army = parity.skirmish(generals=True)
+            army["attacker"] = att
+            armies.append(army)
+        st = scenario.build(armies, parity.P)
+        plan = intents()
+        spec = dict(
+            st=st,
+            card=cards(st, "cpu").float(),
+            destroy=torch.zeros(len(attackers), dtype=torch.bool),
+            enemy_scripts=["ai_train"] * len(attackers),
+            nav_list=[None] * len(attackers),
+            plans=[plan for _ in attackers],
+        )
+        return HS.HybridRollout(
+            spec,
+            net_v2.OperativeNet2().eval(),
+            TacticNet4().eval(),
+            parity.P,
+            "cpu",
+            rel_backbone=RelEntityBackboneV2().eval(),
+            stage3_intent=True,
+            disable_stall_termination=disable_stall_termination,
+            stall_s=stall_s,
+            stall_min_dmg=stall_min_dmg,
+            poll_every=poll_every,
+        )
+
+    def _noop_sim(st, orders, params):
+        st.t.add_(params.dt)
+
+    # 1) Micro-damage below 0.5% of combined HP (hp0=2.0 -> thresh=0.010) triggers stall at sec=180
+    #    Attacker gets loss + STALL_ATT (U=-1.5); defender gets win + STALL_DEF (U=0.0).
+    roll = _make_roll([1, 2], stall_s=150, stall_min_dmg=0.005)
+    assert torch.allclose(roll.hp0, torch.full((2,), 2.0))
+    assert roll.stall_s == 150 and roll.stall_min_dmg == 0.005
+    trk = HS.CampaignTracker(roll, disable_stall_termination=False)
+    # total dmg = 0.008 across all side-1 units: >= legacy 0.004, < relative 0.010 (0.5% of 2.0)
+    roll.st.u["hp"] = torch.where(roll.own_mask, torch.full_like(roll.st.u["hp"], 0.992), roll.st.u["hp"])
+    roll.sec = 180
+    roll.st.t.fill_(180.0)
+    roll.step_second(_noop_sim)
+    trk.update(roll)
+    assert roll.stalled.tolist() == [True, True]
+    assert roll.term_stall.tolist() == [True, True]
+    assert roll.term_loss.tolist() == [True, False]
+    assert roll.term_win.tolist() == [False, True]
+    assert roll.term_sec.tolist() == [180, 180]
+    assert trk.term_sec.tolist() == [180, 180]
+    assert trk.outcome.tolist() == [int(CR.OutcomeKind.STALL_ATT), int(CR.OutcomeKind.STALL_DEF)]
+    assert torch.allclose(trk.u_term, torch.tensor([-1.5, 0.0]))
+    out = roll.finalize_outcome(win_bonus=1.5, stall_pen=0.85)
+    assert out["win"].tolist() == [False, True]
+    assert out["loss"].tolist() == [True, False]
+    assert out["stall"].tolist() == [True, True]
+    # Defender bonus stays 0.0 (no kiting reward), attacker penalized -max(0.85, 0.75*1.5)=-1.125.
+    assert torch.allclose(out["bonus"], torch.tensor([-1.125, 0.0]))
+
+    # 2) Live attrition >= 0.5% of combined HP per stall_s resets the clock well past 900s.
+    roll_live = _make_roll([1, 2], stall_s=150, stall_min_dmg=0.005)
+    roll_live.sec = 5
+    while roll_live.sec <= 920:
+        if roll_live.sec % 100 == 0:
+            # 0.012 drop on side 1 (>= 0.010 = 0.5% of hp0=2.0) every 100s (< stall_s=150)
+            roll_live.st.u["hp"] = torch.where(
+                roll_live.own_mask,
+                (roll_live.st.u["hp"] - 0.012).clamp_min(0.1),
+                roll_live.st.u["hp"],
+            )
+        if roll_live.sec % 5 == 0:
+            roll_live.step_second(_noop_sim)
+        else:
+            roll_live.sec += 1
+    assert roll_live.sec > 900
+    assert not bool(roll_live.st.done.any())
+    assert not bool(roll_live.stalled.any())
+    assert float(roll_live.last_dmg_sec.min()) >= 900.0
+
+    # 2b) Cumulative sub-threshold attrition: 3 x 0.004 = 0.012 >= 0.010 resets the anti-AFK clock.
+    roll_cum = _make_roll([1], stall_s=150, stall_min_dmg=0.005)
+    for t_chk in (60, 120, 180):
+        roll_cum.st.u["hp"] = torch.where(
+            roll_cum.own_mask,
+            (roll_cum.st.u["hp"] - 0.004).clamp_min(0.1),
+            roll_cum.st.u["hp"],
+        )
+        roll_cum.sec = t_chk
+        roll_cum.st.t.fill_(float(t_chk))
+        roll_cum.step_second(_noop_sim)
+    assert not bool(roll_cum.stalled.any())
+    assert float(roll_cum.last_dmg_sec[0]) == 180.0
+
+    # 3) gather() preserves anti-AFK state and parameters; CampaignTracker.gather/scatter preserve term_sec.
+    clone = roll.gather([1, 0])
+    assert clone.stall_s == 150 and clone.stall_min_dmg == 0.005
+    assert torch.equal(clone.hp0, roll.hp0[[1, 0]])
+    assert torch.equal(clone.last_hp, roll.last_hp[[1, 0]])
+    assert torch.equal(clone.last_dmg_sec, roll.last_dmg_sec[[1, 0]])
+    assert torch.equal(clone.stalled, roll.stalled[[1, 0]])
+    assert torch.equal(clone.term_sec, roll.term_sec[[1, 0]])
+    clone.hp0[0] = 99.0
+    assert float(roll.hp0[1]) != 99.0
+    trk_sub = trk.gather([1])
+    assert trk_sub.term_sec.tolist() == [180]
+    trk_full = trk.gather([0, 1])
+    trk_full.term_sec.fill_(-1)
+    trk_sub.term_sec.fill_(321)
+    HS.scatter_live(trk_full, trk_sub, torch.tensor([1], dtype=torch.long))
+    assert trk_full.term_sec.tolist() == [-1, 321]
+
+    # 4) Backward compatibility: --stall-s 0 disables stall termination (legacy default).
+    kw_off = shared.stall_kwargs(SimpleNamespace(stall_s=0, stall_min_dmg=0.005))
+    assert kw_off == dict(disable_stall_termination=True, stall_s=105, stall_min_dmg=0.0)
+    kw_on = shared.stall_kwargs(SimpleNamespace(stall_s=150, stall_min_dmg=0.005))
+    assert kw_on == dict(disable_stall_termination=False, stall_s=150, stall_min_dmg=0.005)
+    roll_off = _make_roll([1, 2], **kw_off)
+    roll_off.sec = 180
+    roll_off.st.t.fill_(180.0)
+    roll_off.step_second(_noop_sim)
+    assert not bool(roll_off.stalled.any())
+    # Default campaign_tracker(roll) keeps disable_stall_termination=True for legacy callers.
+    assert shared.campaign_tracker(roll_off) is not None and roll_off.disable_stall_termination
+    # Legacy default stall_min_dmg=0.0 keeps exact 0.004 threshold (0.008 resets clock).
+    roll_leg = _make_roll([1], stall_s=105, stall_min_dmg=0.0)
+    roll_leg.st.u["hp"] = torch.where(roll_leg.own_mask, torch.full_like(roll_leg.st.u["hp"], 0.992), roll_leg.st.u["hp"])
+    roll_leg.sec = 180
+    roll_leg.st.t.fill_(180.0)
+    roll_leg.step_second(_noop_sim)
+    assert not bool(roll_leg.stalled.any()) and float(roll_leg.last_dmg_sec[0]) == 180.0
+    # Rollout with stall enabled and poll_every=5 still polls every tac_every (5s), not 1s.
+    assert roll.poll_every == 5 and roll.tac_every == 5
+    # Verify rollout_outcome_kind agrees with defender win flag on stall.
+    oc_check = RV.rollout_outcome_kind(roll, timeout_on_horizon=False, own_side=1)
+    assert oc_check.tolist() == [int(CR.OutcomeKind.STALL_ATT), int(CR.OutcomeKind.STALL_DEF)]
+    # Verify eval_ood_128_s3.py scores defender stall as STALL_DEF (U=0.0), not ROUT_WIN.
+    import importlib.util
+    ev_path = Path(__file__).resolve().parents[1] / "tmp" / "stage3_eval_fixed" / "eval_ood_128_s3.py"
+    if ev_path.is_file():
+        spec_ev = importlib.util.spec_from_file_location("eval_ood_128_s3_check", ev_path)
+        mod_ev = importlib.util.module_from_spec(spec_ev)
+        spec_ev.loader.exec_module(mod_ev)
+        r0 = mod_ev.starting_gold_ratio(roll.st_root)
+        ev_u = mod_ev.snapshot_campaign_u(roll, r0)
+        assert torch.allclose(ev_u, torch.tensor([-1.5, 0.0]))
