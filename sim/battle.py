@@ -2672,6 +2672,10 @@ def _prepare_compiled_caches(st, params, dt_, ord_=None):
     if crowd:
         _const_tensor(crowd["own"], st.u["x"].dtype, st.device)
         _const_tensor(crowd["enemy"], st.u["x"].dtype, st.device)
+    if "_los_grid" in st.u or ("terr" in st.u and terrain._MAPS):
+        tc = params.sim.get("terrain") or {}
+        with torch.inference_mode(False):
+            terrain._pair_offsets(int(tc.get("pairs", 5)), st.u["x"].dtype, st.device)
     if "terr" in st.u and terrain._MAPS:
         terrain._device(st.device)
         if ground.on(st.u):
@@ -2712,7 +2716,7 @@ def stepper(device, compile=None, cuda_graph=False):
                     return _run_cuda_graph(inner, st, orders, params, dt_, cg_stats=cg_stats)
                 if cg_stats is not None:
                     cg_stats["fallbacks"] += 1
-                return inner(st, orders, params, dt)
+                return inner(st, orders, params, dt_)
             finally:
                 _clear_due_flags(st)
         if cg_stats is not None:

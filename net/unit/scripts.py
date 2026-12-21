@@ -839,58 +839,33 @@ class Unit:
         from sim import compiled as C
         flags = (self.turn, self.taken, self.idle_face_infantry, self.no_shooter_stack, self.shooter_calm, self.wave1_retreat_safe)
         flank_cfg = (off_m, near_m, cancel_clear_m, walk_max_s, reissue_s, cancel_comer, run_flank_inline)
-        use_compile = is_cuda and not C.FORCE_EAGER and (8 <= B <= _UNIT_BUCKETS[-1])
-        b_pad = _unit_bucket(B) if use_compile else B
-        if b_pad > B:
-            args = (
-                _pad_b(raw, B, b_pad), _pad_b(gap, B, b_pad),
-                _pad_b(skill, B, b_pad), _pad_b(ar["x"], B, b_pad), _pad_b(ar["z"], B, b_pad),
-                _pad_b(ar["b"], B, b_pad), _pad_b(ar["front"], B, b_pad), _pad_b(ar["depth"], B, b_pad),
-                _pad_b(tgt, B, b_pad), _pad_b(pace, B, b_pad), _pad_b(own, B, b_pad),
-                _pad_b(lk, B, b_pad), _pad_b(lx, B, b_pad), _pad_b(lz, B, b_pad),
-                _pad_b(lt, B, b_pad), _pad_b(lr, B, b_pad), _pad_b(lf, B, b_pad),
-                _pad_b(chase_raw, B, b_pad), _pad_b(arrived_in, B, b_pad), _pad_b(ap, B, b_pad),
-                _pad_b(age_in, B, b_pad), _pad_b(walk_s_in, B, b_pad), _pad_b(face0_in, B, b_pad),
-                _pad_b(move_s_in, B, b_pad), _pad_b(ff_in, B, b_pad),
-                ar_n, eye_n,
-            )
-        else:
-            args = (
-                raw, gap,
-                skill, ar["x"], ar["z"], ar["b"], ar["front"], ar["depth"], tgt, pace, own,
-                lk, lx, lz, lt, lr, lf,
-                chase_raw, arrived_in, ap, age_in, walk_s_in, face0_in, move_s_in, ff_in,
-                ar_n, eye_n,
-            )
+        # Skip compiling when caller omits `last` (in HybridRollout `last` is initialized by lower.py);
+        # use dynamic=True across all B, N >= 2.
+        use_compile = is_cuda and not C.FORCE_EAGER and (last is not None) and (B >= 2) and (N >= 2)
+        args = (
+            raw, gap,
+            skill, ar["x"], ar["z"], ar["b"], ar["front"], ar["depth"], tgt, pace, own,
+            lk, lx, lz, lt, lr, lf,
+            chase_raw, arrived_in, ap, age_in, walk_s_in, face0_in, move_s_in, ff_in,
+            ar_n, eye_n,
+        )
 
         if use_compile:
             presence = (
-                lk is not None, chase_raw is not None, arrived_in is not None,
+                chase_raw is not None, arrived_in is not None,
                 ap is not None, age_in is not None, walk_s_in is not None,
                 face0_in is not None, move_s_in is not None, ff_in is not None,
             )
-            key = (flags, flank_cfg, presence, b_pad, N)
+            key = (flags, flank_cfg, presence)
             fn = _COMPILED_UNIT.get(key)
             if fn is None:
                 def _wrap(*targs):
                     return _intend_core(*flags, *flank_cfg, *targs)
-                fn = C.compiled(_wrap, dynamic=False)
+                fn = C.compiled(_wrap, dynamic=True)
                 _COMPILED_UNIT[key] = fn
             o_kind, o_x, o_z, o_target, o_run, o_face, trace_out, comer_out, has_flank_t = fn(*args)
         else:
             o_kind, o_x, o_z, o_target, o_run, o_face, trace_out, comer_out, has_flank_t = _intend_core(*flags, *flank_cfg, *args)
-
-        if b_pad > B:
-            o_kind = o_kind[:B]
-            o_x = o_x[:B]
-            o_z = o_z[:B]
-            o_target = o_target[:B]
-            o_run = o_run[:B]
-            o_face = o_face[:B]
-            if trace_out is not None:
-                trace_out = trace_out[:B]
-            if comer_out is not None:
-                comer_out = comer_out[:B]
 
         # Store raw tensors + 0-d bool guard with 0 GPU->CPU syncs in rollout;
         # .trace / .comer properties lazily return None when no unit actually flanked.

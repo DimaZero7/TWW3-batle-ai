@@ -552,3 +552,85 @@ def test_frozen_abilities_cuda_graph_key_and_ext_refs_after_table_dev_clear():
     assert any(isinstance(part, tuple) and id(t2) in part for part in key2)
     assert any(isinstance(part, tuple) and id(t1_ref()) in part for part in key1)
     assert id(t2) != id(t1_ref())
+
+
+def test_waved25_runtime_start_strat_fp32_even_with_bf16_nets(monkeypatch):
+    """Wave D2.5: Runtime.start() must execute self.strat in FP32 even when --bf16-nets is enabled,
+    so strategist logits/means and t=0 deployments are bit-exact across bf16_nets and batching."""
+    import contextlib
+    from net.strategist import generic_net as GN
+
+    maps = ("ksl_plains_01", "brt_hills_01")
+    pool = _make_entries(maps, n_per_map=8, seed=777)
+    P = copy.deepcopy(sim_params.load())
+    battle.freeze_params_cache(P, device="cpu")
+    torch.manual_seed(123)
+    strat = GN.GenericStrategistNet().eval()
+    op_net, tac_net = _DummyOpNet(), _DummyTacNet()
+
+    bf16_calls = []
+
+    @contextlib.contextmanager
+    def _spy_bf16(enabled, device, *modules):
+        bf16_calls.append((bool(enabled), tuple(modules)))
+        yield
+
+    monkeypatch.setattr(v2.HS, "bf16_modules", _spy_bf16)
+
+    def _make_rt(bf16_nets: bool):
+        rt = object.__new__(shared.Runtime)
+        rt.args = argparse.Namespace(device="cpu", max_sec=600, bf16_nets=bf16_nets, check_parcels_train=False)
+        rt.P = P
+        rt.rng = random.Random(0)
+        rt.bid = 1000
+        rt.strat = strat
+        rt.op = op_net
+        rt.tac = tac_net
+        rt.bb = None
+        rt.flags = dict(disable_assault_fill=True, wave1_retreat_safe=False)
+        return rt
+
+    # Run mixed batch of 16 vs two single-map batches of 8 with bf16_nets=True and bf16_nets=False
+    jobs_mix = v2._crn_val_jobs(argparse.Namespace(seed=101, batch_size=16), pool, mixed_maps=True)
+    jobs_sng = v2._crn_val_jobs(argparse.Namespace(seed=101, batch_size=8), pool, mixed_maps=False)
+
+    out_mix_fp32 = _make_rt(False).start(jobs_mix[0][0], k=1, val_bid=jobs_mix[0][1])
+    out_mix_bf16 = _make_rt(True).start(jobs_mix[0][0], k=1, val_bid=jobs_mix[0][1])
+    assert all(strat not in mods for _en, mods in bf16_calls), "self.strat must NOT be wrapped in bf16_modules"
+
+    # Bit-exact deployment coordinates at t=0 between bf16_nets=False and bf16_nets=True
+    for k in ("x", "z", "b"):
+        assert torch.equal(out_mix_fp32[0].st.u[k], out_mix_bf16[0].st.u[k]), f"t=0 u[{k}] differs with bf16_nets"
+
+    # Bit-exact deployment coordinates at t=0 between mixed B=16 and 2x single-map B=8
+    rt_sng = _make_rt(True)
+    rolls_sng = [rt_sng.start(e, k=1, val_bid=bid)[0] for e, bid, _ in jobs_sng]
+    for k in ("x", "z", "b"):
+        ref_k = torch.cat([r.st.u[k] for r in rolls_sng], 0)
+        assert torch.equal(out_mix_bf16[0].st.u[k], ref_k), f"t=0 mixed vs single-map u[{k}] differs"
+
+    # Also verify HybridRollout still keeps bf16_nets flag
+    assert out_mix_bf16[0].bf16_nets is True
+    assert out_mix_fp32[0].bf16_nets is False
+
+    # Also verify replay_strat_banks() keeps rt.strat and anchor in FP32 (never wrapped in bf16_modules)
+    bf16_calls.clear()
+    rt_rep = _make_rt(True)
+    rt_rep.args.kl_cap = 0.5
+    rt_rep.args.anchor_kl_coef = 0.1
+    rt_rep.args.replay_epochs = 1
+    anchor = copy.deepcopy(strat).eval().requires_grad_(False)
+    for p in rt_rep.strat.parameters():
+        p.requires_grad_(True)
+    opt = torch.optim.AdamW(rt_rep.strat.parameters(), lr=1e-4)
+    _, inputs, modes, samples = out_mix_bf16
+    banks = [{
+        "inputs": inputs,
+        "parent": torch.arange(2, dtype=torch.long),
+        "modes": modes[:2],
+        "samples": {k: v[:2] for k, v in samples.items()},
+        "u": torch.tensor([[0.2, 0.8]]),
+        "destroy": torch.tensor([True]),
+    }]
+    shared.replay_strat_banks(rt_rep, opt, anchor, banks)
+    assert bf16_calls == [], f"replay_strat_banks must not call bf16_modules, got {bf16_calls}"

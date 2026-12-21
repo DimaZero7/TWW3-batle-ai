@@ -10,6 +10,8 @@
 """
 from __future__ import annotations
 
+from dataclasses import replace
+
 import torch
 
 from sim import orders as O
@@ -20,7 +22,20 @@ BIG = 1e9
 TRAIN_FLANK_ID = "train_flank_id"
 
 
+_MAP_BOUNDS_CACHE = {}
 _COMPILED_FH = {}
+
+
+def _map_bounds_tensor_cached(mx_lo, mx_hi, mz_lo, mz_hi, dev, dt):
+    key = (dev, dt, mx_lo, mx_hi, mz_lo, mz_hi)
+    t = _MAP_BOUNDS_CACHE.get(key)
+    if t is None:
+        if len(_MAP_BOUNDS_CACHE) >= 128:
+            _MAP_BOUNDS_CACHE.clear()
+        with torch.inference_mode(False):
+            t = torch.tensor([mx_lo, mx_hi, mz_lo, mz_hi], device=dev, dtype=dt)
+        _MAP_BOUNDS_CACHE[key] = t
+    return t
 
 
 def flank_mode(u):
@@ -31,14 +46,16 @@ def flank_mode(u):
 
 def _flank_hunter_overlay_core(
     sides,
-    B, N, mx_lo, mx_hi, mz_lo, mz_hi,
+    map_bounds,
     t, side, men, gone, r, hid, m_flag, x, z, u_range, u_lord, u_cost,
     bid, tfl_bid, mask_b, rk_pick,
     kind, tx, tz, target, run,
-    blk_grid, Rm, Cm, g_R, g_C, g_X0, g_Z0, g_S,
+    blk_grid, g_R, g_C, g_X0, g_Z0, g_S,
     terr_id, tpx, tpz, tcos, tsin,
-    around_shares, around_sides, around_k_idx, around_K,
+    around_shares, around_sides, around_k_idx,
 ):
+    B, N = x.shape[0], x.shape[1]
+    mx_lo, mx_hi, mz_lo, mz_hi = map_bounds[0], map_bounds[1], map_bounds[2], map_bounds[3]
     dev = x.device
     standing = (side > 0) & (men > 0) & ~gone & ~r
     seen = (~hid) if hid is not None else torch.ones_like(standing)
@@ -56,7 +73,7 @@ def _flank_hunter_overlay_core(
     sh_val = (u_cost.float() / 1000.0) + 0.8 * (u_range >= 190.0).float()  # [B, j]
     k_l = (mode == 0).long() * 2 + (mode == 2).long()
     k_r = (mode == 1).long() * 2 + (mode == 2).long()
-    K_pick = min(2, N)
+    K_pick = rk_pick.shape[1] if rk_pick is not None else 0
     rk = rk_pick
     swept_any = torch.zeros((B, N), dtype=torch.bool, device=dev)
     t_ge_25 = (t[:, None] >= 25.0)
@@ -158,12 +175,14 @@ def _flank_hunter_overlay_core(
         run = torch.where(do_sweep, True, run)
 
     if blk_grid is not None:
+        Rm, Cm = blk_grid.shape[1], blk_grid.shape[2]
+        blk_flat = blk_grid.reshape(-1)
         sweep_kind = torch.where(swept_any, O.MOVE, O.HOLD)
         ax_, az_ = opponents._around_core(
-            blk_grid, Rm, Cm, g_R, g_C, g_X0, g_Z0, g_S,
+            blk_flat, Rm, Cm, g_R, g_C, g_X0, g_Z0, g_S,
             terr_id, tpx, tpz, tcos, tsin,
             sweep_kind, x, z, tx, tz,
-            around_shares, around_sides, around_k_idx, around_K,
+            around_shares, around_sides, around_k_idx, len(opponents.AROUND),
         )
         tx = torch.where(swept_any, ax_, tx)
         tz = torch.where(swept_any, az_, tz)
@@ -196,38 +215,40 @@ def flank_hunter_overlay(
 
     hid = u["hid"] if "hid" in u else None
     bid = u[S.BATTLE_ID][:, 0].long()
-    tfl_bid = u[TRAIN_FLANK_ID][:, 0].long() if TRAIN_FLANK_ID in u else None
+    tfl_bid = u[TRAIN_FLANK_ID][:, 0].long() if TRAIN_FLANK_ID in u else bid.clone()
     gctx = opponents._ground_ctx(u, dev)
     if gctx is not None:
         blk_grid, Rm, Cm, g_R, g_C, g_X0, g_Z0, g_S, _frames_tab, terr_id, tpx, tpz, _tpr, tcos, tsin = gctx
-        a_shares, a_sides, a_k_idx, a_K = opponents._around_tensors(dev, dt)
+        blk_grid_3d = blk_grid.view(-1, Rm, Cm)
+        a_shares, a_sides, a_k_idx, _a_K = opponents._around_tensors(dev, dt)
     else:
-        blk_grid = g_R = g_C = g_X0 = g_Z0 = g_S = terr_id = tpx = tpz = tcos = tsin = None
-        Rm = Cm = a_K = 0
+        blk_grid_3d = g_R = g_C = g_X0 = g_Z0 = g_S = terr_id = tpx = tpz = tcos = tsin = None
         a_shares = a_sides = a_k_idx = None
 
+    from sim import compiled as C
+    use_compile = dev.type == "cuda" and not C.FORCE_EAGER and B >= 2 and N >= 2
+    map_bounds = _map_bounds_tensor_cached(mx_lo, mx_hi, mz_lo, mz_hi, dev, dt)
+    mask_b = mask if (mask is not None or not use_compile) else torch.ones((B,), dtype=torch.bool, device=dev)
     rk_pick = opponents._arange_cached(min(2, N), dev)[None, :] if min(2, N) > 0 else None
     args = (
-        B, N, mx_lo, mx_hi, mz_lo, mz_hi,
+        map_bounds,
         st.t, u["side"], u["men"], u["gone"], u["r"], hid, u["m"], x, u["z"], u["range"], u["lord"], u["cost"],
-        bid, tfl_bid, mask, rk_pick,
+        bid, tfl_bid, mask_b, rk_pick,
         base.kind, base.x, base.z, base.target, base.run,
-        blk_grid, Rm, Cm, g_R, g_C, g_X0, g_Z0, g_S,
+        blk_grid_3d, g_R, g_C, g_X0, g_Z0, g_S,
         terr_id, tpx, tpz, tcos, tsin,
-        a_shares, a_sides, a_k_idx, a_K,
+        a_shares, a_sides, a_k_idx,
     )
-    from sim import compiled as C
-    if dev.type == "cuda" and not C.FORCE_EAGER:
+    if use_compile:
         key = (
-            sides_t, hid is not None, mask is not None, tfl_bid is not None,
-            blk_grid is not None, tpx is not None, tcos is not None,
-            Rm, Cm, a_K, B, N,
+            sides_t, hid is not None,
+            blk_grid_3d is not None, tpx is not None, tcos is not None,
         )
         fn = _COMPILED_FH.get(key)
         if fn is None:
             def _wrap(*targs):
                 return _flank_hunter_overlay_core(sides_t, *targs)
-            fn = C.compiled(_wrap, dynamic=False)
+            fn = C.compiled(_wrap, dynamic=True)
             _COMPILED_FH[key] = fn
         kind, tx, tz, target, run = fn(*args)
     else:
@@ -258,7 +279,24 @@ AI_DEFEND_HOLD = opponents.Line(
 def ai_defend_hold(st: S.State, sides: tuple[int, ...] = (1, 2)) -> O.Orders:
     """WH3 VH Defender-like sparring opponent: holds its ridge/gunline and only counter-charges within 65m
     (`advance_after_contact=False`), forcing our attacker to cross the field with coordinated infantry + shooters."""
-    return opponents.ai_like(st, AI_DEFEND_HOLD, sides=sides)
+    dh = AI_DEFEND_HOLD
+    at = opponents.AI_TRAIN
+    if replace(
+        dh,
+        counter_m=at.counter_m,
+        join_m=at.join_m,
+        advance_after_contact=at.advance_after_contact,
+    ) == at:
+        dev = st.device
+        dt = st.u["x"].dtype
+        B = st.B
+        return opponents.ai_like(
+            st, at, sides=sides,
+            counter_m=torch.full((B, 1), float(dh.counter_m), dtype=dt, device=dev),
+            join_m=torch.full((B, 1), float(dh.join_m), dtype=dt, device=dev),
+            advance_after_contact=torch.full((B, 1), bool(dh.advance_after_contact), dtype=torch.bool, device=dev),
+        )
+    return opponents.ai_like(st, dh, sides=sides)
 
 
 ai_defend_hold._supports_sides = True

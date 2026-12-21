@@ -313,7 +313,21 @@ class Line:
 _ARANGE_CACHE = {}
 _EYE_CACHE = {}
 _FRAMES_CACHE = {}
+_BOUNDS_CACHE = {}
 _COMPILED_SCRIPTS = {}
+
+
+def _bounds_tensor_cached(val, dev, dt):
+    fval = float(val)
+    key = (dev, dt, fval)
+    t = _BOUNDS_CACHE.get(key)
+    if t is None:
+        if len(_BOUNDS_CACHE) >= 128:
+            _BOUNDS_CACHE.clear()
+        with torch.inference_mode(False):
+            t = torch.tensor(fval, device=dev, dtype=dt)
+        _BOUNDS_CACHE[key] = t
+    return t
 
 
 def _arange_cached(n, device):
@@ -491,7 +505,7 @@ def lap_shift(st, p, fx, fz, cx, cz, line, foe, missile, lord, sides=(1, 2)):
 
 def _ai_like_core(
     p, sides,
-    B, N, bounds,
+    bounds,
     t, attacker_b,
     side, x, z, men, gone, r, hid,
     u_range, u_a, u_lord, u_m, u_k, u_w, u_b, u_width,
@@ -501,10 +515,11 @@ def _ai_like_core(
     counter_m_t, join_m_t, aac_t,
     ar_n, eye_n,
     terr_id, tpx, tpz, tpr, tcos, tsin,
-    blk_grid, Rm, Cm, g_R, g_C, g_X0, g_Z0, g_S, frames_tab,
-    around_shares, around_sides, around_k_idx, around_K,
-    march_shares, march_sides, march_is_last, march_k_idx, march_K,
+    blk_grid, g_R, g_C, g_X0, g_Z0, g_S, frames_tab,
+    around_shares, around_sides, around_k_idx,
+    march_shares, march_sides, march_is_last, march_k_idx,
 ):
+    B, N = x.shape[0], x.shape[1]
     dev = x.device
     dt = x.dtype
     s_mask = _side_mask(side, sides)
@@ -862,10 +877,14 @@ def _ai_like_core(
         target = torch.where(fast, ni, target)
         run = run | fast
     if blk_grid is not None:
+        Rm, Cm = blk_grid.shape[1], blk_grid.shape[2]
+        blk_flat = blk_grid.reshape(-1)
+        around_K = len(AROUND)
         if p.step_around and beyond:
             mv = march & (kind == O.MOVE)
+            march_K = len(beyond) + around_K + len(STEP_SHORT)
             kind, tx, tz = _march_and_around_core(
-                blk_grid, Rm, Cm, g_R, g_C, g_X0, g_Z0, g_S, frames_tab,
+                blk_flat, Rm, Cm, g_R, g_C, g_X0, g_Z0, g_S, frames_tab,
                 terr_id, tpx, tpz, tpr, tcos, tsin,
                 kind, x, z, tx, tz, ox, oz, order_kind, mv, bounds,
                 march_shares, march_sides, march_is_last, march_k_idx, march_K,
@@ -873,7 +892,7 @@ def _ai_like_core(
             )
         elif p.step_around:
             tx, tz = _around_core(
-                blk_grid, Rm, Cm, g_R, g_C, g_X0, g_Z0, g_S,
+                blk_flat, Rm, Cm, g_R, g_C, g_X0, g_Z0, g_S,
                 terr_id, tpx, tpz, tcos, tsin,
                 kind, x, z, tx, tz,
                 around_shares, around_sides, around_k_idx, around_K,
@@ -900,21 +919,34 @@ def ai_like(st, p=Line(), sides=(1, 2), *, counter_m=None, join_m=None, advance_
     gctx = _ground_ctx(u, dev) if p.step_around else None
     if gctx is not None:
         blk_grid, Rm, Cm, g_R, g_C, g_X0, g_Z0, g_S, frames_tab, terr_id, tpx, tpz, tpr, tcos, tsin = gctx
-        a_shares, a_sides, a_k_idx, a_K = _around_tensors(dev, dt)
+        blk_grid_3d = blk_grid.view(-1, Rm, Cm)
+        a_shares, a_sides, a_k_idx, _a_K = _around_tensors(dev, dt)
         if beyond:
-            m_shares, m_sides, m_is_last, m_k_idx, m_K = _march_tensors(beyond, dev, dt)
+            m_shares, m_sides, m_is_last, m_k_idx, _m_K = _march_tensors(beyond, dev, dt)
         else:
             m_shares = m_sides = m_is_last = m_k_idx = None
-            m_K = 0
     else:
-        blk_grid = g_R = g_C = g_X0 = g_Z0 = g_S = frames_tab = terr_id = tpx = tpz = tpr = tcos = tsin = None
-        Rm = Cm = a_K = m_K = 0
+        blk_grid_3d = g_R = g_C = g_X0 = g_Z0 = g_S = frames_tab = terr_id = tpx = tpz = tpr = tcos = tsin = None
         a_shares = a_sides = a_k_idx = m_shares = m_sides = m_is_last = m_k_idx = None
+
+    from sim import compiled as C
+    use_compile = dev.type == "cuda" and not C.FORCE_EAGER and B >= 2 and N >= 2
+    if use_compile:
+        # Normalize per-battle override tensors so standalone val and fused mixed train share one graph.
+        if cm_t is None:
+            cm_t = torch.full((B, 1), float(p.counter_m), dtype=dt, device=dev)
+        if jm_t is None:
+            jm_t = torch.full((B, 1), float(p.join_m), dtype=dt, device=dev)
+        if aac_t is None:
+            aac_t = torch.full((B, 1), bool(p.advance_after_contact), dtype=torch.bool, device=dev)
+        bounds_arg = _bounds_tensor_cached(st.bounds, dev, dt)
+    else:
+        bounds_arg = float(st.bounds)
 
     ar_n = _arange_cached(N, dev)
     eye_n = _eye_cached(N, dev)
     args = (
-        B, N, float(st.bounds),
+        bounds_arg,
         st.t, st.attacker,
         u["side"], x, u["z"], u["men"], u["gone"], u["r"], hid,
         u["range"], u["a"], u["lord"], u["m"], u["k"], u["w"], u["b"], u["width"],
@@ -924,23 +956,21 @@ def ai_like(st, p=Line(), sides=(1, 2), *, counter_m=None, join_m=None, advance_
         cm_t, jm_t, aac_t,
         ar_n, eye_n,
         terr_id, tpx, tpz, tpr, tcos, tsin,
-        blk_grid, Rm, Cm, g_R, g_C, g_X0, g_Z0, g_S, frames_tab,
-        a_shares, a_sides, a_k_idx, a_K,
-        m_shares, m_sides, m_is_last, m_k_idx, m_K,
+        blk_grid_3d, g_R, g_C, g_X0, g_Z0, g_S, frames_tab,
+        a_shares, a_sides, a_k_idx,
+        m_shares, m_sides, m_is_last, m_k_idx,
     )
-    from sim import compiled as C
-    if dev.type == "cuda" and not C.FORCE_EAGER:
+    if use_compile:
         key = (
             "ai_like", p, sides_t, hid is not None, ids is not None,
             cm_t is not None, jm_t is not None, aac_t is not None,
-            blk_grid is not None, tpx is not None, tcos is not None,
-            Rm, Cm, a_K, m_K, B, N,
+            blk_grid_3d is not None, tpx is not None, tcos is not None,
         )
         fn = _COMPILED_SCRIPTS.get(key)
         if fn is None:
             def _wrap(*targs):
                 return _ai_like_core(p, sides_t, *targs)
-            fn = C.compiled(_wrap, dynamic=False)
+            fn = C.compiled(_wrap, dynamic=True)
             _COMPILED_SCRIPTS[key] = fn
         kind, tx, tz, target, run = fn(*args)
     else:
@@ -1281,17 +1311,18 @@ class Human:
 
 def _human_core(
     p, sides,
-    B, N, bounds,
+    bounds,
     t, attacker_b,
     side, x, z, men, gone, r, hid,
     u_range, u_a, u_lord, u_m, u_k, u_width, u_charge_dist,
     order_kind, order_target, target_u, ox, oz,
     vx, vz, hp, mp,
     ar_n,
-    blk_grid, Rm, Cm, g_R, g_C, g_X0, g_Z0, g_S,
+    blk_grid, g_R, g_C, g_X0, g_Z0, g_S,
     terr_id, tpx, tpz, tcos, tsin,
-    around_shares, around_sides, around_k_idx, around_K,
+    around_shares, around_sides, around_k_idx,
 ):
+    B, N = x.shape[0], x.shape[1]
     dev = x.device
     dt = x.dtype
     s_mask = _side_mask(side, sides)
@@ -1374,7 +1405,7 @@ def _human_core(
         put(mask & away, O.MOVE, px, pz, r_val=r_val)
         put(mask & ~away, O.HOLD, x, z)
 
-    lim = max(bounds - p.map_margin_m, 0.0)
+    lim = (bounds - p.map_margin_m).clamp(min=0.0) if torch.is_tensor(bounds) else max(bounds - p.map_margin_m, 0.0)
     clamp = (lambda v: v.clamp(-lim, lim))
     opp = target_u.clamp(min=0)
     opp_ok = fighting & (target_u >= 0) & foe.gather(2, opp[:, :, None]).squeeze(2)
@@ -1561,9 +1592,11 @@ def _human_core(
     kind = torch.where(ok | (kind == O.HOLD), kind, O.HOLD)
     target = torch.where(kind == O.ATTACK, target, -1)
     if p.attack and blk_grid is not None:
+        Rm, Cm = blk_grid.shape[1], blk_grid.shape[2]
+        blk_flat = blk_grid.reshape(-1)
         att_kind = torch.where(att, kind, O.HOLD)
-        ax_, az_ = _around_core(blk_grid, Rm, Cm, g_R, g_C, g_X0, g_Z0, g_S, terr_id, tpx, tpz, tcos, tsin,
-                                att_kind, x, z, tx, tz, around_shares, around_sides, around_k_idx, around_K)
+        ax_, az_ = _around_core(blk_flat, Rm, Cm, g_R, g_C, g_X0, g_Z0, g_S, terr_id, tpx, tpz, tcos, tsin,
+                                att_kind, x, z, tx, tz, around_shares, around_sides, around_k_idx, len(AROUND))
         tx, tz = torch.where(att, ax_, tx), torch.where(att, az_, tz)
     return kind, tx, tz, target, run & ((kind == O.ATTACK) | (kind == O.MOVE) | (kind == O.WITHDRAW))
 
@@ -1580,37 +1613,38 @@ def human(st, p=Human(), sides=(1, 2)):
     gctx = _ground_ctx(u, dev) if p.attack else None
     if gctx is not None:
         blk_grid, Rm, Cm, g_R, g_C, g_X0, g_Z0, g_S, _frames_tab, terr_id, tpx, tpz, _tpr, tcos, tsin = gctx
-        a_shares, a_sides, a_k_idx, a_K = _around_tensors(dev, dt)
+        blk_grid_3d = blk_grid.view(-1, Rm, Cm)
+        a_shares, a_sides, a_k_idx, _a_K = _around_tensors(dev, dt)
     else:
-        blk_grid = g_R = g_C = g_X0 = g_Z0 = g_S = terr_id = tpx = tpz = tcos = tsin = None
-        Rm = Cm = a_K = 0
+        blk_grid_3d = g_R = g_C = g_X0 = g_Z0 = g_S = terr_id = tpx = tpz = tcos = tsin = None
         a_shares = a_sides = a_k_idx = None
 
+    from sim import compiled as C
+    use_compile = dev.type == "cuda" and not C.FORCE_EAGER and B >= 2 and N >= 2
+    bounds_arg = _bounds_tensor_cached(st.bounds, dev, dt) if use_compile else float(st.bounds)
     ar_n = _arange_cached(N, dev)
     args = (
-        B, N, float(st.bounds),
+        bounds_arg,
         st.t, st.attacker,
         u["side"], x, u["z"], u["men"], u["gone"], u["r"], hid,
         u["range"], u["a"], u["lord"], u["m"], u["k"], u["width"], u["charge_dist"],
         u["order_kind"], u["order_target"], u["target"], u["ox"], u["oz"],
         u["vx"], u["vz"], u["hp"], u["mp"],
         ar_n,
-        blk_grid, Rm, Cm, g_R, g_C, g_X0, g_Z0, g_S,
+        blk_grid_3d, g_R, g_C, g_X0, g_Z0, g_S,
         terr_id, tpx, tpz, tcos, tsin,
-        a_shares, a_sides, a_k_idx, a_K,
+        a_shares, a_sides, a_k_idx,
     )
-    from sim import compiled as C
-    if dev.type == "cuda" and not C.FORCE_EAGER:
+    if use_compile:
         key = (
             "human", p, sides_t, hid is not None,
-            blk_grid is not None, tpx is not None, tcos is not None,
-            Rm, Cm, a_K, B, N,
+            blk_grid_3d is not None, tpx is not None, tcos is not None,
         )
         fn = _COMPILED_SCRIPTS.get(key)
         if fn is None:
             def _wrap(*targs):
                 return _human_core(p, sides_t, *targs)
-            fn = C.compiled(_wrap, dynamic=False)
+            fn = C.compiled(_wrap, dynamic=True)
             _COMPILED_SCRIPTS[key] = fn
         kind, tx, tz, target, run = fn(*args)
     else:

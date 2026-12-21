@@ -304,8 +304,8 @@ class Runtime:
             scenes.append((own, zone, nav, self.P))
         inputs = GN.batch_inputs(rows, args.device)
         bf16 = bool(getattr(args, "bf16_nets", False))
-        with v2.HS.bf16_modules(bf16, args.device, self.strat):
-            logits, means = (t.float().cpu() for t in self.strat(*inputs))
+        # Always run strategist deployment head in FP32 for batch-size determinism and WH3 parity.
+        logits, means = (t.float().cpu() for t in self.strat(*inputs))
         plans, modes, samples, indices, slots = [], [], [], [], []
         distinct, rejected, fallback = [], 0, 0
         for i, scene in enumerate(scenes):
@@ -526,9 +526,9 @@ def replay_strat_banks(rt, opt, anchor, banks):
     """Replay a rolling FIFO window of Strategist preference banks with per-iteration KL gate
     against iteration start and optional soft KL anchor to frozen iter-0 policy."""
     args = rt.args
-    bf16 = bool(getattr(args, "bf16_nets", False))
     anchor_kl_coef = float(getattr(args, "anchor_kl_coef", 0.0))
-    with torch.no_grad(), v2.HS.bf16_modules(bf16, args.device, rt.strat, anchor):
+    # Keep GenericStrategistNet and anchor in FP32 to match Runtime.start() (Op/Tac still use bf16_nets).
+    with torch.no_grad():
         for i in reversed(range(len(banks))):
             bank = banks[i]
             bank["start"] = rt.strat(*bank["inputs"])
@@ -554,8 +554,7 @@ def replay_strat_banks(rt, opt, anchor, banks):
     def objective():
         losses, aux_list, kls = [], [], []
         for bank in banks:
-            with v2.HS.bf16_modules(bf16, args.device, rt.strat):
-                cur = rt.strat(*bank["inputs"])
+            cur = rt.strat(*bank["inputs"])
             lp, kl_step = GN.action_stats(cur, bank["start"], bank["parent"], bank["modes"], bank["samples"])
             losses.append(preference((lp - bank["lp0"]).view_as(bank["u"]), bank["u"], bank["destroy"]))
             if bank["ref"] is not None and anchor_kl_coef > 0.:
