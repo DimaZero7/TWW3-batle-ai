@@ -225,12 +225,18 @@ def configure_torch_runtime(device, no_compile=False):
     if torch.device(device).type == "cuda":
         torch.set_float32_matmul_precision("high")
         if not no_compile:
-            os.environ.setdefault("TORCHINDUCTOR_COMPILE_THREADS", "2")
+            os.environ.setdefault("TORCHINDUCTOR_COMPILE_THREADS", "4")
             os.environ.setdefault("TORCHINDUCTOR_FX_GRAPH_CACHE", "1")
             try:
                 import torch._inductor.config as inductor_cfg
+                inductor_cfg.compile_threads = int(os.environ.get("TORCHINDUCTOR_COMPILE_THREADS", "4"))
                 inductor_cfg.max_fusion_size = 16
                 inductor_cfg.fx_graph_cache = True
+            except (ImportError, AttributeError):
+                pass
+            try:
+                import torch.fx.experimental._config as fx_exp_cfg
+                fx_exp_cfg.use_duck_shape = False
             except (ImportError, AttributeError):
                 pass
 

@@ -274,10 +274,58 @@ def step(st, orders, params=None, dt=None):
     return _step_body(st, orders, params, dt)
 
 
+_ART_ALIAS_KEYS = ("sh_s", "sh_left", "cellm", "hole_a", "hole_m", "hole_rd", "hole_t", "fw")
+_COND_ALIAS_KEYS = frozenset((*detour.STATE, *detour.ESC_STATE, *_ART_ALIAS_KEYS))
+
+
+def _cond_alias_keys():
+    return _COND_ALIAS_KEYS
+
+
+@torch.compiler.disable
+def _art_land_dispatch(st, u, params, dt, front, depth, art_firing, noise):
+    """Non-CG eager dispatcher for artillery land_idle vs land: reads due flags & has_artillery outside Dynamo
+    and keeps conditionally mutated artillery tensor aliasing invariant across the resume graph."""
+    prev = {k: u[k] for k in _ART_ALIAS_KEYS if k in u}
+    art_info = {}
+    if not getattr(st, "has_artillery", True):
+        art_fire_due = False
+        art_holes_due = False
+    else:
+        art_fire_due = getattr(st, "_art_fire_due", None)
+        art_holes_due = getattr(st, "_art_holes_due", None)
+    if art_fire_due is False:
+        hp, kills, hits, knocks = artillery.land_idle(
+            u, params, dt, front, depth, art_firing, info=art_info, holes_due=art_holes_due)
+    else:
+        hp, kills, hits, knocks = artillery.land(
+            u, params, dt, front, depth, art_firing, noise=noise, info=art_info)
+    for k, old_t in prev.items():
+        if u[k] is old_t:
+            u[k] = old_t.clone()
+    return hp, kills, hits, knocks, art_info["own"], art_info["near"], art_info["touch"]
+
+
+@torch.compiler.disable
+def _art_launch_dispatch(st, u, pw, params, shots, volley_target, keep_t, lob):
+    """Non-CG eager dispatcher for artillery.launch: reads due flags & has_artillery outside Dynamo."""
+    if not getattr(st, "has_artillery", True):
+        aim_holed_due = False
+    else:
+        art_holes_due = getattr(st, "_art_holes_due", None)
+        art_fire_due = getattr(st, "_art_fire_due", None)
+        aim_holed_due = False if (art_holes_due is False and art_fire_due is False) else None
+    artillery.launch(u, pw, params, shots, volley_target, keep=keep_t, lob=lob, aim_holed_due=aim_holed_due)
+
+
 def _step_body(st, orders, params, dt):
     u = st.u
     old = dict(u)
     live = ~st.done
+    cg_mode = bool(getattr(st, "_cg_mode", False))
+    # Canonicalize Stage 3 _MECH_FLAGS only inside compiled non-CG traces (zero Dynamo recompiles
+    # on compaction/map switches, while keeping eager gating and CG capture flags intact).
+    canon_mech = torch.compiler.is_compiling() and not cg_mode
     cal = params.sim
     R = params.battle
     spacing = cal["formation"]["spacing_m"]
@@ -291,11 +339,11 @@ def _step_body(st, orders, params, dt):
     N = st.N
     eye = _eye_bool(N, st.device)
     slot = _arange_long(N, st.device)
-    has_art = getattr(st, "has_artillery", True)
+    has_art = ("sh_s" in u) if canon_mech else getattr(st, "has_artillery", True)
     has_mg = getattr(st, "has_magic", True)
-    has_trees = getattr(st, "has_trees", True)
-    has_direct = getattr(st, "has_direct", True)
-    has_cfx = getattr(st, "has_contact_fx", True)
+    has_trees = True if canon_mech else getattr(st, "has_trees", True)
+    has_direct = True if canon_mech else getattr(st, "has_direct", True)
+    has_cfx = True if canon_mech else getattr(st, "has_contact_fx", True)
     # the units the other side sees (stealth.py: not hidden at the last step's end; all of them without stealth)
     seen = stealth.seen(u)
 
@@ -305,7 +353,7 @@ def _step_body(st, orders, params, dt):
         u["oz"] = torch.where(u["sk_shown"], u["sk_oz"], u["oz"])
     # --- orders --- (KEEP: the order in force goes on)
     take = standing & (orders.kind != O.KEEP)
-    has_ab = getattr(st, "has_abilities", True) or abilities.RECEIVED is not None
+    has_ab = (True if canon_mech else getattr(st, "has_abilities", True)) or abilities.RECEIVED is not None
     snare, busy = (abilities.snared(u, params), abilities.busy(u, params)) if has_ab else (None, None)
     if snare is not None or busy is not None:
         # (31.10.2026, the Warp Grinders; the last step's records and timers) a snared unit (abilities.snared: Seismic
@@ -337,7 +385,7 @@ def _step_body(st, orders, params, dt):
         drop = held & ((k_in == O.MOVE) | (k_in == O.WITHDRAW) | ((k_in == O.ATTACK) & ~in_reach(u["order_target"])))
         u["order_kind"] = torch.where(drop, torch.full_like(k_in, O.HOLD), k_in)
         u["order_target"] = torch.where(drop, torch.full_like(u["order_target"], -1), u["order_target"])
-    passable = getattr(st, "has_passable", True) and ground.passable_on(u, params)
+    passable = (True if canon_mech else getattr(st, "has_passable", True)) and ground.passable_on(u, params)
     if passable:
         # 'cannot stand' (ground.blocked, the map's passable.npz; sim/config/sim.json terrain.passable): the game refuses a
         # move / withdraw order whose point (the formation's centre) is on such a node whole - the unit does not move, its
@@ -870,7 +918,7 @@ def _step_body(st, orders, params, dt):
     if big_on:
         # (impact.up_share) the front men of a unit knocked down by a large enemy do not strike it while they lie
         rate, swing = impact.up_share(u, params, rate), impact.up_share(u, params, swing)
-    vx_on = vortex.on(params) and "vx_fx" in u and getattr(st, "has_active_vortices", True)
+    vx_on = vortex.on(params) and "vx_fx" in u and (True if canon_mech else getattr(st, "has_active_vortices", True))
     if vx_on:
         # (vortex.up_share) the front men an enemy vortex knocked down strike nobody while they lie (x 1 elsewhere)
         rate, swing = vortex.up_share(u, rate), vortex.up_share(u, swing)
@@ -1168,16 +1216,25 @@ def _step_body(st, orders, params, dt):
         # blasts on every unit round the landing point, friends too - then this step's volleys take flight (a direct
         # shell a trunk stopped does not reach its target: trunk_keep; a fixed one flies over the trees)
         art_info = {}
-        art_holes_due = getattr(st, "_art_holes_due", None)
-        art_fire_due = getattr(st, "_art_fire_due", None)
         art_firing = (shots > 0) & artillery.shell(u)
-        if art_fire_due is False:
-            hp_art, kills_art, hits_art, knocks_art = artillery.land_idle(
-                u, params, dt, pw["front"], pw["depth"], art_firing, info=art_info, holes_due=art_holes_due)
+        if cg_mode:
+            art_holes_due = getattr(st, "_art_holes_due", None)
+            art_fire_due = getattr(st, "_art_fire_due", None)
+            if art_fire_due is False:
+                hp_art, kills_art, hits_art, knocks_art = artillery.land_idle(
+                    u, params, dt, pw["front"], pw["depth"], art_firing, info=art_info, holes_due=art_holes_due)
+            else:
+                hp_art, kills_art, hits_art, knocks_art = artillery.land(
+                    u, params, dt, pw["front"], pw["depth"], art_firing,
+                    noise=bool((params.sim.get("noise") or {}).get("blows")), info=art_info)
         else:
-            hp_art, kills_art, hits_art, knocks_art = artillery.land(
-                u, params, dt, pw["front"], pw["depth"], art_firing,
-                noise=bool((params.sim.get("noise") or {}).get("blows")), info=art_info)
+            hp_art, kills_art, hits_art, knocks_art, art_own, art_near, art_touch = _art_land_dispatch(
+                st, u, params, dt, pw["front"], pw["depth"], art_firing,
+                bool((params.sim.get("noise") or {}).get("blows")),
+            )
+            art_info["own"] = art_own
+            art_info["near"] = art_near
+            art_info["touch"] = art_touch
         if artillery.morale_cal(params):
             # (artillery.morale_mark) the artillery's morale clocks: fired at now, a shell landed near, a man hit by a
             # projectile's own hit - a ball's (missile.volley's hits of a gun) or a fixed shell's (land's own)
@@ -1192,9 +1249,12 @@ def _step_body(st, orders, params, dt):
             hit_now = (own > 0) & (draw < 1 - torch.exp(-own))
             artillery.morale_mark(u, params, dt, fired_at, art_info["near"] > 0, hit_now)
         keep_t = None if trunk is None else torch.where(u["fix_el"] > 0, torch.ones_like(trunk), trunk)
-        aim_holed_due = False if (art_holes_due is False and art_fire_due is False) else None
-        artillery.launch(u, pw, params, shots, volley_target, keep=keep_t, lob=los.get("lob"),
-                         aim_holed_due=aim_holed_due)
+        if cg_mode:
+            aim_holed_due = False if (art_holes_due is False and art_fire_due is False) else None
+            artillery.launch(u, pw, params, shots, volley_target, keep=keep_t, lob=los.get("lob"),
+                             aim_holed_due=aim_holed_due)
+        else:
+            _art_launch_dispatch(st, u, pw, params, shots, volley_target, keep_t, los.get("lob"))
         # (shells without guns: their knocks lay the men down, artillery.lie; none of them: no change)
         artillery.lie(u, params, dt, knocks_art)
         u["art_kd"] = u["art_kd"] + (knocks_art * pw["enemy"]).sum(2)
@@ -1899,11 +1959,16 @@ def _step_body(st, orders, params, dt):
     fgx, fgz, has_way = gx, gz, None
     if passable and "pa_n" in u and detour.cfg_of(params) is not None:
         follow = standing & (point | close_in) & ~routing & ~engaged & ~sk_run & ~closing & ~retarget & ~push
-        gx, gz, has_way, way_d = detour.steer(
-            u, params, gx, gz, follow, pw["front"], dt, st.t, st.bounds,
-            plan_due=getattr(st, "_detour_plan_due", None),
-            escape_due=getattr(st, "_detour_escape_due", None),
-        )
+        if cg_mode:
+            gx, gz, has_way, way_d = detour.steer(
+                u, params, gx, gz, follow, pw["front"], dt, st.t, st.bounds,
+                plan_due=getattr(st, "_detour_plan_due", None),
+                escape_due=getattr(st, "_detour_escape_due", None),
+            )
+        else:
+            gx, gz, has_way, way_d = detour.steer_dispatch(
+                st, u, params, gx, gz, follow, pw["front"], dt, st.t, st.bounds,
+            )
     # Turning on the move (turn.move_turn; the database's battle_entities turn_rate, the turning probe
     # tmp/old-build/movelords): a unit heading for a point off its facing turns towards it at its men's turn rate (a formation's
     # men about-face where they stand: its front becomes the old back rank) and runs only the way it faces - its speed
@@ -2180,9 +2245,15 @@ def _step_body(st, orders, params, dt):
     finish = live & over
     # Frozen battles keep their last state.
     keep = live[:, None]
-    for k in list(u):
-        if u[k] is not old[k]:
-            u[k] = torch.where(keep, u[k], old[k])
+    if cg_mode:
+        for k in list(u):
+            if u[k] is not old[k]:
+                u[k] = torch.where(keep, u[k], old[k])
+    else:
+        cond_keys = _cond_alias_keys()
+        for k in list(u):
+            if k in cond_keys or u[k] is not old[k]:
+                u[k] = torch.where(keep, u[k], old[k])
     st.t = torch.where(live, t_new, st.t)
     st.winner = torch.where(finish, winner, st.winner)
     st.done = st.done | finish
@@ -2425,7 +2496,7 @@ def _copy_state_meta(dst, src):
     for name in _MECH_FLAGS:
         if hasattr(src, name):
             setattr(dst, name, getattr(src, name))
-    for name in ("_active_slots", "_trees_ver", "_passable_ver", "_meta_version",
+    for name in ("_active_slots", "_trees_ver", "_passable_ver", "_meta_version", "_cg_mode",
                  "_detour_plan_due", "_detour_escape_due", "_art_holes_due", "_art_fire_due"):
         if hasattr(src, name):
             setattr(dst, name, getattr(src, name))
@@ -2683,6 +2754,23 @@ def _prepare_compiled_caches(st, params, dt_, ord_=None):
         terrain._device(st.device)
         if ground.on(st.u):
             ground._device(st.device)
+            t_cfg = params.sim.get("terrain") or {}
+            trees_cfg = t_cfg.get("trees") or {}
+            ground_cfg = t_cfg.get("ground") or {}
+            g_dev = st.u["x"].device
+            g_dt = st.u["x"].dtype
+            with torch.inference_mode(False):
+                if "samples" in trees_cfg:
+                    ground._ray_k(g_dev, g_dt, int(trees_cfg["samples"]))
+                if "points" in ground_cfg:
+                    nf, nd = (int(v) for v in ground_cfg["points"])
+                    pkey = (g_dev, g_dt, nf, nd)
+                    if pkey not in ground._PTS_CACHE:
+                        a = (torch.arange(nf, device=g_dev, dtype=g_dt) + 0.5) / nf - 0.5
+                        c = (torch.arange(nd, device=g_dev, dtype=g_dt) + 0.5) / nd - 0.5
+                        A = (a[:, None] * torch.ones_like(c)[None, :]).reshape(-1)
+                        D = (torch.ones_like(a)[:, None] * c[None, :]).reshape(-1)
+                        ground._PTS_CACHE[pkey] = (A, D)
             if ground.has_passable():
                 detour.passable_table(st.device)
         cfg = detour.cfg_of(params)
@@ -2718,11 +2806,13 @@ def stepper(device, compile=None, cuda_graph=False):
             try:
                 _prepare_compiled_caches(st, params, dt_, ord_=orders)
                 if use_cg and _is_cuda_graph_safe(st, params):
+                    st._cg_mode = True
                     return _run_cuda_graph(inner, st, orders, params, dt_, cg_stats=cg_stats)
                 if cg_stats is not None:
                     cg_stats["fallbacks"] += 1
                 return inner(st, orders, params, dt_)
             finally:
+                vars(st).pop("_cg_mode", None)
                 _clear_due_flags(st)
         if cg_stats is not None:
             advance.cg_stats = cg_stats

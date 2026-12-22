@@ -99,14 +99,16 @@ def _reference_escape_on(u, ec, params, gx, gz, follow, dt, clock=None, bounds=N
     return detour._escape_finish(u, elig, on, hold, dt)
 
 
-def test_compile_threads_default_is_2(monkeypatch):
+def test_compile_threads_default_is_4(monkeypatch):
     monkeypatch.delenv("TORCHINDUCTOR_COMPILE_THREADS", raising=False)
     src = inspect.getsource(shared.configure_torch_runtime)
-    assert 'setdefault("TORCHINDUCTOR_COMPILE_THREADS", "2")' in src
+    # Wave E3: raised default to "4" after cutting duplicate graphs and sets inductor_cfg.compile_threads directly.
+    assert 'setdefault("TORCHINDUCTOR_COMPILE_THREADS", "4")' in src
+    assert "inductor_cfg.compile_threads" in src
 
 
 def test_resolve_compile_buckets_caps_joint_at_32_96():
-    # joint_val_train=True with val=32 and val=64 both cap strictly at [32, 96], stepper_b=96.
+    # joint_val_train=True with val=32 and val=64 both cap strictly at [32, 96] (virtual B=128 = 96+32 inside GPU L2).
     b32, s32 = shared._resolve_compile_buckets(
         96, {32}, joint_val_train=True, n_val_chunks=1, mixed_val=True,
     )

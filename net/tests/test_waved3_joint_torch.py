@@ -571,7 +571,7 @@ def test_bb2_compile_preserves_state_dict_and_bundle_keys(tmp_path):
 
 
 def test_compile_buckets_capped_to_three():
-    # Wave E1: joint_val_train runs virtual B=128 over physical [32, 96] buckets (never compiles B=128).
+    # Wave E1/E3.1: joint_val_train runs virtual B=128 (96+32) over physical [32, 96] buckets inside GPU L2.
     buckets_jnt, stepper_jnt = shared._resolve_compile_buckets(
         96, {32}, joint_val_train=True, n_val_chunks=1, mixed_val=True,
     )

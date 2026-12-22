@@ -1033,6 +1033,32 @@ def steer(u, params, gx, gz, follow, front, dt, clock=None, bounds=None, *, plan
     return ox, oz, has, left
 
 
+_ALIAS_STATE_KEYS = None
+
+
+@_eager
+def steer_dispatch(st, u, params, gx, gz, follow, front, dt, clock=None, bounds=None):
+    """Non-CG eager dispatcher for steer(): reads _detour_plan_due/_detour_escape_due outside Dynamo
+    and keeps detour/escape tensor aliasing invariant across the resume graph (0.0 bit-exact)."""
+    global _ALIAS_STATE_KEYS
+    if _ALIAS_STATE_KEYS is None:
+        _ALIAS_STATE_KEYS = tuple(STATE) + tuple(ESC_STATE)
+    prev = {k: u[k] for k in _ALIAS_STATE_KEYS if k in u}
+    if not getattr(st, "has_passable", True):
+        # Match eager battle.step when has_passable=False (skip steer completely without mutating pa_ok),
+        # returning non-aliased (ox, oz) tensors so Dynamo resume guards stay invariant.
+        out = (gx.clone(), gz.clone(), torch.zeros_like(follow), torch.zeros_like(gx))
+    else:
+        plan_due = getattr(st, "_detour_plan_due", None)
+        escape_due = getattr(st, "_detour_escape_due", None)
+        out = steer(u, params, gx, gz, follow, front, dt, clock, bounds,
+                    plan_due=plan_due, escape_due=escape_due)
+    for k, old_t in prev.items():
+        if u[k] is old_t:
+            u[k] = old_t.clone()
+    return out
+
+
 # --- the escape of a refused unit (terrain.passable.detour.escape) ---
 
 ESCAPE = {"on": 0, "routers": 1, "m": 2.0, "heads": 16, "sub": 8, "margin_m": 1.0, "reach_m": 0.5, "hold_s": 4.0,
