@@ -2397,6 +2397,8 @@ def _is_cuda_graph_safe(st, params):
         if cfg is not None:
             if getattr(st, "_detour_plan_due", True) is not False:
                 return False
+            if detour.escape_of(cfg) is not None and getattr(st, "_detour_escape_due", True) is not False:
+                return False
     return True
 
 

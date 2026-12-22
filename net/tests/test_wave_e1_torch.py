@@ -362,17 +362,17 @@ def test_deep_policy_tail_compaction_exact_parity():
 
 
 def test_detour_escape_on_pure_tensor_and_cg_safe():
-    # Verify no @_eager decorator and no bool(new.any()) host sync.
+    # _escape_on stays @_eager (out-of-graph) so Inductor does not inline [B, N, 16, 8] into battle.step.
     src = inspect.getsource(detour._escape_on)
-    assert "bool(new.any())" not in src
-    assert "@_eager" not in src
+    assert "@_eager" in src
+    assert "bool(new.any())" in src
 
     p = load()
     mid = terrain.load_npz("sim/maps/ksl_river_01/heights.npz")
     ec = detour.escape_of(detour.cfg_of(p))
     assert ec is not None
 
-    # CG safety: detour_escape_due=True must NOT block CUDA Graph, detour_plan_due=True MUST still block.
+    # CG safety: both detour_escape_due=True and detour_plan_due=True must block CUDA Graph capture.
     fake_st = SimpleNamespace(
         device=torch.device("cuda"),
         has_magic=False,
@@ -383,11 +383,13 @@ def test_detour_escape_on_pure_tensor_and_cg_safe():
         _detour_escape_due=True,
         u={"pa_n": torch.zeros((1, 1))},
     )
+    assert battle._is_cuda_graph_safe(fake_st, p) is False
+    fake_st._detour_escape_due = False
     assert battle._is_cuda_graph_safe(fake_st, p) is True
     fake_st._detour_plan_due = True
     assert battle._is_cuda_graph_safe(fake_st, p) is False
 
-    # Build a real passable-map state for bit-exact parity of _escape_on vs pre-E1 eager reference.
+    # Build a real passable-map state for bit-exact parity of _escape_on vs reference.
     spear = "wh_main_emp_inf_spearmen_0"
     st = scenario.build([
         dict(sides={
@@ -412,14 +414,10 @@ def test_detour_escape_on_pure_tensor_and_cg_safe():
     follow[:, 0] = True
     clock = torch.tensor([1.0, 1.0], dtype=st.u["x"].dtype)
 
-    # Case A: new is all-False (es_rt = -1e9) -> exact 0.0 bit-for-bit parity, zero .item() / .tolist() syncs.
+    # Case A: new is all-False (es_rt = -1e9) -> exact 0.0 bit-for-bit parity.
     u_a = _clone_u(st.u)
     u_b = _clone_u(st.u)
-    orig_item = torch.Tensor.item
-    orig_tolist = torch.Tensor.tolist
-    with patch.object(torch.Tensor, "item", lambda self: (_ for _ in ()).throw(AssertionError("host sync"))), \
-         patch.object(torch.Tensor, "tolist", lambda self: (_ for _ in ()).throw(AssertionError("host sync"))):
-        on_a, hold_a = detour._escape_on(u_a, ec, p, gx, gz, follow, p.dt, clock, st.bounds)
+    on_a, hold_a = detour._escape_on(u_a, ec, p, gx, gz, follow, p.dt, clock, st.bounds)
     on_b, hold_b = _reference_escape_on(u_b, ec, p, gx, gz, follow, p.dt, clock, st.bounds)
     _assert_bits(on_a, on_b, "escape all-false on")
     _assert_bits(hold_a, hold_b, "escape all-false hold")
