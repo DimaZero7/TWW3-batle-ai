@@ -571,11 +571,12 @@ def test_bb2_compile_preserves_state_dict_and_bundle_keys(tmp_path):
 
 
 def test_compile_buckets_capped_to_three():
+    # Wave E1: joint_val_train runs virtual B=128 over physical [32, 96] buckets (never compiles B=128).
     buckets_jnt, stepper_jnt = shared._resolve_compile_buckets(
         96, {32}, joint_val_train=True, n_val_chunks=1, mixed_val=True,
     )
-    assert buckets_jnt == [32, 96, 128]
-    assert stepper_jnt == 128
+    assert buckets_jnt == [32, 96]
+    assert stepper_jnt == 96
 
     buckets_sep, stepper_sep = shared._resolve_compile_buckets(
         96, {32}, joint_val_train=False, n_val_chunks=1, mixed_val=True,
@@ -596,7 +597,7 @@ def test_compile_buckets_capped_to_three():
     assert buckets_tiny == [8, 24, 48, 96]
     assert stepper_tiny == 96
 
-    # Verify _should_compact transitions smoothly across [32, 96, 128].
+    # Verify _should_compact handles virtual B=128 and deep policy-only tail compaction [16, 8, 4].
     step = SimpleNamespace(
         buckets=tuple(buckets_jnt),
         select_bucket=lambda b: next(x for x in buckets_jnt if x >= b),
@@ -605,7 +606,10 @@ def test_compile_buckets_capped_to_three():
     assert shared._should_compact(128, 64, step) is True
     assert shared._should_compact(96, 48, step) is False
     assert shared._should_compact(96, 32, step) is True
-    assert shared._should_compact(32, 16, step) is False
+    assert shared._should_compact(32, 16, step) is True
+    assert shared._should_compact(16, 8, step) is True
+    assert shared._should_compact(8, 4, step) is True
+    assert shared._should_compact(4, 2, step) is False
 
 
 def test_deferred_collect_error_saves_current_iter_and_raises_on_next():

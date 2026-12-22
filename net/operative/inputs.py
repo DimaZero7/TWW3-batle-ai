@@ -101,20 +101,42 @@ def build_map(J, mask, who, axes, ground, zones, bounds=None, card_layers=True, 
     m[:, li["enemy"]:li["enemy"] + 3] = dn[:, 0:3]
     m[:, li["zones"]] = W.area_layer(zones, cx, cz, hd, cell, C)
     fld = axes.field if dev.type == "cuda" or bool(axes.field["on"].any()) else None
+    can_cache = not torch.is_grad_enabled()
     cached = None
-    if fast:
-        # Axes live for one battle. Also invalidate on changes of map placement or bounds.
-        frame = (cx, cz, hd, cell, *ground.values(), *(fld or {}).values())
-        key = (C, tuple(ground), tuple(fld or ()), tuple(float(v.item()) for v in frame),
-               float(bounds) if bounds is not None else None)
-        cached = getattr(axes, "_terrain_cache", None)
-    if cached is None or cached[0] != key:
+    if can_cache:
+        import sim.ground as _GRD
+        import sim.terrain as _TER
+        # Axes live for one battle. Key static terrain layers across CPU/CUDA and any batch size B
+        # using version-free tensor value compares so fresh TR.ground_of(raw) views still hit cache.
+        bounds_t = bounds if torch.is_tensor(bounds) else None
+        bounds_sc = None if (bounds is None or bounds_t is not None) else float(bounds)
+        cur_tensors = (cx, cz, hd, *ground.values(), *(fld or {}).values(), *((bounds_t.to(dev),) if bounds_t is not None else ()))
+        maps_sig = tuple(id(mv) for mv in _TER._MAPS)
+        key = (
+            B, C, dev, float(c["cell_m"]),
+            tuple(ground), tuple(fld or ()),
+            int(getattr(_GRD, "_LAYERS_VERSION", 0)),
+            maps_sig,
+            bounds_sc,
+        )
+        entry = getattr(axes, "_terrain_cache", None)
+        if entry is not None and entry[0] == key:
+            snaps = entry[1]
+            if len(snaps) == len(cur_tensors) and all(a.shape == b.shape and a.dtype == b.dtype for a, b in zip(cur_tensors, snaps)):
+                if fast:
+                    if all(torch.equal(a, b) for a, b in zip(cur_tensors, snaps)):
+                        cached = entry
+                else:
+                    eqs = [torch.eq(a, b).all() for a, b in zip(cur_tensors, snaps)]
+                    if not eqs or bool(torch.stack(eqs).all()):
+                        cached = entry
+    if cached is None:
         h0 = FR.ground_at_g(ground, cx, cz)
         terrain = W.terrain_layers(cx, cz, hd, cell, C, ground, h0, fld, bounds)
-        if fast:
-            axes._terrain_cache = key, terrain
+        if can_cache:
+            axes._terrain_cache = (key, tuple(t.detach().clone() for t in cur_tensors), terrain)
     else:
-        terrain = cached[1]
+        terrain = cached[2]
     t0 = li[W.TERRAIN[0]]
     m[:, t0:t0 + 6] = terrain
     f0 = li[W.FIRE[0]]

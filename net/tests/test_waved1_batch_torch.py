@@ -251,6 +251,7 @@ def test_collect_uses_two_phase_advance_for_compaction(monkeypatch):
     roll.axes = None
     roll.seer = SimpleNamespace(peek=lambda st: None)
     roll.push_history_once = lambda raw: None
+    roll.escalate_attacker = lambda raw, sec, **kw: None
     roll._build_op_input = lambda raw, sec: {}
     roll.apply_op = lambda *a, **kw: None
     roll.engine = SimpleNamespace(intents=[{}, {}, {}, {}])

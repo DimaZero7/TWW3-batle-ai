@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import argparse
 import copy
+import gc
 import inspect
 import json
 import math
@@ -224,7 +225,7 @@ def configure_torch_runtime(device, no_compile=False):
     if torch.device(device).type == "cuda":
         torch.set_float32_matmul_precision("high")
         if not no_compile:
-            os.environ.setdefault("TORCHINDUCTOR_COMPILE_THREADS", "8")
+            os.environ.setdefault("TORCHINDUCTOR_COMPILE_THREADS", "2")
             os.environ.setdefault("TORCHINDUCTOR_FX_GRAPH_CACHE", "1")
             try:
                 import torch._inductor.config as inductor_cfg
@@ -246,23 +247,35 @@ def _make_runtime_stepper(device, no_compile, compile_b, *, buckets=None, cuda_g
     return v2.PR.stepper(device, no_compile, compile_b, buckets=buckets)
 
 
+_POLICY_COMPACT_BUCKETS = (4, 8, 16)
+
+
 def _should_compact(roll_b, live, step):
     if not (0 < live <= roll_b // 2):
         return False
     buckets = getattr(step, "buckets", None)
     if not buckets:
         return True
-    cur_b = step.select_bucket(roll_b)
-    smaller = [b for b in buckets if b < cur_b]
+    min_b = min(buckets)
+    max_b = max(buckets)
+    min_floor = min(min_b, _POLICY_COMPACT_BUCKETS[0])
+    if live < min_floor:
+        return False
+    if roll_b > max_b:
+        return True
+    all_targets = sorted({*buckets, *(t for t in _POLICY_COMPACT_BUCKETS if t < min_b)})
+    cur_t = next((b for b in all_targets if b >= roll_b), max_b)
+    smaller = [b for b in all_targets if b < cur_t]
     return bool(smaller) and live <= max(smaller)
 
 
 def _resolve_compile_buckets(compile_b, val_sizes, *, joint_val_train, n_val_chunks, mixed_val):
-    """Cap compiled battle.step graphs to <= 3 buckets to avoid OOM from redundant static graphs."""
+    """Keep physical battle.step buckets strictly capped (<= 2 graphs for joint_val_train via virtual B)."""
     if joint_val_train and n_val_chunks == 1 and mixed_val and val_sizes:
         val_b = next(iter(val_sizes))
-        joint_b = compile_b + val_b
-        return sorted({val_b, compile_b, joint_b}), max(compile_b, joint_b)
+        if compile_b >= 96:
+            return [32, compile_b], compile_b
+        return sorted({min(val_b, compile_b), compile_b}), compile_b
     if val_sizes and max(val_sizes) >= max(1, compile_b // 4):
         return sorted({*val_sizes, compile_b}), compile_b
     return sorted({*v2.PR.default_buckets(compile_b), *val_sizes}), compile_b
@@ -726,6 +739,9 @@ def train(runtime, update, save, *, joint_val_and_next=None):
                     best = macro
                     save("best", row)
             save("last", row)
+            if hasattr(getattr(runtime, "step", None), "reset"):
+                runtime.step.reset()
+            gc.collect()
             if torch.device(args.device).type == "cuda":
                 torch.cuda.empty_cache()
             if args.val_drop_patience and drops >= args.val_drop_patience:

@@ -521,6 +521,8 @@ def legal_ranged(
     has_direct=None,
     nav_list=None,
     unit_height=None,
+    has_min_range=None,
+    has_single=None,
 ):
     """([B, N, N] per-shooter legal [i, j], [B, N] group mask any_i) for ranged group 2
     (plus `cache` dict as 3rd element when `return_cache=True`).
@@ -597,7 +599,8 @@ def legal_ranged(
     ok = ok & ~unsafe
     min_rng = raw[..., I["min_range"]].float()
     min_range_ok = None
-    if bool((min_rng > 0).any()):
+    need_min_rng = bool((min_rng > 0).any()) if has_min_range is None else bool(has_min_range)
+    if need_min_rng:
         from sim import geometry as _GEO
         b_ang = raw[..., I["b"]].float()
         front = raw[..., I["front"]].float()
@@ -605,19 +608,21 @@ def legal_ranged(
         edge_gap = gap_bl if gap_bl is not None else TR.get_cached_rect_gap(raw)
         if edge_gap is None:
             edge_gap = _GEO.rect_gap(x, z, b_ang, front, depth)
-        single = card[..., 0].float() < 0.16  # passport col 0: _log(men, 200), 0.1307 for men==1 vs >=0.2072 for men>=2
-        if bool(single.any()):
-            dx_g = x[:, None, :] - x[:, :, None]
-            dz_g = z[:, None, :] - z[:, :, None]
-            dist_g = torch.sqrt(dx_g * dx_g + dz_g * dz_g + 1e-9)
-            th_g = torch.atan2(dx_g, dz_g)
-            b_rad = b_ang * (math.pi / 180.0)
-            rel_i = _GEO.wrap(th_g - b_rad[:, :, None])
-            rel_j = _GEO.wrap(th_g + math.pi - b_rad[:, None, :])
-            ext_g = _GEO.half_extent(front[:, :, None], depth[:, :, None], rel_i) + _GEO.half_extent(front[:, None, :], depth[:, None, :], rel_j)
-            lone_gap = dist_g - ext_g
-            lone = single[:, :, None] | single[:, None, :]
-            edge_gap = torch.where(lone, lone_gap, edge_gap)
+        need_single = None if has_single is None else bool(has_single)
+        if need_single is not False:
+            single = card[..., 0].float() < 0.16  # passport col 0: _log(men, 200), 0.1307 for men==1 vs >=0.2072 for men>=2
+            if need_single or bool(single.any()):
+                dx_g = x[:, None, :] - x[:, :, None]
+                dz_g = z[:, None, :] - z[:, :, None]
+                dist_g = torch.sqrt(dx_g * dx_g + dz_g * dz_g + 1e-9)
+                th_g = torch.atan2(dx_g, dz_g)
+                b_rad = b_ang * (math.pi / 180.0)
+                rel_i = _GEO.wrap(th_g - b_rad[:, :, None])
+                rel_j = _GEO.wrap(th_g + math.pi - b_rad[:, None, :])
+                ext_g = _GEO.half_extent(front[:, :, None], depth[:, :, None], rel_i) + _GEO.half_extent(front[:, None, :], depth[:, None, :], rel_j)
+                lone_gap = dist_g - ext_g
+                lone = single[:, :, None] | single[:, None, :]
+                edge_gap = torch.where(lone, lone_gap, edge_gap)
         min_range_ok = (min_rng[:, :, None] <= 0) | (edge_gap >= min_rng[:, :, None])
         ok = ok & min_range_ok
 

@@ -2,9 +2,11 @@
 from __future__ import annotations
 
 import copy
+import inspect
 import math
 import os
 import sys
+import weakref
 from collections import deque
 from dataclasses import fields
 from pathlib import Path
@@ -376,6 +378,84 @@ def _finalize_bank(
     )
 
 
+def _attach_val_parcel_audit(roll, val_mask):
+    """Audit parcels and engine contracts strictly on `val_mask` rows without retaining reference cycles."""
+    roll._val_audit_mask = val_mask
+    roll_ref = weakref.ref(roll)
+    is_apply_method = inspect.ismethod(roll.apply_op) and roll.apply_op.__self__ is roll
+    orig_apply_op = roll.apply_op.__func__ if is_apply_method else roll.apply_op
+    is_ens_method = inspect.ismethod(roll.ensure_initial_deployment) and roll.ensure_initial_deployment.__self__ is roll
+    orig_ensure = roll.ensure_initial_deployment.__func__ if is_ens_method else roll.ensure_initial_deployment
+
+    def _filter_parcel(parcel, mask):
+        if parcel is None or not parcel.bi.numel():
+            return None
+        keep = mask[parcel.bi]
+        if not bool(keep.any()):
+            return None
+        return v2.HS.PC.Parcel(*(getattr(parcel, f.name)[keep] for f in fields(v2.HS.PC.Parcel)))
+
+    def _audit_apply_op(new, task, moved, raw, *, done_eff=None, stage3_action=None):
+        r = roll_ref()
+        if r is None:
+            return None
+        if is_apply_method:
+            parcels, idx = orig_apply_op(r, new, task, moved, raw, done_eff=done_eff, stage3_action=stage3_action)
+        else:
+            parcels, idx = orig_apply_op(new, task, moved, raw, done_eff=done_eff, stage3_action=stage3_action)
+        m = r._val_audit_mask
+        if m is not None:
+            if idx.numel():
+                val_parcels = _filter_parcel(parcels, m)
+                if val_parcels is not None:
+                    errs = v2.HS.PC.check(raw, val_parcels, v2.HS.OEN.field_dict(r.axes, None))
+                    r.parcels += len(errs)
+                    bad = sum(bool(e) for e in errs)
+                    if bad and r.engine.stage3_intent:
+                        for row, errors in enumerate(errs):
+                            if errors:
+                                bi, gid = int(val_parcels.bi[row]), int(val_parcels.group[row])
+                                atomic = int(stage3_action["atomic"][bi]) if stage3_action is not None else None
+                                print(f"Stage 3 parcel sec={r.sec} battle={bi} group={gid} atomic={atomic} "
+                                      f"members={val_parcels.mine[row].nonzero().flatten().tolist()} errors={errors}",
+                                      flush=True)
+                    r.parcel_errors += bad
+            d_eff = r.last_done_eff if done_eff is None else done_eff
+            has_pre_attr = hasattr(r.engine, "_last_pre_widen_parcels")
+            pre_saved = getattr(r.engine, "_last_pre_widen_parcels", None)
+            if has_pre_attr and pre_saved is not None:
+                r.engine._last_pre_widen_parcels = _filter_parcel(pre_saved, m)
+            try:
+                r.engine.record_audit(raw, v2.HS.OEN.field_dict(r.axes, None), is_t0=False, live_mask=(~d_eff) & m)
+            finally:
+                if has_pre_attr:
+                    r.engine._last_pre_widen_parcels = pre_saved
+            r.audit_errors = int(r.engine.audit_errors)
+            r.contract_errors = int(getattr(r.engine, "contract_errors", 0))
+            r.keep_drift_episodes = int(getattr(r.engine, "keep_drift_episodes", 0))
+            r.audit_issues = list(r.engine.audit_issues)
+        return parcels, idx
+
+    def _audit_ensure(raw, done_eff):
+        r = roll_ref()
+        if r is None:
+            return None
+        had_axes = r.axes is not None
+        out = orig_ensure(r, raw, done_eff) if is_ens_method else orig_ensure(raw, done_eff)
+        m = r._val_audit_mask
+        if not had_axes and m is not None and r.axes is not None:
+            r.engine.record_audit(raw, v2.HS.OEN.field_dict(r.axes, None), is_t0=True, live_mask=(~done_eff) & m)
+            r.audit_errors = int(r.engine.audit_errors)
+            r.contract_errors = int(getattr(r.engine, "contract_errors", 0))
+            r.keep_drift_episodes = int(getattr(r.engine, "keep_drift_episodes", 0))
+            r.audit_issues = list(r.engine.audit_issues)
+        return out
+
+    roll.apply_op = _audit_apply_op
+    roll.ensure_initial_deployment = _audit_ensure
+    return roll
+
+
 @torch.no_grad()
 def joint_validate_and_collect(rt, next_iteration, forks=FORKS):
     """Execute validation for `next_iteration - 1` and collect for `next_iteration` in one joint rollout."""
@@ -414,8 +494,9 @@ def joint_validate_and_collect(rt, next_iteration, forks=FORKS):
                 bank = shared._DeferredCollectError(exc)
             return val_macro, bank
 
+        check_parcels_train = bool(getattr(args, "check_parcels_train", False))
         spec_joint = shared.concat_specs(spec_tr, spec_val)
-        roll_joint = _build_rollout(rt, spec_joint, check_parcels=True)
+        roll_joint = _build_rollout(rt, spec_joint, check_parcels=check_parcels_train)
         trk_joint = _make_campaign_tracker(roll_joint, args)
         dev = roll_joint.device
         # Phase A: sec = 0 .. fork on B_tr + B_val (masked validation hook records val rows only).
@@ -423,6 +504,8 @@ def joint_validate_and_collect(rt, next_iteration, forks=FORKS):
             torch.zeros(b_tr, dtype=torch.bool, device=dev),
             torch.ones(b_val, dtype=torch.bool, device=dev),
         ))
+        if not check_parcels_train:
+            _attach_val_parcel_audit(roll_joint, val_mask_a)
         rt.advance(roll_joint, trk_joint, sec, terminal=False, val_mask=val_mask_a)
 
         # Phase B: fork split, proposals on train rows only, greedy op_net on val rows only.
@@ -436,9 +519,13 @@ def joint_validate_and_collect(rt, next_iteration, forks=FORKS):
             val_indices = list(range(b_tr, b_tr + b_val))
             roll_val = roll_joint.gather(val_indices)
             trk_val = trk_joint.gather(val_indices)
+            del roll_joint, trk_joint
+            roll_val.check_parcels = True
+            roll_val._val_audit_mask = None
             u_val = rt.advance(roll_val, trk_val, args.max_sec, terminal=True)
             rt._pending_val_end = shared._val_end_stats(trk_val)
             val_macro = rt._finish_val_metrics(u_val, getattr(roll_val, "mission_destroy", roll_val.destroy))
+            del roll_val, trk_val
             return val_macro, deferred_err
 
         indices = [i for i in live_tr for _ in range(args.K)] + list(range(b_tr, b_tr + b_val))
@@ -446,6 +533,12 @@ def joint_validate_and_collect(rt, next_iteration, forks=FORKS):
         n_tot = n_tr_k + b_val
         roll, trk = roll_joint.gather(indices), trk_joint.gather(indices)
         del roll_joint, trk_joint
+        val_mask_c = torch.cat((
+            torch.zeros(n_tr_k, dtype=torch.bool, device=dev),
+            torch.ones(b_val, dtype=torch.bool, device=dev),
+        ))
+        if not check_parcels_train:
+            _attach_val_parcel_audit(roll, val_mask_c)
 
         raw = roll.seer.peek(roll.st)
         roll.push_history_once(raw)
@@ -480,9 +573,12 @@ def joint_validate_and_collect(rt, next_iteration, forks=FORKS):
             roll_val = roll.gather(val_indices)
             trk_val = trk.gather(val_indices)
             del roll, trk, inputs, inputs_tr, ctx, ctx_tr, order, order_tr, tr_view
+            roll_val.check_parcels = True
+            roll_val._val_audit_mask = None
             u_val = rt.advance(roll_val, trk_val, args.max_sec, terminal=True)
             rt._pending_val_end = shared._val_end_stats(trk_val)
             val_macro = rt._finish_val_metrics(u_val, getattr(roll_val, "mission_destroy", roll_val.destroy))
+            del roll_val, trk_val
             return val_macro, shared._DeferredCollectError(exc)
 
         inputs_val = _slice_dict_tensors(inputs, val_sl, n_tot)
@@ -529,10 +625,6 @@ def joint_validate_and_collect(rt, next_iteration, forks=FORKS):
         del inputs, inputs_tr, inputs_val, ctx, ctx_tr, ctx_val, order, order_tr, order_val
 
         # Phase C: sec = fork .. trend_end (no compaction, Trends tracks [:n_tr_k]), then trend_end .. end (compactable).
-        val_mask_c = torch.cat((
-            torch.zeros(n_tr_k, dtype=torch.bool, device=dev),
-            torch.ones(b_val, dtype=torch.bool, device=dev),
-        ))
         trends = Trends(roll, n_rows=n_tr_k)
         trend_end = min(end, sec + 180)
         if roll.sec < trend_end:
@@ -551,6 +643,7 @@ def joint_validate_and_collect(rt, next_iteration, forks=FORKS):
             )
         except Exception as exc:
             bank = shared._DeferredCollectError(exc)
+        del roll, trk, trends
         return val_macro, bank
     finally:
         rt.val_counts = rt.val_coord = None
@@ -771,9 +864,12 @@ class OperativeRuntime(shared.Runtime):
 
         def on_compact(part, compacted, rows):
             nonlocal tracker, roll, mask
+            had_val_audit = getattr(roll, "_val_audit_mask", None) is not None
             tracker, roll = part, compacted
             if mask is not None:
                 mask = mask[rows]
+            if had_val_audit and mask is not None:
+                _attach_val_parcel_audit(compacted, mask)
 
         def count_tick(module, inputs, output):
             done_eff = getattr(roll, "last_done_eff", None)
@@ -979,7 +1075,10 @@ def replay_epochs(rt, opt, ref, banks):
         return torch.stack(policies).mean(), total_aux, torch.stack(budgets).amax(0)
 
     caps = (args.kl_cap, args.s3_kl_cap)
-    return sum(shared.gated_step(opt, objective, caps, kl_weight=.1) for _ in range(args.replay_epochs))
+    accepted = sum(shared.gated_step(opt, objective, caps, kl_weight=.1) for _ in range(args.replay_epochs))
+    for bank in banks:
+        bank.pop("start", None)
+    return accepted
 
 
 def main(argv=None):

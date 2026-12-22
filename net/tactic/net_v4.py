@@ -242,6 +242,7 @@ def compute_pos_candidates_and_features(
     can_move: Optional[torch.Tensor] = None,
     already_adv_b: Optional[torch.Tensor] = None,
     g_striking: Optional[torch.Tensor] = None,
+    fast_gate: bool = False,
 ) -> Dict[str, torch.Tensor]:
     """Compute 5 candidate anchor coords `[B, G, 5, 2]`, `pos_legal [B, G, 5]`, and 10 physical features `[B, G, 5, 10]`.
 
@@ -281,6 +282,231 @@ def compute_pos_candidates_and_features(
         uz[:, :, None].expand(B, G, 5),
         h_exp,
     )
+
+    mv_ok = on_g if can_move is None else (on_g & can_move)
+    if fast_gate:
+        elig_rng = mv_ok & is_ranged_g & ammo_ok
+        adv_base = mv_ok & is_shield_inf_g
+        if g_striking is not None:
+            adv_base = adv_base & ~g_striking
+        if already_adv_b is not None:
+            adv_base = adv_base & ~already_adv_b[:, None]
+        elig_shd = adv_base
+
+        cand_feats = torch.zeros((B, G, 5, POS_CAND_FEAT_DIM), dtype=torch.float32, device=dev)
+        open_cnt_out = torch.zeros((B, G, 5), dtype=torch.float32, device=dev)
+        retreat_fan_ok = torch.zeros((B, G), dtype=torch.bool, device=dev)
+        in_bounds = torch.ones((B, G, 5), dtype=torch.bool, device=dev)
+
+        x_n = raw[..., I["x"]].float()
+        z_n = raw[..., I["z"]].float()
+        g_map = TR.ground_of(raw)
+        lim_t = None
+        if bounds is not None:
+            if torch.is_tensor(bounds):
+                lim_t = (bounds.to(dev).float() - 28.0).clamp(min=50.0)
+                lim_t = lim_t.view(B, 1, 1) if lim_t.numel() == B else lim_t.reshape(-1)[0].view(1, 1, 1)
+            else:
+                lim_t = max(50.0, float(bounds) - 28.0)
+
+        def _lim_for(b_rows):
+            if lim_t is None:
+                return None
+            if torch.is_tensor(lim_t) and lim_t.shape[0] == B and B != b_rows.shape[0]:
+                return lim_t[b_rows]
+            return lim_t
+
+        def _eval_subset(mask_bg: torch.Tensor, cand_idx: Tuple[int, ...], run_fan: bool = False):
+            b_rows = mask_bg.any(dim=1).nonzero(as_tuple=False).view(-1)
+            if b_rows.numel() == 0:
+                return
+            mask_br = mask_bg[b_rows]
+            g_cols = mask_br.any(dim=0).nonzero(as_tuple=False).view(-1)
+            B_s = int(b_rows.shape[0])
+            G_s = int(g_cols.shape[0])
+            mask_s = mask_br[:, g_cols]
+            raw_s = raw[b_rows]
+            c75_s = card75[b_rows]
+            side_s = side[b_rows]
+            en_st_s = en_stand[b_rows]
+            own_s = own[b_rows]
+            own_mel_s = own_mel[b_rows]
+            x_ns = x_n[b_rows]
+            z_ns = z_n[b_rows]
+            ux_s = ux[b_rows][:, g_cols]
+            uz_s = uz[b_rows][:, g_cols]
+            ugh_s = ugh[b_rows][:, g_cols]
+            uruns_s = uruns[b_rows][:, g_cols]
+            hd_s = hd_bg[b_rows][:, g_cols]
+            g_slot_s = torch.where(mask_s, g_slot[b_rows][:, g_cols], torch.full((B_s, G_s), -1, dtype=g_slot.dtype, device=dev))
+            uh_s = None if unit_height is None else unit_height[b_rows]
+            vg_s = None if veg_m is None else veg_m[b_rows]
+            nav_s = None if nav_list is None else [
+                nav_list[int(bi_v)] if int(bi_v) < len(nav_list) else None
+                for bi_v in b_rows.tolist()
+            ]
+            g_map_s = TR.ground_of(raw_s)
+            lim_s = _lim_for(b_rows)
+            nav_groups_s = list(V2.nav_row_groups(nav_s, B_s, dev))
+
+            c_idx_t = torch.tensor(cand_idx, dtype=torch.long, device=dev)
+            C_s = len(cand_idx)
+            tx_s = tx[b_rows][:, g_cols][:, :, c_idx_t].clone()
+            tz_s = tz[b_rows][:, g_cols][:, :, c_idx_t].clone()
+            h_s = h_exp[b_rows][:, g_cols][:, :, c_idx_t]
+
+            if run_fan:
+                F_cnt = fan_angles.shape[0]
+                hr = (hd_s[:, :, None] + fan_angles[None, None, :]) * (math.pi / 180.0)
+                fx_pts = ux_s[:, :, None] + 50.0 * torch.sin(hr)
+                fz_pts = uz_s[:, :, None] + 50.0 * torch.cos(hr)
+                d_fan_en = torch.sqrt(
+                    (fx_pts[..., None] - x_ns[:, None, None, :]) ** 2
+                    + (fz_pts[..., None] - z_ns[:, None, None, :]) ** 2
+                    + 1e-6
+                )
+                d_fan_en = torch.where(en_st_s[:, None, None, :], d_fan_en, torch.full_like(d_fan_en, 1e6))
+                min_fan_gap = d_fan_en.amin(dim=-1)
+                d_cur_en = torch.sqrt((ux_s[..., None] - x_ns[:, None, :]) ** 2 + (uz_s[..., None] - z_ns[:, None, :]) ** 2 + 1e-6)
+                d_cur_en = torch.where(en_st_s[:, None, :], d_cur_en, torch.full_like(d_cur_en, 1e6))
+                cur_min_en = d_cur_en.amin(dim=-1)
+                sx_r = fx_pts - ux_s[:, :, None]
+                sz_r = fz_pts - uz_s[:, :, None]
+                L2_r = (sx_r * sx_r + sz_r * sz_r).clamp(min=1e-6)
+                ex_u = x_ns[:, None, None, :] - ux_s[:, :, None, None]
+                ez_u = z_ns[:, None, None, :] - uz_s[:, :, None, None]
+                t_proj = ((ex_u * sx_r[..., None] + ez_u * sz_r[..., None]) / L2_r[..., None]).clamp(0.0, 1.0)
+                seg_x = ux_s[:, :, None, None] + t_proj * sx_r[..., None]
+                seg_z = uz_s[:, :, None, None] + t_proj * sz_r[..., None]
+                d_seg_en = torch.sqrt((seg_x - x_ns[:, None, None, :]) ** 2 + (seg_z - z_ns[:, None, None, :]) ** 2 + 1e-6)
+                d_seg_en = torch.where(en_st_s[:, None, None, :], d_seg_en, torch.full_like(d_seg_en, 1e6))
+                min_seg_gap = d_seg_en.amin(dim=-1)
+                fan_ok = torch.ones((B_s, G_s, F_cnt), dtype=torch.bool, device=dev)
+                no_cross_en = min_seg_gap >= torch.minimum(cur_min_en[:, :, None] - 1.0, torch.full_like(min_seg_gap, 18.0))
+                not_worse = (cur_min_en[:, :, None] >= 100.0) | (min_fan_gap >= cur_min_en[:, :, None] - 0.5)
+                fan_ok = fan_ok & no_cross_en & not_worse
+                fx_map, fz_map = terrain.to_map(g_map_s, fx_pts, fz_pts)
+                if lim_s is not None:
+                    fan_ok = fan_ok & (fx_map.abs() <= lim_s) & (fz_map.abs() <= lim_s)
+                if nav_groups_s:
+                    ux_map, uz_map = terrain.to_map(g_map_s, ux_s[:, :, None], uz_s[:, :, None])
+                    fx_mid = 0.5 * (ux_map + fx_map)
+                    fz_mid = 0.5 * (uz_map + fz_map)
+                for nv, rows in nav_groups_s:
+                    if getattr(nv, "has_terrain", False):
+                        fan_ok[rows] &= ~_blocked_path(nv, fx_map[rows], fz_map[rows], fx_mid[rows], fz_mid[rows])
+                rf_s = fan_ok.any(dim=-1)
+                fan_score = torch.where(fan_ok, torch.minimum(min_fan_gap, min_seg_gap + 10.0) + tie_pref, min_fan_gap - 1e4)
+                best_fan_idx = fan_score.argmax(dim=-1)
+                tx_r_sel = fx_pts.gather(2, best_fan_idx[..., None])[..., 0]
+                tz_r_sel = fz_pts.gather(2, best_fan_idx[..., None])[..., 0]
+                ret_pos = cand_idx.index(POS_RETREAT_SAFE)
+                tx_s[:, :, ret_pos] = tx_r_sel
+                tz_s[:, :, ret_pos] = tz_r_sel
+                br_g, gc_g = mask_s.nonzero(as_tuple=True)
+                b_orig_rf, g_orig_rf = b_rows[br_g], g_cols[gc_g]
+                retreat_fan_ok[b_orig_rf, g_orig_rf] = rf_s[br_g, gc_g]
+                tx[b_orig_rf, g_orig_rf, POS_RETREAT_SAFE] = tx_r_sel[br_g, gc_g]
+                tz[b_orig_rf, g_orig_rf, POS_RETREAT_SAFE] = tz_r_sel[br_g, gc_g]
+
+            ib_s = torch.ones((B_s, G_s, C_s), dtype=torch.bool, device=dev)
+            tx_map_s, tz_map_s = terrain.to_map(g_map_s, tx_s, tz_s)
+            if lim_s is not None:
+                ib_s[:, :, 1:] = (tx_map_s[:, :, 1:].abs() <= lim_s) & (tz_map_s[:, :, 1:].abs() <= lim_s)
+            pass_clear_s = torch.ones((B_s, G_s, C_s), dtype=torch.float32, device=dev)
+            cand_gh_s = ugh_s[:, :, None].expand(B_s, G_s, C_s).clone()
+            forest_s = torch.zeros((B_s, G_s, C_s), dtype=torch.float32, device=dev)
+            if nav_s is not None:
+                for nv, rows in nav_groups_s:
+                    xs, zs = tx_map_s[rows], tz_map_s[rows]
+                    if getattr(nv, "has_terrain", False):
+                        xm = 0.5 * (xs[..., :1] + xs[..., 1:])
+                        zm = 0.5 * (zs[..., :1] + zs[..., 1:])
+                        clear = ~_blocked_path(nv, xs[..., 1:], zs[..., 1:], xm, zm)
+                        ib_s[rows, :, 1:] &= clear
+                        pass_clear_s[rows, :, 1:] = clear.float()
+                    if getattr(nv, "_h_arr", None) is not None:
+                        cand_gh_s[rows] = nv.height_at_torch(xs, zs)
+                    if hasattr(nv, "ground_class_torch"):
+                        forest_s[rows] = (nv.ground_class_torch(xs, zs) == 1).float()
+            else:
+                if bool((g_map_s["terr"][:, 0] >= 0).any()):
+                    import sim.ground as _GRD
+                    if bool(terrain._MAPS):
+                        cand_gh_s = terrain.height(g_map_s, tx_s.reshape(B_s, -1), tz_s.reshape(B_s, -1)).view(B_s, G_s, C_s)
+                    if _GRD.on(g_map_s):
+                        gc = _GRD.classes(g_map_s, tx_s.reshape(B_s, -1), tz_s.reshape(B_s, -1)).view(B_s, G_s, C_s)
+                        forest_s = (gc == 1).float()
+
+            e_cand, _ = V2.observable_fire_geometry(
+                raw_s, c75_s, side_s, unit_h=uh_s, veg_m=vg_s, candidate_fast=True,
+                candidates={"g_slot": g_slot_s, "x": tx_s, "z": tz_s, "b": h_s, "gh": cand_gh_s},
+                nav_list=nav_s,
+            )
+            rng, min_rng, arc, terr_clr, fr_clr, blast = e_cand.unbind(-1)
+            is_open_en = en_st_s[:, None, None, :] & (rng >= 0.0) & (min_rng >= 0.0) & (arc >= 0.0) & (terr_clr > 0.5) & (fr_clr > 0.5) & (blast < 0.5)
+            oc_s = is_open_en.float().sum(dim=-1)
+            n_en = en_st_s.float().sum(dim=-1).clamp(min=1.0)[:, None, None]
+            delta_open = (oc_s - oc_s[:, :, 0:1]) / n_en
+            terr_mean = (terr_clr * en_st_s[:, None, None, :].float()).sum(dim=-1) / n_en
+            delta_terr = terr_mean - terr_mean[:, :, 0:1]
+            delta_h = ((cand_gh_s - cand_gh_s[:, :, 0:1]) / 20.0).clamp(-2.0, 2.0)
+
+            d2_cand = (tx_s[..., None] - x_ns[:, None, None, :]) ** 2 + (tz_s[..., None] - z_ns[:, None, None, :]) ** 2
+            other_own = own_s[:, None, :] & (torch.arange(N, device=dev) != g_slot_s[..., None]) & mask_s[..., None]
+            taken_conflict = ((d2_cand <= 18.0 ** 2) & other_own[:, :, None, :]).any(dim=-1).float()
+            d_cand_en = torch.where(en_st_s[:, None, None, :], torch.sqrt(d2_cand + 1e-6), torch.full_like(d2_cand, 1e6))
+            top2_gaps, _ = torch.topk(d_cand_en, k=min(2, N), dim=-1, largest=False)
+            nearest_gap = (top2_gaps[..., 0] / 100.0).clamp(0.0, 2.0)
+            second_gap = (top2_gaps[..., 1] / 100.0).clamp(0.0, 2.0) if N >= 2 else nearest_gap
+            has_vis_en = en_st_s.any(dim=-1)
+            near_en_idx = d_cand_en.argmin(dim=-1)
+            ex_near = x_ns[:, None, None, :].expand(B_s, G_s, C_s, N).gather(-1, near_en_idx[..., None])[..., 0]
+            ez_near = z_ns[:, None, None, :].expand(B_s, G_s, C_s, N).gather(-1, near_en_idx[..., None])[..., 0]
+            vx_ce = ex_near - tx_s
+            vz_ce = ez_near - tz_s
+            L_ce = torch.sqrt(vx_ce * vx_ce + vz_ce * vz_ce + 1e-6)
+            ux_ce, uz_ce = vx_ce / L_ce, vz_ce / L_ce
+            dx_ca = x_ns[:, None, None, :] - tx_s[..., None]
+            dz_ca = z_ns[:, None, None, :] - tz_s[..., None]
+            along_ca = dx_ca * ux_ce[..., None] + dz_ca * uz_ce[..., None]
+            lat_ca = (dx_ca * (-uz_ce[..., None]) + dz_ca * ux_ce[..., None]).abs()
+            hw_mel = (raw_s[..., I["front"]].float().clamp(min=4.0) * 0.5)[:, None, None, :]
+            ally_between = (
+                own_mel_s[:, None, None, :]
+                & (along_ca > 3.0)
+                & (along_ca < (L_ce[..., None] - 3.0))
+                & (lat_ca <= hw_mel)
+            ).any(dim=-1).float().masked_fill(~has_vis_en[:, None, None], 0.0)
+            move_dist = torch.sqrt((tx_s - ux_s[:, :, None]) ** 2 + (tz_s - uz_s[:, :, None]) ** 2)
+            move_time = (move_dist / uruns_s[:, :, None] / 15.0).clamp(0.0, 2.0)
+            cf_s = torch.stack(
+                [delta_open, delta_terr, delta_h, forest_s, pass_clear_s, taken_conflict, nearest_gap, second_gap, ally_between, move_time],
+                dim=-1,
+            )
+            br_i, gc_i = mask_s.nonzero(as_tuple=True)
+            b_orig, g_orig = b_rows[br_i], g_cols[gc_i]
+            for pos_k, ci in enumerate(cand_idx):
+                cand_feats[b_orig, g_orig, ci] = cf_s[br_i, gc_i, pos_k]
+                open_cnt_out[b_orig, g_orig, ci] = oc_s[br_i, gc_i, pos_k]
+                in_bounds[b_orig, g_orig, ci] = ib_s[br_i, gc_i, pos_k]
+
+        _eval_subset(elig_rng, (0, 1, 2, 3), run_fan=True)
+        _eval_subset(elig_shd, (0, 4), run_fan=False)
+
+        pos_legal = torch.zeros((B, G, 5), dtype=torch.bool, device=dev)
+        pos_legal[:, :, POS_KEEP] = True
+        pos_legal[:, :, POS_RETREAT_SAFE] = elig_rng & retreat_fan_ok & in_bounds[:, :, POS_RETREAT_SAFE]
+        pos_legal[:, :, POS_FLANK_LEFT] = elig_rng & in_bounds[:, :, POS_FLANK_LEFT]
+        pos_legal[:, :, POS_FLANK_RIGHT] = elig_rng & in_bounds[:, :, POS_FLANK_RIGHT]
+        pos_legal[:, :, POS_ADVANCE_SHIELD] = elig_shd & in_bounds[:, :, POS_ADVANCE_SHIELD]
+        return {
+            "cand_xy": torch.stack([tx, tz], dim=-1),
+            "cand_feats": cand_feats,
+            "pos_legal": pos_legal,
+            "open_cnt": open_cnt_out,
+            "retreat_fan_ok": retreat_fan_ok,
+        }
 
     # RETREAT_SAFE (anchor 1): 7-ray threat fan up to 50m across ALL visible enemies
     F_cnt = fan_angles.shape[0]
@@ -704,6 +930,8 @@ class TacticNet4(nn.Module):
         given_pos_g: Optional[torch.Tensor],
         greedy: bool,
         strict_given: bool,
+        lazy_side_ctx: Optional[Dict[str, Any]] = None,
+        slot_idx: int = 0,
     ) -> Dict[str, torch.Tensor]:
         B = h_i_g.shape[0]
         K = h_j.shape[1]
@@ -742,16 +970,36 @@ class TacticNet4(nn.Module):
             tc = tgt_pick_g.clamp(0, K - 1)
             h_k = h_j.gather(1, tc[:, None, None].expand(-1, 1, self.d_model))[:, 0]
             e_ik = e_ij_g.gather(1, tc[:, None, None].expand(-1, 1, self.d_edge))[:, 0]
-            sg_k = (
-                torch.zeros((B, SIDE_GEOM_DIM), dtype=h_i_g.dtype, device=dev)
-                if side_geom_g is None
-                else side_geom_g.gather(1, tc[:, None, None].expand(-1, 1, side_geom_g.shape[-1]))[:, 0]
-            )
-            p_pass_k = (
-                torch.ones((B, 2), dtype=torch.bool, device=dev)
-                if p_passable_g is None
-                else p_passable_g.gather(1, tc[:, None, None].expand(-1, 1, 2))[:, 0]
-            )
+            if side_geom_g is None and p_passable_g is None and lazy_side_ctx is not None:
+                sg_k = torch.zeros((B, SIDE_GEOM_DIM), dtype=h_i_g.dtype, device=dev)
+                p_pass_k = torch.ones((B, 2), dtype=torch.bool, device=dev)
+                need_side = is_att_g & ~ranged_g
+                ri = need_side.nonzero(as_tuple=False).view(-1)
+                if ri.numel() > 0:
+                    raw_ri = lazy_side_ctx["raw"][ri]
+                    g_sl_ri = lazy_side_ctx["g_slot"][ri, slot_idx:slot_idx + 1]
+                    c_sl_ri = lazy_side_ctx["cand_slot"][ri].gather(1, tc[ri, None])
+                    gd_ri = lazy_side_ctx["g_depth_half"][ri, slot_idx:slot_idx + 1]
+                    nav_all = lazy_side_ctx["nav_list"]
+                    nav_ri = None if nav_all is None else [
+                        nav_all[int(bi_v)] if int(bi_v) < len(nav_all) else None
+                        for bi_v in ri.tolist()
+                    ]
+                    b_all = lazy_side_ctx["bounds"]
+                    b_ri = b_all[ri.to(b_all.device)] if (torch.is_tensor(b_all) and b_all.ndim == 1 and b_all.numel() == B) else b_all
+                    sg_k[ri] = compute_side_geom(raw_ri, g_sl_ri, c_sl_ri)[:, 0, 0].to(sg_k.dtype)
+                    p_pass_k[ri] = compute_side_passable(raw_ri, c_sl_ri, nav_list=nav_ri, bounds=b_ri, own_depth_half=gd_ri)[:, 0, 0]
+            else:
+                sg_k = (
+                    torch.zeros((B, SIDE_GEOM_DIM), dtype=h_i_g.dtype, device=dev)
+                    if side_geom_g is None
+                    else side_geom_g.gather(1, tc[:, None, None].expand(-1, 1, side_geom_g.shape[-1]))[:, 0]
+                )
+                p_pass_k = (
+                    torch.ones((B, 2), dtype=torch.bool, device=dev)
+                    if p_passable_g is None
+                    else p_passable_g.gather(1, tc[:, None, None].expand(-1, 1, 2))[:, 0]
+                )
             held_k = (
                 torch.zeros((B, 2), dtype=torch.float32, device=dev)
                 if held_g is None
@@ -897,6 +1145,16 @@ class TacticNet4(nn.Module):
         given_pos = None if given is None else given.get("pos_action")
 
         if fx is not None:
+            lctx = getattr(self, "_lazy_side_ctx", None)
+            if return_aux and side_geom is None and p_passable is None and lctx is not None:
+                side_geom = compute_side_geom(lctx["raw"], lctx["g_slot"], lctx["cand_slot"])
+                p_passable = compute_side_passable(
+                    lctx["raw"], lctx["cand_slot"], nav_list=lctx["nav_list"],
+                    bounds=lctx["bounds"], own_depth_half=lctx["g_depth_half"],
+                )
+                lazy_side_ctx = None
+            else:
+                lazy_side_ctx = None if return_aux else lctx
             w = OR.Walk(fx)
             ctx_pt = getattr(fx, "ctx_prev_tgt", None)
             eff_prev_row = fx.row_of_slot(ctx_pt) if ctx_pt is not None else None
@@ -931,6 +1189,7 @@ class TacticNet4(nn.Module):
                     given_side_g=None if given_side is None else given_side[:, g],
                     given_pos_g=None if given_pos is None else given_pos[:, g],
                     greedy=greedy, strict_given=strict_given,
+                    lazy_side_ctx=lazy_side_ctx, slot_idx=g,
                 )
                 act_lg_l.append(sl_res["act_logits"])
                 act_ch_l.append(sl_res["act_choice"])
@@ -1183,6 +1442,7 @@ class TacticNet4(nn.Module):
         if cd_active is not None:
             can_move = can_move & ~cd_active
 
+        eager_side = return_aux or (getattr(self.forward, "__func__", None) is not TacticNet4.forward)
         pos_data = compute_pos_candidates_and_features(
             S,
             c75,
@@ -1196,6 +1456,7 @@ class TacticNet4(nn.Module):
             can_move=can_move,
             already_adv_b=already_adv,
             g_striking=fx.striking,
+            fast_gate=not eager_side,
         )
         # Attach pos candidates directly onto fx so lower.py executes exact TacticNet4 anchors cleanly
         fx.pos_reposition_open = True
@@ -1204,11 +1465,24 @@ class TacticNet4(nn.Module):
         fx.pos_feats = pos_data["cand_feats"]
 
         order_state = build_order_state(fx, float(getattr(v, "now", 0.0)), in_transit=in_transit)
-        side_geom = compute_side_geom(S, g_slot, cand_slot)
         g_depth_half = S[..., I["depth"]].float().gather(1, sl_g).clamp(min=1.0) * 0.5
-        p_passable = compute_side_passable(
-            S, cand_slot, nav_list=nav_list, bounds=v.bounds, own_depth_half=g_depth_half,
-        )  # [R, G, K, 2]
+        if eager_side:
+            side_geom = compute_side_geom(S, g_slot, cand_slot)
+            p_passable = compute_side_passable(
+                S, cand_slot, nav_list=nav_list, bounds=v.bounds, own_depth_half=g_depth_half,
+            )  # [R, G, K, 2]
+            lazy_side_ctx = None
+        else:
+            side_geom = None
+            p_passable = None
+            lazy_side_ctx = {
+                "raw": S,
+                "g_slot": g_slot,
+                "cand_slot": cand_slot,
+                "nav_list": nav_list,
+                "bounds": v.bounds,
+                "g_depth_half": g_depth_half,
+            }
 
         is_ranged_g = (c75[..., SG.CAST_MISSILE_COL].float().gather(1, sl_g) > 0.5) & (g_slot >= 0)
         given_dict = None
@@ -1227,30 +1501,34 @@ class TacticNet4(nn.Module):
             if given_pos is not None:
                 given_dict["pos_action"] = given_pos
 
-        out = self.forward(
-            h_full,
-            e_pairs,
-            g_slot,
-            cand_slot,
-            None,
-            vp,
-            pos_data,
-            intent_vec=getattr(v, "intent_vec", None) if intent_vec is None else intent_vec,
-            return_aux=return_aux,
-            edges_selected=True,
-            order_state=order_state,
-            striking=fx.striking,
-            side_geom=side_geom,
-            p_passable=p_passable,
-            in_melee=fx.g_m,
-            is_ranged_g=is_ranged_g,
-            g_able=fx.able,
-            given=given_dict,
-            fx=fx,
-            now=float(getattr(v, "now", 0.0)),
-            in_transit=in_transit,
-            greedy=greedy,
-        )
+        self._lazy_side_ctx = lazy_side_ctx
+        try:
+            out = self.forward(
+                h_full,
+                e_pairs,
+                g_slot,
+                cand_slot,
+                None,
+                vp,
+                pos_data,
+                intent_vec=getattr(v, "intent_vec", None) if intent_vec is None else intent_vec,
+                return_aux=return_aux,
+                edges_selected=True,
+                order_state=order_state,
+                striking=fx.striking,
+                side_geom=side_geom,
+                p_passable=p_passable,
+                in_melee=fx.g_m,
+                is_ranged_g=is_ranged_g,
+                g_able=fx.able,
+                given=given_dict,
+                fx=fx,
+                now=float(getattr(v, "now", 0.0)),
+                in_transit=in_transit,
+                greedy=greedy,
+            )
+        finally:
+            self._lazy_side_ctx = None
         act_d = out["act"]
         k_pick = act_d["target"]
         pa = act_d["pos_action"]

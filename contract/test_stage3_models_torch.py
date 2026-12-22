@@ -1029,7 +1029,10 @@ def test_bucketed_fixed_stepper_and_compact_live_parity():
     assert train._should_compact(48, 24, b_step)
     assert not train._should_compact(24, 13, b_step)
     assert train._should_compact(24, 12, b_step)
-    assert not train._should_compact(12, 6, b_step)
+    # Wave E1: deep policy-only tail compaction continues down to floor 4, never below.
+    assert train._should_compact(12, 6, b_step)
+    assert not train._should_compact(12, 3, b_step)
+    assert not train._should_compact(4, 2, b_step)
 
     # Verify bucketed stepper pads and bucketed compact_live matches uncompacted rollout bit-exactly.
     n_battles = 4

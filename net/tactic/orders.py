@@ -443,6 +443,7 @@ class Walk:
         self.t_row = fx.t_row.clone() if t_row is None else t_row
         self.side = fx.order["side"].clone() if side is None else side
         self.holder = (fx.my >= 0) if bool(c_orders().get("cap_all", True)) else fx.able
+        self._has_chase = bool(getattr(fx, "chase_on", False) and fx.chase_ok.any())
         if K:
             on = self.holder & (self.skill == SC.ATTACK) & (self.t_row >= 0)
             self.count.scatter_add_(1, self.t_row.clamp_min(0), on.float())
@@ -487,7 +488,7 @@ class Walk:
     def open_chase(self, g):
         """[R, K] TP-1 routing enemies open for chase by melee G0 infantry unit g (strict cap=1, no flank lock).
         Returns all-False when `orders.chase.on` is False."""
-        if not getattr(self.fx, "chase_on", False) or not bool(self.fx.chase_ok.any()):
+        if not self._has_chase:
             return torch.zeros_like(self.fx.valid)
         ok = self.fx.chase_ok & self.fx.can_chase_g[:, g:g + 1] & (self.count < 1)
         if getattr(self.fx, "chase_leash_ok", None) is not None:
@@ -612,20 +613,19 @@ def masks(view, out, allow=(SC.HOLD, SC.ATTACK), with_approach=False):
     t_row = fx.row_of_slot(tgt)
     w = Walk(fx)
     rejected = torch.zeros_like(want)
+    allow_t = torch.tensor(allow, device=skill.device)
     for g in range(fx.G):
         on = want[:, g] & ~blocked[:, g] & fx.able[:, g]
-        if not bool(on.any()):
-            continue
         att = on & (skill[:, g] == SC.ATTACK)
         k = t_row[:, g]
         ok = att & (k >= 0) & w.open(g).gather(1, k.clamp(min=0)[:, None])[:, 0]
-        bad = (att & ~ok) | (on & ~torch.isin(skill[:, g], torch.tensor(allow, device=skill.device)))
+        bad = (att & ~ok) | (on & ~torch.isin(skill[:, g], allow_t))
         rejected[:, g] = bad
         a = torch.where(att & w.flank_free(k, ap_out[:, g]), ap_out[:, g], torch.zeros_like(ap_out[:, g]))
         if getattr(fx, "chase_on", False):
             is_ch_k = (k >= 0) & fx.chase_ok.gather(1, k.clamp(min=0)[:, None])[:, 0]
             a = torch.where(att & is_ch_k, torch.zeros_like(a), a)
-        ap_out[:, g] = a
+        ap_out[:, g] = torch.where(on, a, ap_out[:, g])
         w.give(g, k, ok & ~bad, approach=a if with_approach else None)
         w.release(g, on & ~att & ~bad)
         side[:, g] = torch.where(ok & ~bad, w.side[:, g], side[:, g])

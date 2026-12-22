@@ -446,6 +446,8 @@ def _stack(cfg, dev):
 def clear_here(u, x, z, cfg):
     """[B, ...] the clearance (m) at points x, z [B, ...] of each battle's map (bilinear; 1e9 on a flat battle and on a
     map without the layer)."""
+    if "terr" not in u:
+        return torch.full_like(x, 1e9)
     from sim import terrain
     G, X0, Z0, S, R, C, Rm, Cm = _stack(cfg, x.device)
     mx, mz = terrain.to_map(u, x, z)
@@ -964,18 +966,14 @@ def steer(u, params, gx, gz, follow, front, dt, clock=None, bounds=None, *, plan
         # (the escape, below: a unit walking to its escape point neither plans nor walks a way meanwhile)
         add_escape_state(u)
     compiled = torch.compiler.is_compiling()
-    if compiled and (plan_due is not False or (ec is not None and escape_due is not False)):
-        # Keep tensor aliasing vs step()'s snapshot `old` invariant across (plan_due, escape_due) graph breaks.
-        if plan_due is False:
-            for k in STATE:
-                u[k] = u[k].clone()
+    if compiled and plan_due is not False:
+        # Keep tensor aliasing vs step()'s snapshot `old` invariant across plan()'s graph break.
         if ec is not None and escape_due is False:
             u["es_x"], u["es_z"] = u["es_x"].clone(), u["es_z"].clone()
     if ec is not None:
         if escape_due is False:
             esc, hold = _escape_step_pure(u, ec, params, gx, gz, follow, dt, clock, bounds, on_pass=on_pass)
         else:
-            # Capture before entering compiler-disabled helpers.
             esc, hold = _escape_on(u, ec, params, gx, gz, follow, dt, clock, bounds,
                                    compiled=compiled, on_pass=on_pass)
         follow = follow & ~esc & ~hold
@@ -1132,7 +1130,6 @@ def _escape_step_pure(u, ec, params, gx, gz, follow, dt, clock=None, bounds=None
     return _escape_finish(u, elig, on, hold, dt)
 
 
-@_eager
 def _escape_on(u, ec, params, gx, gz, follow, dt, clock=None, bounds=None, *, compiled=False, on_pass=None):
     """(on, hold) [B, N]: the units walking to an escape point this step, the followers that hold (sim/config/sim.json
     terrain.passable.detour.escape_why; sim/evidence/detour_escape/rows.md). Eligible: a follower, or a router when
@@ -1161,46 +1158,42 @@ def _escape_on(u, ec, params, gx, gz, follow, dt, clock=None, bounds=None, *, co
         u["es_rt"] = torch.full_like(u["es_rt"], -1e9)
     on = on & ~ref
     new = ref & elig & ~hold
-    if bool(new.any()):
-        # the bound: a follower's escape asked without a meaningful improvement since the last one counts
-        ask = new & follow
-        better = u["es_best"] < u["es_ref"] - float(ec["improve_m"])
-        u["es_ref"] = torch.where(ask & better, u["es_best"], u["es_ref"])
-        u["es_n"] = torch.where(ask, torch.where(better, torch.zeros_like(u["es_n"]), u["es_n"] + 1), u["es_n"])
-        stop = ask & (u["es_n"] >= float(ec["fruitless_n"]))
-        u["es_hold"] = u["es_hold"] | stop
-        hold = hold | stop
-        new = new & ~stop
-        H, S, m = int(ec["heads"]), int(ec["sub"]), float(ec["m"])
-        ang = torch.arange(H, device=x.device, dtype=x.dtype) * (2 * math.pi / H)
-        ux, uz = torch.sin(ang), torch.cos(ang)
-        t = torch.arange(1, S + 1, device=x.device, dtype=x.dtype) * (m / S)
-        sx = x[:, :, None, None] + ux[None, None, :, None] * t[None, None, None, :]          # [B, N, H, S]
-        sz = z[:, :, None, None] + uz[None, None, :, None] * t[None, None, None, :]
-        rt = routers[:, :, None, None].expand_as(sx)
-        free = ~ground.blocked(u, sx, sz) & _in_field(u, sx, sz, float(ec["margin_m"]), rt, bounds)
-        ok = free.all(3) & new[:, :, None]                                                    # [B, N, H]
-        ex, ez = sx[..., -1], sz[..., -1]
-        wx, wz = (gx - x)[:, :, None], (gz - z)[:, :, None]
-        wn = torch.sqrt(wx * wx + wz * wz).clamp(min=1e-6)
-        along = (ux[None, None, :] * wx + uz[None, None, :] * wz) / wn
-        clr = clear_here(u, ex, ez, cfg).clamp(max=float(ec["clear_cap_m"]))
-        keep = ux[None, None, :] * u["es_dx"][:, :, None] + uz[None, None, :] * u["es_dz"][:, :, None]
-        score = torch.where(ok, along + float(ec["clear_w"]) * clr + float(ec["keep_w"]) * keep,
-                            torch.full_like(along, -1e9))
-        k = score.argmax(2, keepdim=True)
-        got = ok.any(2)
-        u["es_x"] = torch.where(got, ex.gather(2, k).squeeze(2), u["es_x"])
-        u["es_z"] = torch.where(got, ez.gather(2, k).squeeze(2), u["es_z"])
-        u["es_t"] = torch.where(got, torch.zeros_like(u["es_t"]), u["es_t"])
-        start = got & ~had_h                   # (a slide begins: its heading and its age; a later escape keeps both)
-        u["es_dx"] = torch.where(start, ux[k.squeeze(2)], u["es_dx"])
-        u["es_dz"] = torch.where(start, uz[k.squeeze(2)], u["es_dz"])
-        u["es_ht"] = torch.where(start, torch.zeros_like(u["es_ht"]), u["es_ht"])
-        on = torch.where(new, got, on)
-    elif compiled:
-        # Keep the snapshot alias contract of the new-escape branch.
-        u["es_x"], u["es_z"] = u["es_x"].clone(), u["es_z"].clone()
+    # Pure tensor path (no host sync, CUDA-Graph-safe): every write is masked by ask/got/new.
+    ask = new & follow
+    better = u["es_best"] < u["es_ref"] - float(ec["improve_m"])
+    u["es_ref"] = torch.where(ask & better, u["es_best"], u["es_ref"])
+    u["es_n"] = torch.where(ask, torch.where(better, torch.zeros_like(u["es_n"]), u["es_n"] + 1), u["es_n"])
+    stop = ask & (u["es_n"] >= float(ec["fruitless_n"]))
+    u["es_hold"] = u["es_hold"] | stop
+    hold = hold | stop
+    new = new & ~stop
+    H, S, m = int(ec["heads"]), int(ec["sub"]), float(ec["m"])
+    ang = torch.arange(H, device=x.device, dtype=x.dtype) * (2 * math.pi / H)
+    ux, uz = torch.sin(ang), torch.cos(ang)
+    t = torch.arange(1, S + 1, device=x.device, dtype=x.dtype) * (m / S)
+    sx = x[:, :, None, None] + ux[None, None, :, None] * t[None, None, None, :]          # [B, N, H, S]
+    sz = z[:, :, None, None] + uz[None, None, :, None] * t[None, None, None, :]
+    rt = routers[:, :, None, None].expand_as(sx)
+    free = ~ground.blocked(u, sx, sz) & _in_field(u, sx, sz, float(ec["margin_m"]), rt, bounds)
+    ok = free.all(3) & new[:, :, None]                                                    # [B, N, H]
+    ex, ez = sx[..., -1], sz[..., -1]
+    wx, wz = (gx - x)[:, :, None], (gz - z)[:, :, None]
+    wn = torch.sqrt(wx * wx + wz * wz).clamp(min=1e-6)
+    along = (ux[None, None, :] * wx + uz[None, None, :] * wz) / wn
+    clr = clear_here(u, ex, ez, cfg).clamp(max=float(ec["clear_cap_m"]))
+    keep = ux[None, None, :] * u["es_dx"][:, :, None] + uz[None, None, :] * u["es_dz"][:, :, None]
+    score = torch.where(ok, along + float(ec["clear_w"]) * clr + float(ec["keep_w"]) * keep,
+                        torch.full_like(along, -1e9))
+    k = score.argmax(2, keepdim=True)
+    got = ok.any(2)
+    u["es_x"] = torch.where(got, ex.gather(2, k).squeeze(2), u["es_x"])
+    u["es_z"] = torch.where(got, ez.gather(2, k).squeeze(2), u["es_z"])
+    u["es_t"] = torch.where(got, torch.zeros_like(u["es_t"]), u["es_t"])
+    start = got & ~had_h                   # (a slide begins: its heading and its age; a later escape keeps both)
+    u["es_dx"] = torch.where(start, ux[k.squeeze(2)], u["es_dx"])
+    u["es_dz"] = torch.where(start, uz[k.squeeze(2)], u["es_dz"])
+    u["es_ht"] = torch.where(start, torch.zeros_like(u["es_ht"]), u["es_ht"])
+    on = torch.where(new, got, on)
     return _escape_finish(u, elig, on, hold, dt)
 
 

@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import gc
+import inspect
 import io
 import json
 import multiprocessing as mp
@@ -11,6 +12,7 @@ import sys
 import tempfile
 import time
 import traceback
+import weakref
 from contextlib import contextmanager, suppress
 from functools import wraps
 from multiprocessing.connection import wait
@@ -101,9 +103,19 @@ def fixed_stepper(step, compile_b, *, buckets=None):
             bucket_list = tuple(sorted({*bucket_list, int(compile_b)}))
 
     current = padded = current_target = None
-    cached_meta_ver = cached_layers_ver = cached_map = cached_u_keys = None
+    cached_meta_ver = cached_layers_ver = cached_map = cached_u_keys = cached_bounds = None
     cached_u_refs = {}
+    cached_all_u_refs = {}
+    cached_meta_refs = {}
     cached_flags = {}
+    v_current = v_ranges = None
+    v_slices = []
+    v_meta_ver = v_layers_ver = v_map = v_u_keys = v_bounds = None
+    v_u_refs = {}
+    v_flags = {}
+    v_out_u = {}
+    v_out_meta = {}
+    _META_NAMES = ("t", "attacker", "done", "winner", "lord_dead_s")
     _MISSING = object()
     _META_U_KEYS = ("terr", "tpx", "tpz", "tpr", "_tcos", "_tsin", "_los_grid", "_los_geo")
     _MECH_FLAG_NAMES = (
@@ -112,21 +124,59 @@ def fixed_stepper(step, compile_b, *, buckets=None):
         "_trees_ver", "_passable_ver",
     )
 
-    def _clear_cache():
-        nonlocal current, padded, current_target, cached_meta_ver, cached_layers_ver, cached_map, cached_u_keys, cached_u_refs, cached_flags
-        current = padded = current_target = cached_meta_ver = cached_layers_ver = cached_map = cached_u_keys = None
+    def _ver_of(t):
+        return None if torch.is_inference(t) else t._version
+
+    def _spec_of(t):
+        return (tuple(t.shape), t.dtype, t.device)
+
+    def _clear_single_cache():
+        nonlocal current, padded, current_target, cached_meta_ver, cached_layers_ver, cached_map, cached_u_keys, cached_bounds, cached_u_refs, cached_all_u_refs, cached_meta_refs, cached_flags
+        current = padded = current_target = cached_meta_ver = cached_layers_ver = cached_map = cached_u_keys = cached_bounds = None
         cached_u_refs = {}
+        cached_all_u_refs = {}
+        cached_meta_refs = {}
         cached_flags = {}
 
+    def _clear_virtual_cache():
+        nonlocal v_current, v_ranges, v_slices, v_meta_ver, v_layers_ver, v_map, v_u_keys, v_bounds, v_u_refs, v_flags, v_out_u, v_out_meta
+        v_current = v_ranges = v_meta_ver = v_layers_ver = v_map = v_u_keys = v_bounds = None
+        v_slices = []
+        v_u_refs = {}
+        v_flags = {}
+        v_out_u = {}
+        v_out_meta = {}
+
+    def _clear_cache():
+        _clear_single_cache()
+        _clear_virtual_cache()
+
     def _snapshot_cache(st):
-        nonlocal cached_meta_ver, cached_layers_ver, cached_map, cached_u_keys, cached_u_refs, cached_flags
+        nonlocal cached_meta_ver, cached_layers_ver, cached_map, cached_u_keys, cached_bounds, cached_u_refs, cached_all_u_refs, cached_meta_refs, cached_flags
         cached_meta_ver = getattr(st, "_meta_version", 0)
         cached_layers_ver = ground._LAYERS_VERSION
         cached_map = getattr(st, "map", None)
+        cached_bounds = float(st.bounds)
         cached_u_keys = frozenset(st.u.keys())
         cached_u_refs = {k: st.u[k] for k in _META_U_KEYS if k in st.u}
+        # Track identity + shape/dtype/device for ALL published u views & metadata tensors (P1-2 / P2-3).
+        cached_all_u_refs = {k: (weakref.ref(v), _spec_of(v)) for k, v in st.u.items()}
+        cached_meta_refs = {m: (weakref.ref(getattr(st, m)), _spec_of(getattr(st, m))) for m in _META_NAMES}
         st_vars = vars(st)
         cached_flags = {name: st_vars.get(name, _MISSING) for name in _MECH_FLAG_NAMES}
+
+    def _snapshot_virtual_cache(st, ranges):
+        nonlocal v_meta_ver, v_layers_ver, v_map, v_u_keys, v_bounds, v_u_refs, v_flags, v_out_u, v_out_meta
+        v_meta_ver = getattr(st, "_meta_version", 0)
+        v_layers_ver = ground._LAYERS_VERSION
+        v_map = getattr(st, "map", None)
+        v_bounds = float(st.bounds)
+        v_u_keys = frozenset(st.u.keys())
+        v_u_refs = {k: st.u[k] for k in _META_U_KEYS if k in st.u}
+        st_vars = vars(st)
+        v_flags = {name: st_vars.get(name, _MISSING) for name in _MECH_FLAG_NAMES}
+        v_out_u = {k: (weakref.ref(t), _ver_of(t), _spec_of(t)) for k, t in st.u.items()}
+        v_out_meta = {m: (weakref.ref(t), _ver_of(t), _spec_of(t)) for m in _META_NAMES for t in (getattr(st, m),)}
 
     def _meta_stale(st, target_b):
         if current is not st or current_target != target_b:
@@ -137,10 +187,21 @@ def fixed_stepper(step, compile_b, *, buckets=None):
             return True
         if getattr(st, "map", None) is not cached_map:
             return True
+        if float(st.bounds) != cached_bounds:
+            return True
         if frozenset(st.u.keys()) != cached_u_keys:
             return True
         for k in _META_U_KEYS:
             if k in st.u and st.u[k] is not cached_u_refs.get(k, _MISSING):
+                return True
+        for k, v in st.u.items():
+            prev = cached_all_u_refs.get(k)
+            if prev is None or prev[0]() is not v or _spec_of(v) != prev[1]:
+                return True
+        for m in _META_NAMES:
+            v = getattr(st, m)
+            prev = cached_meta_refs.get(m)
+            if prev is None or prev[0]() is not v or _spec_of(v) != prev[1]:
                 return True
         st_vars = vars(st)
         for name in _MECH_FLAG_NAMES:
@@ -148,19 +209,180 @@ def fixed_stepper(step, compile_b, *, buckets=None):
                 return True
         return False
 
+    def _v_meta_stale(st, ranges):
+        if v_current is not st or v_ranges != ranges:
+            return True
+        if getattr(st, "_meta_version", 0) != v_meta_ver:
+            return True
+        if ground._LAYERS_VERSION != v_layers_ver:
+            return True
+        if getattr(st, "map", None) is not v_map:
+            return True
+        if float(st.bounds) != v_bounds:
+            return True
+        if frozenset(st.u.keys()) != v_u_keys:
+            return True
+        for k in _META_U_KEYS:
+            if k in st.u and st.u[k] is not v_u_refs.get(k, _MISSING):
+                return True
+        # Rebuild if any tensor changed shape, dtype, or device (prevents unsafe copy_).
+        for k, v in st.u.items():
+            prev = v_out_u.get(k)
+            if prev is None or _spec_of(v) != prev[2]:
+                return True
+        for m in _META_NAMES:
+            v = getattr(st, m)
+            prev = v_out_meta.get(m)
+            if prev is None or _spec_of(v) != prev[2]:
+                return True
+        st_vars = vars(st)
+        for name in _MECH_FLAG_NAMES:
+            if st_vars.get(name, _MISSING) is not v_flags.get(name, _MISSING):
+                return True
+        return False
+
+    def _copy_meta_to(src, dst):
+        if hasattr(src, "map"):
+            dst.map = src.map
+        src_vars = vars(src)
+        dst_vars = vars(dst)
+        if "_meta_version" in src_vars:
+            dst_vars["_meta_version"] = src_vars["_meta_version"]
+        for name in _MECH_FLAG_NAMES:
+            if name in src_vars:
+                dst_vars[name] = src_vars[name]
+            else:
+                dst_vars.pop(name, None)
+        if src_vars.get("_trees_ver", None) != ground._LAYERS_VERSION:
+            dst_vars.pop("has_trees", None)
+            dst_vars.pop("_trees_ver", None)
+
+    def _build_slice_state(st, s0, s1, target_s):
+        n_s = s1 - s0
+        pad_n = target_s - n_s
+        idx = list(range(s0, s1)) + ([s0] * pad_n)
+        sub = _slice_state(st, idx)
+        if pad_n:
+            sub.done[n_s:] = True
+            for key in ("_tcos", "_tsin"):
+                if key in st.u:
+                    v = st.u[key][s0:s1]
+                    sub.u[key] = torch.cat((v, v[:1].expand(pad_n, -1)), dim=0).contiguous()
+        _copy_meta_to(st, sub)
+        return sub
+
     def select_bucket(b):
         for size in bucket_list:
             if size >= b:
                 return size
         raise ValueError(f"B={b} exceeds compile_b={bucket_list[-1]}")
 
+    max_b = bucket_list[-1]
+
+    def advance_virtual(st, orders, params):
+        nonlocal v_current, v_ranges, v_slices
+        # Stochastic physics (noise.blows) uses batch-order-sensitive torch.poisson draws; bypass virtual splitting.
+        if params is not None and ((getattr(params, "sim", None) or {}).get("noise") or {}).get("blows"):
+            _clear_cache()
+            return step(st, orders, params)
+        _clear_single_cache()
+        b = st.B
+        ranges = tuple((s0, min(s0 + max_b, b)) for s0 in range(0, b, max_b))
+        stale = _v_meta_stale(st, ranges)
+        if stale:
+            # Refresh parent caches/meta_version before slicing when ground layers changed.
+            if (v_layers_ver is not None and ground._LAYERS_VERSION != v_layers_ver
+                    and params is not None and hasattr(params, "sim")
+                    and "side" in st.u and "x" in st.u):
+                from sim import battle as _sim_battle
+                _sim_battle.prepare(st, params)
+            v_current = st
+            v_ranges = ranges
+            v_slices = [
+                (s0, s1, select_bucket(s1 - s0), _build_slice_state(st, s0, s1, select_bucket(s1 - s0)))
+                for s0, s1 in ranges
+            ]
+        else:
+            # Propagate any external replacement, in-place mutation, or inference tensor back into slice buffers.
+            for k, v in st.u.items():
+                prev = v_out_u.get(k)
+                t_ver = _ver_of(v)
+                if prev is None or prev[0]() is not v or t_ver is None or prev[1] != t_ver:
+                    for s0, s1, _target_s, sub in v_slices:
+                        n_s = s1 - s0
+                        sub.u[k][:n_s].copy_(v[s0:s1])
+            for m in _META_NAMES:
+                v = getattr(st, m)
+                prev = v_out_meta.get(m)
+                t_ver = _ver_of(v)
+                if prev is None or prev[0]() is not v or t_ver is None or prev[1] != t_ver:
+                    for s0, s1, _target_s, sub in v_slices:
+                        n_s = s1 - s0
+                        getattr(sub, m)[:n_s].copy_(v[s0:s1])
+
+        slice_ns = []
+        slice_outs = []
+        try:
+            for s0, s1, target_s, sub in v_slices:
+                n_s = s1 - s0
+                pad_n = target_s - n_s
+                slice_ns.append(n_s)
+                if pad_n:
+                    def pad_s(x, _s0=s0, _s1=s1, _pad_n=pad_n):
+                        sl = x[_s0:_s1]
+                        return torch.cat((sl, sl[:1].expand(_pad_n, -1)), dim=0)
+                    ord_s = Orders(*(pad_s(getattr(orders, key)) for key in FIELDS))
+                else:
+                    ord_s = Orders(*(getattr(orders, key)[s0:s1] for key in FIELDS))
+                step(sub, ord_s, params)
+                slice_outs.append(sub)
+        except BaseException:
+            # Never keep partially advanced slice caches after a failure in a later slice (P2-2).
+            _clear_virtual_cache()
+            raise
+
+        all_keys = list(slice_outs[0].u.keys())
+        seen_keys = set(all_keys)
+        for sub_st in slice_outs[1:]:
+            for k in sub_st.u:
+                if k not in seen_keys:
+                    seen_keys.add(k)
+                    all_keys.append(k)
+        out_u = {}
+        for k in all_keys:
+            missing = [i for i, sub_st in enumerate(slice_outs) if k not in sub_st.u]
+            if missing:
+                _clear_virtual_cache()
+                raise RuntimeError(f"Virtual batch key {k!r} missing from slices {missing}")
+            out_u[k] = torch.cat([sub_st.u[k][:n_s] for sub_st, n_s in zip(slice_outs, slice_ns)], dim=0)
+        st.u.clear()
+        st.u.update(out_u)
+        for key in _META_NAMES:
+            setattr(st, key, torch.cat([getattr(sub_st, key)[:n_s] for sub_st, n_s in zip(slice_outs, slice_ns)], dim=0))
+        st_vars = vars(st)
+        max_mv = max(getattr(st, "_meta_version", 0), *(getattr(sub_st, "_meta_version", 0) for sub_st in slice_outs))
+        if max_mv or "_meta_version" in st_vars or any("_meta_version" in vars(sub_st) for sub_st in slice_outs):
+            st_vars["_meta_version"] = max_mv
+        for name in _MECH_FLAG_NAMES:
+            vals = [vars(sub_st)[name] for sub_st in slice_outs if name in vars(sub_st)]
+            if vals:
+                if all(isinstance(x, bool) for x in vals):
+                    st_vars[name] = any(vals)
+                elif all(vals[0] == x for x in vals[1:]):
+                    st_vars[name] = vals[0]
+        _snapshot_virtual_cache(st, ranges)
+        return st
+
     def advance(st, orders, params):
         nonlocal current, padded, current_target
         b = st.B
+        if b > max_b:
+            return advance_virtual(st, orders, params)
+        _clear_virtual_cache()
         target_b = select_bucket(b)
         pad_n = target_b - b
         if not pad_n:
-            _clear_cache()
+            _clear_single_cache()
             return step(st, orders, params)
         if _meta_stale(st, target_b):
             current = st
@@ -171,25 +393,14 @@ def fixed_stepper(step, compile_b, *, buckets=None):
                 if key in st.u:
                     v = st.u[key]
                     padded.u[key] = torch.cat((v, v[:1].expand(pad_n, -1)), dim=0).contiguous()
-            if hasattr(st, "map"):
-                padded.map = st.map
-            st_vars = vars(st)
-            pad_vars = vars(padded)
-            for name in _MECH_FLAG_NAMES:
-                if name in st_vars:
-                    pad_vars[name] = st_vars[name]
-                else:
-                    pad_vars.pop(name, None)
-            if st_vars.get("_trees_ver", None) != ground._LAYERS_VERSION:
-                pad_vars.pop("has_trees", None)
-                pad_vars.pop("_trees_ver", None)
+            _copy_meta_to(st, padded)
 
         def pad(x):
             return torch.cat((x, x[:1].expand(pad_n, -1)), dim=0)
 
         step(padded, Orders(*(pad(getattr(orders, key)) for key in FIELDS)), params)
         st.u.update({key: value[:b] for key, value in padded.u.items()})
-        for key in ("t", "attacker", "done", "winner", "lord_dead_s"):
+        for key in _META_NAMES:
             setattr(st, key, getattr(padded, key)[:b])
         pad_vars = vars(padded)
         st_vars = vars(st)
@@ -209,20 +420,24 @@ def fixed_stepper(step, compile_b, *, buckets=None):
     return advance
 
 
-def stepper(device, no_compile, compile_b, *, buckets=None):
+def stepper(device, no_compile, compile_b, *, buckets=None, cuda_graph=False):
+    use_cg = bool(cuda_graph)
     b_key = None if buckets is None else tuple(sorted({int(x) for x in buckets if int(x) > 0}))
     if _worker_steppers is None:
-        return _make_stepper(device, no_compile, compile_b, buckets=b_key)
-    key = (compile_b, no_compile, str(device), b_key)
+        return _make_stepper(device, no_compile, compile_b, buckets=b_key, cuda_graph=use_cg)
+    key = (compile_b, no_compile, str(device), b_key, use_cg)
     if key not in _worker_steppers:
-        _worker_steppers[key] = _make_stepper(device, no_compile, compile_b, buckets=b_key)
+        _worker_steppers[key] = _make_stepper(device, no_compile, compile_b, buckets=b_key, cuda_graph=use_cg)
     return _worker_steppers[key]
 
 
-def _make_stepper(device, no_compile, compile_b, *, buckets=None):
+def _make_stepper(device, no_compile, compile_b, *, buckets=None, cuda_graph=False):
     from sim import battle
     use = torch.device(device).type == "cuda" and not no_compile
-    step = battle.stepper(device, compile=use)
+    if use and "cuda_graph" in inspect.signature(battle.stepper).parameters:
+        step = battle.stepper(device, compile=use, cuda_graph=bool(cuda_graph))
+    else:
+        step = battle.stepper(device, compile=use)
     if not use:
         return step
     if _warming:

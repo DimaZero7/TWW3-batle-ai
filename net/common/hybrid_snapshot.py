@@ -16,6 +16,7 @@ from __future__ import annotations
 
 import contextlib
 import copy
+import weakref
 from types import SimpleNamespace
 from typing import Any, Callable, Dict, List, Optional, Sequence
 
@@ -200,6 +201,7 @@ def _slice_engine(
     dst.invalidate_backbone()
     dst.player = player_factory(tac_net) if player_factory is not None else PN.NetPlayer(tac_net, greedy=greedy)
     dst.tac = _slice_tacticians(e_src.tac, idx, idx_list, dst.player)
+    dst._op_intent_static = None
     if dst.stage3_intent and hasattr(e_src, "intents"):
         dst.intents = [dict(e_src.intents[i]) for i in idx_list]
         dst.uid_slots = [dict(e_src.uid_slots[i]) for i in idx_list]
@@ -213,7 +215,9 @@ def _slice_engine(
     dst.unit_height = None if e_src.unit_height is None else e_src.unit_height.index_select(0, idx)
     # Card flags summarize a whole batch. A subset can lose its last direct or blast shooter.
     dst._card_ref, dst._card_ver = None, -1
-    dst._has_sh_card = dst._has_blast_card = dst._has_direct_sh_card = False
+    dst._has_sh_card = dst._has_blast_card = dst._has_direct_sh_card = dst._has_single_card = False
+    dst._has_min_range_cached = None
+    dst._min_rng_ref, dst._min_rng_ver = None, -1
     dst._blast_r_card = None
     dst.audit_errors = 0
     dst.contract_errors = 0
@@ -254,12 +258,15 @@ class CampaignTracker(RV.CampaignTracker):
         super().update(rollout, timeout_on_horizon=timeout_on_horizon)
         just_now = self.frozen & (~prev_frozen)
         st = rollout.st
-        fin_end, _, _ = OP_T._battle_done_and_winner(st)
+        if hasattr(rollout, "cached_done_and_trade"):
+            fin_end, _, _, cur_trade = rollout.cached_done_and_trade()
+        else:
+            fin_end, _, _ = OP_T._battle_done_and_winner(st)
+            cur_trade = rollout.trade_score() if hasattr(rollout, "trade_score") else BR.trade_score(st, rollout.st_root)
         done_end = fin_end | rollout.stalled
         at_limit = st.done | timeout_on_horizon
         is_st_e = rollout.stalled & ~fin_end
         is_to_e = at_limit & ~rollout.term_paid & ~done_end
-        cur_trade = rollout.trade_score() if hasattr(rollout, "trade_score") else BR.trade_score(st, rollout.st_root)
         final_trade = torch.where(rollout.term_paid, rollout.term_trade, cur_trade)
         final_stall = torch.where(rollout.term_paid, rollout.term_stall, is_st_e)
         self.trade = torch.where(just_now, final_trade, self.trade)
@@ -530,6 +537,10 @@ class HybridRollout:
         self.term_lord_up = torch.zeros(self.B, dtype=torch.bool, device=device)
         self.term_lord_hp = torch.zeros(self.B, device=device)
         self.term_sec = torch.full((self.B,), -1, dtype=torch.long, device=device)
+        self._cached_outcome = None
+        self._snap_cache: Dict[str, Any] = {}
+        self._can_escalate: bool = bool(((self.st.attacker == 1) & (~self.destroy)).any())
+        self._esc_state_sig = self._esc_sig()
 
     def gather(
         self,
@@ -626,6 +637,10 @@ class HybridRollout:
             "term_paid", "term_win", "term_loss", "term_stall", "term_trade", "term_lord_up", "term_lord_hp", "term_sec",
         ):
             setattr(dst, name, getattr(self, name)[idx].clone())
+        dst._cached_outcome = None
+        dst._snap_cache = {}
+        dst._can_escalate = bool(((dst.st.attacker == 1) & (~dst.destroy)).any())
+        dst._esc_state_sig = dst._esc_sig()
         return dst
 
     def _current_ox_oz(self):
@@ -741,13 +756,73 @@ class HybridRollout:
             self._root_trade_cache = rtc
         return BR.trade_score(cur, root_score=rtc)
 
+    def _outcome_cache_key(self):
+        st = self.st
+        u = st.u
+        rtc = getattr(self, "_root_trade_cache", None)
+        tensors = (u["side"], u["r"], u["men"], u["gone"], u["hp"], u["cost"])
+        if rtc is not None:
+            tensors = tensors + (rtc,)
+        if any(t.is_inference() for t in tensors):
+            return None
+        try:
+            vers = tuple(int(t._version) for t in tensors)
+            refs = (weakref.ref(st),) + tuple(weakref.ref(t) for t in tensors)
+        except (RuntimeError, TypeError):
+            return None
+        return (int(self.sec), rtc is not None, vers, refs, (st,) + tensors)
+
+    def _outcome_cache_matches(self, ent, cur_key) -> bool:
+        if ent is None or cur_key is None:
+            return False
+        saved_sec, saved_has_rtc, saved_vers, saved_refs = ent[0]
+        cur_sec, cur_has_rtc, cur_vers, _, cur_objs = cur_key
+        if saved_sec != cur_sec or saved_has_rtc != cur_has_rtc or saved_vers != cur_vers:
+            return False
+        if len(saved_refs) != len(cur_objs):
+            return False
+        return all(r() is obj for r, obj in zip(saved_refs, cur_objs))
+
+    def cached_done_and_trade(self):
+        """Cached `(finished, win, loss, trade)` verified by weakref object identity + tensor versions."""
+        key = self._outcome_cache_key()
+        ent = getattr(self, "_cached_outcome", None)
+        if self._outcome_cache_matches(ent, key):
+            return ent[1], ent[2], ent[3], ent[4]
+        fin, win, loss = OP_T._battle_done_and_winner(self.st)
+        cur_trade = self.trade_score()
+        post_key = self._outcome_cache_key()
+        if post_key is not None:
+            self._cached_outcome = (post_key[:4], fin, win, loss, cur_trade)
+        else:
+            self._cached_outcome = None
+        return fin, win, loss, cur_trade
+
+    def _esc_sig(self):
+        att = self.st.attacker
+        des = self.destroy
+        if torch.is_inference(att) or torch.is_inference(des):
+            return None
+        try:
+            return (id(att), int(att._version), id(des), int(des._version))
+        except RuntimeError:
+            return None
+
     def escalate_attacker(self, raw_t: torch.Tensor, sec: int, *, live_mask: Optional[torch.Tensor] = None) -> bool:
         """Apply attacker hold -> destroy escalation (1:1 with HybridChain and step_second)."""
+        if int(sec) < 45:
+            return False
+        sig = self._esc_sig()
+        if sig is not None and getattr(self, "_esc_state_sig", None) == sig and not getattr(self, "_can_escalate", True):
+            return False
         self.destroy, esc_now = HR.maybe_escalate_attacker(
             self.st.attacker, raw_t, self.destroy, sec, own_side=1, live_mask=live_mask,
         )
         if esc_now:
             self.cmd_t = HR.command_vec(self.destroy, self.device)
+        has_cand = bool(((self.st.attacker == 1) & (~self.destroy)).any())
+        self._can_escalate = has_cand
+        self._esc_state_sig = self._esc_sig()
         return esc_now
 
     @torch.no_grad()
@@ -770,7 +845,7 @@ class HybridRollout:
         sec = self.sec
         eff_stall_s = int(getattr(self, "stall_s", 105)) if stall_s is None else int(stall_s)
         eff_stall_min_dmg = float(getattr(self, "stall_min_dmg", 0.0)) if stall_min_dmg is None else float(stall_min_dmg)
-        fin_now, win_now, loss_now = OP_T._battle_done_and_winner(self.st)
+        fin_now, win_now, loss_now, cur_trade = self.cached_done_and_trade()
         if not self.disable_stall_termination and eff_stall_s > 0 and sec % self.tac_every == 0 and sec > 0:
             cur_hp = OP_T._army_hp_sum(self.st)
             if eff_stall_min_dmg > 0.0:
@@ -794,7 +869,6 @@ class HybridRollout:
         # Keep physical timeouts unpaid for RV.rollout_outcome_kind.
         done_eff = done_eff | self.st.done
         self.last_done_eff = done_eff
-        cur_trade = self.trade_score()
         is_st_j = self.stalled & ~fin_now
         is_att_b = self.st.attacker == 1
         u_j = self.st.u
@@ -820,6 +894,11 @@ class HybridRollout:
         )
         if should_poll and bool(done_eff.all()):
             self.sec = sec + 1
+            k_post = self._outcome_cache_key()
+            if k_post is not None:
+                self._cached_outcome = (k_post[:4], fin_now, win_now, loss_now, cur_trade)
+            else:
+                self._cached_outcome = None
             return done_eff
 
         raw_t = self.seer.raw(self.st)
@@ -883,7 +962,7 @@ class HybridRollout:
                 ):
                     self.engine.tick_tactic(
                         raw_t, self.card, self.st.bounds, now=float(sec), sim=self.st,
-                        axes=self.axes, ox=ox_c, oz=oz_c, hist5=hist5_cur,
+                        axes=self.axes, ox=ox_c, oz=oz_c, hist5=hist5_cur, done_eff=done_eff,
                     )
             finally:
                 OR.DISABLE_ASSAULT_FILL = old_daf
@@ -900,7 +979,10 @@ class HybridRollout:
         now_t = torch.full_like(self.units.born, float(sec))
         ord_u = self.units.script_order(raw_u, ar, now_t)
         intended = self.units.net.intend(raw_u, ord_u, live_u)
-        intended = HR.snap_passable_orders(intended, raw_u, live_u, ar, self.engine.tac._pos_nav)
+        intended = HR.snap_passable_orders(
+            intended, raw_u, live_u, ar, self.engine.tac._pos_nav,
+            cache=getattr(self, "_snap_cache", None),
+        )
         self.units.note_sent(intended, live_u, now_t)
         out_o = self.units.gate.apply(intended, live_u)
         out_o = self.engine.apply_blast_safety(out_o, raw_t, self.card)
@@ -926,12 +1008,12 @@ class HybridRollout:
                     o_step.face, o_step.width, hold_fire=o_step.hold_fire,
                 )
         self.sec = sec + 1
+        self._cached_outcome = None
         return done_eff
 
     def finalize_outcome(self, *, win_bonus: float = 1.5, stall_pen: float = 0.85, timeout_on_horizon: bool = True, fair_timeout: bool = False) -> Dict[str, torch.Tensor]:
         """Return per-battle frozen outcome `(trade, win, loss, stall, total_return, lord_up)` at end of rollout."""
-        fin_end, win_end, loss_end = OP_T._battle_done_and_winner(self.st)
-        cur_trade = self.trade_score()
+        fin_end, win_end, loss_end, cur_trade = self.cached_done_and_trade()
         is_att_b = self.st.attacker == 1
         done_end = fin_end | self.stalled
         at_limit = self.st.done | timeout_on_horizon

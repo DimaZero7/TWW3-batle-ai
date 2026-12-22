@@ -320,8 +320,12 @@ def test_empty_detour_aliases(compiled):
     before = dict(u)
     detour.plan(u, need, u["x"], u["z"], u["x"], cfg, compiled=compiled)
     detour._escape_on(u, detour.escape_of(cfg), p, u["x"], u["z"], need, p.dt, compiled=compiled)
-    for k in (*detour.STATE, "es_x", "es_z"):
+    for k in detour.STATE:
         assert (u[k] is not before[k]) == compiled
+        assert_bits(u[k], before[k])
+    # Wave E1: _escape_on is unconditionally pure-tensor out-of-place (zero host sync).
+    for k in ("es_x", "es_z"):
+        assert u[k] is not before[k]
         assert_bits(u[k], before[k])
 
 
@@ -905,7 +909,8 @@ def test_waveB_stepper_cuda_graph_fallback_and_safety(monkeypatch):
         make_fake(has_artillery=True, _art_holes_due=False, _art_fire_due=True), p)
     assert not battle._is_cuda_graph_safe(make_fake(has_magic=True), p)
     assert not battle._is_cuda_graph_safe(make_fake(has_passable=True, _detour_plan_due=True), p)
-    assert not battle._is_cuda_graph_safe(make_fake(has_passable=True, _detour_escape_due=True), p)
+    # Wave E1: _escape_on is pure tensor & CG-safe; _detour_plan_due remains non-CG.
+    assert battle._is_cuda_graph_safe(make_fake(has_passable=True, _detour_escape_due=True), p)
     assert not battle._is_cuda_graph_safe(make_fake(has_passable=True, _detour_plan_due=None), p)
     assert not battle._is_cuda_graph_safe(make_fake(device=torch.device("cpu")), p)
     monkeypatch.setattr(core_trace, "HOOK", object())
@@ -1050,7 +1055,8 @@ def test_waveB_stepper_cuda_graph_fallback_and_safety(monkeypatch):
         front_al = torch.full_like(st_al.u["x"], 10.0)
         gx_al = torch.zeros_like(st_al.u["x"])
         gz_al = torch.full_like(st_al.u["z"], 40.0)
-        for pd, ed in ((True, False), (False, True), (True, True)):
+        # Wave E1: _escape_on is pure tensor (no graph break); only plan_due=True breaks the graph.
+        for pd, ed in ((True, False), (True, True)):
             u_al = {k: v.clone() for k, v in st_al.u.items()}
             before_al = dict(u_al)
             detour.steer(u_al, p, gx_al, gz_al, follow_al, front_al, p.dt, st_al.t, st_al.bounds,
@@ -1060,12 +1066,13 @@ def test_waveB_stepper_cuda_graph_fallback_and_safety(monkeypatch):
             if has_esc:
                 for k in ("es_x", "es_z"):
                     assert u_al[k] is not before_al[k], f"{k} aliased for plan_due={pd}, escape_due={ed}"
-        u_nb = {k: v.clone() for k, v in st_al.u.items()}
-        before_nb = dict(u_nb)
-        detour.steer(u_nb, p, gx_al, gz_al, follow_al, front_al, p.dt, st_al.t, st_al.bounds,
-                     plan_due=False, escape_due=False)
-        for k in ("pa_c", "pa_m", "pa_r", "pa_x", "pa_z", "pa_gx", "pa_gz", "pa_nf", "pa_sx", "pa_sz"):
-            assert u_nb[k] is before_nb[k]
+        for ed in (False, True):
+            u_nb = {k: v.clone() for k, v in st_al.u.items()}
+            before_nb = dict(u_nb)
+            detour.steer(u_nb, p, gx_al, gz_al, follow_al, front_al, p.dt, st_al.t, st_al.bounds,
+                         plan_due=False, escape_due=ed)
+            for k in ("pa_c", "pa_m", "pa_r", "pa_x", "pa_z", "pa_gx", "pa_gz", "pa_nf", "pa_sx", "pa_sz"):
+                assert u_nb[k] is before_nb[k]
 
     # Verify stepper(cuda_graph=True) attaches cg_stats and tracks captures, replays, and fallbacks.
     import contextlib

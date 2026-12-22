@@ -2359,11 +2359,13 @@ def _frozen_effects_table(params, device):
 
 def _ext_cache_sig(frozen_ab=None, frozen_ef=None):
     detour_dev = getattr(detour, "_DEV", {})
+    frame_tab = getattr(detour, "_FRAME_TAB", {})
     ab_dev = getattr(abilities, "_TABLE_DEV", {})
     ef_dev = getattr(effects, "_TABLE_DEV", {})
     sig = (
         tuple((k, id(v)) for k, v in sorted(detour._STACK.items(), key=lambda kv: repr(kv[0]))),
         tuple((k, id(v)) for k, v in sorted(detour_dev.items(), key=lambda kv: repr(kv[0]))),
+        tuple((k, id(v)) for k, v in sorted(frame_tab.items(), key=lambda kv: repr(kv[0]))),
         tuple((k, id(v)) for k, v in sorted(terrain._DEV.items(), key=lambda kv: repr(kv[0]))),
         tuple((k, id(v)) for k, v in sorted(ground._DEV.items(), key=lambda kv: repr(kv[0]))),
         tuple((k, id(v)) for k, v in sorted(ab_dev.items(), key=lambda kv: repr(kv[0]))),
@@ -2394,8 +2396,6 @@ def _is_cuda_graph_safe(st, params):
         cfg = detour.cfg_of(params)
         if cfg is not None:
             if getattr(st, "_detour_plan_due", True) is not False:
-                return False
-            if detour.escape_of(cfg) is not None and getattr(st, "_detour_escape_due", True) is not False:
                 return False
     return True
 
@@ -2552,7 +2552,8 @@ def _run_cuda_graph(inner, st, ord_, params, dt, cg_stats=None):
         # Retain explicit references to external map/clearance/ability/effect tensors captured by the graph.
         frozen_ab = _frozen_abilities_table(params, st.device)
         frozen_ef = _frozen_effects_table(params, st.device)
-        ext_refs = (dict(detour._STACK), dict(getattr(detour, "_DEV", {})), dict(terrain._DEV),
+        ext_refs = (dict(detour._STACK), dict(getattr(detour, "_DEV", {})),
+                    dict(getattr(detour, "_FRAME_TAB", {})), dict(terrain._DEV),
                     dict(ground._DEV), dict(getattr(abilities, "_TABLE_DEV", {})), frozen_ab,
                     dict(getattr(effects, "_TABLE_DEV", {})), frozen_ef)
         entry = {
@@ -2685,6 +2686,8 @@ def _prepare_compiled_caches(st, params, dt_, ord_=None):
         cfg = detour.cfg_of(params)
         if cfg and "pa_n" in st.u and getattr(st, "has_passable", True):
             detour._stack(cfg, st.device)
+            if detour.escape_of(cfg) is not None:
+                detour._frame_table(st.device, st.u["x"].dtype, float(st.bounds))
 
 
 def stepper(device, compile=None, cuda_graph=False):

@@ -19,7 +19,7 @@ import torch
 
 from net.common.intent import (
     D_INTENT, IntentState, canonicalize, encode_intent_features, encode_op_intent_features,
-    group_live_centroids,
+    group_live_centroids, pack_op_intent_static,
 )
 from net.operative import army as AM
 from net.operative import cfg as ocfg
@@ -595,7 +595,12 @@ class HybridTacticEngine:
         self._has_sh_card: bool = False
         self._has_blast_card: bool = False
         self._has_direct_sh_card: bool = False
+        self._has_single_card: bool = False
+        self._has_min_range_cached: Optional[bool] = None
+        self._min_rng_ref = None
+        self._min_rng_ver: int = -1
         self._blast_r_card: Optional[torch.Tensor] = None
+        self._op_intent_static: Optional[torch.Tensor] = None
         self.audit_errors: int = 0
         self.contract_errors: int = 0
         self.keep_drift_episodes: int = 0
@@ -724,6 +729,7 @@ class HybridTacticEngine:
             if states:
                 vec[b, sorted(states)] = encode_intent_features(states.values(), device="cpu")
         self.tac._intent_vec = vec.flatten(0, 1).to(self.device)
+        self._op_intent_static = pack_op_intent_static(self.intents, self.G, device=self.device)
 
     def op_intent_features(
         self,
@@ -741,6 +747,7 @@ class HybridTacticEngine:
             unit_cx, unit_cz = group_live_centroids(raw, groups.members(), groups.cx, groups.cz)
         return encode_op_intent_features(
             self.intents, groups, axes, sec, unit_cx=unit_cx, unit_cz=unit_cz, device=device,
+            cached_static=getattr(self, "_op_intent_static", None),
         )
 
     def _update_intents(self, groups, task):
@@ -850,8 +857,17 @@ class HybridTacticEngine:
         with torch.inference_mode(False), torch.no_grad():
             sh_card = SG.is_missile_infantry(card)
             blast_r = SG.blast_allies_radius(card)
-        flags = torch.stack((sh_card.any(), (blast_r > 0).any(), (sh_card & SG.is_direct_fire(card)).any()))
-        self._has_sh_card, self._has_blast_card, self._has_direct_sh_card = flags.tolist()
+            single_card = card[..., 0].float() < 0.16
+        flags = torch.stack((
+            sh_card.any(),
+            (blast_r > 0).any(),
+            (sh_card & SG.is_direct_fire(card)).any(),
+            single_card.any(),
+        ))
+        self._has_sh_card, self._has_blast_card, self._has_direct_sh_card, self._has_single_card = flags.tolist()
+        self._has_min_range_cached = None
+        self._min_rng_ref = None
+        self._min_rng_ver = -1
         self._blast_r_card = blast_r
         self._card_ref = None if is_inf else card
         self._card_ver = ver
@@ -1028,6 +1044,7 @@ class HybridTacticEngine:
         ox: Optional[torch.Tensor] = None,
         oz: Optional[torch.Tensor] = None,
         hist5: Optional[torch.Tensor] = None,
+        done_eff: Optional[torch.Tensor] = None,
     ):
         """Run one 5-second tactic tick across ALL active dynamic groups with full `s4_rl_p3` role semantics."""
         B, G, N = self.B, self.G, self.N
@@ -1116,6 +1133,28 @@ class HybridTacticEngine:
             uh = self.unit_height
             if uh is None and sim is not None and hasattr(sim, "u") and "height" in sim.u:
                 uh = sim.u["height"]
+            min_rng_flag = None
+            mr_t = sim.u.get("min_range") if (sim is not None and hasattr(sim, "u") and isinstance(sim.u, dict)) else None
+            if mr_t is not None and torch.is_tensor(mr_t) and not mr_t.is_inference() and getattr(self, "_card_ref", None) is not None:
+                try:
+                    mr_ver = int(mr_t._version)
+                except RuntimeError:
+                    mr_ver = None
+                mr_ref = getattr(self, "_min_rng_ref", None)
+                if (
+                    mr_ver is not None
+                    and mr_ref is not None
+                    and mr_ref() is mr_t
+                    and getattr(self, "_min_rng_ver", -1) == mr_ver
+                    and getattr(self, "_has_min_range_cached", None) is not None
+                ):
+                    min_rng_flag = bool(self._has_min_range_cached)
+                elif mr_ver is not None:
+                    import weakref
+                    min_rng_flag = bool((raw[..., I["min_range"]].float() > 0).any())
+                    self._has_min_range_cached = min_rng_flag
+                    self._min_rng_ref = weakref.ref(mr_t)
+                    self._min_rng_ver = mr_ver
             u_leg, _, leg_cache = SG.legal_ranged(
                 raw, card, is_sh, own_all,
                 cap_expendable=True, contextual_open=self.ctx_open, screen_open=self.screen_open,
@@ -1125,6 +1164,8 @@ class HybridTacticEngine:
                 has_direct=self._has_direct_sh_card,
                 nav_list=self.tac._pos_nav,
                 unit_height=uh,
+                has_min_range=min_rng_flag,
+                has_single=bool(getattr(self, "_has_single_card", False)),
             )
             u_leg = SG.apply_los_hysteresis(
                 u_leg, raw, card, self.tac, is_sh, own_all, now, self._sh_los_blk,
@@ -1250,7 +1291,7 @@ class HybridTacticEngine:
         self.tac._hybrid_destroy_leash_m = 160.0
         self.tac._hybrid_hold_leash_m = (130.0 if self.screen_open else None)
         try:
-            self.tac.tick(raw, card, bounds, now=now, sim=sim, unit_legal=u_leg)
+            self.tac.tick(raw, card, bounds, now=now, sim=sim, unit_legal=u_leg, done_eff=done_eff)
         finally:
             self.tac._lord_rescue_open = False
             self.tac._own_lord_raw = None
@@ -1269,6 +1310,7 @@ class HybridTacticEngine:
             self.tac._unit_h = None
             self.tac._veg_m = None
             self.tac._rel_raw = None
+            self.invalidate_backbone()
 
         # 7. Cross-group arbitration: cap newly triggered shield-advance (`ADVANCE_SHIELD`, non-ranged) at <= 1 per battle,
         #    NEVER dropping shooter `FLANK_LEFT/RIGHT` or `RETREAT_SAFE`!
@@ -1530,6 +1572,72 @@ def _snap_passable_gpu(
     return out_x.reshape(orig_shape), out_z.reshape(orig_shape)
 
 
+_SNAP_NAV_CACHE: Dict[Tuple[Any, ...], Any] = {}
+
+
+def _snap_nav_plan(nav_list: Sequence[Any], B: int, dev: torch.device):
+    """Weakref-verified cache of `(same_nv, nv0, [(nv, rt), ...])` for `snap_passable_orders`."""
+    import weakref
+    n_lim = min(B, len(nav_list))
+    key_ids = tuple(
+        id(nav_list[b]) if (nav_list[b] is not None and getattr(nav_list[b], "has_terrain", False)) else 0
+        for b in range(n_lim)
+    )
+    if not any(key_ids):
+        return None
+    ckey = (B, key_ids, str(dev))
+    ent = _SNAP_NAV_CACHE.get(ckey)
+    if ent is not None:
+        same_nv, nv0_ref, groups_ref = ent
+        ok = True
+        if nv0_ref is not None and nv0_ref() is not None:
+            nv0_obj = nv0_ref()
+            for b in range(n_lim):
+                if key_ids[b] != 0 and nav_list[b] is not nv0_obj:
+                    ok = False
+                    break
+        elif nv0_ref is not None:
+            ok = False
+        if ok:
+            groups = []
+            for nvr, b0, rt in groups_ref:
+                nv_obj = nvr()
+                if nv_obj is None or nav_list[b0] is not nv_obj:
+                    ok = False
+                    break
+                groups.append((nv_obj, rt))
+            if ok:
+                return same_nv, (nv0_ref() if nv0_ref is not None else None), groups
+
+    by_nv: Dict[int, Tuple[Any, List[int]]] = {}
+    for b in range(n_lim):
+        nv = nav_list[b]
+        if nv is None or not getattr(nv, "has_terrain", False):
+            continue
+        by_nv.setdefault(id(nv), (nv, []))[1].append(b)
+    if not by_nv:
+        return None
+    same_nv = (len(by_nv) == 1) and (n_lim == B) and all(kid != 0 for kid in key_ids)
+    nv0_obj = next(iter(by_nv.values()))[0] if same_nv else None
+    groups = []
+    groups_ref = []
+    cache_ok = True
+    try:
+        nv0_ref = weakref.ref(nv0_obj) if nv0_obj is not None else None
+        for nv_obj, rows in by_nv.values():
+            rt = torch.tensor(rows, dtype=torch.long, device=dev)
+            groups.append((nv_obj, rt))
+            groups_ref.append((weakref.ref(nv_obj), rows[0], rt))
+    except TypeError:
+        cache_ok = False
+        groups = [(nv_obj, torch.tensor(rows, dtype=torch.long, device=dev)) for nv_obj, rows in by_nv.values()]
+    if cache_ok:
+        if len(_SNAP_NAV_CACHE) >= 32:
+            _SNAP_NAV_CACHE.pop(next(iter(_SNAP_NAV_CACHE)))
+        _SNAP_NAV_CACHE[ckey] = (same_nv, nv0_ref, groups_ref)
+    return same_nv, nv0_obj, groups
+
+
 def snap_passable_orders(
     intended,
     raw_u: torch.Tensor,
@@ -1541,6 +1649,7 @@ def snap_passable_orders(
     margin: float = 16.0,
     max_r: float = 64.0,
     step_m: float = 4.0,
+    cache: Optional[Dict[str, Any]] = None,
 ):
     """Shared 1:1 sim == WH3 map-physics projection of blocked MOVE/WITHDRAW destinations onto the nearest
     quantized (0.1m) passable point BEFORE `note_sent` and `reissue.Gate`.
@@ -1555,40 +1664,67 @@ def snap_passable_orders(
     from net.unit import view as _V
 
     B, N = intended.kind.shape
-    uniq_nv = {id(nv): nv for nv in nav_list[:B] if nv is not None and getattr(nv, "has_terrain", False)}
-    if not uniq_nv:
-        return intended
-
-    mv_mask = live_u & ((intended.kind == _O.MOVE) | (intended.kind == _O.WITHDRAW))
     xs = intended.x
     zs = intended.z
+    plan = _snap_nav_plan(nav_list, B, xs.device)
+    if plan is None:
+        return intended
+    same_nv, nv0, nv_groups = plan
+
+    mv_mask = live_u & ((intended.kind == _O.MOVE) | (intended.kind == _O.WITHDRAW))
+    n_lim = min(B, len(nav_list))
+    nav_sig = None
+    if cache is not None:
+        import weakref
+        cur_active = [
+            nav_list[b] if (nav_list[b] is not None and getattr(nav_list[b], "has_terrain", False)) else None
+            for b in range(n_lim)
+        ]
+        try:
+            cur_refs = tuple(weakref.ref(nv) if nv is not None else None for nv in cur_active)
+            nav_sig = (cur_refs, float(r_m), float(margin))
+        except TypeError:
+            nav_sig = None
+        if nav_sig is not None:
+            prev_sig = cache.get("sig")
+            if (
+                prev_sig is not None
+                and prev_sig[1:] == nav_sig[1:]
+                and len(prev_sig[0]) == len(cur_active)
+                and all((r() is obj) if r is not None else (obj is None) for r, obj in zip(prev_sig[0], cur_active))
+            ):
+                prev_ok = cache.get("ok_mask")
+                prev_x = cache.get("x")
+                prev_z = cache.get("z")
+                if prev_ok is not None and prev_ok.shape == mv_mask.shape and prev_ok.device == mv_mask.device:
+                    same_ok = prev_ok & mv_mask & (xs == prev_x) & (zs == prev_z)
+                    if not bool((mv_mask & ~same_ok).any()):
+                        return intended
+
     xs_q = torch.round(xs.to(torch.float64) * 10.0) / 10.0
     zs_q = torch.round(zs.to(torch.float64) * 10.0) / 10.0
-    same_nv = len(uniq_nv) == 1 and all(
-        b < len(nav_list) and nav_list[b] is not None and getattr(nav_list[b], "has_terrain", False)
-        for b in range(B)
-    )
 
     if same_nv:
-        nv0 = next(iter(uniq_nv.values()))
         blk = mv_mask & (
             nv0.is_blocked_pt_torch(xs, zs, r_m=r_m, margin=margin)
             | nv0.is_blocked_pt_torch(xs_q, zs_q, r_m=r_m, margin=margin)
         )
     else:
         blk = torch.zeros_like(mv_mask)
-        by_nv_rows = {}
-        for b in range(min(B, len(nav_list))):
-            nv = nav_list[b]
-            if nv is None or not getattr(nv, "has_terrain", False):
-                continue
-            by_nv_rows.setdefault(id(nv), (nv, []))[1].append(b)
-        for nv, rows in by_nv_rows.values():
-            rt = torch.tensor(rows, dtype=torch.long, device=xs.device)
+        for nv, rt in nv_groups:
             blk[rt] = mv_mask[rt] & (
                 nv.is_blocked_pt_torch(xs[rt], zs[rt], r_m=r_m, margin=margin)
                 | nv.is_blocked_pt_torch(xs_q[rt], zs_q[rt], r_m=r_m, margin=margin)
             )
+
+    if cache is not None:
+        if nav_sig is not None:
+            cache["sig"] = nav_sig
+            cache["ok_mask"] = mv_mask & ~blk
+            cache["x"] = xs.detach().clone()
+            cache["z"] = zs.detach().clone()
+        else:
+            cache.clear()
 
     # One cheap sync skips projecting 1.47M FP64 candidates when no MOVE/WITHDRAW target is blocked.
     if not bool(blk.any()):
@@ -1597,7 +1733,6 @@ def snap_passable_orders(
     bi, ui = blk.nonzero(as_tuple=True)
     ones_blk = torch.ones(bi.shape, dtype=torch.bool, device=xs.device)
     if same_nv:
-        nv0 = next(iter(uniq_nv.values()))
         proj = _snap_passable_gpu(
             nv0, xs[bi, ui], zs[bi, ui],
             raw_u[bi, ui, _V.I["x"]], raw_u[bi, ui, _V.I["z"]],

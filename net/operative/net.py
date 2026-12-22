@@ -469,57 +469,57 @@ def choose(enc, inp, ctx, heads, act=None, greedy=False, labels=None,
     new_rg = torch.where(free, torch.full_like(rg, -1), rg)
     if atomic_rows is not None:
         new_rg = atomic_rows
-        free = torch.zeros_like(free)
-    count = ((new_rg[:, None, :] == torch.arange(G, device=dev)[None, :, None]) & ctx.own[:, None, :]).sum(2)
-    full = int(tcfg()["max_group"])
-    spread = float(c["spread_m"])
-    tok_c = tok + cmd[:, None]
-    free_any = free.any(0).tolist()
-    for j in range(K):
-        if not free_any[j]:
-            continue
-        a = free[:, j]
-        lg = torch.einsum("bq,bgq->bg", heads.cq(units[:, j]), heads.ck(tok_c)) / Q ** 0.5
-        # the prior: the distance from this unit to each group's members chosen so far (kept groups: their members)
-        w = ((new_rg[:, None, :] == torch.arange(G, device=dev)[None, :, None]) & ctx.own[:, None, :]).float()
-        nw = w.sum(2)
-        jx, jz = ctx.J[..., TR.I["x"]], ctx.J[..., TR.I["z"]]
-        gx_ = (w * jx[:, None, :]).sum(2) / nw.clamp(min=1)
-        gz_ = (w * jz[:, None, :]).sum(2) / nw.clamp(min=1)
-        dist = torch.sqrt((gx_ - jx[:, j, None]) ** 2 + (gz_ - jz[:, j, None]) ** 2)
-        lg = lg + torch.where(nw > 0, -heads.near_w * dist / 100.0 + heads.count_w * nw,
-                              heads.empty_b * torch.ones_like(dist))
-        # closed: a full group (10); a group whose members so far stand farther than spread_m (no tactician leads it)
-        allowed = opened & (count < full) & ((nw == 0) | (dist <= spread))
-        no_norm = ~allowed.any(1)
-        if bool((a & no_norm).any()):
-            fb1 = opened & (count < full)
-            use1 = no_norm & fb1.any(1)
-            allowed = torch.where(use1[:, None], fb1, allowed)
-            still_no = ~allowed.any(1)
-            use2 = still_no & opened.any(1)
-            allowed = torch.where(use2[:, None], opened, allowed)
-            still_no2 = ~allowed.any(1)
-            if bool((a & still_no2).any()):
-                # Degenerate case where all G groups are kept (none opened): place free unit into nearest existing group
-                fb3 = count < full
-                use3_cap = still_no2 & fb3.any(1)
-                allowed = torch.where(use3_cap[:, None], fb3, allowed)
-                use3_all = ~allowed.any(1)
-                allowed = torch.where(use3_all[:, None], torch.ones_like(allowed), allowed)
-                need_fb = (use1 | use2 | use3_cap | use3_all) & a
-            else:
-                need_fb = (use1 | use2) & a
-            lg = torch.where(need_fb[:, None], -dist, lg)
-        a = a & allowed.any(1)
-        lg = lg.masked_fill(~allowed, NEG)
-        cj = _pick(lg, None if A["comp"] is None else A["comp"][:, j].clamp(min=0), greedy, strict=strict_given)
-        score("comp", lg, cj, a, hard=None if labels is None else labels["comp"][:, j])
-        new_rg[:, j] = torch.where(a, cj, new_rg[:, j])
-        out["comp"][:, j] = torch.where(a, cj, torch.full_like(cj, -1))
-        count.scatter_add_(1, cj[:, None], a.long()[:, None])
-        # the walk is told who joined: the chosen group's token takes the unit in (the next units see it)
-        tok_c = tok_c + F.one_hot(cj, G).float()[..., None] * (heads.join(units[:, j]) * a.float()[:, None])[:, None]
+    else:
+        count = ((new_rg[:, None, :] == torch.arange(G, device=dev)[None, :, None]) & ctx.own[:, None, :]).sum(2)
+        full = int(tcfg()["max_group"])
+        spread = float(c["spread_m"])
+        tok_c = tok + cmd[:, None]
+        free_any = free.any(0).tolist()
+        for j in range(K):
+            if not free_any[j]:
+                continue
+            a = free[:, j]
+            lg = torch.einsum("bq,bgq->bg", heads.cq(units[:, j]), heads.ck(tok_c)) / Q ** 0.5
+            # the prior: the distance from this unit to each group's members chosen so far (kept groups: their members)
+            w = ((new_rg[:, None, :] == torch.arange(G, device=dev)[None, :, None]) & ctx.own[:, None, :]).float()
+            nw = w.sum(2)
+            jx, jz = ctx.J[..., TR.I["x"]], ctx.J[..., TR.I["z"]]
+            gx_ = (w * jx[:, None, :]).sum(2) / nw.clamp(min=1)
+            gz_ = (w * jz[:, None, :]).sum(2) / nw.clamp(min=1)
+            dist = torch.sqrt((gx_ - jx[:, j, None]) ** 2 + (gz_ - jz[:, j, None]) ** 2)
+            lg = lg + torch.where(nw > 0, -heads.near_w * dist / 100.0 + heads.count_w * nw,
+                                  heads.empty_b * torch.ones_like(dist))
+            # closed: a full group (10); a group whose members so far stand farther than spread_m (no tactician leads it)
+            allowed = opened & (count < full) & ((nw == 0) | (dist <= spread))
+            no_norm = ~allowed.any(1)
+            if bool((a & no_norm).any()):
+                fb1 = opened & (count < full)
+                use1 = no_norm & fb1.any(1)
+                allowed = torch.where(use1[:, None], fb1, allowed)
+                still_no = ~allowed.any(1)
+                use2 = still_no & opened.any(1)
+                allowed = torch.where(use2[:, None], opened, allowed)
+                still_no2 = ~allowed.any(1)
+                if bool((a & still_no2).any()):
+                    # Degenerate case where all G groups are kept (none opened): place free unit into nearest existing group
+                    fb3 = count < full
+                    use3_cap = still_no2 & fb3.any(1)
+                    allowed = torch.where(use3_cap[:, None], fb3, allowed)
+                    use3_all = ~allowed.any(1)
+                    allowed = torch.where(use3_all[:, None], torch.ones_like(allowed), allowed)
+                    need_fb = (use1 | use2 | use3_cap | use3_all) & a
+                else:
+                    need_fb = (use1 | use2) & a
+                lg = torch.where(need_fb[:, None], -dist, lg)
+            a = a & allowed.any(1)
+            lg = lg.masked_fill(~allowed, NEG)
+            cj = _pick(lg, None if A["comp"] is None else A["comp"][:, j].clamp(min=0), greedy, strict=strict_given)
+            score("comp", lg, cj, a, hard=None if labels is None else labels["comp"][:, j])
+            new_rg[:, j] = torch.where(a, cj, new_rg[:, j])
+            out["comp"][:, j] = torch.where(a, cj, torch.full_like(cj, -1))
+            count.scatter_add_(1, cj[:, None], a.long()[:, None])
+            # the walk is told who joined: the chosen group's token takes the unit in (the next units see it)
+            tok_c = tok_c + F.one_hot(cj, G).float()[..., None] * (heads.join(units[:, j]) * a.float()[:, None])[:, None]
     mem_rows = new_rg[:, None, :] == torch.arange(G, device=dev)[None, :, None]           # [B, G, K]
     mem_rows = mem_rows & ctx.own[:, None, :]
     n_new = mem_rows.sum(2)

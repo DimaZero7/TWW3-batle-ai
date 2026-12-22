@@ -352,12 +352,12 @@ class Tacticians:
         self.tmask[idx] = tiles.mask
         return tiles
 
-    def tick(self, raw, card, bounds=None, now=None, sim=None, rows=None, unit_legal=None):
+    def tick(self, raw, card, bounds=None, now=None, sim=None, rows=None, unit_legal=None, done_eff=None):
         """The tacticians' decision (every 5 s): the frames of the active rows (per slot); with a player also the orders
         (now: the battle's second; None - this level's own clock, decide_s a tick). raw, card and bounds go on the
         player's View; for a player with needs_input also inputs.build with them and the areas of the frames in force.
         rows [R] bool: only these rows tick (module doc; None - all). unit_legal [B|r, N, N] bool: per-slot legality
-        for ranged rows."""
+        for ranged rows. done_eff [B] bool: optional effective done mask (stalled/term_paid/sim.done) to skip."""
         now = self.clock if now is None else float(now)
         self.clock = now + float(tcfg()["decide_s"])
         self._pos_rollback = None
@@ -365,6 +365,8 @@ class Tacticians:
         if rows is not None:
             on_pre = on_pre & rows.to(self.dev)
         on = on_pre
+        if done_eff is not None and done_eff.ndim == 1 and done_eff.shape[0] == self.B:
+            on = on & ~done_eff.to(self.dev).bool()[self.bi]
         if sim is not None:
             done_b = getattr(sim, "done", None)
             if done_b is not None and done_b.ndim == 1 and done_b.shape[0] == self.B:
@@ -481,6 +483,12 @@ class Tacticians:
             nonlocal gaps
             if gaps is not None and source is raw:
                 return gaps
+            cached_g = TR.get_cached_rect_gap(source)
+            if cached_g is not None and cached_g.shape[0] == self.B:
+                result = cached_g[self.bi[idx]]
+                if source is raw:
+                    gaps = result
+                return result
             battles, rows = torch.unique(self.bi[idx], return_inverse=True)
             data = source[battles]
             result = geometry.rect_gap(*(data[..., TR.I[key]] for key in ("x", "z", "b", "front", "depth")))[rows]
@@ -759,9 +767,13 @@ class Tacticians:
             unit_ranged = ranged[:, None] | (on_my & is_sh_g)
             if bool(unit_ranged.any()):
                 ul = unit_legal.to(self.dev)
-                ul_r = ul if unit_legal_preindexed else (ul[self.bi[idx]] if ul.shape[0] == self.B else ul)  # [r, N, N]
+                direct_ul = (not unit_legal_preindexed) and (ul.shape[0] == self.B)
                 tc = order["tgt"].clamp(min=0)
-                bad_ul = on_my & unit_ranged & (order["tgt"] >= 0) & ~ul_r[k, s0, tc]
+                if direct_ul:
+                    bi_r = self.bi[idx]
+                    bad_ul = on_my & unit_ranged & (order["tgt"] >= 0) & ~ul[bi_r[:, None], s0, tc]
+                else:
+                    bad_ul = on_my & unit_ranged & (order["tgt"] >= 0) & ~ul[k, s0, tc]
                 order["tgt"] = torch.where(bad_ul, torch.full_like(order["tgt"], -1), order["tgt"])
                 if screen_open_f:
                     order["skill"] = torch.where(
@@ -772,8 +784,12 @@ class Tacticians:
                 order["chase"] = order["chase"] & ~bad_ul
                 self._count("ended_unit_illegal", idx, bad_ul)
                 rr_sl = rr["slot"].clamp(min=0)
-                ul_rgk = (ul_r[k[:, :, None], s0[:, :, None], rr_sl[:, None, :]]
-                          & (rr["slot"][:, None, :] >= 0) & on_my[:, :, None])
+                if direct_ul:
+                    ul_rgk = (ul[bi_r[:, None, None], s0[:, :, None], rr_sl[:, None, :]]
+                              & (rr["slot"][:, None, :] >= 0) & on_my[:, :, None])
+                else:
+                    ul_rgk = (ul[k[:, :, None], s0[:, :, None], rr_sl[:, None, :]]
+                              & (rr["slot"][:, None, :] >= 0) & on_my[:, :, None])
             else:
                 unit_ranged = None
         chase_slot_valid = None
@@ -797,7 +813,7 @@ class Tacticians:
         own_lord_dist_k = None
         g0_lord_ok_k = None
         own_lord_raw = getattr(self, "_own_lord_raw", None)
-        if lr_open_f and own_lord_raw is not None and card is not None:
+        if lr_open_f and own_lord_raw is not None and card is not None and not (is_v4_player and screen_open_f):
             I_r = TR.I
             S_full = own_lord_raw[bi_idx]                                            # [r, N, RAW]
             cd_r = card[bi_idx]                                                      # [r, N, 69]
@@ -861,7 +877,7 @@ class Tacticians:
                       chase_slot_valid=chase_slot_valid, g0_lord_ok_k=g0_lord_ok_k)
         # Attach observable shooter-screening / rescue static features BEFORE `_slice_fx` (1:1 sim == WH3 bridge!)
         fx.shooter_screen_open = screen_open_f
-        if screen_open_f and card is not None:
+        if screen_open_f and card is not None and not is_v4_player:
             from net.tactic import heads as _TH
             S_scr = raw[bi_idx] if raw.shape[0] == self.B else raw
             cd_scr = card[bi_idx] if card.shape[0] == self.B else card

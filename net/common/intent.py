@@ -88,6 +88,30 @@ def _unwrap_orig_mod(mod):
     return mod
 
 
+_W2_NZ_CACHE: list = []
+
+
+def _w2_nonzero_cached(w2) -> bool:
+    import weakref
+    if w2 is None:
+        return False
+    if (not w2.requires_grad) and (not torch.is_inference(w2)):
+        try:
+            ver = int(w2._version)
+        except RuntimeError:
+            ver = None
+        if ver is not None:
+            for ref, v_prev, ok_prev in _W2_NZ_CACHE:
+                if ref() is w2 and v_prev == ver:
+                    return ok_prev
+            ok = bool((w2.detach().abs().max() > 0.0).item())
+            alive = [(r, v, o) for r, v, o in _W2_NZ_CACHE if r() is not None and r() is not w2]
+            alive.append((weakref.ref(w2), ver, ok))
+            _W2_NZ_CACHE[:] = alive[-8:]
+            return ok
+    return bool((w2.detach().abs().max() > 0.0).item())
+
+
 def effective_coord_has_adapter(op_net, tac_net) -> bool:
     """True iff both OperativeNet2 permits sync/lead AND TacticNet4's intent_adapter.W2 is non-zero."""
     op_raw = _unwrap_orig_mod(op_net)
@@ -95,7 +119,7 @@ def effective_coord_has_adapter(op_net, tac_net) -> bool:
     op_ok = bool(getattr(op_raw, "_coord_has_adapter", True))
     adapter = getattr(tac_raw, "intent_adapter", None)
     w2 = getattr(getattr(adapter, "W2", None), "weight", None)
-    tac_ok = w2 is not None and bool((w2.detach().abs().max() > 0.0).item())
+    tac_ok = _w2_nonzero_cached(w2)
     return op_ok and tac_ok
 
 
@@ -129,47 +153,85 @@ def group_live_centroids(raw, members, fallback_cx, fallback_cz, alive_mask=None
     return ucx, ucz
 
 
+def pack_op_intent_static(intents, G: int, *, device=None) -> torch.Tensor:
+    """Build GPU-cacheable `[B, G, 12]` FP64 static intent buffer (no `groups.on` or `sec` dependency).
+
+    Slot 5 holds raw `t_effect` (float64); slot 6 holds `1.0` when `0 <= sync_to < G and sync_to != gid`;
+    slot 7 holds `float(sync_to)`; slots 9..10 hold world `(goal_x, goal_z)`; slot 11 holds presence flag `1.0`.
+    """
+    B = len(intents)
+    packed_cpu = torch.zeros((B, G, D_OP_INTENT), dtype=torch.float64)
+    for b, states in enumerate(intents):
+        if not states:
+            continue
+        for gid, g in states.items():
+            if not (0 <= gid < G):
+                continue
+            packed_cpu[b, gid, _EFFECT_IDX[g.effect]] = 1.0
+            packed_cpu[b, gid, 4] = float(g.pace == "RUN")
+            packed_cpu[b, gid, 5] = float(g.t_effect)
+            p = int(g.sync_to)
+            if 0 <= p < G and p != gid:
+                packed_cpu[b, gid, 6] = 1.0
+                packed_cpu[b, gid, 7] = float(p)
+            packed_cpu[b, gid, 9] = float(g.goal[0])
+            packed_cpu[b, gid, 10] = float(g.goal[1])
+            packed_cpu[b, gid, 11] = 1.0
+    return packed_cpu if device is None else packed_cpu.to(device)
+
+
 def encode_op_intent_features(
-    intents, groups, axes, sec, *, unit_cx=None, unit_cz=None, device=None
+    intents, groups, axes, sec, *, unit_cx=None, unit_cz=None, device=None, cached_static=None
 ) -> torch.Tensor:
     """[B, G, 12] frame-invariant Strategist -> Operative intent tensor.
 
     Strictly 0.0 for inactive groups or groups absent from `intents[b]`.
     Uses FP64 rotation with exact cardinal trig snapping so 180-degree flips match exactly.
+    When `cached_static` (from `pack_op_intent_static`) is supplied, runs 100% on-device with zero host sync.
     """
     B, G = groups.on.shape
     if len(intents) != B:
         raise ValueError(f"Expected len(intents)=={B}, got {len(intents)}")
     work_dev = groups.cx.device
     target_dev = work_dev if device is None else device
-
-    on_rows = groups.on.detach().cpu().tolist()
-    # Single host tensor packed in float64 (slot 7 carries sync partner index while slots 9..10 hold world goal).
-    packed_cpu = torch.zeros((B, G, D_OP_INTENT), dtype=torch.float64)
     sec_f = float(sec)
-    for b, states in enumerate(intents):
-        if not states:
-            continue
-        on_b = on_rows[b]
-        for gid, g in states.items():
-            if not (0 <= gid < G and on_b[gid]):
-                continue
-            packed_cpu[b, gid, _EFFECT_IDX[g.effect]] = 1.0
-            packed_cpu[b, gid, 4] = float(g.pace == "RUN")
-            cd = (float(g.t_effect) - sec_f) / 180.0
-            packed_cpu[b, gid, 5] = -1.0 if cd < -1.0 else (1.0 if cd > 1.0 else cd)
-            p = int(g.sync_to)
-            if 0 <= p < G and p != gid and on_b[p]:
-                packed_cpu[b, gid, 6] = 1.0
-                packed_cpu[b, gid, 7] = float(p)
-            packed_cpu[b, gid, 9] = float(g.goal[0])
-            packed_cpu[b, gid, 10] = float(g.goal[1])
-            packed_cpu[b, gid, 11] = 1.0
+    on_b = groups.on.to(device=work_dev).bool()
 
-    buf = packed_cpu.to(work_dev)
-    has_int = buf[..., 11] > 0.5
-    has_sync = buf[..., 6] > 0.5
-    sync_idx = buf[..., 7].long().clamp_min(0)
+    if cached_static is not None and cached_static.shape == (B, G, D_OP_INTENT):
+        buf = cached_static.to(device=work_dev, dtype=torch.float64)
+        has_int = (buf[..., 11] > 0.5) & on_b
+        sync_idx = buf[..., 7].long().clamp_min(0)
+        has_sync = (buf[..., 6] > 0.5) & on_b & on_b.gather(1, sync_idx)
+        cd = ((buf[..., 5] - sec_f) / 180.0).clamp(-1.0, 1.0)
+        buf = buf.clone()
+        buf[..., 5] = torch.where(has_int, cd, torch.zeros_like(cd))
+        buf[..., 6] = torch.where(has_sync, torch.ones_like(cd), torch.zeros_like(cd))
+    else:
+        on_rows = groups.on.detach().cpu().tolist()
+        # Single host tensor packed in float64 (slot 7 carries sync partner index while slots 9..10 hold world goal).
+        packed_cpu = torch.zeros((B, G, D_OP_INTENT), dtype=torch.float64)
+        for b, states in enumerate(intents):
+            if not states:
+                continue
+            on_r = on_rows[b]
+            for gid, g in states.items():
+                if not (0 <= gid < G and on_r[gid]):
+                    continue
+                packed_cpu[b, gid, _EFFECT_IDX[g.effect]] = 1.0
+                packed_cpu[b, gid, 4] = float(g.pace == "RUN")
+                cd = (float(g.t_effect) - sec_f) / 180.0
+                packed_cpu[b, gid, 5] = -1.0 if cd < -1.0 else (1.0 if cd > 1.0 else cd)
+                p = int(g.sync_to)
+                if 0 <= p < G and p != gid and on_r[p]:
+                    packed_cpu[b, gid, 6] = 1.0
+                    packed_cpu[b, gid, 7] = float(p)
+                packed_cpu[b, gid, 9] = float(g.goal[0])
+                packed_cpu[b, gid, 10] = float(g.goal[1])
+                packed_cpu[b, gid, 11] = 1.0
+        buf = packed_cpu.to(work_dev)
+        has_int = buf[..., 11] > 0.5
+        has_sync = buf[..., 6] > 0.5
+        sync_idx = buf[..., 7].long().clamp_min(0)
 
     cx_d = groups.cx.double()
     cz_d = groups.cz.double()
