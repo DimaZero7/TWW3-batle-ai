@@ -99,6 +99,7 @@ def save_v2_bundle(
         "rel_backbone_kind": "rel_v2",
         "rel_mix": 1.0,
         "widen_shooter_lord_targets": bool(widen_shooter_lord_targets),
+        "coord_has_adapter": bool(getattr(net, "_coord_has_adapter", True)),
         **extra,
     }
     _atomic_save_obj(obj, path, write_sha256=write_sha256)
@@ -133,6 +134,14 @@ def _restore_v2(ck, path, device="cpu"):
         raise RuntimeError(f"{path}: incompatible operative_v2 net (missing={miss_n}, unexpected={unexp_n}, shape={shape_n})")
     padded_keys = [f"net.{k}:zero_init_missing" for k in sorted(opt_s3) if not legacy and k not in sd_n and k in own_n]
     net.load_state_dict(sd_n, strict=True)
+    if "coord_has_adapter" in ck:
+        net._coord_has_adapter = bool(ck["coord_has_adapter"])
+    elif "stage3.coord.weight" in sd_n:
+        cw = sd_n["stage3.coord.weight"]
+        net._coord_has_adapter = bool(cw[5:cw.shape[0] - 3].abs().max().item() > 0.0)
+    else:
+        net._coord_has_adapter = False
+    ck.setdefault("coord_has_adapter", bool(net._coord_has_adapter))
 
     critic = None
     if isinstance(ck.get("critic"), dict) and ck["critic"]:

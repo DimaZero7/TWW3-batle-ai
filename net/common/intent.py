@@ -82,7 +82,56 @@ def encode_intent_features(groups, *, device=None) -> torch.Tensor:
     return torch.tensor(rows, dtype=torch.float32, device=device).reshape(-1, D_INTENT)
 
 
-def encode_op_intent_features(intents, groups, axes, sec, *, device=None) -> torch.Tensor:
+def _unwrap_orig_mod(mod):
+    while hasattr(mod, "_orig_mod"):
+        mod = mod._orig_mod
+    return mod
+
+
+def effective_coord_has_adapter(op_net, tac_net) -> bool:
+    """True iff both OperativeNet2 permits sync/lead AND TacticNet4's intent_adapter.W2 is non-zero."""
+    op_raw = _unwrap_orig_mod(op_net)
+    tac_raw = _unwrap_orig_mod(tac_net)
+    op_ok = bool(getattr(op_raw, "_coord_has_adapter", True))
+    adapter = getattr(tac_raw, "intent_adapter", None)
+    w2 = getattr(getattr(adapter, "W2", None), "weight", None)
+    tac_ok = w2 is not None and bool((w2.detach().abs().max() > 0.0).item())
+    return op_ok and tac_ok
+
+
+def group_live_centroids(raw, members, fallback_cx, fallback_cz, alive_mask=None):
+    """Mean world (x, z) [B, G] (float64) of alive units currently belonging to each group.
+
+    `members`: `[B, G, N]` bool (e.g. `groups.members()`).
+    Excludes dead units and non-finite coordinates before summing so `0 * NaN` cannot poison groups.
+    Falls back to `(fallback_cx, fallback_cz)` for any group with 0 valid alive members.
+    """
+    from net.tactic import raw as TR
+
+    dev = fallback_cx.device
+    fb_x = fallback_cx.to(device=dev, dtype=torch.float64)
+    fb_z = fallback_cz.to(device=dev, dtype=torch.float64)
+    if raw is None or raw.shape[1] == 0:
+        return fb_x, fb_z
+    alive = (raw[..., TR.I["alive"]].to(dev) > 0) if alive_mask is None else alive_mask.to(dev).bool()
+    ux = raw[..., TR.I["x"]].to(device=dev, dtype=torch.float64)
+    uz = raw[..., TR.I["z"]].to(device=dev, dtype=torch.float64)
+    valid = alive & torch.isfinite(ux) & torch.isfinite(uz)
+    mask = members.to(dev).bool() & valid.unsqueeze(1)
+    cnt = mask.sum(dim=-1).double()
+    has = cnt > 0.0
+    zero64 = torch.zeros((), dtype=torch.float64, device=dev)
+    sum_x = torch.where(mask, ux.unsqueeze(1), zero64).sum(dim=-1)
+    sum_z = torch.where(mask, uz.unsqueeze(1), zero64).sum(dim=-1)
+    safe_cnt = torch.where(has, cnt, torch.ones_like(cnt))
+    ucx = torch.where(has, sum_x / safe_cnt, fb_x)
+    ucz = torch.where(has, sum_z / safe_cnt, fb_z)
+    return ucx, ucz
+
+
+def encode_op_intent_features(
+    intents, groups, axes, sec, *, unit_cx=None, unit_cz=None, device=None
+) -> torch.Tensor:
     """[B, G, 12] frame-invariant Strategist -> Operative intent tensor.
 
     Strictly 0.0 for inactive groups or groups absent from `intents[b]`.
@@ -124,23 +173,28 @@ def encode_op_intent_features(intents, groups, axes, sec, *, device=None) -> tor
 
     cx_d = groups.cx.double()
     cz_d = groups.cz.double()
+    ref_cx = cx_d if unit_cx is None else unit_cx.to(device=work_dev, dtype=torch.float64)
+    ref_cz = cz_d if unit_cz is None else unit_cz.to(device=work_dev, dtype=torch.float64)
     heading_mod = torch.remainder(axes.heading.double().to(work_dev), 360.0)
-    q = torch.round(heading_mod / 90.0)
-    is_card = (heading_mod - 90.0 * q).abs() <= 1e-9
-    q_mod = q.long() % 4
-    cos_lut = torch.tensor((1.0, 0.0, -1.0, 0.0), dtype=torch.float64, device=work_dev)
-    sin_lut = torch.tensor((0.0, 1.0, 0.0, -1.0), dtype=torch.float64, device=work_dev)
-    rad = heading_mod * (math.pi / 180.0)
-    cos_h = torch.where(is_card, cos_lut[q_mod], torch.cos(rad)).unsqueeze(-1)
-    sin_h = torch.where(is_card, sin_lut[q_mod], torch.sin(rad)).unsqueeze(-1)
+    # Compute trig modulo 180 deg with an explicit half-turn sign so `theta` and `theta + 180` are bit-exact.
+    half_turn = heading_mod >= 180.0
+    h_base = torch.where(half_turn, heading_mod - 180.0, heading_mod)
+    sign_h = torch.where(half_turn, -1.0, 1.0)
+    is_0 = (h_base <= 1e-9) | ((180.0 - h_base).abs() <= 1e-9)
+    is_90 = (h_base - 90.0).abs() <= 1e-9
+    rad = h_base * (math.pi / 180.0)
+    cos_b = torch.where(is_0, 1.0, torch.where(is_90, 0.0, torch.cos(rad)))
+    sin_b = torch.where(is_0, 0.0, torch.where(is_90, 1.0, torch.sin(rad)))
+    cos_h = (cos_b * sign_h).unsqueeze(-1)
+    sin_h = (sin_b * sign_h).unsqueeze(-1)
 
     ps_dx = cx_d.gather(1, sync_idx) - cx_d
     ps_dz = cz_d.gather(1, sync_idx) - cz_d
     sync_s = ps_dx * cos_h - ps_dz * sin_h
     sync_f = ps_dx * sin_h + ps_dz * cos_h
 
-    dg_x = buf[..., 9] - cx_d
-    dg_z = buf[..., 10] - cz_d
+    dg_x = buf[..., 9] - ref_cx
+    dg_z = buf[..., 10] - ref_cz
     goal_s = dg_x * cos_h - dg_z * sin_h
     goal_f = dg_x * sin_h + dg_z * cos_h
 

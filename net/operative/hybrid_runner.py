@@ -19,6 +19,7 @@ import torch
 
 from net.common.intent import (
     D_INTENT, IntentState, canonicalize, encode_intent_features, encode_op_intent_features,
+    group_live_centroids,
 )
 from net.operative import army as AM
 from net.operative import cfg as ocfg
@@ -178,13 +179,17 @@ def maybe_escalate_attacker(
     sec: int,
     *,
     own_side: int = 1,
+    live_mask: Optional[torch.Tensor] = None,
 ) -> Tuple[torch.Tensor, bool]:
-    """1:1 batched parity with WH3 `HybridChain.decide:184`: if WE are the battle attacker (`attacker == own_side`)
+    """1:1 batched parity with WH3 `HybridChain.decide`: if WE are the battle attacker (`attacker == own_side`)
     and started in `hold` (e.g. ranged poke), escalate to `destroy` if enemy refuses to advance and stays undamaged
-    past 45s (`min_gap > 170m` and `en_hp > 0.96`). NEVER escalates a battle DEFENDER (`attacker != own_side`)!"""
+    past 45s (`min_gap > 170m` and `en_hp > 0.96`). NEVER escalates a battle DEFENDER (`attacker != own_side`)
+    or finished battles (`live_mask == False`). NaN-safe via `torch.where` before reductions."""
     if int(sec) < 45:
         return destroy, False
     cand = (attacker == int(own_side)) & (~destroy)
+    if live_mask is not None:
+        cand = cand & live_mask.to(cand.device).bool()
     if not bool(cand.any()):
         return destroy, False
     I = TR.I
@@ -196,15 +201,19 @@ def maybe_escalate_attacker(
     can_b = cand & (~in_melee) & own_st.any(dim=1) & en_st.any(dim=1)
     if not bool(can_b.any()):
         return destroy, False
-    hp_en = raw[..., I["hp"]].clamp(0.0, 1.0)
-    en_cnt = en_st.float().sum(dim=1).clamp(min=1.0)
-    en_hp_mean = (hp_en * en_st.float()).sum(dim=1) / en_cnt
+    hp_en = raw[..., I["hp"]].float().clamp(0.0, 1.0)
+    hp_safe = torch.where(en_st & torch.isfinite(hp_en), hp_en, torch.zeros_like(hp_en))
+    en_cnt = (en_st & torch.isfinite(hp_en)).float().sum(dim=1)
+    en_hp_mean = torch.where(en_cnt > 0.0, hp_safe.sum(dim=1) / en_cnt.clamp_min(1.0), torch.zeros_like(en_cnt))
     x = raw[..., I["x"]].float()
     z = raw[..., I["z"]].float()
-    d = torch.sqrt((x[:, :, None] - x[:, None, :]) ** 2 + (z[:, :, None] - z[:, None, :]) ** 2)
-    pair = own_st[:, :, None] & en_st[:, None, :]
+    fin = torch.isfinite(x) & torch.isfinite(z)
+    x_s = torch.where(fin, x, torch.zeros_like(x))
+    z_s = torch.where(fin, z, torch.zeros_like(z))
+    d = torch.sqrt((x_s[:, :, None] - x_s[:, None, :]) ** 2 + (z_s[:, :, None] - z_s[:, None, :]) ** 2)
+    pair = (own_st & fin)[:, :, None] & (en_st & fin)[:, None, :]
     min_gap = torch.where(pair, d, torch.full_like(d, 1e6)).amin(dim=(1, 2))
-    esc = can_b & (min_gap > 170.0) & (en_hp_mean > 0.96)
+    esc = can_b & (en_cnt > 0.0) & (min_gap > 170.0) & (en_hp_mean > 0.96)
     if not bool(esc.any()):
         return destroy, False
     return destroy | esc, True
@@ -722,11 +731,17 @@ class HybridTacticEngine:
         axes: FR.Axes,
         sec: float,
         *,
+        raw: Optional[torch.Tensor] = None,
         device=None,
     ) -> Optional[torch.Tensor]:
         if not self.stage3_intent or not getattr(self, "intents", None):
             return None
-        return encode_op_intent_features(self.intents, groups, axes, sec, device=device)
+        unit_cx = unit_cz = None
+        if raw is not None:
+            unit_cx, unit_cz = group_live_centroids(raw, groups.members(), groups.cx, groups.cz)
+        return encode_op_intent_features(
+            self.intents, groups, axes, sec, unit_cx=unit_cx, unit_cz=unit_cz, device=device,
+        )
 
     def _update_intents(self, groups, task):
         # Transfer once per field set. KEEP reuses the immutable original.

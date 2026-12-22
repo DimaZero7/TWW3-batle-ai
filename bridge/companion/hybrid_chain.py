@@ -21,6 +21,7 @@ from bridge.companion import tactic_input as TI
 from bridge.companion import unit_input as UI
 from bridge.companion.chain import GameUnits
 from bridge.companion.tactic_chain import DOC_EVERY_S, DOC_MAX_S, DUMP_TICKS, _frame0
+from net.common import intent as INT
 from net.common import reissue
 from net.common import vision_v2 as V2
 from net.operative import cfg as ocfg
@@ -303,24 +304,13 @@ class HybridChain:
         op_ms = 0.0
         if op_due:
             t0 = time.perf_counter()
-            # Live autonomy: if we are the battle attacker and started in `hold` (e.g. ranged poke),
-            # automatically switch to `destroy` if enemy refuses to advance and stays undamaged past 45s!
-            if self.verb == "hold" and getattr(self, "attacker", 2) == 1 and sec >= 45:
-                I = TR.I
-                s_n = r[0, :, I["side"]].round().long()
-                st_n = (r[0, :, I["alive"]] > 0) & ~(r[0, :, I["r"]] > 0)
-                own_st = st_n & (s_n == self.own)
-                en_st = st_n & (s_n != self.own) & (s_n > 0) & (r[0, :, I["vis"]] > 0)
-                in_melee = bool((own_st & (r[0, :, I["m"]] > 0)).any().item())
-                if (not in_melee) and bool(own_st.any()) and bool(en_st.any()):
-                    en_hp = float(r[0, en_st, I["hp"]].clamp(0.0, 1.0).mean().item())
-                    dx = r[0, own_st, I["x"]][:, None] - r[0, en_st, I["x"]][None, :]
-                    dz = r[0, own_st, I["z"]][:, None] - r[0, en_st, I["z"]][None, :]
-                    min_gap = float(torch.sqrt(dx * dx + dz * dz).min().item())
-                    if min_gap > 170.0 and en_hp > 0.96:
-                        self.verb = "destroy"
-                        self.destroy = torch.tensor([True], dtype=torch.bool, device=self.device)
-                        self.order = HR.command_vec(self.destroy, self.device)
+            # Live autonomy: share exact NaN-safe escalation helper with simulator.
+            att_t = torch.tensor([int(getattr(self, "attacker", 2))], dtype=torch.long, device=self.device)
+            new_destroy, esc_now = HR.maybe_escalate_attacker(att_t, r, self.destroy, sec, own_side=self.own)
+            if esc_now:
+                self.verb = "destroy"
+                self.destroy = new_destroy
+                self.order = HR.command_vec(self.destroy, self.device)
             self.groups.drop_dead(r)
             inp = OIN.build(
                 r, self.card, self.side, self.axes, self.groups, self.order,
@@ -337,7 +327,7 @@ class HybridChain:
                     inp["rel_h"] = self.rel_backbone(r, self.card, self.side, axes=self.axes, bounds=self.bounds)["h"]
                 inp["rel_mix"] = float(self.rel_mix)
             if self.stage3_intent and self._is_op_v2:
-                op_int = self.engine.op_intent_features(self.groups, self.axes, sec)
+                op_int = self.engine.op_intent_features(self.groups, self.axes, sec, raw=r)
                 if op_int is not None:
                     inp["op_intent"] = op_int
             ctx = ONN.ctx_of(inp, r, self.axes, self.groups)
@@ -350,7 +340,10 @@ class HybridChain:
                 verbs_open=HR.HYBRID_VERBS_OPEN,
                 max_changes=self.max_changes,
                 g_order=g_ord,
-                **({"stage3_intent": True} if self.stage3_intent and self._is_op_v2 else {}),
+                **({
+                    "stage3_intent": True,
+                    "coord_has_adapter": INT.effective_coord_has_adapter(self.op_net, self.tac_net),
+                } if self.stage3_intent and self._is_op_v2 else {}),
                 **({"return_aux": False} if isinstance(self.op_net, ONN.OperativeNet) or self._is_op_v2 else {}),
             )
             if "trend" in o:

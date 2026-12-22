@@ -22,6 +22,7 @@ from typing import Any, Callable, Dict, List, Optional, Sequence
 import torch
 
 from net.common import branch_rollout as BR
+from net.common import intent as INT
 from net.common import reissue
 from net.common import remaining_value as RV
 from net.common import vision_v2 as V2
@@ -671,7 +672,7 @@ class HybridRollout:
                 inp["rel_h"] = _to_fp32(bb_out["h"])
             inp["rel_mix"] = float(1.0 if self._is_op_v2 else self.rel_mix)
         if self.engine.stage3_intent:
-            op_int = self.engine.op_intent_features(cur_groups, self.axes, sec)
+            op_int = self.engine.op_intent_features(cur_groups, self.axes, sec, raw=raw_t)
             if op_int is not None:
                 inp["op_intent"] = op_int
         return inp
@@ -739,6 +740,15 @@ class HybridRollout:
             rtc = BR.trade_score(self.st_root)
             self._root_trade_cache = rtc
         return BR.trade_score(cur, root_score=rtc)
+
+    def escalate_attacker(self, raw_t: torch.Tensor, sec: int, *, live_mask: Optional[torch.Tensor] = None) -> bool:
+        """Apply attacker hold -> destroy escalation (1:1 with HybridChain and step_second)."""
+        self.destroy, esc_now = HR.maybe_escalate_attacker(
+            self.st.attacker, raw_t, self.destroy, sec, own_side=1, live_mask=live_mask,
+        )
+        if esc_now:
+            self.cmd_t = HR.command_vec(self.destroy, self.device)
+        return esc_now
 
     @torch.no_grad()
     def step_second(
@@ -828,12 +838,10 @@ class HybridRollout:
             hist5_cur = self.history.features(self.reload_s, self.has_miss)
 
         if sec % self.op_every == 0:
-            self.destroy, esc_now = HR.maybe_escalate_attacker(self.st.attacker, raw_t, self.destroy, sec, own_side=1)
-            if esc_now:
-                self.cmd_t = HR.command_vec(self.destroy, self.device)
             if getattr(self, "skip_op_once", False):
                 self.skip_op_once = False
             else:
+                self.escalate_attacker(raw_t, sec, live_mask=~done_eff)
                 self.groups.drop_dead(raw_t)
                 handled = False if op_override is None else bool(op_override(self, raw_t, done_eff))
                 if not handled:
@@ -849,7 +857,11 @@ class HybridRollout:
                         o, _ = self.op_net(
                             inp, ctx, greedy=self.greedy_op, verbs_open=HR.HYBRID_VERBS_OPEN,
                             max_changes=HR.HYBRID_MAX_CHANGES, g_order=g_ord,
-                            **({"stage3_intent": True, "return_aux": False} if self.engine.stage3_intent and self._is_op_v2 else {}),
+                            **({
+                                "stage3_intent": True,
+                                "return_aux": False,
+                                "coord_has_adapter": INT.effective_coord_has_adapter(self.op_net, self.tac_net),
+                            } if self.engine.stage3_intent and self._is_op_v2 else {}),
                         )
                     o = _to_fp32(o)
                     live = ~done_eff & ctx.own.any(1)

@@ -558,8 +558,9 @@ def test_trend_to_summary_zero_init_compat_and_grad(tmp_path):
     restored, _, ck = ckpt.restore(path)
     restored.eval()
     assert ck["padded"] and len(ck["padded_keys"]) == 2
+    assert restored._coord_has_adapter is False
     with torch.no_grad():
-        base, _ = op(inp, ctx, **kwargs)
+        base, _ = op(inp, ctx, coord_has_adapter=False, **kwargs)
         after, _ = restored(inp, ctx, **kwargs)
     assert len(base["kl_steps"]) == len(after["kl_steps"]) > 0
     for (n1, l1, _), (n2, l2, _) in zip(base["kl_steps"], after["kl_steps"]):

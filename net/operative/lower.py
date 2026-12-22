@@ -749,24 +749,33 @@ class Tacticians:
         ranged = self.ranged_row[idx]
         has_ranged = bool(ranged.any())
         ul_rgk = None
+        unit_ranged = None
         screen_open_f = bool(getattr(self, "_shooter_screen_open", False))
-        if unit_legal is not None and has_ranged:
-            ul = unit_legal.to(self.dev)
-            ul_r = ul if unit_legal_preindexed else (ul[self.bi[idx]] if ul.shape[0] == self.B else ul)  # [r, N, N]
-            tc = order["tgt"].clamp(min=0)
-            bad_ul = on_my & ranged[:, None] & (order["tgt"] >= 0) & ~ul_r[k, s0, tc]
-            order["tgt"] = torch.where(bad_ul, torch.full_like(order["tgt"], -1), order["tgt"])
-            if screen_open_f:
-                order["skill"] = torch.where(
-                    bad_ul & (order["skill"] == SC.ATTACK),
-                    torch.full_like(order["skill"], SC.HOLD),
-                    order["skill"],
-                )
-            order["chase"] = order["chase"] & ~bad_ul
-            self._count("ended_unit_illegal", idx, bad_ul)
-            rr_sl = rr["slot"].clamp(min=0)
-            ul_rgk = (ul_r[k[:, :, None], s0[:, :, None], rr_sl[:, None, :]]
-                      & (rr["slot"][:, None, :] >= 0) & on_my[:, :, None])
+        if unit_legal is not None:
+            if card is not None:
+                is_sh_g = on_my & SG.is_missile_infantry(card[self.bi[idx]]).gather(1, s0)
+            else:
+                is_sh_g = torch.zeros_like(on_my)
+            unit_ranged = ranged[:, None] | (on_my & is_sh_g)
+            if bool(unit_ranged.any()):
+                ul = unit_legal.to(self.dev)
+                ul_r = ul if unit_legal_preindexed else (ul[self.bi[idx]] if ul.shape[0] == self.B else ul)  # [r, N, N]
+                tc = order["tgt"].clamp(min=0)
+                bad_ul = on_my & unit_ranged & (order["tgt"] >= 0) & ~ul_r[k, s0, tc]
+                order["tgt"] = torch.where(bad_ul, torch.full_like(order["tgt"], -1), order["tgt"])
+                if screen_open_f:
+                    order["skill"] = torch.where(
+                        bad_ul & (order["skill"] == SC.ATTACK),
+                        torch.full_like(order["skill"], SC.HOLD),
+                        order["skill"],
+                    )
+                order["chase"] = order["chase"] & ~bad_ul
+                self._count("ended_unit_illegal", idx, bad_ul)
+                rr_sl = rr["slot"].clamp(min=0)
+                ul_rgk = (ul_r[k[:, :, None], s0[:, :, None], rr_sl[:, None, :]]
+                          & (rr["slot"][:, None, :] >= 0) & on_my[:, :, None])
+            else:
+                unit_ranged = None
         chase_slot_valid = None
         if chase_enabled:
             ch_post = on_my & (order["skill"] == 2) & (order["tgt"] >= 0) & order["chase"]
@@ -847,6 +856,7 @@ class Tacticians:
             g0_lord_ok_k = scr_lord_ok if g0_lord_ok_k is None else (g0_lord_ok_k | scr_lord_ok)
         fx = OR.Facts(rr, ctx, order, bind=bind, lord_ok=lord_ok,
                       ranged=ranged if has_ranged else None, unit_legal=ul_rgk,
+                      unit_ranged=unit_ranged,
                       inf_leash_ok=inf_leash_ok, chase_leash_ok=chase_leash_ok,
                       chase_slot_valid=chase_slot_valid, g0_lord_ok_k=g0_lord_ok_k)
         # Attach observable shooter-screening / rescue static features BEFORE `_slice_fx` (1:1 sim == WH3 bridge!)

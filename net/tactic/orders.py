@@ -264,7 +264,7 @@ class Facts:
     row). order {skill, tgt, side} [R, G] the orders in force (tgt: the battle's slot)."""
 
     def __init__(self, rr, ctx, order, bind=None, lord_ok=None, ranged=None, unit_legal=None, inf_leash_ok=None,
-                 chase_leash_ok=None, chase_slot_valid=None, chase_on=None, g0_lord_ok_k=None):
+                 chase_leash_ok=None, chase_slot_valid=None, chase_on=None, g0_lord_ok_k=None, unit_ranged=None):
         from sim import geometry
         from net.tactic import chase as CH
         c = cfg()
@@ -274,6 +274,7 @@ class Facts:
         self.rr, self.ctx, self.order = rr, ctx, order
         self.ranged = ranged
         self.unit_legal = unit_legal
+        self.unit_ranged = unit_ranged
         self.inf_leash_ok = inf_leash_ok
         self.chase_leash_ok = chase_leash_ok
         self.chase_on = CH.chase_on(chase_on)
@@ -321,6 +322,10 @@ class Facts:
         if bind is not None:
             self.ours = torch.where(bind[:, None], (who == RW.OWN_OTHER) & self.mask, self.mine)
             self.valid = self.valid & (~bind[:, None] | (who == RW.ENEMY_TARGET))
+        rng_lord_ok = self.enemy & ~self.r & self.lord
+        if bind is not None:
+            rng_lord_ok = rng_lord_ok & (~bind[:, None] | (who == RW.ENEMY_TARGET))
+        self.rng_lord_ok = rng_lord_ok
         self.gap = geometry.rect_gap(self.s, self.f, self.b, self.front, self.depth)       # [R, K, K]
         self.dist = torch.sqrt((self.s[:, :, None] - self.s[:, None, :]) ** 2 + (self.f[:, :, None] - self.f[:, None, :]) ** 2)
         # my units g -> their rows
@@ -353,9 +358,13 @@ class Facts:
         hit = (self.slot[:, None, :] == tgt[:, :, None]) & self.mask[:, None, :] & (tgt[:, :, None] >= 0)    # [R, G, K]
         self.t_row = torch.where(hit.any(2), hit.float().argmax(2), torch.full_like(tgt, -1))
         self.t_valid = (self.t_row >= 0) & self.valid.gather(1, self.t_row.clamp(min=0))
-        if ranged is not None and unit_legal is not None:
+        if unit_legal is not None:
             ul_t = unit_legal.gather(2, self.t_row.clamp(min=0)[..., None])[..., 0]
-            self.t_valid = self.t_valid & (~ranged[:, None] | ul_t)
+            if unit_ranged is not None:
+                rng_lord_t = (self.t_row >= 0) & self.rng_lord_ok.gather(1, self.t_row.clamp(min=0))
+                self.t_valid = (self.t_valid | (unit_ranged & rng_lord_t)) & (~unit_ranged | ul_t)
+            elif ranged is not None:
+                self.t_valid = self.t_valid & (~ranged[:, None] | ul_t)
         if self.chase_on:
             if chase_slot_valid is not None:
                 # Active chase checked by raw battle slot (so leaving top-K reach_s does NOT drop the chase!)
@@ -454,18 +463,26 @@ class Walk:
 
     def open_standing(self, g):
         """[R, K] standing enemies open for my unit g now: valid, under the cap, its side free (or the axis).
-        For ranged rows (fx.ranged): strikers cap lifted (99), flank lock lifted, intersected with fx.unit_legal."""
+        For ranged rows (fx.ranged) or ranged units in mixed groups (fx.unit_ranged[:, g]):
+        strikers cap lifted (99), flank lock lifted, intersected with fx.unit_legal."""
         sd = self.fx.g_side[:, g]                                                  # [R, K]
         held = self.held.gather(2, sd.clamp(min=0)[..., None])[..., 0]
         base = self.fx.valid & (self.count < self.cap) & ((sd == AXIS) | ~held)
         if getattr(self.fx, "inf_leash_ok", None) is not None:
             base = base & self.fx.inf_leash_ok[:, g]
-        if self.fx.ranged is None:
+        ur = getattr(self.fx, "unit_ranged", None)
+        if ur is not None:
+            is_rng_g = ur[:, g]                                                    # [R]
+        elif self.fx.ranged is not None:
+            is_rng_g = self.fx.ranged                                              # [R]
+        else:
             return base
-        rng_ok = self.fx.valid & (self.count < 99)
+        rng_lord = getattr(self.fx, "rng_lord_ok", None)
+        rng_valid = self.fx.valid if rng_lord is None else (self.fx.valid | rng_lord)
+        rng_ok = rng_valid & (self.count < 99)
         if self.fx.unit_legal is not None:
             rng_ok = rng_ok & self.fx.unit_legal[:, g]
-        return torch.where(self.fx.ranged[:, None], rng_ok, base)
+        return torch.where(is_rng_g[:, None], rng_ok, base)
 
     def open_chase(self, g):
         """[R, K] TP-1 routing enemies open for chase by melee G0 infantry unit g (strict cap=1, no flank lock).

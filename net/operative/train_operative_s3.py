@@ -342,7 +342,7 @@ def can_joint_val_train(rt, next_iteration, forks=FORKS):
 
 def _finalize_bank(
     out_tr, inputs_tr, ctx_tr, order_tr, u, distinct, destroy_tr, trend_tr, args, sec, iteration,
-    *, clone=False, clone_inputs=None,
+    *, clone=False, clone_inputs=None, coord_has_adapter=None,
 ):
     print(f"fork={sec} parents={len(u)} spread={float((u.amax(1)-u.amin(1)).mean()):.4f}", flush=True)
     mask = shared.informative(u, distinct, args, sec)
@@ -371,6 +371,7 @@ def _finalize_bank(
         behavior_lp=out_tr["lp"].detach().clone() if clone else out_tr["lp"].detach(),
         behavior_atomic_lp=(behavior_atomic_lp.detach().clone() if clone else behavior_atomic_lp.detach())
         if behavior_atomic_lp is not None else None,
+        coord_has_adapter=coord_has_adapter,
         records=[],
     )
 
@@ -450,6 +451,9 @@ def joint_validate_and_collect(rt, next_iteration, forks=FORKS):
         roll.push_history_once(raw)
         if roll.op_step_idx == 0:
             roll.groups.age[roll.groups.on] = roll.op_every
+        fin_pre, _, _ = v2.OP_T._battle_done_and_winner(roll.st)
+        done_pre = roll.term_paid | fin_pre | roll.stalled | roll.st.done
+        roll.escalate_attacker(raw, sec, live_mask=~done_pre)
         roll.groups.drop_dead(raw)
         inputs = roll._build_op_input(raw, sec)
         ctx = v2.ONN.ctx_of(inputs, raw, roll.axes, roll.groups)
@@ -466,10 +470,11 @@ def joint_validate_and_collect(rt, next_iteration, forks=FORKS):
             bf16_nets=bool(getattr(roll, "bf16_nets", False)),
             device=roll.device,
         )
+        tr_coord_has_adapter = getattr(args, "coord_has_adapter", None)
         try:
             out_tr = proposals(tr_view, inputs_tr, ctx_tr, order_tr, args.K, iteration,
                                sample_inherit_speed=getattr(args, "sample_inherit_speed", False),
-                               coord_has_adapter=getattr(args, "coord_has_adapter", None))
+                               coord_has_adapter=tr_coord_has_adapter)
         except RuntimeError as exc:
             val_indices = list(range(n_tr_k, n_tot))
             roll_val = roll.gather(val_indices)
@@ -483,11 +488,13 @@ def joint_validate_and_collect(rt, next_iteration, forks=FORKS):
         inputs_val = _slice_dict_tensors(inputs, val_sl, n_tot)
         ctx_val = _slice_ctx(ctx, val_sl)
         order_val = _slice_order(order, val_sl)
+        val_coord_has_adapter = v2.HS.INT.effective_coord_has_adapter(roll.op_net, roll.tac_net)
         with v2.HS.bf16_modules(bool(getattr(roll, "bf16_nets", False)), roll.device, roll.op_net):
             out_val, _ = roll.op_net(
                 inputs_val, ctx_val, greedy=True,
                 verbs_open=v2.HR.HYBRID_VERBS_OPEN, max_changes=v2.HR.HYBRID_MAX_CHANGES,
                 g_order=order_val, stage3_intent=True, return_aux=False,
+                coord_has_adapter=val_coord_has_adapter,
             )
         out_val = v2.HS._to_fp32(out_val)
 
@@ -540,6 +547,7 @@ def joint_validate_and_collect(rt, next_iteration, forks=FORKS):
                 out_tr, bank_inputs, bank_ctx, bank_order, u_tr, distinct,
                 getattr(roll, "mission_destroy", roll.destroy)[:n_tr_k:args.K], trends.targets(roll, trk)[::args.K],
                 args, sec, iteration, clone=True, clone_inputs=False,
+                coord_has_adapter=tr_coord_has_adapter,
             )
         except Exception as exc:
             bank = shared._DeferredCollectError(exc)
@@ -566,13 +574,17 @@ def _collect_from_root(rt, root, sec, iteration, end):
     roll.push_history_once(raw)
     if roll.op_step_idx == 0:
         roll.groups.age[roll.groups.on] = roll.op_every
+    fin_pre, _, _ = v2.OP_T._battle_done_and_winner(roll.st)
+    done_pre = roll.term_paid | fin_pre | roll.stalled | roll.st.done
+    roll.escalate_attacker(raw, sec, live_mask=~done_pre)
     roll.groups.drop_dead(raw)
     inputs = roll._build_op_input(raw, sec)
     ctx = v2.ONN.ctx_of(inputs, raw, roll.axes, roll.groups)
     order = v2.HR.cyclic_g_order(roll.op_step_idx, roll.G, roll.groups.on)
+    tr_coord_has_adapter = getattr(args, "coord_has_adapter", None)
     out = proposals(roll, inputs, ctx, order, args.K, iteration,
                     sample_inherit_speed=getattr(args, "sample_inherit_speed", False),
-                    coord_has_adapter=getattr(args, "coord_has_adapter", None))
+                    coord_has_adapter=tr_coord_has_adapter)
     roll.apply_op(out["new"], out["task"], out["moved"], raw, stage3_action=out["stage3"])
     # Compare committed orders, ignoring sampled fields masked by KEEP.
     states = roll.engine.intents
@@ -610,6 +622,7 @@ def _collect_from_root(rt, root, sec, iteration, end):
                 utility=u, destroy=getattr(roll, "mission_destroy", roll.destroy)[::args.K], trend=trends.targets(roll, trk)[::args.K],
                 behavior_lp=out["lp"].detach(),
                 behavior_atomic_lp=behavior_atomic_lp.detach() if behavior_atomic_lp is not None else None,
+                coord_has_adapter=tr_coord_has_adapter,
                 records=list(winning_records(records, u, mask)))
 
 
@@ -905,13 +918,14 @@ def replay_epochs(rt, opt, ref, banks):
     kl_mode = getattr(args, "kl_mode", "max")
     atomic_ce_weight = float(getattr(args, "atomic_ce_weight", 0.0))
     bf16 = bool(getattr(args, "bf16_nets", False))
-    coord_has_adapter = getattr(args, "coord_has_adapter", None)
+    default_coord = getattr(args, "coord_has_adapter", None)
     with torch.no_grad():
         for i in reversed(range(len(banks))):
             bank = banks[i]
+            bank_coord = bank.get("coord_has_adapter", default_coord)
             if "legacy" not in bank:
-                bank["legacy"] = replay(ref, bank, bf16_nets=bf16, coord_has_adapter=coord_has_adapter)["kl_steps"]
-            bank["start"] = replay(rt.op, bank, bf16_nets=bf16, coord_has_adapter=coord_has_adapter)["kl_steps"]
+                bank["legacy"] = replay(ref, bank, bf16_nets=bf16, coord_has_adapter=bank_coord)["kl_steps"]
+            bank["start"] = replay(rt.op, bank, bf16_nets=bf16, coord_has_adapter=bank_coord)["kl_steps"]
             if "collect_o2" in bank:
                 drift = head_kl(bank["start"], bank["collect_o2"], bank["collect_o2"], bank["mask"], kl_mode=kl_mode)
                 if bank["records"]:
@@ -937,7 +951,8 @@ def replay_epochs(rt, opt, ref, banks):
         s3_anchor_kl_coef = float(getattr(args, "s3_anchor_kl_coef", 0.02))
         policies, auxiliary, anchors, s3_anchors, budgets = [], [], [], [], []
         for bank in banks:
-            out = replay(rt.op, bank, bf16_nets=bf16, coord_has_adapter=coord_has_adapter)
+            bank_coord = bank.get("coord_has_adapter", default_coord)
+            out = replay(rt.op, bank, bf16_nets=bf16, coord_has_adapter=bank_coord)
             mask = bank["mask"]
             policies.append(bank_policy(out, bank, atomic_ce_weight=atomic_ce_weight))
             # Hard trust-region KL gate is strictly per-iteration (vs bank["start"]), never deadlocking on iter-0.
@@ -1017,8 +1032,14 @@ def main(argv=None):
     def w2_max():
         return float(rt.tac.intent_adapter.W2.weight.detach().abs().max())
 
-    args.train_t4_adapter |= not args.freeze_t4_adapter and w2_max() == 0.
-    args.coord_has_adapter = bool(args.train_t4_adapter or w2_max() > 0.)
+    explicit_coord_flag = getattr(rt.op, "_coord_has_adapter", None)
+    has_op_flag = True if explicit_coord_flag is None else bool(explicit_coord_flag)
+    if not args.train_t4_adapter and not args.freeze_t4_adapter and w2_max() == 0. and explicit_coord_flag is not False:
+        args.train_t4_adapter = True
+    if args.train_t4_adapter:
+        args.coord_has_adapter = True
+    else:
+        args.coord_has_adapter = bool(has_op_flag and w2_max() > 0.)
     rt.op._coord_has_adapter = args.coord_has_adapter
     ref._coord_has_adapter = args.coord_has_adapter
     print(f"train_t4_adapter={args.train_t4_adapter} coord_has_adapter={args.coord_has_adapter} "
