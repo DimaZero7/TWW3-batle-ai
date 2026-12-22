@@ -17,12 +17,40 @@ import torch.nn.functional as F
 if __package__ in (None, ""):
     sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 
-from net.operative import train_operative_v2 as v2
+from net.operative import cfg as op_cfg, train_operative_v2 as v2
 from net.tactic import cfg as tactic_cfg, decide as DC
 from net.unit import scripts as SC
 from net.strategist import train_generic_strat as shared
 
 FORKS = (15, 30, 60, 90, 150)
+
+
+def parse_forks(forks_arg: str | None, max_sec: int, *, op_every: int | None = None) -> list[int]:
+    """Parse comma-separated positive integer fork times aligned to op_every and strictly < max_sec."""
+    step = int(op_cfg()["decide_s"]) if op_every is None else int(op_every)
+    if step <= 0:
+        raise ValueError(f"Invalid op_every={step}: must be > 0")
+    if forks_arg is None:
+        raw_vals = list(FORKS)
+    else:
+        parts = [tok.strip() for tok in str(forks_arg).split(",")]
+        if not parts or any(not tok for tok in parts):
+            raise ValueError(f"Invalid --forks {forks_arg!r}: expected comma-separated positive integers")
+        raw_vals = []
+        for tok in parts:
+            if not (tok.isascii() and tok.isdigit()):
+                raise ValueError(f"Invalid --forks value {tok!r}: must be pure ASCII digits")
+            val = int(tok)
+            if val <= 0:
+                raise ValueError(f"Invalid --forks value {val}: must be > 0")
+            raw_vals.append(val)
+    bad_align = [s for s in raw_vals if s % step != 0]
+    if bad_align:
+        raise ValueError(f"Invalid --forks {bad_align}: each fork must be a multiple of op_every={step}")
+    forks = [s for s in raw_vals if s < int(max_sec)]
+    if not forks:
+        raise ValueError(f"No --forks strictly < --max-sec ({max_sec})")
+    return forks
 
 
 @torch.no_grad()
@@ -399,7 +427,8 @@ def joint_validate_and_collect(rt, next_iteration, forks=FORKS):
         # Phase B: fork split, proposals on train rows only, greedy op_net on val rows only.
         live_tr = (~trk_joint.frozen[:b_tr]).nonzero(as_tuple=True)[0].tolist()
         tasks = getattr(roll_joint, "mission_destroy", roll_joint.destroy)[live_tr]
-        if not live_tr or not (tasks.any() and (~tasks).any()):
+        need_both = sec <= 150
+        if not live_tr or (need_both and not (tasks.any() and (~tasks).any())):
             deferred_err = None
             if sec <= 60 and args.fail_on_dead_early_forks:
                 deferred_err = shared._DeferredCollectError(RuntimeError(f"No balanced live forks at {sec}"))
@@ -526,7 +555,8 @@ def _collect_from_root(rt, root, sec, iteration, end):
     rt.advance(root, tracker, sec, terminal=False)
     live = (~tracker.frozen).nonzero(as_tuple=True)[0].tolist()
     tasks = getattr(root, "mission_destroy", root.destroy)[live]
-    if not live or not (tasks.any() and (~tasks).any()):
+    need_both = sec <= 150
+    if not live or (need_both and not (tasks.any() and (~tasks).any())):
         if sec <= 60 and args.fail_on_dead_early_forks:
             raise RuntimeError(f"No balanced live forks at {sec}")
         return None
@@ -940,6 +970,8 @@ def replay_epochs(rt, opt, ref, banks):
 def main(argv=None):
     p = shared.parser()
     p.add_argument("--strat-ckpt", required=True)
+    p.add_argument("--forks", default=None,
+                   help="Comma-separated positive fork seconds < --max-sec (default: 15,30,60,90,150)")
     p.add_argument("--branch-max-sec", type=int)
     p.add_argument("--coord-init-inherit", type=float, default=None,
                    help="Trainable initial inherit bias for a legacy O2 checkpoint only (default: 2.5 on legacy, 0.0 on stage3)")
@@ -964,15 +996,18 @@ def main(argv=None):
         p.error("--s3-anchor-kl-coef must be finite and nonnegative")
     if min(args.s3_lr_mult, args.s3_kl_cap, args.buffer_banks) <= 0 or args.freeze_legacy_iters < 0:
         p.error("Invalid stage 3 replay or optimizer configuration")
-    forks = [s for s in FORKS if s < args.max_sec]
+    try:
+        forks = parse_forks(args.forks, args.max_sec)
+    except ValueError as exc:
+        p.error(str(exc))
     if args.branch_max_sec is not None and args.branch_max_sec < args.max_sec and not args.smoke:
         p.error("--branch-max-sec below --max-sec requires --smoke")
-    if not forks or args.K < 6 or (args.branch_max_sec is not None and args.branch_max_sec < 1):
-        p.error("Need --max-sec > 15, --K >= 6 and a positive branch budget")
+    if args.K < 6 or (args.branch_max_sec is not None and args.branch_max_sec < 1):
+        p.error("Need --K >= 6 and a positive branch budget")
     rt = OperativeRuntime(args)
     args.coord_init_inherit = resolve_coord_init_inherit(args.coord_init_inherit, rt.legacy_op_source)
     init_coord_inherit(rt, args.coord_init_inherit)
-    print(f"coord_init_inherit={args.coord_init_inherit} sample_inherit_speed={args.sample_inherit_speed} "
+    print(f"forks={forks} coord_init_inherit={args.coord_init_inherit} sample_inherit_speed={args.sample_inherit_speed} "
           f"atomic_ce_weight={args.atomic_ce_weight} s3_anchor_kl_coef={args.s3_anchor_kl_coef} "
           f"freeze_legacy_iters={args.freeze_legacy_iters} kl_mode={args.kl_mode}",
           flush=True)
@@ -999,6 +1034,10 @@ def main(argv=None):
         else:
             bank = prefetched_bank
         if bank is None:
+            fork_sec = forks[(iteration-1) % len(forks)]
+            if fork_sec > 150:
+                print(f"fork={fork_sec} skipped_empty_late_fork=True", flush=True)
+                return None
             return 0
         banks.append(bank)
         accepted = replay_epochs(rt, opt, ref, banks)

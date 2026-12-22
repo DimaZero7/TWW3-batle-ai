@@ -766,3 +766,119 @@ def test_stage3_coupled_param_groups_backoff_stopgrad_and_has_intent_mask():
         h1.remove()
         h2.remove()
     assert float((captured_tok[0] - enc_tok[0]).abs().max()) == 0.0
+
+
+def test_late_forks_cli_parsing_and_single_task_bank(monkeypatch):
+    # (1) parse_forks defaults, custom list filtering, and invalid inputs.
+    assert s3.parse_forks(None, 900) == [15, 30, 60, 90, 150]
+    assert s3.parse_forks(None, 100) == [15, 30, 60, 90]
+    assert s3.parse_forks("30, 90, 180, 300, 450, 600", 500) == [30, 90, 180, 300, 450]
+    for bad, max_s in (
+        ("", 900),
+        ("30,,90", 900),
+        ("0,30", 900),
+        ("-15,60", 900),
+        ("+30,60", 900),
+        ("1_5,60", 900),
+        ("181,300", 900),
+        ("30.5,60", 900),
+        ("abc", 900),
+        ("600,900", 500),
+    ):
+        with pytest.raises(ValueError):
+            s3.parse_forks(bad, max_s)
+    # Valid multiple of op_every=15 passes; non-multiple fails even if >= max_sec.
+    assert s3.parse_forks("30,600", 900) == [30, 600]
+    with pytest.raises(ValueError, match="op_every"):
+        s3.parse_forks("30,601", 500)
+
+    # (2) Verify --forks CLI flag parses through main().
+    captured_args = {}
+    orig_parse = s3.shared.parser
+
+    def spy_parser():
+        p = orig_parse()
+        orig_pa = p.parse_args
+
+        def pa(argv=None):
+            a = orig_pa(argv)
+            captured_args["forks"] = a.forks
+            raise SystemExit(0)
+
+        p.parse_args = pa
+        return p
+
+    monkeypatch.setattr(s3.shared, "parser", spy_parser)
+    with pytest.raises(SystemExit):
+        s3.main([
+            "--strat-ckpt", "s.pt", "--op-ckpt", "o.pt", "--tac-ckpt", "t.pt", "--out-dir", "out",
+            "--forks", "30,90,180,300,450,600", "--max-sec", "900",
+        ])
+    assert captured_args["forks"] == "30,90,180,300,450,600"
+
+    # (3) Late-fork single-task banks (only destroy, or only hold) produce finite loss & grads.
+    torch.manual_seed(71)
+    op = net_v2.OperativeNet2().eval()
+    op._coord_has_adapter = False
+    ref = copy.deepcopy(op).eval().requires_grad_(False)
+    ref._coord_has_adapter = False
+    _, _, base_bank = _make_fork_bank(ref, coord_has_adapter=False, iteration=0)
+    for only_destroy in (True, False):
+        op_t = copy.deepcopy(ref).requires_grad_(True)
+        op_t._coord_has_adapter = False
+        bank = dict(
+            base_bank,
+            utility=torch.tensor([[0.0, 0.3, 0.8, 0.4, 1.0, 0.2]]),
+            destroy=torch.tensor([only_destroy]),
+            trend=torch.tensor([[0.1, -0.2, 0.05, -0.05, float(only_destroy), 0.0]]),
+        )
+        del bank["start"], bank["collect_o2"], bank["legacy"]
+        out = s3.replay(op_t, bank, coord_has_adapter=False)
+        pref = s3.shared.preference(torch.zeros(1, 6), bank["utility"], bank["destroy"])
+        assert torch.isfinite(pref)
+        pol = s3.bank_policy(out, bank, atomic_ce_weight=0.1)
+        assert torch.isfinite(pol)
+        args = SimpleNamespace(
+            K=6, train_t4_adapter=False, coord_has_adapter=False,
+            lr=3e-5, s3_lr_mult=10., kl_cap=.015, s3_kl_cap=.15,
+            replay_epochs=1, kl_mode="mean", atomic_ce_weight=0.1,
+            anchor_kl_coef=0.05, s3_anchor_kl_coef=0.02, min_u_spread=.05,
+            bf16_nets=False,
+        )
+        opt = s3.optimizer(op_t, None, args)
+        rt = SimpleNamespace(op=op_t, tac=None, args=args)
+        assert s3.replay_epochs(rt, opt, ref, [bank]) == 1
+        assert all(torch.isfinite(p).all() for p in op_t.parameters())
+
+        # informative() allows a late single-task fork (sec=450) with zero errors.
+        inf_args = SimpleNamespace(min_u_spread=0.05, fail_on_dead_early_forks=True)
+        mask = s3.shared.informative(bank["utility"], torch.tensor([True]), inf_args, sec=450)
+        assert bool(mask.all())
+
+    # (4) Returning None from update() (skipped empty late fork) must not increment dry/empty abort counter.
+    seq = [None, None, None, 1, None, None, None, None, 1]
+    flags = {"disable_assault_fill": False}
+    fake_rt = SimpleNamespace(
+        args=SimpleNamespace(iters=len(seq), val_every=100, val_drop_patience=0, val_drop_margin=0.0, device="cpu"),
+        flags=flags,
+        validate=lambda: 0.0,
+    )
+    s3.shared.train(fake_rt, lambda it: seq[it - 1], lambda _n, _m: None)
+
+    # Genuine zero-update streak still aborts at 3.
+    fake_rt2 = SimpleNamespace(
+        args=SimpleNamespace(iters=3, val_every=100, val_drop_patience=0, val_drop_margin=0.0, device="cpu"),
+        flags=flags,
+        validate=lambda: 0.0,
+    )
+    with pytest.raises(RuntimeError, match="three consecutive zero-update"):
+        s3.shared.train(fake_rt2, lambda _it: 0, lambda _n, _m: None)
+
+    # Six consecutive skipped empty late forks also trigger safety abort.
+    fake_rt3 = SimpleNamespace(
+        args=SimpleNamespace(iters=6, val_every=100, val_drop_patience=0, val_drop_margin=0.0, device="cpu"),
+        flags=flags,
+        validate=lambda: 0.0,
+    )
+    with pytest.raises(RuntimeError, match="six consecutive skipped"):
+        s3.shared.train(fake_rt3, lambda _it: None, lambda _n, _m: None)

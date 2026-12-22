@@ -677,7 +677,7 @@ def train(runtime, update, save, *, joint_val_and_next=None):
             metrics.update(rotate_flank_train=True, flank_train_counts=list(runtime.flank_counts))
         return dict(iteration=iteration, updates=updates, **metrics)
 
-    best, empty, updates = -float("inf"), 0, 0
+    best, empty, skipped, updates = -float("inf"), 0, 0, 0
     original = v2.OR.DISABLE_ASSAULT_FILL
     try:
         v2.OR.DISABLE_ASSAULT_FILL = runtime.flags["disable_assault_fill"]
@@ -697,9 +697,14 @@ def train(runtime, update, save, *, joint_val_and_next=None):
                 accepted = update(iteration, prefetched_bank=bank_data)
             else:
                 accepted = update(iteration)
-            print(f"iteration={iteration} accepted_steps={accepted}", flush=True)
-            updates += int(accepted)
-            empty = 0 if accepted else empty+1
+            if accepted is None:
+                skipped += 1
+                print(f"iteration={iteration} accepted_steps=skipped (consecutive_skipped={skipped})", flush=True)
+            else:
+                print(f"iteration={iteration} accepted_steps={accepted}", flush=True)
+                updates += int(accepted)
+                skipped = 0
+                empty = 0 if accepted else empty+1
             row = metadata(iteration, updates)
             if iteration % args.val_every == 0 or iteration == args.iters:
                 if joint_val_and_next is not None and iteration < args.iters and empty < 3:
@@ -728,6 +733,8 @@ def train(runtime, update, save, *, joint_val_and_next=None):
                                    f"iteration 0 for {drops} consecutive validations")
             if empty >= 3:
                 raise RuntimeError("EARLY_STOP: three consecutive zero-update iterations")
+            if skipped >= 6:
+                raise RuntimeError("EARLY_STOP: six consecutive skipped empty late forks")
         if not updates:
             raise RuntimeError("No accepted training updates")
     finally:
